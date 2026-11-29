@@ -66,7 +66,8 @@ function* prepare(): HostIoSteps<void> {
     if (!(yield* host.io.fs.makeDirs(p))) throw new Error("runtime_directory_refused");
   }
   const name = windows() ? "worker.ps1" : "worker.sh";
-  if (!(yield* host.io.fs.writeFileAtomic(yield* path(name), windows() ? windowsWorker : unixWorker))) throw new Error("runtime_worker_write_refused");
+  const source = (windows() ? windowsWorker : unixWorker).replace(/\r\n/g, "\n");
+  if (!(yield* host.io.fs.writeFileAtomic(yield* path(name), source))) throw new Error("runtime_worker_write_refused");
 }
 function worker(action: string, argument = "", env: Record<string, string> = {}) {
   return { bin: windows() ? "powershell.exe" : "sh",

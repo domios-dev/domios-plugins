@@ -575,7 +575,8 @@ function* prepare() {
     if (!(yield* host.io.fs.makeDirs(p))) throw new Error("runtime_directory_refused");
   }
   const name = windows() ? "worker.ps1" : "worker.sh";
-  if (!(yield* host.io.fs.writeFileAtomic(yield* path(name), windows() ? worker_ps1_default : worker_sh_default))) throw new Error("runtime_worker_write_refused");
+  const source = (windows() ? worker_ps1_default : worker_sh_default).replace(/\r\n/g, "\n");
+  if (!(yield* host.io.fs.writeFileAtomic(yield* path(name), source))) throw new Error("runtime_worker_write_refused");
 }
 function worker(action, argument = "", env = {}) {
   return {
