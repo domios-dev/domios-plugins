@@ -6,7 +6,7 @@ export interface ChatTurn {
   toolCalls?: NativeToolCall[];
   toolCallId?: string;
 }
-export interface Endpoint { id: string; baseUrl: string; secret?: string; models: string[] }
+export interface Endpoint { id: string; baseUrl: string; secret?: string; models: string[]; managed?: boolean }
 export interface Profile {
   id: string;
   name: string;

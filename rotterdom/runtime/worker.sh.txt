@@ -1,0 +1,132 @@
+#!/bin/sh
+set -eu
+root=$1
+action=$2
+cd "$root"
+# The host canonicalizes the instance root. Refuse links in every managed subtree.
+if [ -L "$root" ] || [ -n "$(find runtime models -type l -print -quit)" ]; then echo symlink_refused >&2; exit 1; fi
+atomic() { printf '%s\n' "$2" > "$1.tmp"; mv -f "$1.tmp" "$1"; }
+progress() { atomic progress.json "{\"stage\":\"$1\",\"bytesDownloaded\":$2,\"totalBytes\":$3}"; }
+check_cancel() { [ ! -f cancel ] || { echo cancelled >&2; return 1; }; }
+hash() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d ' ' -f 1; else shasum -a 256 "$1" | cut -d ' ' -f 1; fi; }
+verify() { [ "$(hash "$1")" = "$2" ] || { echo sha256_mismatch >&2; return 1; }; }
+expired() { [ "$2" -ge "$1" ]; }
+download() {
+  check_cancel
+  url=$1 dest=$2 expected=$3 size=$4 stage=$5
+  case "$url" in https://github.com/ggml-org/llama.cpp/releases/download/*|https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/*) ;; *) echo download_url_refused >&2; return 1;; esac
+  curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 1800 --silent --show-error --output "$dest" "$url" &
+  transfer=$!
+  while kill -0 "$transfer" 2>/dev/null; do
+    if [ -f cancel ]; then kill "$transfer" 2>/dev/null || :; wait "$transfer" || :; transfer=''; echo cancelled >&2; return 1; fi
+    bytes=0; if [ -f "$dest" ]; then bytes=$(wc -c < "$dest" | tr -d ' '); fi
+    if [ "$bytes" -gt "$size" ]; then kill "$transfer" 2>/dev/null || :; wait "$transfer" || :; transfer=''; echo download_size_exceeded >&2; return 1; fi
+    progress "$stage" "$bytes" "$size"
+    sleep 1
+  done
+  if wait "$transfer"; then transfer=''; else transfer=''; return 1; fi
+  bytes=$(wc -c < "$dest" | tr -d ' ')
+  [ "$bytes" -eq "$size" ] || { echo download_size_mismatch >&2; return 1; }
+  progress verifying "$bytes" "$size"
+  verify "$dest" "$expected"
+}
+case "$action" in
+probe)
+  case "$(uname -m)" in x86_64|amd64) arch=x64;; aarch64|arm64) arch=arm64;; *) arch=unsupported;; esac
+  case "$(uname -s)" in Darwin) accel=metal;; *) accel=cpu;; esac
+  printf '{"arch":"%s","acceleration":"%s"}\n' "$arch" "$accel"
+  ;;
+install)
+  if ! mkdir install-lock 2>/dev/null; then echo lock_busy >&2; exit 1; fi
+  cleanup() {
+    result=$?
+    trap - EXIT HUP INT TERM
+    if [ "${transfer:-}" ]; then kill "$transfer" 2>/dev/null || :; fi
+    rm -f runtime/binary.part models/model.part
+    rm -rf runtime/staging
+    rmdir install-lock
+    if [ "$result" -ne 0 ]; then atomic progress.json '{"stage":"error","bytesDownloaded":0,"totalBytes":0,"error":"install_failed: see worker stderr"}'; fi
+    exit "$result"
+  }
+  trap cleanup EXIT HUP INT TERM
+  if [ -n "${R_BINARY_URL:-}" ]; then
+    download "$R_BINARY_URL" runtime/binary.part "$R_BINARY_SHA" "$R_BINARY_BYTES" binary
+    # Only pinned upstream archives are extracted. Reject absolute/traversal entries and links first.
+    tar -tzf runtime/binary.part > runtime/entries
+    if LC_ALL=C grep -E '(^/|(^|/)\.\.(/|$)|\\)' runtime/entries >/dev/null; then echo unsafe_archive_entry >&2; exit 1; fi
+    tar -tvzf runtime/binary.part > runtime/types
+    if LC_ALL=C grep -E '(^h| -> (/|.*\.\./))' runtime/types >/dev/null; then echo archive_links_refused >&2; exit 1; fi
+    mkdir -p runtime/staging
+    tar -xzf runtime/binary.part -C runtime/staging
+    # Upstream shared-library symlinks are materialized, so later path checks stay strict.
+    cp -RL runtime/staging runtime/materialized
+    rm -rf runtime/staging
+    mv runtime/materialized runtime/staging
+    check_cancel
+    # The digest comes from the sealed built-in catalogue, never owner input.
+    case "$R_BINARY_SHA" in *[!a-f0-9]*|'') echo invalid_binary_digest >&2; exit 1;; esac
+    [ "${#R_BINARY_SHA}" -eq 64 ] || exit 1
+    if [ -e "runtime/$R_BINARY_SHA" ]; then rm -rf "runtime/$R_BINARY_SHA"; fi
+    mv runtime/staging "runtime/$R_BINARY_SHA"
+  fi
+  if [ -n "${R_MODEL_URL:-}" ]; then
+    download "$R_MODEL_URL" models/model.part "$R_MODEL_SHA" "$R_MODEL_BYTES" model
+    check_cancel
+    mv -f models/model.part "models/$R_MODEL_ID.gguf"
+  fi
+  progress ready 0 0
+  ;;
+import)
+  part=models/import.part
+  trap 'rm -f "$part"' EXIT HUP INT TERM
+  [ ! -L "$R_SOURCE" ] || { echo symlink_refused >&2; exit 1; }
+  [ -f "$R_SOURCE" ] || { echo invalid_import_file >&2; exit 1; }
+  cp "$R_SOURCE" "$part"
+  [ "$(dd if="$part" bs=1 count=4 2>/dev/null)" = GGUF ] || { echo invalid_gguf >&2; exit 1; }
+  digest=$(hash "$part")
+  size=$(wc -c < "$part" | tr -d ' ')
+  mv -f "$part" "models/$R_MODEL_ID.gguf"
+  printf '{"id":"%s","sha256":"%s","bytes":%s,"imported":true}\n' "$R_MODEL_ID" "$digest" "$size" > "models/$R_MODEL_ID.json.tmp"
+  mv -f "models/$R_MODEL_ID.json.tmp" "models/$R_MODEL_ID.json"
+  ;;
+serve)
+  if ! mkdir server-lock 2>/dev/null; then echo server_busy >&2; exit 1; fi
+  child=''
+  cleanup() {
+    trap - EXIT HUP INT TERM
+    if [ -n "$child" ]; then kill "$child" 2>/dev/null || :; wait "$child" 2>/dev/null || :; fi
+    atomic server.json "{\"state\":\"stopped\",\"token\":\"$R_TOKEN\",\"model\":\"$R_MODEL_ID\"}"
+    rmdir server-lock
+  }
+  trap cleanup EXIT HUP INT TERM
+  export LD_LIBRARY_PATH="$(dirname "$R_EXECUTABLE")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export DYLD_LIBRARY_PATH="$(dirname "$R_EXECUTABLE")${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+  "$R_EXECUTABLE" --host 127.0.0.1 --port 18765 --ctx-size 8192 --parallel 1 --n-gpu-layers "$R_GPU_LAYERS" --alias "$R_MODEL_ID" --model "$root/models/$R_MODEL_ID.gguf" > runtime/server.log 2>&1 &
+  child=$!
+  atomic server.json "{\"state\":\"starting\",\"token\":\"$R_TOKEN\",\"model\":\"$R_MODEL_ID\"}"
+  while kill -0 "$child" 2>/dev/null; do
+    [ ! -f stop ] || break
+    expiry=$(cat lease)
+    if expired "$expiry" "$(($(date +%s) * 1000))"; then break; fi
+    sleep 1
+  done
+  ;;
+wait)
+  attempts=$(( ($3 + 999) / 1000 ))
+  while [ "$attempts" -gt 0 ]; do
+    if curl --fail --silent --max-time 1 --noproxy '*' http://127.0.0.1:18765/health >/dev/null; then exit 0; fi
+    if [ -f server.json ] && grep '"state":"stopped"' server.json >/dev/null; then echo server_exited >&2; exit 1; fi
+    attempts=$((attempts - 1)); sleep 1
+  done
+  echo startup_timeout >&2; exit 1
+  ;;
+stopped)
+  count=5
+  while [ "$count" -gt 0 ]; do
+    if grep '"state":"stopped"' server.json >/dev/null; then exit 0; fi
+    count=$((count - 1)); sleep 1
+  done
+  echo stop_timeout >&2; exit 1
+  ;;
+*) echo unknown_worker_action >&2; exit 1;;
+esac

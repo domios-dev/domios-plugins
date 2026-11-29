@@ -3,6 +3,7 @@ import { openAiMessage, pairToolCalls } from "./toolwire";
 import type { ChatTurn, Endpoint, Profile } from "./types";
 import { offeredTools } from "./policy";
 import { openAiTools } from "./toolspec";
+import { acquireManaged, ensureManaged } from "./managed";
 export function endpointRequest(endpoint: Endpoint, path: string, key: string | null) {
   if (!/^https?:\/\/[^\s?#]+$/.test(endpoint.baseUrl) || /\/\/[^/]*@/.test(endpoint.baseUrl)) throw new Error("invalid endpoint URL");
   return { url: `${endpoint.baseUrl.replace(/\/+$/, "")}${path}`,
@@ -13,9 +14,10 @@ export function* endpointKey(endpoint: Endpoint): HostIoSteps<string | null> {
   if (endpoint.secret && !key) throw new Error("endpoint secret unavailable");
   return key;
 }
-export function* request(endpoint: Endpoint, profile: Profile, turns: ChatTurn[], key: string | null, remainingTokens: number, enableTools = true): HostIoSteps<{ method: string; body: string; timeoutMs: number; url: string; headers: { authorization?: string | undefined; "content-type": string; }; }> {
+export function* request(endpoint: Endpoint, profile: Profile, turns: ChatTurn[], key: string | null, remainingTokens: number, enableTools = true): HostIoSteps<{ managedLease?: string; method: string; body: string; timeoutMs: number; url: string; headers: { authorization?: string | undefined; "content-type": string; }; }> {
+  if (endpoint.managed) profile = { ...profile, model: yield* ensureManaged(profile.budgets.deadlineMs) };
   const tools = enableTools ? openAiTools(offeredTools(profile, (yield* ioValue<boolean>({ op: "projectWriteAllowed", root: profile.root })))) : [];
-  return { ...endpointRequest(endpoint, "/chat/completions", key), method: "POST",
+  return { ...endpointRequest(endpoint, "/chat/completions", key), ...(endpoint.managed ? { managedLease: yield* acquireManaged(profile.budgets.deadlineMs) } : {}), method: "POST",
     body: JSON.stringify({ temperature: profile.params?.temperature, top_p: profile.params?.top_p, seed: profile.params?.seed, model: profile.model, stream: false,
       max_tokens: Math.min(4096, remainingTokens),
       messages: [{ role: "system", content: profile.systemPrompt }, ...pairToolCalls(turns).map(openAiMessage)],

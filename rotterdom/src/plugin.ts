@@ -10,7 +10,9 @@ import { finishToolCalls, mergeToolParts } from "./toolwire";
 import { predefinedProfiles } from "./profiles";
 import { domiosCommand } from "./domios";
 import { runAgentTask, abortAgentTask } from "./agent";
+import { acquireManaged, availableManagedModels, onRuntimeCommand, releaseManaged } from "./managed";
 export default defineProviderIo({
+  onAgentCommand: onRuntimeCommand,
   ...decisionModel,
   runAgentTask,
   abortAgentTask,
@@ -27,12 +29,14 @@ export default defineProviderIo({
   closeSession: harness.close,
   sessionInfo: harness.info,
   setModel: harness.setModel,
-  listModels() {
+  *listModels(): HostIoSteps<{ id: string; displayName: string }[]> {
     const s = settings();
-    return [...new Set(s.endpoints.flatMap(e => e.models))].map(id => ({ id, displayName: id }));
+    const ids: string[] = [];
+    for (const endpoint of s.endpoints) ids.push(...(endpoint.managed ? yield* availableManagedModels() : endpoint.models));
+    return [...new Set(ids)].map(id => ({ id, displayName: id }));
   },
   listPresets() { return settings().profiles.map(p => ({ id: p.id, name: p.name })); },
-  __test: defineProviderIo({ permitted, offeredTools, relativePath, inside, edited, globPattern, request, response, claim, complete, recover, finishToolCalls, mergeToolParts, predefinedProfiles, domiosCommand, historyTurns: harness.historyTurns }, () => host.io),
+  __test: defineProviderIo({ acquireManaged, releaseManaged, permitted, offeredTools, relativePath, inside, edited, globPattern, request, response, claim, complete, recover, finishToolCalls, mergeToolParts, predefinedProfiles, domiosCommand, historyTurns: harness.historyTurns }, () => host.io),
   *profileOpen(id: string, profile: string, resume = false): HostIoSteps<{ sessionId: string; }> {
     const selected = resolve(profile);
     return { sessionId: (yield* harness.open(id, selected.profile, selected.endpoint, resume)) };

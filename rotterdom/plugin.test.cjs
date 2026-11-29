@@ -194,11 +194,168 @@ test('decision models come from the selected endpoint and secrets stay in header
  f.config.decision={profile:'decision'};f.host.secretGet=id=>id==='key'?'opaque-secret':null;
  assert.deepEqual(JSON.parse(JSON.stringify(f.plugin.models())),[{id:'live',display_name:'Live endpoint model'}]);
  assert.equal(f.fetches[0].url,'https://fixture.test/api/v1/models');assert.equal(f.fetches[0].headers.authorization,'Bearer opaque-secret');
+ assert.equal(f.fetches[0].timeoutMs,5000);
  assert.equal(f.plugin.selectModel('live'),true);assert.equal(f.plugin.modelId(),'live');assert.equal(f.plugin.selectModel(''),false);
  assert.equal(f.plugin.metadata().server_address,'https://fixture.test/api/v1/');
  f.result({status:500,body:'private error'});assert.equal(f.plugin.models().length,0);
  f.host.secretGet=()=>null;assert.equal(f.plugin.models().length,0);
  assert.equal(f.plugin.decide(decisionFixtures[0].request,1000).error,'unavailable');
+});
+
+function managedFixture() {
+ const f=fixture(); const calls=[]; const polls=new Map(); let counter=0;
+ const base='/instance/rotterdom';
+ f.host.fs.readDir=p=>[...f.files.keys()].filter(k=>k.startsWith(p+'/')&&!k.slice(p.length+1).includes('/')).map(k=>({name:k.slice(p.length+1),path:k,isFile:true,isDir:false}));
+ f.host.fs.walkDir=p=>[...f.files.keys()].filter(k=>k.startsWith(p+'/')).map(k=>({name:k.split('/').at(-1),path:k,isFile:true,isDir:false}));
+ f.host.removeFile=p=>f.files.delete(p);
+ const exec=opts=>{
+  if(typeof opts==='string')opts=JSON.parse(opts);
+  const action=opts.args[0]==='-c'?'probe':opts.args[2];calls.push({action,opts});
+  if(action==='probe')return JSON.stringify({code:0,stdout:JSON.stringify({arch:'x64',acceleration:'cpu'})});
+  return JSON.stringify({code:0,stdout:''});
+ };
+ exec.start=opts=>{const id='runtime-'+counter++;calls.push({action:opts.args[2],opts});polls.set(id,{done:false});return{jobId:id}};
+ exec.poll=id=>polls.get(id)||{done:true,error:'job_lost'};
+ exec.close=id=>{polls.delete(id);return true};
+ f.host.exec=exec;f.host.awaitJob=(id,then)=>then(polls.get(id));
+ f.host.fetch.async=(opts,then)=>then({error:'offline'});
+ const command=(verb,args=[])=>f.plugin.onAgentCommand({sessionId:'owner',verb,args});
+ const json=(name,value)=>f.files.set(base+'/'+name,JSON.stringify(value));
+ const model='qwen2.5-3b-instruct-q4_k_m';
+ const seed=()=>{
+  json('binary.json',{path:base+'/runtime/pinned/llama-server',version:'fixture',acceleration:'cpu',sha256:'a'.repeat(64)});
+  f.files.set(base+'/runtime/pinned/llama-server','binary');
+  json('models/'+model+'.json',{id:model,sha256:'b'.repeat(64),bytes:100});f.files.set(base+'/models/'+model+'.gguf','GGUFfixture');
+ };
+ return {...f,base,calls,polls,command,json,model,seed};
+}
+test('managed status and help are read-only and expose requirements and supported commands',()=>{
+ const f=managedFixture();const status=JSON.parse(f.command('runtime-status').result);
+ assert.equal(status.binary.installed,false);assert.equal(status.server.state,'stopped');assert.equal(status.server.url,'http://127.0.0.1:18765/v1');
+ assert.equal(status.diskRequirements.freeBytes,5000000000);assert.equal(f.writes.length,0);assert.equal(f.calls[0].action,'probe');
+ const help=JSON.parse(f.command('help').result);assert.ok(help.commands.includes('runtime-start'));assert.match(help.customModel,/domios-concierge-lora/);
+ const manifest=JSON.parse(fs.readFileSync(__dirname+'/plugin.json','utf8'));
+ assert.equal(manifest.permissions.agent_commands,true);assert.deepEqual(manifest.agentReadOnlyVerbs,['runtime-status','runtime-progress','help']);
+});
+test('installation requires consent and rejects unpinned or invalid catalogue requests before writes',()=>{
+ const f=managedFixture();
+ assert.match(f.command('runtime-install').error,/consent_required/);
+ assert.match(f.command('runtime-install',['domios-concierge-lora','--consent']).error,/unknown_remote_model/);
+ assert.match(f.command('runtime-install',['--consent','--consent']).error,/usage/);
+ assert.equal(f.calls.length,0);assert.equal(f.writes.length,0);
+});
+test('managed installer persists real jobs, polls byte progress, preserves SHA errors and cancels via sentinel',()=>{
+ const f=managedFixture();assert.ok(f.command('runtime-install',['--consent']).result);
+ const plan=JSON.parse(f.files.get(f.base+'/install.json'));
+ assert.match(plan.binary.sha256,/^[a-f0-9]{64}$/);assert.match(plan.model.sha256,/^[a-f0-9]{64}$/);assert.match(plan.model.url,/resolve\/[a-f0-9]{40}\//);
+ f.json('progress.json',{stage:'model',bytesDownloaded:123,totalBytes:456});
+ assert.equal(JSON.parse(f.command('runtime-progress').result).bytesDownloaded,123);
+ assert.match(f.command('runtime-install',['--consent']).error,/busy/);
+ assert.ok(f.command('runtime-cancel').result);assert.equal(f.files.get(f.base+'/cancel'),'true');
+ const job=JSON.parse(f.files.get(f.base+'/install-job.json')).jobId;
+ f.polls.set(job,{done:true,code:1,stderr:'sha256_mismatch: model rejected'});
+ const result=JSON.parse(f.command('runtime-progress').result);assert.equal(result.stage,'error');assert.match(result.error,/sha256_mismatch/);
+ assert.equal(f.files.has(f.base+'/models/'+f.model+'.json'),false);assert.equal(f.files.has(f.base+'/binary.json'),false);
+});
+test('successful verified installation registers binary/model and selected model only after worker exit',()=>{
+ const f=managedFixture();f.command('runtime-install',['--consent']);
+ const job=JSON.parse(f.files.get(f.base+'/install-job.json'));
+ const binaryPath=f.base+'/runtime/'+job.binary.sha256+'/build/bin/llama-server';f.files.set(binaryPath,'binary');
+ f.files.set(f.base+'/models/'+f.model+'.gguf','GGUF');f.json('progress.json',{stage:'ready'});f.polls.set(job.jobId,{done:true,code:0});
+ assert.equal(JSON.parse(f.command('runtime-progress').result).stage,'ready');
+ const state=JSON.parse(f.command('runtime-status').result);assert.equal(state.binary.installed,true);assert.equal(state.models[0].id,f.model);assert.equal(state.activeModel,f.model);
+});
+test('runtime import refuses traversal, device names, malformed ids, relative paths and symlinks',()=>{
+ const f=managedFixture();
+ for(const source of ['../model.gguf','/tmp/../model.gguf','C:/NUL.gguf','/tmp/NUL','relative.gguf'])assert.match(f.command('runtime-import',[source,'custom']).error,/import_path_refused/);
+ for(const id of ['../bad','NUL','COM0','a/b','x:stream'])assert.match(f.command('runtime-import',['/tmp/model.gguf',id]).error,/invalid_model_id/);
+ f.files.set('/tmp/link.gguf','GGUF');f.host.isSymlink=p=>p==='/tmp/link.gguf';
+ assert.match(f.command('runtime-import',['/tmp/link.gguf','custom']).error,/import_path_refused/);assert.equal(f.calls.length,0);
+});
+test('managed paths reject broken symlinks even when fileExists reports false',()=>{
+ const f=managedFixture();f.host.isSymlink=p=>p===f.base+'/runtime';
+ assert.match(f.command('runtime-start').error,/symlink_refused/);assert.equal(f.writes.length,0);assert.equal(f.calls.length,0);
+});
+test('managed default resolution loads on request, preserves idle lease and stops owned job',()=>{
+ const f=managedFixture();f.seed();f.config.endpoints=[{id:'local',managed:true}];f.config.runtime={idleTimeoutMs:1000};
+ assert.equal(f.plugin.metadata().server_address,'http://127.0.0.1:18765/v1');
+ assert.equal(f.plugin.models()[0].id,f.model);assert.equal(f.calls.length,0);
+ const opts=f.plugin.__test.request({id:'local',managed:true,baseUrl:'http://127.0.0.1:18765/v1',models:[f.model]},profile,[],null,100);
+ assert.equal(JSON.parse(opts.body).model,f.model);assert.equal(opts.url,'http://127.0.0.1:18765/v1/chat/completions');
+ const start=f.calls.find(c=>c.action==='serve');assert.ok(start);assert.equal(start.opts.env.R_EXECUTABLE,f.base+'/runtime/pinned/llama-server');
+ assert.equal(Number(f.files.get(f.base+'/lease')),11100);f.plugin.__test.releaseManaged(opts.managedLease);
+ assert.equal(Number(f.files.get(f.base+'/lease')),1100);
+ const id=JSON.parse(f.files.get(f.base+'/server-job.json')).jobId;
+ f.polls.set(id,{done:true,code:0});assert.ok(f.command('runtime-stop').result);assert.equal(f.files.get(f.base+'/stop'),'true');
+ assert.equal(JSON.parse(f.command('runtime-status').result).server.state,'stopped');
+});
+test('empty settings select managed endpoint without creating state; external URLs stay independent',()=>{
+ const f=managedFixture();for(const key of Object.keys(f.config))delete f.config[key];
+ assert.equal(f.plugin.metadata().server_address,'http://127.0.0.1:18765/v1');assert.equal(f.writes.length,0);
+ f.config.endpoints=[{id:'lan',baseUrl:'http://eight:1234/v1',models:['external']}];
+ assert.equal(f.plugin.metadata().server_address,'http://eight:1234/v1');assert.equal(f.plugin.modelId(),'external');
+ assert.equal(f.calls.length,0);
+});
+test('managed schema smoke test validates actual returned JSON and reports latency',()=>{
+ const f=managedFixture();f.seed();let body;
+ f.host.fetch.async=(opts,then)=>{
+  if(opts.url.endsWith('/health'))return then({error:'offline'});
+  body=JSON.parse(opts.body);return then({status:200,body:JSON.stringify({choices:[{message:{content:'{"ok":true}'},finish_reason:'stop'}]})});
+ };
+ const result=JSON.parse(f.command('runtime-test').result);assert.equal(result.pass,true);assert.equal(result.latencyMs,0);
+ assert.equal(body.temperature,0);assert.equal(body.response_format.json_schema.strict,true);
+});
+test('concurrent managed leases preserve the longest request deadline until it completes',()=>{
+ const f=managedFixture();f.config.runtime={idleTimeoutMs:1000};
+ const first=f.plugin.__test.acquireManaged(30000),second=f.plugin.__test.acquireManaged(60000);
+ f.plugin.__test.releaseManaged(first);assert.equal(Number(f.files.get(f.base+'/lease')),61100);
+ f.advance();f.plugin.__test.releaseManaged(second);assert.equal(Number(f.files.get(f.base+'/lease')),21100);
+});
+test('managed startup consumes the caller deadline and never sends inference after it expires',()=>{
+ const f=managedFixture();f.seed();f.config.endpoints=[{id:'local',managed:true}];
+ const original=f.host.exec;let waitTimeout;
+ const delayed=raw=>{const opts=typeof raw==='string'?JSON.parse(raw):raw;if(opts.args[2]==='wait'){waitTimeout=opts.timeoutMs;f.advance()}return original(opts)};
+ Object.assign(delayed,{start:original.start,poll:original.poll,close:original.close});f.host.exec=delayed;
+ let inference=0;f.host.fetch.async=(opts,then)=>{if(opts.body)inference++;return then({error:'offline'})};
+ assert.equal(f.plugin.decide(decisionFixtures[0].request,250).error,'timeout');assert.equal(waitTimeout,250);assert.equal(inference,0);
+});
+test('managed startup refuses a foreign process on its port and closes jobs if ownership cannot persist',()=>{
+ const f=managedFixture();f.seed();f.host.fetch.async=(opts,then)=>then({status:200,body:'{}'});
+ assert.match(f.command('runtime-start').error,/runtime_port_in_use/);assert.equal(f.calls.some(c=>c.action==='serve'),false);
+ const g=managedFixture(),original=g.host.writeFileAtomic;
+ g.host.writeFileAtomic=(p,s)=>p.endsWith('/install-job.json')?false:original(p,s);
+ assert.match(g.command('runtime-install',['--consent']).error,/runtime_state_write_refused/);assert.equal(g.polls.size,0);
+});
+test('worker hash verification and idle expiry predicate execute without network or sleeping',()=>{
+ const os=require('node:os'),path=require('node:path'),{spawnSync}=require('node:child_process');
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'rotterdom-unit-'));const win=process.platform==='win32';
+ try {
+  fs.mkdirSync(path.join(dir,'runtime'));fs.mkdirSync(path.join(dir,'models'));fs.writeFileSync(path.join(dir,'model.part'),'tampered');
+  const source=fs.readFileSync(__dirname+'/runtime/'+(win?'worker.ps1.txt':'worker.sh.txt'),'utf8');
+  const prefix=win?source.slice(0,source.indexOf('\ntry {\n  Safe')):source.slice(0,source.indexOf('\ncase "$action" in'));
+  const code=win?prefix+'\nif (!(Expired 100 100) -or (Expired 100 99)) { exit 7 }; try { Verify "$Root/model.part" ("0"*64); exit 8 } catch { if($_.Exception.Message -ne "sha256_mismatch"){throw}; Write-Output "verified-rejection-and-expiry" }'
+   :prefix+'\nexpired 100 100; if expired 100 99; then exit 7; fi; if verify model.part '+ '0'.repeat(64)+'; then exit 8; fi; echo verified-rejection-and-expiry';
+  const script=path.join(dir,win?'check.ps1':'check.sh');fs.writeFileSync(script,code);
+  const result=spawnSync(win?'powershell.exe':'sh',win?['-NoProfile','-NonInteractive','-File',script,dir,'test']:[script,dir,'test'],{encoding:'utf8',timeout:10000});
+  assert.equal(result.status,0,result.stderr);assert.match(result.stdout,/verified-rejection-and-expiry/);
+ } finally { assert.equal(path.dirname(dir),os.tmpdir());fs.rmSync(dir,{recursive:true,force:true}); }
+});
+test('native worker imports a local GGUF, persists its real SHA and rejects non-GGUF input without downloads',()=>{
+ const os=require('node:os'),path=require('node:path'),{spawnSync}=require('node:child_process'),crypto=require('node:crypto');
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'rotterdom-import-'));const win=process.platform==='win32';
+ try {
+  fs.mkdirSync(path.join(dir,'runtime'));fs.mkdirSync(path.join(dir,'models'));
+  const script=path.join(dir,win?'worker.ps1':'worker.sh');fs.copyFileSync(__dirname+'/runtime/'+(win?'worker.ps1.txt':'worker.sh.txt'),script);
+  const source=path.join(dir,'export.gguf'),bytes=Buffer.from('GGUFfixture-export');fs.writeFileSync(source,bytes);
+  const run=()=>spawnSync(win?'powershell.exe':'sh',win?['-NoProfile','-NonInteractive','-File',script,dir,'import']:[script,dir,'import'],{encoding:'utf8',timeout:10000,env:{...process.env,R_SOURCE:source,R_MODEL_ID:'domios-concierge-lora'}});
+  fs.writeFileSync(path.join(dir,'import.json'),JSON.stringify({source,id:'domios-concierge-lora'}));
+  const success=run();assert.equal(success.status,0,success.stderr);
+  const record=JSON.parse(fs.readFileSync(path.join(dir,'models/domios-concierge-lora.json'),'utf8'));
+  assert.equal(record.sha256,crypto.createHash('sha256').update(bytes).digest('hex'));assert.equal(record.bytes,bytes.length);
+  fs.writeFileSync(source,'not GGUF');const bad=run();assert.notEqual(bad.status,0);assert.match(bad.stderr,/invalid_gguf/);
+  assert.equal(fs.existsSync(path.join(dir,'models/import.part')),false);
+  assert.equal(fs.readFileSync(path.join(dir,'models/domios-concierge-lora.gguf'),'utf8'),bytes.toString());
+ } finally { assert.equal(path.dirname(dir),os.tmpdir());fs.rmSync(dir,{recursive:true,force:true}); }
 });
 test('all decision primitives preserve shared fixtures without tools or filesystem access',()=>{
  for(const item of decisionFixtures) {

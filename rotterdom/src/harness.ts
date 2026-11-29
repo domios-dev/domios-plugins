@@ -5,6 +5,7 @@ import { endpointKey, request, response } from "./adapters";
 import { claim, complete, load, recover, save, type History } from "./history";
 import { execute } from "./runtime";
 import { transcriptTurns, type TranscriptRow } from "./transcript";
+import { releaseManaged } from "./managed";
 interface Session {
   history: History;
   rows: (NormalizedChatMessage & TranscriptRow)[];
@@ -13,7 +14,7 @@ interface Session {
   tokens: number;
   rounds: number;
   done: boolean;
-  request?: { job: string; body: string };
+  request?: { job: string; body: string; managedLease?: string };
   calls: NativeToolCall[];
   execution?: { job: string; call: NativeToolCall };
 }
@@ -48,6 +49,7 @@ export function* open(id: string, profile: Profile, endpoint: Endpoint, resume: 
 }
 function* cancel(s: Session): HostIoSteps<void> {
   if (s.request) (yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: s.request.job }));
+  if (s.request?.managedLease) yield* releaseManaged(s.request.managedLease);
   if (s.execution) (yield* ioValue<HostIoResult<"execClose">>({ op: "execClose", job: s.execution.job }));
   s.request = undefined;
   s.execution = undefined;
@@ -66,11 +68,17 @@ function* startRequest(s: Session): HostIoSteps<void> {
   const remaining = s.history.profile.budgets.tokens - s.tokens;
   if (remaining <= 0) throw new Error("token budget exhausted");
   const key = (yield* endpointKey(s.endpoint));
-  const opts = (yield* request(s.endpoint, s.history.profile, s.history.turns, key, remaining));
+  const profile = { ...s.history.profile, budgets: { ...s.history.profile.budgets, deadlineMs: s.deadline - host.unixNowMs() } };
+  const opts = (yield* request(s.endpoint, profile, s.history.turns, key, remaining));
+  const managedLease = opts.managedLease; delete opts.managedLease;
   opts.timeoutMs = Math.max(1, Math.min(opts.timeoutMs, s.deadline - host.unixNowMs()));
-  const job = (yield* ioValue<HostIoResult<"fetchStreamStart">>({ op: "fetchStreamStart", options: opts }));
-  if (!job.jobId) throw new Error(job.error || "request start failed");
-  s.request = { job: job.jobId, body: "" };
+  let job: HostIoResult<"fetchStreamStart">;
+  try {
+    if (host.unixNowMs() >= s.deadline) throw new Error("deadline budget exhausted");
+    job = yield* ioValue<HostIoResult<"fetchStreamStart">>({ op: "fetchStreamStart", options: opts });
+  } catch (error) { if (managedLease) yield* releaseManaged(managedLease); throw error; }
+  if (!job.jobId) { if (managedLease) yield* releaseManaged(managedLease); throw new Error(job.error || "request start failed"); }
+  s.request = { job: job.jobId, body: "", managedLease };
 }
 export function* send(id: string, text: string): HostIoSteps<void> {
   const s = session(id);
@@ -107,6 +115,7 @@ export function* pump(id: string): HostIoSteps<void> {
       if (!poll.done) return;
       (yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job }));
       s.request = undefined;
+      if (current.managedLease) yield* releaseManaged(current.managedLease);
       if (poll.error || !poll.status || poll.status < 200 || poll.status >= 300) throw new Error(poll.error || `endpoint HTTP ${poll.status || "unknown"}`);
       const { turn, tokens } = response(current.body);
       s.tokens += tokens;
