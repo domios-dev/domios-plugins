@@ -24,7 +24,7 @@ __export(plugin_exports, {
 });
 module.exports = __toCommonJS(plugin_exports);
 
-// ../../codeterm/codeterm/packages/plugin-sdk/src/fileDiffs.ts
+// ../domios/packages/plugin-sdk/src/fileDiffs.ts
 function textLines(text) {
   return text ? text.replace(/\n$/, "").split("\n") : [];
 }
@@ -47,7 +47,7 @@ function recordedTextDiff(path, oldText, newText) {
   }];
 }
 
-// ../../codeterm/codeterm/packages/plugin-sdk/src/ioPrograms.ts
+// ../domios/packages/plugin-sdk/src/ioPrograms.ts
 function* ioValue(request) {
   return yield request;
 }
@@ -323,6 +323,72 @@ function updateText(update) {
   }
   return "";
 }
+var FRAME_KINDS = /* @__PURE__ */ new Set([
+  "tab",
+  "report",
+  "system",
+  "reminder",
+  "mesh",
+  "telegram",
+  "pebble",
+  "plugin",
+  "plugin_config",
+  "system_prompt",
+  "voice",
+  "neighbor",
+  "cli",
+  "curator"
+]);
+function frameKind(from) {
+  if (from === "cli" || from === "curator") return "system";
+  return FRAME_KINDS.has(from) ? from : "system";
+}
+function parseLeadingDomiosFrame(content) {
+  if (!content.startsWith("<domios ")) return null;
+  const gt = content.indexOf(">");
+  if (gt < 0) return null;
+  const open = content.slice(0, gt + 1);
+  const fromMatch = /\bfrom="([^"]*)"/.exec(open);
+  if (!fromMatch || !fromMatch[1]) return null;
+  const attrs = {};
+  const attrRe = /([A-Za-z_][\w-]*)="([^"]*)"/g;
+  let match;
+  while (match = attrRe.exec(open)) attrs[match[1]] = match[2];
+  let rest = content.slice(gt + 1);
+  const close = rest.lastIndexOf("</domios>");
+  const closed = close >= 0;
+  if (closed) rest = rest.slice(0, close);
+  const tipMatch = /\s*<tip>([\s\S]*?)<\/tip>\s*$/.exec(rest);
+  let tip = null;
+  if (tipMatch) {
+    tip = tipMatch[1].trim();
+    rest = rest.slice(0, tipMatch.index);
+  }
+  return { from: fromMatch[1], attrs, body: rest, tip, closed };
+}
+function routedUserFields(content) {
+  const frame = parseLeadingDomiosFrame(content);
+  if (!frame || frame.from === "user") return null;
+  const extra = {
+    inboundKind: frame.from === "cli" ? "cli" : frame.from,
+    closed: frame.closed,
+    segments: [{
+      type: "frame",
+      kind: frameKind(frame.from),
+      from: frame.from,
+      attrs: frame.attrs,
+      body: frame.body,
+      tip: frame.tip
+    }]
+  };
+  if (frame.attrs.label) extra.fromLabel = frame.attrs.label;
+  if (frame.attrs.tab) extra.fromTab = frame.attrs.tab;
+  if (frame.attrs.model) extra.fromModel = frame.attrs.model;
+  if (frame.attrs.context) extra.fromContext = frame.attrs.context;
+  if (frame.attrs.mesh || frame.attrs.peer) extra.fromMesh = frame.attrs.mesh || frame.attrs.peer;
+  if (frame.attrs.plugin) extra.fromPlugin = frame.attrs.plugin;
+  return extra;
+}
 function canonicalToolKind(kind) {
   if (kind === "write") return "edit";
   if (kind === "execute") return "command";
@@ -408,7 +474,10 @@ function grokUpdateToChat(row, seq) {
   const id = typeof meta.eventId === "string" && meta.eventId ? String(meta.eventId) : `grok-${seq}`;
   let tsMs = typeof meta.agentTimestampMs === "number" ? meta.agentTimestampMs : 0;
   if (!tsMs && typeof row.timestamp === "number") tsMs = row.timestamp > 1e12 ? row.timestamp : row.timestamp * 1e3;
-  return { id, type, content, timestamp: String(tsMs || seq), seq };
+  const routed = type === "user" ? routedUserFields(content) : null;
+  const projected = routed && routed.closed === false ? `${content}</domios>` : content;
+  if (routed) delete routed.closed;
+  return { id, type, content: projected, timestamp: String(tsMs || seq), seq, ...routed };
 }
 function* readGrokChat(cwd, sessionId, cursor) {
   const path = sessionDir(cwd, sessionId);
@@ -611,7 +680,7 @@ var plugin = {
       const row = safeJson(line);
       const message = row && typeof row === "object" ? grokUpdateToChat(row, seq) : null;
       if (!message || !["user", "assistant"].includes(String(message.type))) return [];
-      return [{ role: message.type, text: message.content, ts: Math.floor(Number(message.timestamp) / 1e3), isMeta: false }];
+      return [{ role: message.type, text: message.content, ts: Math.floor(Number(message.timestamp) / 1e3), isMeta: Boolean(message.inboundKind) }];
     });
   },
   usesStructuredChat() {
