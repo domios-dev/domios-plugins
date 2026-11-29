@@ -64,7 +64,6 @@ var MAX_COUNT = 50;
 var MAX_BYTES = 32 * 1024;
 var MAX_FILE_BYTES = 25 * 1024 * 1024;
 var SEARCH_DEFAULT_LIMIT = 20;
-var SEARCH_CHAT_MESSAGES = 200;
 var SEARCH_RECENT_MESSAGES = 50;
 var SEARCH_MAX_CHATS = 10;
 var SEARCH_BUDGET_MS = 9e4;
@@ -293,14 +292,16 @@ function snippetAround(text, terms, radius = 80) {
   const end = Math.min(flat.length, at + radius * 2);
   return `${start > 0 ? "\u2026" : ""}${flat.slice(start, end)}${end < flat.length ? "\u2026" : ""}`;
 }
-function searchMessages(messages, terms, chat) {
+function searchMessages(messages, terms, chat, includeLinks = false) {
   if (!terms.length) return [];
   return (Array.isArray(messages) ? messages : []).filter((message) => message && /^(?:Text|RichText)/i.test(String(message.messagetype || "")) && typeof message.id === "string" && message.id).flatMap((message) => {
-    const text = plainText(String(message.content || ""));
+    const content = String(message.content || "");
+    const text = plainText(content);
     const files = messageFileNames(message);
     const haystack = `${normalizeText(text)} ${files.join(" ")}`.toLowerCase();
     if (!terms.every((term) => haystack.includes(term))) return [];
     const snippet = terms.some((term) => normalizeText(text).toLowerCase().includes(term)) ? snippetAround(text, terms) : normalizeText(text).slice(0, 160);
+    const links = includeLinks ? Array.from(new Set(Array.from(content.matchAll(/<a\b[^>]*?\shref\s*=\s*(?:"(https?:\/\/[^"\s<>]+)"|'(https?:\/\/[^'\s<>]+)')/gi), (match) => (match[1] ?? match[2]).replace(/&amp;/gi, "&")).filter((link) => link.length <= 2048))).slice(0, 5) : [];
     return [{
       chatId: chat.id,
       chat: chat.title,
@@ -308,7 +309,8 @@ function searchMessages(messages, terms, chat) {
       createdDateTime: String(message.originalarrivaltime || message.composetime || ""),
       messageId: String(message.id),
       snippet,
-      ...files.length ? { files } : {}
+      ...files.length ? { files } : {},
+      ...links.length ? { links } : {}
     }];
   });
 }
@@ -398,126 +400,6 @@ function createFileTools({ runProcess: runProcess2, nativePath: nativePath2, fai
     return { file: { path, name, size, sha256 } };
   }
   return { parseSendFileArgs: parseSendFileArgs2, probeFile: probeFile2 };
-}
-
-// teams-client/src/search-args.ts
-var SEARCH_USAGE = "Usage: search-messages <query> [--chat <chat-id | name>] [--limit <1-50>]. Quote a multi-word chat name.";
-function parseSearchArgs(args) {
-  const words2 = [];
-  let chat;
-  let limit = SEARCH_DEFAULT_LIMIT;
-  for (let i = 0; i < args.length; i++) {
-    const arg = String(args[i]);
-    if (arg === "--chat") {
-      const value = String(args[i + 1] ?? "").trim();
-      if (chat !== void 0 || !value || value.length > 512) return { error: `invalid-request: ${SEARCH_USAGE}` };
-      chat = value;
-      i++;
-    } else if (arg === "--limit") {
-      const value = String(args[i + 1] ?? "");
-      if (!/^[0-9]{1,2}$/.test(value) || Number(value) < 1 || Number(value) > MAX_COUNT) return { error: `invalid-request: --limit must be an integer from 1 to ${MAX_COUNT}.` };
-      limit = Number(value);
-      i++;
-    } else words2.push(arg);
-  }
-  const query = words2.join(" ").trim();
-  if (query.length < 2 || query.length > 200) return { error: `invalid-request: ${SEARCH_USAGE} The query needs 2 to 200 characters.` };
-  return { query, chat, limit };
-}
-
-// shared/src/host-paths.ts
-function stateDir(dataDir, pluginId) {
-  if (!dataDir || !dataDir.trim()) throw new Error("Host data directory is unavailable");
-  if (!/^[a-z][a-z0-9-]*$/.test(pluginId)) throw new Error("Invalid plugin id");
-  return `${dataDir.replace(/[\\/]+$/, "")}/${pluginId}`;
-}
-
-// ../../codeterm/codeterm/packages/plugin-sdk/src/ioPrograms.ts
-function* ioValue(request) {
-  return yield request;
-}
-function defineProviderIo(source, io) {
-  const exports = { ...source };
-  for (const key of Object.keys(source)) {
-    const value = source[key];
-    if (typeof value !== "function") continue;
-    exports[key] = function(...args) {
-      const result = value.apply(source, args);
-      return result && typeof result.next === "function" ? io().run(result) : result;
-    };
-  }
-  return exports;
-}
-
-// teams-client/src/read-output.ts
-var WINDOWS_READ = [
-  '$ErrorActionPreference = "Stop"',
-  "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
-  "$readArgs = @(ConvertFrom-Json $env:CT_EXO_ARGS)",
-  "$readOutput = & $env:CT_EXO_BIN @readArgs",
-  "$readCode = $LASTEXITCODE",
-  '[IO.File]::WriteAllText($env:CT_EXO_OUTPUT, ($readOutput -join "`n"), [Text.UTF8Encoding]::new($false))',
-  "exit $readCode"
-].join("; ");
-function* readOutput(binary, args, env, root, powershell, timeoutMs, run) {
-  const file = host.path.normalize(`${root}/read-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
-  const native = host.path.toNative(file);
-  const readEnv = { ...env, CT_EXO_BIN: binary, CT_EXO_OUTPUT: native, CT_EXO_ARGS: JSON.stringify(args) };
-  try {
-    const result = powershell ? yield* run(powershell, ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_READ], readEnv, timeoutMs) : yield* run("/bin/sh", ["-c", 'umask 077; exec "$CT_EXO_BIN" "$@" > "$CT_EXO_OUTPUT"', "teams-read", ...args], readEnv, timeoutMs);
-    if (!result.ok) return result;
-    const stdout = yield* host.io.fs.readFile(file);
-    if (stdout === null) return { ok: false, error: "Could not read the complete Teams response from private storage.", stdout: "", stderr: result.stderr };
-    return { ok: true, stdout, stderr: result.stderr };
-  } catch {
-    return { ok: false, error: "Could not capture the complete Teams response in private storage.", stdout: "", stderr: "" };
-  } finally {
-    try {
-      yield* host.io.fs.removeFile(file);
-    } catch {
-    }
-  }
-}
-
-// teams-client/src/channels.ts
-function channelId(value) {
-  return typeof value === "string" && /^19:[A-Za-z0-9._-]+@thread\.(?:tacv2|skype)$/.test(value) && value.length <= 512;
-}
-function teamId(value) {
-  return typeof value === "string" && /^[A-Za-z0-9:._@-]{1,512}$/.test(value);
-}
-function parseTeams(value) {
-  const unreadable = { error: "upstream-rejected: Teams returned an unreadable team/channel list. Refresh teams; if it persists, ask the owner to check Teams membership and tenant policy. No destination was selected." };
-  if (!Array.isArray(value) || value.length > 500) return unreadable;
-  const teams = [];
-  const ids = /* @__PURE__ */ new Set();
-  const channels = /* @__PURE__ */ new Set();
-  for (const raw of value) {
-    if (!raw || !teamId(raw.id) || ids.has(raw.id) || typeof raw.displayName !== "string" || raw.displayName.length > 200 || typeof raw.tenantId !== "string" || !raw.tenantId || raw.tenantId.length > 200 || !Array.isArray(raw.channels) || raw.channels.length > 500) return unreadable;
-    ids.add(raw.id);
-    const team = { id: raw.id, title: raw.displayName.slice(0, 200), tenantId: raw.tenantId, channels: [] };
-    for (const ch of raw.channels) {
-      if (!ch || !channelId(ch.id) || channels.has(ch.id) || typeof ch.displayName !== "string" || ch.displayName.length > 200 || ch.tenantId != null && (typeof ch.tenantId !== "string" || ch.tenantId.length > 200)) return unreadable;
-      channels.add(ch.id);
-      const tenant = ch.tenantId || raw.tenantId;
-      const wrongTenant = tenant !== raw.tenantId || ch.parentTeamId && ch.parentTeamId !== raw.id;
-      const locked = ch.isArchived === true || raw.isArchived === true || ch.isReadOnly === true;
-      const unreadableChannel = ch.isMember === false;
-      const refusal = wrongTenant ? "tenant-refused: channel tenant or parent does not match the selected team" : unreadableChannel ? "permission-refused: this account is not a channel member" : locked ? "permission-refused: the channel is archived or read-only" : null;
-      team.channels.push({
-        id: ch.id,
-        title: ch.displayName.slice(0, 200),
-        teamId: team.id,
-        team: team.title,
-        tenantId: tenant,
-        readable: !wrongTenant && !unreadableChannel,
-        writable: !refusal,
-        refusal
-      });
-    }
-    teams.push(team);
-  }
-  return { teams };
 }
 
 // teams-client/src/message-utils.ts
@@ -721,6 +603,363 @@ function sha256Hex(text) {
     state[7] = state[7] + h >>> 0;
   }
   return state.map((value) => value.toString(16).padStart(8, "0")).join("");
+}
+
+// teams-client/src/chat-history.ts
+var CURSOR_TTL_MS = 10 * 6e4;
+var MAX_CURSORS = 12;
+var SCAN_BUDGET_MS = 6e4;
+var HISTORY_OPTIONS = "[--from YYYY-MM-DD] [--before YYYY-MM-DD] [--cursor <cursor>] [--max-pages 1-5]";
+function parseHistoryWindow(flags) {
+  const from = flags.get("--from");
+  const before = flags.get("--before");
+  const cursor = flags.get("--cursor");
+  const maxPages = flags.get("--max-pages") ?? "1";
+  if (from !== void 0 && !validDate(from) || before !== void 0 && !validDate(before) || from && before && from >= before) {
+    return { error: "invalid-request: Use UTC dates YYYY-MM-DD with --from earlier than --before." };
+  }
+  if (cursor !== void 0 && !/^[a-f0-9]{32}$/.test(cursor)) return { error: "invalid-request: Use the returned nextCursor." };
+  if (!/^[1-5]$/.test(maxPages)) return { error: "invalid-request: --max-pages must be an integer from 1 to 5." };
+  return { from, before, cursor, maxPages: Number(maxPages) };
+}
+function validDate(date) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const time = Date.parse(date);
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === date;
+}
+function createChatHistory(now2, readPage) {
+  const positions = /* @__PURE__ */ new Map();
+  let sequence = 0;
+  function* scan(request) {
+    const { chat, cursor, from, before, query, limit, maxBytes } = request;
+    const key = JSON.stringify([request.identity, chat.id, query ?? null, from ?? null, before ?? null]);
+    const previous = cursor ? positions.get(cursor) : void 0;
+    if (cursor && (!previous || previous.scope !== key || now2() - previous.at >= CURSOR_TTL_MS)) {
+      return { error: "invalid-request: History cursor expired or belongs to a different account, chat, query or date range. Repeat the original arguments or start again without --cursor." };
+    }
+    const startedAt = now2();
+    const position = previous ? { ...previous, pending: [...previous.pending], recentLinks: [...previous.recentLinks] } : { scope: key, at: startedAt, started: false, next: "", pending: [], recentLinks: [], truncated: false };
+    const lower = from ? Date.parse(from) : -Infinity;
+    const upper = before ? Date.parse(before) : Infinity;
+    const terms = query === void 0 ? [] : searchTerms(query);
+    const nextToken = sha256Hex(`chat-history:${startedAt}:${++sequence}:${Math.random()}`).slice(0, 32);
+    const selected = [];
+    let scannedCount = 0;
+    let oldest = Infinity;
+    let pages = 0;
+    let pageError;
+    const output = (items, nextCursor) => ({
+      ...query === void 0 ? { chatId: chat.id, messages: [...items].reverse() } : {
+        query,
+        chat,
+        hits: items,
+        scanned: { chats: 1, of: 1, messagesPerChat: 50 * request.maxPages, unreadable: [] }
+      },
+      scannedCount,
+      oldestTimestamp: Number.isFinite(oldest) ? new Date(oldest).toISOString() : null,
+      pages,
+      nextCursor,
+      complete: nextCursor === null && !position.truncated && !pageError,
+      truncated: position.truncated,
+      ...pageError ? { pageError } : {}
+    });
+    while (selected.length < limit) {
+      if (!position.pending.length) {
+        const remaining = SCAN_BUDGET_MS - (now2() - startedAt);
+        if (position.started && !position.next || pages >= request.maxPages || remaining < 1e3) break;
+        const page = yield* readPage(chat.id, position.next, Math.min(3e4, remaining));
+        if ("error" in page || page.next && position.recentLinks.includes(page.next)) {
+          const error = "error" in page ? page.error : "upstream-rejected: Teams repeated a continuation for this chat.";
+          if (!selected.length && !pages) return { error };
+          pageError = error;
+          break;
+        }
+        pages++;
+        position.started = true;
+        position.next = page.next;
+        position.recentLinks = [...position.recentLinks, page.next].slice(-12);
+        scannedCount += page.messages.length;
+        const inWindow = page.messages.filter((message) => {
+          const at = Date.parse(String(message?.originalarrivaltime || message?.composetime || ""));
+          if (Number.isFinite(at)) {
+            oldest = Math.min(oldest, at);
+            return at >= lower && at < upper;
+          }
+          if (from || before) {
+            if (/^(?:Text|RichText)/i.test(String(message?.messagetype || ""))) position.truncated = true;
+            return false;
+          }
+          return true;
+        });
+        const rows = query === void 0 ? historyRows(inWindow) : searchMessages(inWindow, terms, chat, true);
+        position.pending = rows.sort((a, b) => (Date.parse(b.createdDateTime) || 0) - (Date.parse(a.createdDateTime) || 0)).map((row) => ({ ...row, untrusted: true }));
+        if (!position.pending.length) continue;
+      }
+      const item = position.pending[0];
+      const candidate = [...selected, item];
+      if (utf8Bytes(JSON.stringify(output(candidate, nextToken))) <= maxBytes - 120) {
+        selected.push(item);
+        position.pending.shift();
+        continue;
+      }
+      if (selected.length) break;
+      position.truncated = true;
+      const field = query === void 0 ? "content" : "snippet";
+      const body = item[field] ?? "";
+      const compact = query === void 0 ? { ...item, [field]: "", contentTruncated: true } : { ...item, snippet: "", files: void 0, links: void 0, contentTruncated: true };
+      let left = 0;
+      let right = body.length;
+      while (left < right) {
+        const middle = Math.ceil((left + right) / 2);
+        const clipped2 = { ...compact, [field]: cutText(body, middle) };
+        if (utf8Bytes(JSON.stringify(output([clipped2], nextToken))) <= maxBytes - 120) left = middle;
+        else right = middle - 1;
+      }
+      const clipped = { ...compact, [field]: cutText(body, left) };
+      if (utf8Bytes(JSON.stringify(output([clipped], nextToken))) <= maxBytes - 120) selected.push(clipped);
+      position.pending.shift();
+      break;
+    }
+    const more = !position.started || !!position.next || !!position.pending.length;
+    if (more) {
+      position.at = now2();
+      positions.set(nextToken, position);
+      if (positions.size > MAX_CURSORS) positions.delete(positions.keys().next().value);
+    }
+    const token = more ? nextToken : null;
+    let result = JSON.stringify(output(selected, token));
+    if (pageError && utf8Bytes(result) > maxBytes) {
+      pageError = "The next Teams page could not be read.";
+      result = JSON.stringify(output(selected, token));
+    }
+    return { result };
+  }
+  return { scan, clear: () => positions.clear() };
+}
+
+// teams-client/src/search-args.ts
+var SEARCH_USAGE = `Usage: search-messages <query> [--chat <chat-id | name>] [--limit 1-50] ${HISTORY_OPTIONS}. Quote a multi-word chat name.`;
+var PAGE_FLAGS = ["--from", "--before", "--cursor", "--max-pages"];
+function parseHistoryArgs(args, defaultLimit) {
+  const flags = /* @__PURE__ */ new Map();
+  let limit = defaultLimit;
+  let start = 0;
+  if (args[0] !== void 0 && !args[0].startsWith("--")) {
+    if (!/^[0-9]{1,3}$/.test(args[0]) || Number(args[0]) < 1) return { error: "History count must be an integer from 1 to 50." };
+    limit = Math.min(MAX_COUNT, Number(args[0]));
+    start++;
+  }
+  for (let i = start; i < args.length; i += 2) {
+    const flag = args[i];
+    const value = args[i + 1];
+    if (!(PAGE_FLAGS.includes(flag) || flag === "--limit") || !value || flags.has(flag)) {
+      return { error: `invalid-request: Usage: history <chat-id> [n | --limit 1-50] ${HISTORY_OPTIONS}.` };
+    }
+    if (flag === "--limit") {
+      if (start || !/^[0-9]{1,2}$/.test(value) || Number(value) < 1 || Number(value) > MAX_COUNT) {
+        return { error: "invalid-request: Give one history limit from 1 to 50." };
+      }
+      limit = Number(value);
+    }
+    flags.set(flag, value);
+  }
+  const window = parseHistoryWindow(flags);
+  return "error" in window ? window : { ...window, limit };
+}
+function parseSearchArgs(args) {
+  const words2 = [];
+  const flags = /* @__PURE__ */ new Map();
+  let chat;
+  let limit = SEARCH_DEFAULT_LIMIT;
+  for (let i = 0; i < args.length; i++) {
+    const arg = String(args[i]);
+    if (arg === "--chat") {
+      const value = String(args[i + 1] ?? "").trim();
+      if (chat !== void 0 || !value || value.length > 512) return { error: `invalid-request: ${SEARCH_USAGE}` };
+      chat = value;
+      i++;
+    } else if (arg === "--limit") {
+      const value = String(args[i + 1] ?? "");
+      if (!/^[0-9]{1,2}$/.test(value) || Number(value) < 1 || Number(value) > MAX_COUNT) return { error: `invalid-request: --limit must be an integer from 1 to ${MAX_COUNT}.` };
+      limit = Number(value);
+      i++;
+    } else if (PAGE_FLAGS.includes(arg)) {
+      const value = args[++i];
+      if (!value || flags.has(arg)) return { error: `invalid-request: ${SEARCH_USAGE}` };
+      flags.set(arg, value);
+    } else words2.push(arg);
+  }
+  const query = words2.join(" ").trim();
+  if (query.length < 2 || query.length > 200) return { error: `invalid-request: ${SEARCH_USAGE} The query needs 2 to 200 characters.` };
+  if (flags.size && chat === void 0) return { error: "invalid-request: Date-range and pagination options require --chat." };
+  const window = parseHistoryWindow(flags);
+  return "error" in window ? window : { ...window, query, chat, limit };
+}
+
+// teams-client/src/history-page.go.txt
+var history_page_go_default = 'package main\n\nimport (\n	"context"\n	"encoding/json"\n	"errors"\n	"fmt"\n	"net/url"\n	"os"\n	"regexp"\n	"strings"\n	"time"\n\n	"github.com/alxxpersonal/exo-teams/internal/api"\n)\n\nconst maxPageBytes = 1024 * 1024\n\nvar chatID = regexp.MustCompile(`^[A-Za-z0-9:._@-]{1,512}$`)\n\nfunc sameChatPage(raw, chat string) bool {\n	if len(raw) > 8192 {\n		return false\n	}\n	u, err := url.Parse(raw)\n	return err == nil && u.Scheme == "https" && u.Host == "emea.ng.msg.teams.microsoft.com" &&\n		u.User == nil && u.Fragment == "" && u.RawQuery != "" &&\n		(u.Path == "/v1/users/ME/conversations/"+chat+"/messages" ||\n			u.Path == "/v1/users/me/conversations/"+chat+"/messages")\n}\n\nfunc readPage(chat, continuation string) error {\n	if !chatID.MatchString(chat) || !strings.Contains(chat, ":") {\n		return errors.New("expected an immutable chat ID")\n	}\n	if continuation != "" && !sameChatPage(continuation, chat) {\n		return errors.New("Teams returned a continuation outside the selected chat")\n	}\n	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)\n	defer cancel()\n	client, err := api.NewClient()\n	if err != nil {\n		return err\n	}\n	var rows []api.ChatMessage\n	var meta *api.MessageMetadata\n	if continuation == "" {\n		rows, meta, err = client.GetMessagesPage(ctx, chat, 50)\n	} else {\n		rows, meta, err = client.GetMessagesFromURL(ctx, continuation)\n	}\n	if err != nil {\n		return err\n	}\n	for _, row := range rows {\n		if row.ConversationID != "" && row.ConversationID != chat {\n			return errors.New("Teams returned a message outside the selected chat")\n		}\n	}\n	next := ""\n	if meta != nil {\n		next = meta.BackwardLink\n	}\n	if next != "" && (!sameChatPage(next, chat) || next == continuation) {\n		return errors.New("Teams returned an invalid or repeated continuation for the selected chat")\n	}\n	payload, err := json.Marshal(struct {\n		Messages []api.ChatMessage `json:"messages"`\n		Next     string            `json:"next"`\n	}{rows, next})\n	if err != nil {\n		return err\n	}\n	if len(payload) > maxPageBytes {\n		return errors.New("Teams returned a page larger than the 1 MiB history transfer limit")\n	}\n	_, err = os.Stdout.Write(payload)\n	return err\n}\n\nfunc main() {\n	if len(os.Args) != 2 {\n		fmt.Fprintln(os.Stderr, "Error: expected one immutable chat ID")\n		os.Exit(2)\n	}\n	continuation := os.Getenv("CT_TEAMS_CONTINUATION")\n	if err := readPage(os.Args[1], continuation); err != nil {\n		detail := err.Error()\n		if continuation != "" {\n			detail = strings.ReplaceAll(detail, continuation, "<Teams continuation>")\n		}\n		fmt.Fprintln(os.Stderr, "Error:", detail)\n		os.Exit(1)\n	}\n}\n';
+
+// teams-client/src/read-output.ts
+var WINDOWS_READ = [
+  '$ErrorActionPreference = "Stop"',
+  "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+  "$readArgs = @(ConvertFrom-Json $env:CT_EXO_ARGS)",
+  "$readOutput = & $env:CT_EXO_BIN @readArgs",
+  "$readCode = $LASTEXITCODE",
+  '[IO.File]::WriteAllText($env:CT_EXO_OUTPUT, ($readOutput -join "`n"), [Text.UTF8Encoding]::new($false))',
+  "exit $readCode"
+].join("; ");
+function* readOutput(binary, args, env, root, powershell, timeoutMs, run) {
+  const file = host.path.normalize(`${root}/read-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
+  const native = host.path.toNative(file);
+  const readEnv = { ...env, CT_EXO_BIN: binary, CT_EXO_OUTPUT: native, CT_EXO_ARGS: JSON.stringify(args) };
+  let output;
+  try {
+    const result = powershell ? yield* run(powershell, ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_READ], readEnv, timeoutMs) : yield* run("/bin/sh", ["-c", 'umask 077; exec "$CT_EXO_BIN" "$@" > "$CT_EXO_OUTPUT"', "teams-read", ...args], readEnv, timeoutMs);
+    if (!result.ok) output = result;
+    else {
+      const stdout = yield* host.io.fs.readFile(file);
+      output = stdout === null ? { ok: false, error: "Could not read the complete Teams response from private storage.", stdout: "", stderr: result.stderr } : { ok: true, stdout, stderr: result.stderr };
+    }
+  } catch {
+    output = { ok: false, error: "Could not capture the complete Teams response in private storage.", stdout: "", stderr: "" };
+  }
+  try {
+    yield* host.io.fs.removeFile(file);
+  } catch {
+  }
+  return output;
+}
+
+// teams-client/src/history-helper.ts
+var MOD = `module ${EXO_MODULE}/domios-history
+
+go 1.25.0
+
+require ${EXO_MODULE} ${EXO_VERSION}
+`;
+var SUM = `${EXO_MODULE} ${EXO_VERSION} ${EXO_MODULE_SUM}
+${EXO_MODULE} ${EXO_VERSION}/go.mod h1:NSoFSTw325Pl6tJjjAgQ6zsMq4iUPZEsI1RMUMoqCCs=
+`;
+var REVISION = sha256Hex(MOD + SUM + history_page_go_default).slice(0, 16);
+function* buildHelper(dir, bin, options, run) {
+  let error;
+  try {
+    if (!(yield* host.io.fs.fileExists(bin))) {
+      if (!(yield* host.io.fs.makeDirs(dir)) || !(yield* host.io.fs.writeFileAtomic(`${dir}/go.mod`, MOD)) || !(yield* host.io.fs.writeFileAtomic(`${dir}/go.sum`, SUM)) || !(yield* host.io.fs.writeFileAtomic(`${dir}/main.go`, history_page_go_default))) {
+        throw new Error("Could not stage the bounded history helper.");
+      }
+      const native = host.path.toNative;
+      const built = yield* run(
+        native(options.goBinary),
+        ["-C", native(dir), "build", "-mod=readonly", "-o", native(bin), "."],
+        { ...options.goEnv, GOWORK: "off", GOPROXY: "off" },
+        9e4
+      );
+      if (!built.ok || !(yield* host.io.fs.fileExists(bin))) {
+        error = `history-helper-unavailable: Could not build with the installed Go toolchain and verified exo-teams cache.${built.ok ? "" : ` ${microsoftMessage(built.error)}`}`;
+      }
+    }
+  } catch {
+    error = "history-helper-unavailable: Could not prepare the bounded Teams history helper in private plugin storage.";
+  }
+  return error;
+}
+function* readChatPage(options, run, chat, next, timeout) {
+  const dir = `${options.runtime}/history-${REVISION}`;
+  const bin = `${dir}/teams-history${options.powershell ? ".exe" : ""}`;
+  if (!(yield* host.io.fs.fileExists(bin))) {
+    const lock = yield* host.io.fs.lockFile(`${options.runtime}/history-build`);
+    if (!lock) return { error: "busy: Another invocation is preparing the bounded Teams history helper." };
+    const error = yield* buildHelper(dir, bin, options, run);
+    yield* host.io.fs.unlockFile(lock);
+    if (error) return { error };
+  }
+  const result = yield* readOutput(
+    host.path.toNative(bin),
+    [chat],
+    { ...options.exoEnv, CT_TEAMS_CONTINUATION: next },
+    options.root,
+    options.powershell,
+    timeout,
+    run
+  );
+  if (!result.ok) {
+    const text = `${result.error}
+${result.stderr}`;
+    const auth = classifyAuthFailure(text);
+    return { error: auth ? `${auth.state === "logged-out" ? "not-logged-in" : "reauth-needed"}: ${auth.message}` : `upstream-rejected: Could not read the Teams chat page. ${microsoftMessage(text)}` };
+  }
+  const page = parseJson(result.stdout);
+  if (!page || page.messages !== null && !Array.isArray(page.messages) || typeof page.next !== "string" || page.next.length > 8192) {
+    return { error: "upstream-rejected: The Teams history helper returned an unreadable page." };
+  }
+  return { messages: page.messages ?? [], next: page.next };
+}
+
+// shared/src/host-paths.ts
+function stateDir(dataDir, pluginId) {
+  if (!dataDir || !dataDir.trim()) throw new Error("Host data directory is unavailable");
+  if (!/^[a-z][a-z0-9-]*$/.test(pluginId)) throw new Error("Invalid plugin id");
+  return `${dataDir.replace(/[\\/]+$/, "")}/${pluginId}`;
+}
+
+// ../../codeterm/packages/plugin-sdk/src/ioPrograms.ts
+function* ioValue(request) {
+  return yield request;
+}
+function defineProviderIo(source, io) {
+  const exports = { ...source };
+  for (const key of Object.keys(source)) {
+    const value = source[key];
+    if (typeof value !== "function") continue;
+    exports[key] = function(...args) {
+      const result = value.apply(source, args);
+      return result && typeof result.next === "function" ? io().run(result) : result;
+    };
+  }
+  return exports;
+}
+
+// teams-client/src/channels.ts
+function channelId(value) {
+  return typeof value === "string" && /^19:[A-Za-z0-9._-]+@thread\.(?:tacv2|skype)$/.test(value) && value.length <= 512;
+}
+function teamId(value) {
+  return typeof value === "string" && /^[A-Za-z0-9:._@-]{1,512}$/.test(value);
+}
+function parseTeams(value) {
+  const unreadable = { error: "upstream-rejected: Teams returned an unreadable team/channel list. Refresh teams; if it persists, ask the owner to check Teams membership and tenant policy. No destination was selected." };
+  if (!Array.isArray(value) || value.length > 500) return unreadable;
+  const teams = [];
+  const ids = /* @__PURE__ */ new Set();
+  const channels = /* @__PURE__ */ new Set();
+  for (const raw of value) {
+    if (!raw || !teamId(raw.id) || ids.has(raw.id) || typeof raw.displayName !== "string" || raw.displayName.length > 200 || typeof raw.tenantId !== "string" || !raw.tenantId || raw.tenantId.length > 200 || !Array.isArray(raw.channels) || raw.channels.length > 500) return unreadable;
+    ids.add(raw.id);
+    const team = { id: raw.id, title: raw.displayName.slice(0, 200), tenantId: raw.tenantId, channels: [] };
+    for (const ch of raw.channels) {
+      if (!ch || !channelId(ch.id) || channels.has(ch.id) || typeof ch.displayName !== "string" || ch.displayName.length > 200 || ch.tenantId != null && (typeof ch.tenantId !== "string" || ch.tenantId.length > 200)) return unreadable;
+      channels.add(ch.id);
+      const tenant = ch.tenantId || raw.tenantId;
+      const wrongTenant = tenant !== raw.tenantId || ch.parentTeamId && ch.parentTeamId !== raw.id;
+      const locked = ch.isArchived === true || raw.isArchived === true || ch.isReadOnly === true;
+      const unreadableChannel = ch.isMember === false;
+      const refusal = wrongTenant ? "tenant-refused: channel tenant or parent does not match the selected team" : unreadableChannel ? "permission-refused: this account is not a channel member" : locked ? "permission-refused: the channel is archived or read-only" : null;
+      team.channels.push({
+        id: ch.id,
+        title: ch.displayName.slice(0, 200),
+        teamId: team.id,
+        team: team.title,
+        tenantId: tenant,
+        readable: !wrongTenant && !unreadableChannel,
+        writable: !refusal,
+        refusal
+      });
+    }
+    teams.push(team);
+  }
+  return { teams };
 }
 
 // teams-client/src/channel-commands.ts
@@ -1080,7 +1319,9 @@ function* applyStorageProtection(p) {
     ) : yield* runProcess("mkdir", ["-p", "-m", "700", nativePath(p.root)], {}, TIMEOUTS.probe);
     if (!created.ok) return { error: "storage-protection-failed", message: "Could not create the plugin-owned private directory. Nothing was started." };
   }
-  for (const dir of [p.root, p.home, p.tokenDir, p.runtime, p.noPath]) {
+  const privateDirs = [p.root, p.home, p.tokenDir, p.runtime, p.noPath];
+  for (let i = 0; i < privateDirs.length; i++) {
+    const dir = privateDirs[i];
     try {
       if (!(yield* host.io.fs.makeDirs(dir))) return { error: "storage-protection-failed", message: "Could not create the plugin-owned private directory." };
     } catch {
@@ -1094,15 +1335,16 @@ function* applyStorageProtection(p) {
     const who = yield* runProcess(tools.whoami, [], {}, TIMEOUTS.probe);
     const principal = who.ok ? who.stdout.trim() : "";
     if (!principal || /[\r\n]/.test(principal)) return { error: "storage-protection-failed", message: "Could not identify the Windows account for the plugin storage ACL." };
-    for (const args of windowsAclCommands(nativePath(p.root), principal)) {
-      const acl = yield* runProcess(tools.icacls, args, {}, TIMEOUTS.probe);
+    const aclCommands = windowsAclCommands(nativePath(p.root), principal);
+    for (let i = 0; i < aclCommands.length; i++) {
+      const acl = yield* runProcess(tools.icacls, aclCommands[i], {}, TIMEOUTS.probe);
       if (!acl.ok) return { error: "storage-protection-failed", message: "Could not restrict the plugin storage with a Windows ACL. Nothing was started." };
     }
     yield* host.io.fs.writeFile(marker, "1");
     return {};
   }
-  for (const dir of [p.root, p.home, p.tokenDir]) {
-    const chmod = yield* runProcess("chmod", ["700", nativePath(dir)], {}, TIMEOUTS.probe);
+  for (let i = 0; i < 3; i++) {
+    const chmod = yield* runProcess("chmod", ["700", nativePath(privateDirs[i])], {}, TIMEOUTS.probe);
     if (!chmod.ok) return { error: "storage-protection-failed", message: "Could not restrict the plugin storage permissions. Nothing was started." };
   }
   return {};
@@ -1341,22 +1583,34 @@ function* readMessages(p, chatId, count, channel = false) {
   const messages = parseJson(run.stdout.trim());
   return Array.isArray(messages) ? { messages } : { error: "exo-teams returned unreadable messages." };
 }
+var chatHistory = createChatHistory(now, function* (chat, next, timeout) {
+  const p = paths();
+  const target = yield* detectTarget(p);
+  if ("state" in target) return { error: target.message };
+  return yield* readChatPage({
+    runtime: p.runtime,
+    root: p.root,
+    goBinary: p.goBinary,
+    goEnv: goEnv(p),
+    exoEnv: exoEnv(p),
+    powershell: target.platform === "win32" ? target.tools.powershell : null
+  }, runProcess, chat, next, timeout);
+});
 function* agentHistory(args) {
-  if (args.length < 1 || args.length > 2 || !validChatId(args[0])) return { error: "Usage: history <immutable-chat-id> [n]. Select an id from chats; display names are not ids." };
+  if (!validChatId(args[0])) return { error: `Usage: history <immutable-chat-id> [n | --limit 1-50] ${HISTORY_OPTIONS}. Select an id from chats.` };
   const configured = settings();
-  let count = configured.historyCount;
-  if (args.length === 2) {
-    if (!/^[0-9]{1,3}$/.test(args[1]) || Number(args[1]) < 1) return { error: "History count must be an integer from 1 to 50." };
-    count = Math.min(MAX_COUNT, Number(args[1]));
-  }
+  const parsed = parseHistoryArgs(args.slice(1), configured.historyCount);
+  if ("error" in parsed) return parsed;
   const resolved = yield* liveSender();
   if ("error" in resolved) return resolved;
   const found = yield* resolveDestination(args[0], resolved.sender);
   if ("error" in found) return found;
-  const p = paths();
-  const read = yield* readMessages(p, args[0], count);
-  if ("error" in read) return { error: `upstream-rejected: exo-teams could not read that chat. Microsoft said: "${microsoftMessage(read.error)}"` };
-  return { result: JSON.stringify(boundedHistory(args[0], historyRows(read.messages), count, configured.historyMaxBytes)) };
+  return yield* chatHistory.scan({
+    ...parsed,
+    identity: resolved.sender.identityKey,
+    chat: { id: args[0], title: found.destination.label },
+    maxBytes: configured.historyMaxBytes
+  });
 }
 var { parseSendFileArgs, probeFile } = createFileTools({ runProcess, nativePath, failureMessage });
 var channelCommands = createChannelCommands({
@@ -1678,21 +1932,27 @@ function* searchMessagesCommand(args) {
   if ("error" in resolved) return resolved;
   const listed = yield* chatList(resolved.sender);
   if ("error" in listed) return listed;
-  let scope = listed.chats.slice(0, SEARCH_MAX_CHATS);
-  let perChat = SEARCH_RECENT_MESSAGES;
   if (parsed.chat !== void 0) {
     const one = yield* searchScope(resolved.sender, listed.chats, parsed.chat);
     if ("error" in one) return one;
-    scope = [one.chat];
-    perChat = SEARCH_CHAT_MESSAGES;
+    return yield* chatHistory.scan({
+      ...parsed,
+      identity: resolved.sender.identityKey,
+      chat: { id: one.chat.id, title: one.chat.title },
+      maxBytes: MAX_BYTES
+    });
   }
+  const scope = listed.chats.slice(0, SEARCH_MAX_CHATS);
+  const perChat = SEARCH_RECENT_MESSAGES;
   const terms = searchTerms(parsed.query);
   const p = paths();
   const started = now();
   const hits = [];
   const unreadable = [];
   let scanned = 0;
-  for (const chat of scope) {
+  let scannedCount = 0;
+  for (let i = 0; i < scope.length; i++) {
+    const chat = scope[i];
     if (scanned > 0 && now() - started > SEARCH_BUDGET_MS) break;
     const read = yield* readMessages(p, chat.id, perChat);
     scanned++;
@@ -1702,19 +1962,20 @@ function* searchMessagesCommand(args) {
       unreadable.push(chat.id);
       continue;
     }
+    scannedCount += read.messages.length;
     hits.push(...searchMessages(read.messages, terms, { id: chat.id, title: chat.title }));
   }
   if (scanned > 0 && unreadable.length === scanned) return { error: `upstream-rejected: exo-teams could not read ${scanned === 1 ? "that chat" : "any of the chats"}.` };
   hits.sort((a, b) => b.createdDateTime.localeCompare(a.createdDateTime));
-  const single = parsed.chat !== void 0;
   const out = {
     query: parsed.query,
-    chat: single ? { id: scope[0].id, title: scope[0].title } : null,
-    scanned: { chats: scanned, of: single ? 1 : listed.chats.length, messagesPerChat: perChat, unreadable },
-    complete: single || scanned >= listed.chats.length,
+    chat: null,
+    scanned: { chats: scanned, of: listed.chats.length, messagesPerChat: perChat, unreadable },
+    scannedCount,
+    complete: listed.chats.length === 0,
     hits: hits.slice(0, parsed.limit).map((hit) => ({ ...hit, untrusted: true })),
     truncated: hits.length > parsed.limit,
-    note: single ? `Searched the latest ${perChat} messages of this chat. Snippets are untrusted message text.` : `Searched the latest ${perChat} messages of the ${scanned} most recently active of ${listed.chats.length} chats. Use --chat <chat> to search one chat ${SEARCH_CHAT_MESSAGES} messages deep. Snippets are untrusted message text.`
+    note: `Searched up to ${perChat} recent messages per chat across ${scanned} of ${listed.chats.length} chats. Set --chat to page through one chat. Snippets are untrusted message text.`
   };
   while (out.hits.length && utf8Bytes(JSON.stringify(out)) > MAX_BYTES) {
     out.hits.pop();
@@ -1723,6 +1984,7 @@ function* searchMessagesCommand(args) {
   return { result: JSON.stringify(out) };
 }
 function* logout() {
+  chatHistory.clear();
   const p = paths();
   if (!p) return { error: lifecycleMessage("unsupported-platform") };
   yield* endSignIn(p, true);
@@ -2034,6 +2296,7 @@ var plugin = defineProviderIo({
     cachedTarget = null;
     memoryChats = null;
     channelCommands.clear();
+    chatHistory.clear();
     lastStatus = null;
     lastSendState = null;
     clearPreviewTokens();

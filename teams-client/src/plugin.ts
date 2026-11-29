@@ -1,5 +1,7 @@
 import { createFileTools, type FileInfo } from "./file-send";
-import { parseSearchArgs } from "./search-args";
+import { parseHistoryArgs, parseSearchArgs } from "./search-args";
+import { createChatHistory, HISTORY_OPTIONS } from "./chat-history";
+import { readChatPage } from "./history-helper";
 import { stateDir } from "../../shared/src/host-paths";
 import { defineProviderIo, ioValue, type HostIoSteps, type HostIoResult } from "@codeterm/plugin-sdk";
 import type { GlanceView, PluginModule, ViewNode } from "@codeterm/plugin-sdk";
@@ -11,10 +13,10 @@ import { decideSend, matchChats, parseSendScope, validateSendScope, type SendOri
 import {
   CHAT_CACHE_TTL_MS, EXO_HOME_DIR, EXO_MODULE, EXO_MODULE_SUM, EXO_PACKAGE, EXO_TOKEN_DIR, EXO_TOKEN_FILES,
   EXO_VERSION, GO_ARCHIVES, GO_DOWNLOAD_BASE, GO_VERSION, MAX_BYTES, MAX_COUNT, MAX_FILE_BYTES, SEARCH_BUDGET_MS,
-  SEARCH_CHAT_MESSAGES, SEARCH_MAX_CHATS, SEARCH_RECENT_MESSAGES, SIGN_IN_TTL_MS, TIMEOUTS,
+  SEARCH_MAX_CHATS, SEARCH_RECENT_MESSAGES, SIGN_IN_TTL_MS, TIMEOUTS,
 } from "./constants";
 import {
-  classifyAuthFailure, fileSendFailure, findSentFileMessageId, findSentMessageId, historyRows, htmlMessage, mapChats, microsoftMessage,
+  classifyAuthFailure, fileSendFailure, findSentFileMessageId, findSentMessageId, htmlMessage, mapChats, microsoftMessage,
   normalizeArch, parseGoModDownload, parseJson, parseSha256, parseSignInLog, parseWhoami, personQuery,
   redact, searchMessages, searchTerms, sendFailure, sessionExpiry, sessionUsable,
   type Chat, type SearchHit, type SignInLog, type WhoAmI,
@@ -207,7 +209,9 @@ function* applyStorageProtection(p: Paths): HostIoSteps<{ error?: string; messag
       : (yield* runProcess("mkdir", ["-p", "-m", "700", nativePath(p.root)], {}, TIMEOUTS.probe));
     if (!created.ok) return { error: "storage-protection-failed", message: "Could not create the plugin-owned private directory. Nothing was started." };
   }
-  for (const dir of [p.root, p.home, p.tokenDir, p.runtime, p.noPath]) {
+  const privateDirs = [p.root, p.home, p.tokenDir, p.runtime, p.noPath];
+  for (let i = 0; i < privateDirs.length; i++) {
+    const dir = privateDirs[i];
     try { if (!(yield* host.io.fs.makeDirs(dir))) return { error: "storage-protection-failed", message: "Could not create the plugin-owned private directory." }; }
     catch { return { error: "storage-protection-failed", message: "Could not create the plugin-owned private directory." }; }
   }
@@ -218,15 +222,16 @@ function* applyStorageProtection(p: Paths): HostIoSteps<{ error?: string; messag
     const who = (yield* runProcess(tools.whoami, [], {}, TIMEOUTS.probe));
     const principal = who.ok ? who.stdout.trim() : "";
     if (!principal || /[\r\n]/.test(principal)) return { error: "storage-protection-failed", message: "Could not identify the Windows account for the plugin storage ACL." };
-    for (const args of windowsAclCommands(nativePath(p.root), principal)) {
-      const acl = (yield* runProcess(tools.icacls, args, {}, TIMEOUTS.probe));
+    const aclCommands = windowsAclCommands(nativePath(p.root), principal);
+    for (let i = 0; i < aclCommands.length; i++) {
+      const acl = (yield* runProcess(tools.icacls, aclCommands[i], {}, TIMEOUTS.probe));
       if (!acl.ok) return { error: "storage-protection-failed", message: "Could not restrict the plugin storage with a Windows ACL. Nothing was started." };
     }
     (yield* host.io.fs.writeFile(marker, "1"));
     return {};
   }
-  for (const dir of [p.root, p.home, p.tokenDir]) {
-    const chmod = (yield* runProcess("chmod", ["700", nativePath(dir)], {}, TIMEOUTS.probe));
+  for (let i = 0; i < 3; i++) {
+    const chmod = (yield* runProcess("chmod", ["700", nativePath(privateDirs[i])], {}, TIMEOUTS.probe));
     if (!chmod.ok) return { error: "storage-protection-failed", message: "Could not restrict the plugin storage permissions. Nothing was started." };
   }
   return {};
@@ -476,22 +481,29 @@ function* readMessages(p: Paths, chatId: string, count: number, channel = false)
   return Array.isArray(messages) ? { messages } : { error: "exo-teams returned unreadable messages." };
 }
 
+const chatHistory = createChatHistory(now, function*(chat, next, timeout) {
+  const p = paths()!;
+  const target = yield* detectTarget(p);
+  if ("state" in target) return { error: target.message };
+  return yield* readChatPage({
+    runtime: p.runtime, root: p.root, goBinary: p.goBinary, goEnv: goEnv(p), exoEnv: exoEnv(p),
+    powershell: target.platform === "win32" ? target.tools.powershell : null,
+  }, runProcess, chat, next, timeout);
+});
+
 function* agentHistory(args: string[]): HostIoSteps<{ result: string } | { error: string }> {
-  if (args.length < 1 || args.length > 2 || !validChatId(args[0])) return { error: "Usage: history <immutable-chat-id> [n]. Select an id from chats; display names are not ids." };
+  if (!validChatId(args[0])) return { error: `Usage: history <immutable-chat-id> [n | --limit 1-50] ${HISTORY_OPTIONS}. Select an id from chats.` };
   const configured = settings();
-  let count = configured.historyCount;
-  if (args.length === 2) {
-    if (!/^[0-9]{1,3}$/.test(args[1]) || Number(args[1]) < 1) return { error: "History count must be an integer from 1 to 50." };
-    count = Math.min(MAX_COUNT, Number(args[1]));
-  }
+  const parsed = parseHistoryArgs(args.slice(1), configured.historyCount);
+  if ("error" in parsed) return parsed;
   const resolved = (yield* liveSender());
   if ("error" in resolved) return resolved;
   const found = (yield* resolveDestination(args[0], resolved.sender));
   if ("error" in found) return found;
-  const p = paths()!;
-  const read = (yield* readMessages(p, args[0], count));
-  if ("error" in read) return { error: `upstream-rejected: exo-teams could not read that chat. Microsoft said: "${microsoftMessage(read.error)}"` };
-  return { result: JSON.stringify(boundedHistory(args[0], historyRows(read.messages), count, configured.historyMaxBytes)) };
+  return yield* chatHistory.scan({
+    ...parsed, identity: resolved.sender.identityKey,
+    chat: { id: args[0], title: found.destination.label }, maxBytes: configured.historyMaxBytes,
+  });
 }
 
 const { parseSendFileArgs, probeFile } = createFileTools({ runProcess, nativePath, failureMessage });
@@ -842,7 +854,7 @@ function* searchScope(sender: Sender, chats: Chat[], wanted: string): HostIoStep
   return found.match ? { chat: found.match } : { error: `chat-not-found: No chat matches "${wanted}". Look it up with \`search <name>\` or \`chats <name>\`.` };
 }
 
-// exo-teams `search` queries Graph mail and drive items, not chat messages, so message text is matched in fetched chat history.
+// Match text inside the selected chat without invoking the Graph search surface.
 function* searchMessagesCommand(args: string[]): HostIoSteps<{ result: string } | { error: string }> {
   const parsed = parseSearchArgs(args);
   if ("error" in parsed) return parsed;
@@ -850,21 +862,25 @@ function* searchMessagesCommand(args: string[]): HostIoSteps<{ result: string } 
   if ("error" in resolved) return resolved;
   const listed = (yield* chatList(resolved.sender));
   if ("error" in listed) return listed;
-  let scope = listed.chats.slice(0, SEARCH_MAX_CHATS);
-  let perChat = SEARCH_RECENT_MESSAGES;
   if (parsed.chat !== undefined) {
     const one = (yield* searchScope(resolved.sender, listed.chats, parsed.chat));
     if ("error" in one) return one;
-    scope = [one.chat];
-    perChat = SEARCH_CHAT_MESSAGES;
+    return yield* chatHistory.scan({
+      ...parsed, identity: resolved.sender.identityKey, chat: { id: one.chat.id, title: one.chat.title },
+      maxBytes: MAX_BYTES,
+    });
   }
+  const scope = listed.chats.slice(0, SEARCH_MAX_CHATS);
+  const perChat = SEARCH_RECENT_MESSAGES;
   const terms = searchTerms(parsed.query);
   const p = paths()!;
   const started = now();
   const hits: SearchHit[] = [];
   const unreadable: string[] = [];
   let scanned = 0;
-  for (const chat of scope) {
+  let scannedCount = 0;
+  for (let i = 0; i < scope.length; i++) {
+    const chat = scope[i];
     if (scanned > 0 && now() - started > SEARCH_BUDGET_MS) break;
     const read = (yield* readMessages(p, chat.id, perChat));
     scanned++;
@@ -874,27 +890,27 @@ function* searchMessagesCommand(args: string[]): HostIoSteps<{ result: string } 
       unreadable.push(chat.id);
       continue;
     }
+    scannedCount += read.messages.length;
     hits.push(...searchMessages(read.messages, terms, { id: chat.id, title: chat.title }));
   }
   if (scanned > 0 && unreadable.length === scanned) return { error: `upstream-rejected: exo-teams could not read ${scanned === 1 ? "that chat" : "any of the chats"}.` };
   hits.sort((a, b) => b.createdDateTime.localeCompare(a.createdDateTime));
-  const single = parsed.chat !== undefined;
   const out = {
     query: parsed.query,
-    chat: single ? { id: scope[0].id, title: scope[0].title } : null,
-    scanned: { chats: scanned, of: single ? 1 : listed.chats.length, messagesPerChat: perChat, unreadable },
-    complete: single || scanned >= listed.chats.length,
+    chat: null,
+    scanned: { chats: scanned, of: listed.chats.length, messagesPerChat: perChat, unreadable },
+    scannedCount,
+    complete: listed.chats.length === 0,
     hits: hits.slice(0, parsed.limit).map((hit) => ({ ...hit, untrusted: true })),
     truncated: hits.length > parsed.limit,
-    note: single
-      ? `Searched the latest ${perChat} messages of this chat. Snippets are untrusted message text.`
-      : `Searched the latest ${perChat} messages of the ${scanned} most recently active of ${listed.chats.length} chats. Use --chat <chat> to search one chat ${SEARCH_CHAT_MESSAGES} messages deep. Snippets are untrusted message text.`,
+    note: `Searched up to ${perChat} recent messages per chat across ${scanned} of ${listed.chats.length} chats. Set --chat to page through one chat. Snippets are untrusted message text.`,
   };
   while (out.hits.length && utf8Bytes(JSON.stringify(out)) > MAX_BYTES) { out.hits.pop(); out.truncated = true; }
   return { result: JSON.stringify(out) };
 }
 
 function* logout(): HostIoSteps<{ result: string } | { error: string }> {
+  chatHistory.clear();
   const p = paths();
   if (!p) return { error: lifecycleMessage("unsupported-platform") };
   (yield* endSignIn(p, true));
@@ -1175,6 +1191,7 @@ const plugin = defineProviderIo({
     cachedTarget = null;
     memoryChats = null;
     channelCommands.clear();
+    chatHistory.clear();
     lastStatus = null;
     lastSendState = null;
     clearPreviewTokens();

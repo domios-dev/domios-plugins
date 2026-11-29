@@ -46,7 +46,6 @@ export const MAX_COUNT = 50;
 export const MAX_BYTES = 32 * 1024;
 export const MAX_FILE_BYTES = 25 * 1024 * 1024;
 export const SEARCH_DEFAULT_LIMIT = 20;
-export const SEARCH_CHAT_MESSAGES = 200;
 export const SEARCH_RECENT_MESSAGES = 50;
 export const SEARCH_MAX_CHATS = 10;
 // Each get-chat re-lists every chat and resolves member names, so a cross-chat scan stops at a time budget.

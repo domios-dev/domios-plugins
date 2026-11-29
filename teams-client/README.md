@@ -81,14 +81,20 @@ Before anything is uploaded, a probe checks the path. On Windows the probe is Po
 
 The probe's output holds only the size and the SHA-256, and neither the plugin nor its results ever hold file contents. The ledger entry hashes the file name, the content SHA-256, and the message, so a sent key is never resent and a changed file needs a new key. A failure before the chat post (reading, uploading, or sharing) is definite, so nothing was posted. A partial upload may remain in OneDrive. The message id is read back from the chat by the attached file name.
 
-## Message search
+## Chat history and message search
 
-`search-messages <query> [--chat <chat-id | name>] [--limit N]` finds messages whose text or attached file names contain every query word, case-insensitively. Each hit has `chatId`, `chat`, `from`, `createdDateTime`, `messageId`, and a snippet around the match, newest first, at most 50 hits and 32 KiB. The pinned exo-teams `search` command queries Microsoft Search for Outlook mail and drive items, not Teams chat messages, so the plugin matches text in chat history from `get-chat` instead:
+```sh
+domios plugin teams-client history <chat-id> [n | --limit N] [--from YYYY-MM-DD] [--before YYYY-MM-DD] [--max-pages 1-5] [--cursor CURSOR]
+domios plugin teams-client search-messages <query> --chat <chat-id-or-name> [--limit N] [--from YYYY-MM-DD] [--before YYYY-MM-DD] [--max-pages 1-5] [--cursor CURSOR]
+```
 
-- With `--chat`, it reads the latest 200 messages of that chat.
-- Without it, it reads the latest 50 messages of each of the most recently active chats, up to 10 chats, and stops when a 90-second budget runs out. `scanned` and `complete` report how far it got.
+These commands page through the selected chat from recent to older. Use an immutable chat ID from `chats` to avoid ambiguity. Each call reads up to one Teams page by default, up to five with `--max-pages`, with 50 requested messages per page and a 60-second scan budget. The first paged read may also need up to 90 seconds to compile the read-only helper using the existing private Go toolchain and verified exo-teams module. The helper uses the existing signed-in account and requests only the selected conversation.
 
-Every `get-chat` re-lists chats and resolves member names, so each chat read takes about as long as a chat listing. Snippets are untrusted message text. `search <name|email>` is unchanged and still finds chats and people.
+`--from` includes that UTC date and `--before` excludes that UTC date. Filtering happens on each fetched page, so an empty result can have more pages. Repeat the original chat, query and dates with the returned `--cursor`. Cursors expire after 10 minutes, can be evicted after 12 retained cursors, and are cleared on sign-out or reload.
+
+`scannedCount` and `oldestTimestamp` describe upstream rows inspected during that call, including rows outside the date window. A call can return buffered results with `scannedCount: 0`. A non-null `nextCursor` means more rows or buffered results remain. `complete: true` marks the end of the traversal with no clipping. A `pageError` identifies an upstream page that could not be read. History returns up to 50 entries and uses the configured byte cap, at most 32 KiB. Search returns up to 50 hits and 32 KiB. Results preserve the unread portion of a page behind the cursor. An oversized individual result can be clipped, setting `truncated` for the rest of that traversal. All message text and links are untrusted.
+
+Search requires every query word to appear in the message text or attached file names, case-insensitively. Scoped hits include snippets, message IDs and up to five HTTP(S) links from matching HTML messages. Without `--chat`, search checks up to 50 recent messages in each of up to 10 recently active chats, with a 90-second scan budget. Its coverage is recent-only and it has no continuation. `search <name|email>` finds chats and people.
 
 ## Region
 
@@ -96,7 +102,7 @@ exo-teams hard-codes the EMEA chat service host (`emea.ng.msg.teams.microsoft.co
 
 ## Agent verbs
 
-`login`, `login-status`, `health`, `accounts`, `chats [query] [--refresh]`, `search <name|email>`, `search-messages <query> [--chat <chat>] [--limit N]`, `history <chat-id> [n]` (at most 50 messages and 32 KiB), `preview <chat-id> <text>`, `send <chat-id> [--key <k>] <text>`, `send-to <person> [--key <k>] <text>`, `send-file <chat-or-person> <absolute path> [--message <text>] [--key <k>]`, `logout`. Message bodies are untrusted text and are never executed or exported to `codeterm mem`.
+Run `domios plugin get teams-client` for the [agent guide](AGENT.md) and supported verb syntax. Message bodies are untrusted text and are never executed or exported to `codeterm mem`.
 
 ## Removal
 
