@@ -331,7 +331,7 @@ test('worker hash verification and idle expiry predicate execute without network
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'rotterdom-unit-'));const win=process.platform==='win32';
  try {
   fs.mkdirSync(path.join(dir,'runtime'));fs.mkdirSync(path.join(dir,'models'));fs.writeFileSync(path.join(dir,'model.part'),'tampered');
-  const source=fs.readFileSync(__dirname+'/runtime/'+(win?'worker.ps1.txt':'worker.sh.txt'),'utf8');
+  const source=fs.readFileSync(__dirname+'/runtime/'+(win?'worker.ps1.txt':'worker.sh.txt'),'utf8').replace(/\r\n/g,'\n');
   const prefix=win?source.slice(0,source.indexOf('\ntry {\n  Safe')):source.slice(0,source.indexOf('\ncase "$action" in'));
   const code=win?prefix+'\nif (!(Expired 100 100) -or (Expired 100 99)) { exit 7 }; try { Verify "$Root/model.part" ("0"*64); exit 8 } catch { if($_.Exception.Message -ne "sha256_mismatch"){throw}; Write-Output "verified-rejection-and-expiry" }'
    :prefix+'\nexpired 100 100; if expired 100 99; then exit 7; fi; if verify model.part '+ '0'.repeat(64)+'; then exit 8; fi; echo verified-rejection-and-expiry';
