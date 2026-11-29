@@ -84,7 +84,7 @@ function Atomic([string]$name, $value) {\r
   $path = Safe (Join-Path $Root $name)\r
   $tmp = Safe ($path + '.tmp')\r
   [IO.File]::WriteAllText($tmp, ($value | ConvertTo-Json -Depth 12 -Compress), (New-Object Text.UTF8Encoding($false)))\r
-  if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, $null) } else { [IO.File]::Move($tmp, $path) }\r
+  if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, [NullString]::Value) } else { [IO.File]::Move($tmp, $path) }\r
 }\r
 function Read([string]$name) { Get-Content -LiteralPath (Safe (Join-Path $Root $name)) -Raw | ConvertFrom-Json }\r
 function Cancelled { if (Test-Path -LiteralPath (Safe "$Root/cancel")) { throw 'cancelled' } }\r
@@ -182,7 +182,7 @@ try {\r
           Cancelled\r
           $modelPath = Safe "$Root/models/$($plan.model.id).gguf"\r
           $part=Safe "$Root/models/model.part"\r
-          if([IO.File]::Exists($modelPath)){[IO.File]::Replace($part,$modelPath,$null)}else{[IO.File]::Move($part,$modelPath)}\r
+          if([IO.File]::Exists($modelPath)){[IO.File]::Replace($part,$modelPath,[NullString]::Value)}else{[IO.File]::Move($part,$modelPath)}\r
           Atomic "models/$($plan.model.id).json" @{id=$plan.model.id;sha256=$plan.model.sha256;bytes=$plan.model.bytes}\r
         }\r
         Atomic 'progress.json' @{stage='ready';bytesDownloaded=0;totalBytes=0}\r
@@ -204,7 +204,7 @@ try {\r
         $hash=HashFile $part\r
         $size=(Get-Item -LiteralPath $part).Length\r
         $target=Safe "$Root/models/$($plan.id).gguf"\r
-        if([IO.File]::Exists($target)){[IO.File]::Replace($part,$target,$null)}else{[IO.File]::Move($part,$target)}\r
+        if([IO.File]::Exists($target)){[IO.File]::Replace($part,$target,[NullString]::Value)}else{[IO.File]::Move($part,$target)}\r
         Atomic "models/$($plan.id).json" @{id=$plan.id;sha256=$hash;bytes=$size;imported=$true}\r
       } finally {if(Test-Path -LiteralPath $part){Remove-Item -LiteralPath $part -Force}}\r
     }\r
