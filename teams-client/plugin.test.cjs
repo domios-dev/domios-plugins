@@ -261,8 +261,21 @@ function mockHost(options = {}) {
     calls.push({ bin, raw: String(opts.bin), args, env: { ...(opts.env || {}) }, detach: !!opts.detach, timeoutMs: opts.timeoutMs, logFile: opts.logFile });
     if ((bin === "powershell.exe" || bin === "sh") && opts.env?.CT_EXO_OUTPUT) {
       const childArgs = JSON.parse(opts.env.CT_EXO_ARGS);
-      calls.push({ bin: "exo-teams", args: childArgs, env: opts.env, timeoutMs: opts.timeoutMs });
-      const child = exo(childArgs, opts);
+      const childBin = normalize(opts.env.CT_EXO_BIN).split("/").pop();
+      calls.push({ bin: childBin, args: childArgs, env: opts.env, timeoutMs: opts.timeoutMs });
+      let child;
+      if (/^teams-history/.test(childBin)) {
+        const next = opts.env.CT_TEAMS_CONTINUATION;
+        const rows = state.chatMessages ? state.chatMessages[childArgs[0]] : state.messages;
+        const page = options.historyPage
+          ? options.historyPage(childArgs[0], next)
+          : { messages: rows?.slice(-50) ?? [], next: "" };
+        child = state.getChatError || page.error
+          ? { code: 1, stdout: "", stderr: state.getChatError || page.error }
+          : { code: 0, stdout: JSON.stringify(page), stderr: "" };
+      } else {
+        child = exo(childArgs, opts);
+      }
       files.set(normalize(opts.env.CT_EXO_OUTPUT), child.stdout);
       return { ...child, stdout: "" };
     }
@@ -302,6 +315,13 @@ function mockHost(options = {}) {
       return { code: 0, stdout: "", stderr: "" };
     }
     if (bin === "go.exe" || bin === "go") {
+      if (args[0] === "-C" && args[2] === "build") {
+        assert.equal(opts.env.GOPROXY, "off");
+        assert.equal(opts.env.GOWORK, "off");
+        assert.match(files.get(normalize(`${args[1]}/go.sum`)), new RegExp(C.EXO_VERSION));
+        files.set(normalize(args[args.indexOf("-o") + 1]), "history binary");
+        return { code: 0, stdout: "", stderr: "" };
+      }
       if (args[0] === "mod") return { code: 0, stdout: JSON.stringify({ Path: C.EXO_MODULE, Version: C.EXO_VERSION, Sum: options.badModuleSum ? "h1:wrong=" : C.EXO_MODULE_SUM }), stderr: "" };
       if (args[0] === "install") {
         files.set(normalize(`${opts.env.GOBIN}/${windows ? "exo-teams.exe" : "exo-teams"}`), "binary");
@@ -898,7 +918,7 @@ test("search-messages scans recent chats and returns chat, sender, time, snippet
   assert.equal(found.hits[1].createdDateTime, "2026-10-06T09:00:00.000Z");
   assert.equal(found.hits[1].snippet, "the invoice for October is attached");
   assert.deepEqual(found.scanned, { chats: 3, of: 3, messagesPerChat: C.SEARCH_RECENT_MESSAGES, unreadable: [] });
-  assert.equal(found.complete, true);
+  assert.equal(found.complete, false);
   assert.equal(found.chat, null);
   for (const call of env.exoCalls().filter((call) => call.args[0] === "get-chat")) assert.deepEqual(call.args.slice(2), ["--json", "--count", String(C.SEARCH_RECENT_MESSAGES)]);
   const limited = result(command("search-messages", ["invoice", "--limit", "1"]));
@@ -915,10 +935,10 @@ test("search-messages --chat reads one chat deeper, by id or name, and refuses a
   const byName = result(command("search-messages", ["invoice", "--chat", "Alexander Kouznetsov"]));
   assert.deepEqual(byName.chat, { id: ALEX_CHAT, title: "Alexander Kouznetsov" });
   assert.deepEqual(byName.hits.map((hit) => hit.messageId), ["a1"]);
-  assert.equal(byName.scanned.messagesPerChat, C.SEARCH_CHAT_MESSAGES);
-  const reads = env.exoCalls().filter((call) => call.args[0] === "get-chat");
-  assert.deepEqual(reads.map((call) => call.args[1]), [ALEX_CHAT]);
-  assert.equal(reads[0].args.at(-1), String(C.SEARCH_CHAT_MESSAGES));
+  assert.equal(byName.scanned.messagesPerChat, 50);
+  assert.equal(byName.complete, true);
+  const reads = env.calls.filter((call) => /^teams-history/.test(call.bin));
+  assert.deepEqual(reads.map((call) => call.args), [[ALEX_CHAT]]);
   assert.deepEqual(result(command("search-messages", ["invoice", "--chat", GROUP_CHAT])).hits.map((hit) => hit.messageId), ["g2", "g1"]);
   assert.match(command("search-messages", ["invoice", "--chat", "Nobody"]).error, /^chat-not-found:/);
   assert.match(command("search-messages", ["invoice", "--chat", "19:nope@thread.v2"]).error, /^chat-not-found:/);
@@ -929,6 +949,90 @@ test("search-messages --chat reads one chat deeper, by id or name, and refuses a
   twins.install(); twins.signIn();
   assert.match(command("search-messages", ["invoice", "--chat", "Alexander"]).error, /^invalid-request: Several chats match/);
   assert.equal(twins.exoCalls().some((call) => call.args[0] === "get-chat"), false, "an ambiguous chat is never guessed");
+});
+
+test("scoped search resumes empty date-filtered pages and preserves buffered hits", () => {
+  const row = (id, date, content) => ({ id, originalarrivaltime: date, content, messagetype: "RichText/Html" });
+  const env = mockHost({ historyPage: (chat, token) => {
+    assert.equal(chat, ALEX_CHAT);
+    if (!token) return { messages: [row("new", "2026-11-01T00:00:00Z", "benchmark")], next: "private-link-1" };
+    assert.equal(token, "private-link-1");
+    return { messages: [
+      row("upper", "2026-10-24T12:00:00Z", '<a href="https://example.test/bench?q=1&amp;r=2">benchmark</a>'),
+      row("lower", "2026-08-01T00:00:00Z", "benchmark"),
+      row("outside", "2026-07-31T23:59:59Z", "benchmark"),
+    ], next: "" };
+  } });
+  env.install(); env.signIn();
+  const args = ["benchmark", "--chat", ALEX_CHAT, "--from", "2026-08-01", "--before", "2026-11-01", "--limit", "1"];
+  const recent = result(command("search-messages", args));
+  assert.equal(recent.scannedCount, 1);
+  assert.equal(recent.oldestTimestamp, "2026-11-01T00:00:00.000Z");
+  assert.deepEqual(recent.hits, []);
+  assert.equal(recent.complete, false);
+  assert.match(recent.nextCursor, /^[a-f0-9]{32}$/);
+  assert.doesNotMatch(JSON.stringify(recent), /private-link/);
+
+  assert.match(command("history", [ALEX_CHAT, "--cursor", recent.nextCursor]).error, /belongs to a different/);
+  assert.match(command("search-messages", ["different", ...args.slice(1), "--cursor", recent.nextCursor]).error, /belongs to a different/);
+  const hit = result(command("search-messages", [...args, "--cursor", recent.nextCursor]));
+  assert.equal(hit.scannedCount, 3);
+  assert.equal(hit.oldestTimestamp, "2026-07-31T23:59:59.000Z");
+  assert.deepEqual(hit.hits.map(value => value.messageId), ["upper"]);
+  assert.deepEqual(hit.hits[0].links, ["https://example.test/bench?q=1&r=2"]);
+  assert.equal(hit.hits[0].untrusted, true);
+  assert.equal(hit.complete, false);
+  const buffered = result(command("search-messages", [...args, "--cursor", hit.nextCursor]));
+  assert.equal(buffered.scannedCount, 0);
+  assert.deepEqual(buffered.hits.map(value => value.messageId), ["lower"]);
+  assert.equal(buffered.nextCursor, null);
+  assert.equal(buffered.complete, true);
+  assert.equal(env.calls.filter(call => /^teams-history/.test(call.bin)).length, 2);
+});
+
+test("history bounds each invocation and keeps truncation visible after resuming", () => {
+  let page = 0;
+  const env = mockHost({ settings: { historyMaxBytes: 1024 }, historyPage: () => {
+    page++;
+    return { messages: [{
+      id: String(page), messagetype: "Text", content: page === 1 ? "😀".repeat(4000) : "older",
+      originalarrivaltime: `2026-10-0${6 - page}T10:00:00Z`,
+    }], next: page < 3 ? `private-${page}` : "" };
+  } });
+  env.install(); env.signIn();
+  const first = result(command("history", [ALEX_CHAT, "2", "--max-pages", "2"]));
+  assert.equal(first.pages, 1);
+  assert.equal(first.messages[0].contentTruncated, true);
+  assert.equal(first.truncated, true);
+  assert.equal(first.complete, false);
+  assert.ok(Buffer.byteLength(JSON.stringify(first)) <= 1024);
+  const last = result(command("history", [ALEX_CHAT, "2", "--max-pages", "2", "--cursor", first.nextCursor]));
+  assert.equal(last.pages, 2);
+  assert.deepEqual(last.messages.map(value => value.id), ["3", "2"]);
+  assert.equal(last.nextCursor, null);
+  assert.equal(last.truncated, true);
+  assert.equal(last.complete, false);
+  assert.match(command("history", [ALEX_CHAT, "--from", "2026-02-30"]).error, /UTC dates/);
+  assert.match(command("history", [ALEX_CHAT, "--max-pages", "6"]).error, /1 to 5/);
+  assert.match(command("search-messages", ["benchmark", "--from", "2026-08-01"]).error, /require --chat/);
+});
+
+test("history reports a later upstream refusal and rejects expired or repeated continuations", () => {
+  let clock = Date.parse("2026-11-28T12:00:00Z");
+  let failed = true;
+  const env = mockHost({ historyPage: (_chat, next) => next && failed
+    ? { error: "Error: Teams returned status 403" } : { messages: [], next: "same-private-link" } });
+  env.install(); env.signIn();
+  plugin.__test_setClock(() => clock);
+  try {
+    const first = result(command("history", [ALEX_CHAT, "--max-pages", "2"]));
+    assert.match(first.pageError, /403/);
+    assert.equal(first.complete, false);
+    failed = false;
+    assert.match(command("history", [ALEX_CHAT, "--cursor", first.nextCursor]).error, /repeated a continuation/);
+    clock += 10 * 60_000;
+    assert.match(command("history", [ALEX_CHAT, "--cursor", first.nextCursor]).error, /cursor expired/);
+  } finally { plugin.__test_setClock(null); }
 });
 
 test("search-messages stops at its time budget, reports unreadable chats, and surfaces an expired session", () => {
@@ -942,7 +1046,7 @@ test("search-messages stops at its time budget, reports unreadable chats, and su
     assert.equal(partial.complete, false);
     assert.deepEqual(partial.scanned.unreadable, [GROUP_CHAT]);
     assert.deepEqual(partial.hits.map((hit) => hit.messageId), ["a1"]);
-    assert.match(partial.note, /2 most recently active of 3 chats/);
+    assert.match(partial.note, /across 2 of 3 chats/);
   } finally { plugin.__test_setClock(null); }
   const none = mockHost({ chatMessages: {} });
   none.install(); none.signIn();
@@ -962,6 +1066,17 @@ test("the manifest lets agents discover send-file and search-messages, and allow
   const readme = fs.readFileSync(path.join(__dirname, "README.md"), "utf8");
   assert.match(readme, /send-file/);
   assert.match(readme, /search-messages/);
+  const guide = fs.readFileSync(path.join(__dirname, manifest.agentGuide), "utf8");
+  for (const verb of ["history", "search-messages"]) {
+    assert.ok(manifest.agentReadOnlyVerbs.includes(verb));
+    assert.match(manifest.agentVerbs.find(value => value.startsWith(verb + " ")), /--from .*--before .*--cursor/);
+  }
+  assert.match(guide, /scannedCount.*oldestTimestamp/);
+  assert.match(guide, /nextCursor/);
+  const channel = require("../channel.json").plugins.find(value => value.id === manifest.id);
+  assert.equal(channel.version, require("./package.json").version);
+  assert.equal(channel.version, manifest.version);
+  assert.equal(channel.minCodeterm, manifest.minCodeterm);
 });
 
 const PAD_BODY = ('  "quoted" `code` $value <tag> & **markdown** cafe\u0301 🚀\r\nsecond line\n\n').repeat(12);

@@ -21,17 +21,21 @@ export function* readOutput(
   const file = host.path.normalize(`${root}/read-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
   const native = host.path.toNative(file);
   const readEnv = { ...env, CT_EXO_BIN: binary, CT_EXO_OUTPUT: native, CT_EXO_ARGS: JSON.stringify(args) };
+  let output: Result;
   try {
     const result = powershell
       ? yield* run(powershell, ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_READ], readEnv, timeoutMs)
       : yield* run('/bin/sh', ['-c', 'umask 077; exec "$CT_EXO_BIN" "$@" > "$CT_EXO_OUTPUT"', 'teams-read', ...args], readEnv, timeoutMs);
-    if (!result.ok) return result;
-    const stdout = (yield* host.io.fs.readFile(file));
-    if (stdout === null) return { ok: false, error: 'Could not read the complete Teams response from private storage.', stdout: '', stderr: result.stderr };
-    return { ok: true, stdout, stderr: result.stderr };
+    if (!result.ok) output = result;
+    else {
+      const stdout = yield* host.io.fs.readFile(file);
+      output = stdout === null
+        ? { ok: false, error: 'Could not read the complete Teams response from private storage.', stdout: '', stderr: result.stderr }
+        : { ok: true, stdout, stderr: result.stderr };
+    }
   } catch {
-    return { ok: false, error: 'Could not capture the complete Teams response in private storage.', stdout: '', stderr: '' };
-  } finally {
-    try { (yield* host.io.fs.removeFile(file)); } catch { }
+    output = { ok: false, error: 'Could not capture the complete Teams response in private storage.', stdout: '', stderr: '' };
   }
+  try { yield* host.io.fs.removeFile(file); } catch { }
+  return output;
 }

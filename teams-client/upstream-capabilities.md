@@ -15,3 +15,9 @@ A deterministic source probe executed eight assertions with Node (8 passed, exit
 | Unknown writes | `internal/api/client.go:doRawRequest` invokes `retryDo` for mutable requests too. One plugin dispatch can produce multiple upstream POST attempts. The plugin never replays an uncertain dispatch; no claim of HTTP-level at-most-once delivery is made. |
 
 The owning Orchestrator approved this bounded adapter and the HTTP retry limitation for 1.20.2. No fork, upstream patch, new endpoint or Graph grant is introduced. Tenant-policy and permission errors are surfaced through existing credentials, with redaction. Live tenant execution remains owner-authorized and was not performed for this receipt.
+
+## Chat pagination (1.2.0)
+
+- Pinned `cmd/exo-teams/main.go:getChatCmd` takes one page unless `--all` is set. Its `--since` is applied after fetching messages. `GetAllMessages` can silently stop on a later page failure, so its returned array cannot prove coverage.
+- The bounded read-only helper compiles against the same checksum-pinned module already used by the plugin. It uses `internal/api/messages.go:GetMessagesPage` and `GetMessagesFromURL`, returning one page and `_metadata.backwardLink`. It validates the HTTPS host and exact conversation path before following the link. The plugin retains that link behind an opaque cursor.
+- Upstream `search` uses a separate Graph client and offers no exact-chat paging contract. Chat history and scoped text search use the same existing Teams chat-service read methods, with no Graph search or new grant.

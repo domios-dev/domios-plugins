@@ -296,7 +296,7 @@ export function findSentFileMessageId(messages: any, fileName: string, selfName:
   return rows.length ? String(rows[0].id) : null;
 }
 
-export type SearchHit = { chatId: string; chat: string; from: string; createdDateTime: string; messageId: string; snippet: string; files?: string[] };
+export type SearchHit = { chatId: string; chat: string; from: string; createdDateTime: string; messageId: string; snippet: string; files?: string[]; links?: string[] };
 
 export function searchTerms(query: string): string[] {
   return normalizeText(String(query || "")).toLowerCase().split(" ").filter(Boolean);
@@ -312,16 +312,21 @@ function snippetAround(text: string, terms: string[], radius = 80): string {
 }
 
 // A hit needs every query word in the message text or an attached file name.
-export function searchMessages(messages: any, terms: string[], chat: { id: string; title: string }): SearchHit[] {
+export function searchMessages(messages: any, terms: string[], chat: { id: string; title: string }, includeLinks = false): SearchHit[] {
   if (!terms.length) return [];
   return (Array.isArray(messages) ? messages : [])
     .filter((message: any) => message && /^(?:Text|RichText)/i.test(String(message.messagetype || "")) && typeof message.id === "string" && message.id)
     .flatMap((message: any): SearchHit[] => {
-      const text = plainText(String(message.content || ""));
+      const content = String(message.content || "");
+      const text = plainText(content);
       const files = messageFileNames(message);
       const haystack = `${normalizeText(text)} ${files.join(" ")}`.toLowerCase();
       if (!terms.every((term) => haystack.includes(term))) return [];
       const snippet = terms.some((term) => normalizeText(text).toLowerCase().includes(term)) ? snippetAround(text, terms) : normalizeText(text).slice(0, 160);
+      const links = includeLinks
+        ? Array.from(new Set(Array.from(content.matchAll(/<a\b[^>]*?\shref\s*=\s*(?:"(https?:\/\/[^"\s<>]+)"|'(https?:\/\/[^'\s<>]+)')/gi), match =>
+          (match[1] ?? match[2]).replace(/&amp;/gi, "&")).filter(link => link.length <= 2048))).slice(0, 5)
+        : [];
       return [{
         chatId: chat.id,
         chat: chat.title,
@@ -330,6 +335,7 @@ export function searchMessages(messages: any, terms: string[], chat: { id: strin
         messageId: String(message.id),
         snippet,
         ...(files.length ? { files } : {}),
+        ...(links.length ? { links } : {}),
       }];
     });
 }

@@ -1,0 +1,95 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/alxxpersonal/exo-teams/internal/api"
+)
+
+const maxPageBytes = 1024 * 1024
+
+var chatID = regexp.MustCompile(`^[A-Za-z0-9:._@-]{1,512}$`)
+
+func sameChatPage(raw, chat string) bool {
+	if len(raw) > 8192 {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Host == "emea.ng.msg.teams.microsoft.com" &&
+		u.User == nil && u.Fragment == "" && u.RawQuery != "" &&
+		(u.Path == "/v1/users/ME/conversations/"+chat+"/messages" ||
+			u.Path == "/v1/users/me/conversations/"+chat+"/messages")
+}
+
+func readPage(chat, continuation string) error {
+	if !chatID.MatchString(chat) || !strings.Contains(chat, ":") {
+		return errors.New("expected an immutable chat ID")
+	}
+	if continuation != "" && !sameChatPage(continuation, chat) {
+		return errors.New("Teams returned a continuation outside the selected chat")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	client, err := api.NewClient()
+	if err != nil {
+		return err
+	}
+	var rows []api.ChatMessage
+	var meta *api.MessageMetadata
+	if continuation == "" {
+		rows, meta, err = client.GetMessagesPage(ctx, chat, 50)
+	} else {
+		rows, meta, err = client.GetMessagesFromURL(ctx, continuation)
+	}
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row.ConversationID != "" && row.ConversationID != chat {
+			return errors.New("Teams returned a message outside the selected chat")
+		}
+	}
+	next := ""
+	if meta != nil {
+		next = meta.BackwardLink
+	}
+	if next != "" && (!sameChatPage(next, chat) || next == continuation) {
+		return errors.New("Teams returned an invalid or repeated continuation for the selected chat")
+	}
+	payload, err := json.Marshal(struct {
+		Messages []api.ChatMessage `json:"messages"`
+		Next     string            `json:"next"`
+	}{rows, next})
+	if err != nil {
+		return err
+	}
+	if len(payload) > maxPageBytes {
+		return errors.New("Teams returned a page larger than the 1 MiB history transfer limit")
+	}
+	_, err = os.Stdout.Write(payload)
+	return err
+}
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "Error: expected one immutable chat ID")
+		os.Exit(2)
+	}
+	continuation := os.Getenv("CT_TEAMS_CONTINUATION")
+	if err := readPage(os.Args[1], continuation); err != nil {
+		detail := err.Error()
+		if continuation != "" {
+			detail = strings.ReplaceAll(detail, continuation, "<Teams continuation>")
+		}
+		fmt.Fprintln(os.Stderr, "Error:", detail)
+		os.Exit(1)
+	}
+}
