@@ -38,7 +38,9 @@ function* path(name: string): HostIoSteps<string> {
   const target = relativePath(root(), name);
   // Reject symlinks in every existing component, including the managed root.
   let current = root();
-  for (const part of ["", ...name.split("/")]) {
+  const parts = ["", ...name.split("/")];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
     if (part) current += "/" + part;
     const link = yield* host.io.fs.isSymlink(current);
     if (link === true || ((yield* host.io.fs.fileExists(current)) && link !== false)) throw new Error("symlink_refused");
@@ -61,8 +63,9 @@ function* remove(name: string): HostIoSteps<void> {
   if ((yield* host.io.fs.fileExists(p)) && !(yield* host.io.fs.removeFile(p))) throw new Error("runtime_cleanup_refused");
 }
 function* prepare(): HostIoSteps<void> {
-  for (const name of ["runtime", "models"]) {
-    const p = yield* path(name);
+  const dirs = ["runtime", "models"];
+  for (let i = 0; i < dirs.length; i++) {
+    const p = yield* path(dirs[i]);
     if (!(yield* host.io.fs.makeDirs(p))) throw new Error("runtime_directory_refused");
   }
   const name = windows() ? "worker.ps1" : "worker.sh";
@@ -87,7 +90,9 @@ function* probe(): HostIoSteps<{ arch: string; acceleration: string }> {
 }
 function* installedModels(): HostIoSteps<{ id: string; sha256: string; bytes: number }[]> {
   const models = [];
-  for (const entry of yield* host.io.fs.readDir(yield* path("models"))) {
+  const entries = yield* host.io.fs.readDir(yield* path("models"));
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
     if (!entry.name.endsWith(".json")) continue;
     const id = modelId(entry.name.slice(0, -5));
     const record = yield* read<{ id: string; sha256: string; bytes: number }>(`models/${id}.json`);
@@ -134,10 +139,9 @@ function* refreshInstall(): HostIoSteps<void> {
     }
   } catch (error) {
     yield* write("progress.json", { stage: "error", bytesDownloaded: 0, totalBytes: 0, error: String(error) });
-  } finally {
-    yield* ioValue({ op: "execClose", job: job.jobId });
-    yield* remove("install-job.json");
   }
+  yield* ioValue({ op: "execClose", job: job.jobId });
+  yield* remove("install-job.json");
 }
 function* status(): HostIoSteps<unknown> {
   yield* refreshInstall();
@@ -197,7 +201,9 @@ export function managedEndpoint(id = "managed"): Endpoint {
 export function* touchManaged(remainingMs = 0): HostIoSteps<void> {
   const now = host.unixNowMs();
   let expiry = now + runtimeConfig().idleMs + Math.max(0, remainingMs);
-  for (const [id, deadline] of leases) {
+  const activeLeases = Array.from(leases.entries());
+  for (let i = 0; i < activeLeases.length; i++) {
+    const [id, deadline] = activeLeases[i];
     if (deadline < now) leases.delete(id);
     else expiry = Math.max(expiry, deadline + runtimeConfig().idleMs);
   }
@@ -206,7 +212,8 @@ export function* touchManaged(remainingMs = 0): HostIoSteps<void> {
 export function* acquireManaged(remainingMs: number): HostIoSteps<string> {
   const id = String(++leaseCounter);
   leases.set(id, host.unixNowMs() + remainingMs);
-  try { yield* touchManaged(); return id; } catch (error) { leases.delete(id); throw error; }
+  try { yield* touchManaged(); } catch (error) { leases.delete(id); throw error; }
+  return id;
 }
 export function* releaseManaged(id?: string): HostIoSteps<void> {
   if (id) leases.delete(id);
@@ -260,8 +267,12 @@ export function* ensureManaged(remainingMs = 120000): HostIoSteps<string> {
       if (running.done || running.error) throw new Error(running.error || "runtime_server_exited");
     }
     yield* touchManaged();
+    starting = false;
     return selected;
-  } finally { starting = false; }
+  } catch (error) {
+    starting = false;
+    throw error;
+  }
 }
 export function* selectManaged(id: string): HostIoSteps<unknown> {
   if (starting) throw new Error("runtime_start_busy");
@@ -291,6 +302,7 @@ function* testModel(id?: string): HostIoSteps<unknown> {
   if (id && id !== (yield* activeModel())) yield* selectManaged(id);
   const started = host.unixNowMs();
   const model = yield* ensureManaged();
+  let out: unknown;
   try {
     const result = yield* host.io.fetch({ url: MANAGED_URL + "/chat/completions", method: "POST", timeoutMs: 30000,
       headers: { "content-type": "application/json" }, body: JSON.stringify({ model, temperature: 0, seed: 1, max_tokens: 32,
@@ -301,10 +313,12 @@ function* testModel(id?: string): HostIoSteps<unknown> {
     const completion = JSON.parse(result.body || "{}");
     const value = JSON.parse(completion.choices?.[0]?.message?.content || "null");
     if (!value || value.ok !== true || Object.keys(value).length !== 1 || completion.choices?.[0]?.finish_reason === "length") throw new Error("json_schema_smoke_failed");
-    return { pass: true, latencyMs: host.unixNowMs() - started, model };
+    out = { pass: true, latencyMs: host.unixNowMs() - started, model };
   } catch (error) {
-    return { pass: false, latencyMs: host.unixNowMs() - started, model, error: String(error) };
-  } finally { yield* touchManaged(); }
+    out = { pass: false, latencyMs: host.unixNowMs() - started, model, error: String(error) };
+  }
+  yield* touchManaged();
+  return out;
 }
 export function* onRuntimeCommand(ctx: AgentCommandCtx): HostIoSteps<{ result: string } | { error: string }> {
   const args = ctx.args || [];
@@ -312,6 +326,7 @@ export function* onRuntimeCommand(ctx: AgentCommandCtx): HostIoSteps<{ result: s
   const readonly = ["help", "runtime-status", "runtime-progress"].includes(ctx.verb);
   if (!readonly && (mutating || starting)) return { error: "runtime_command_busy" };
   if (!readonly) { mutating = true; mutation = ctx.verb; }
+  let out: { result: string } | { error: string };
   try {
     let value: unknown;
     if (ctx.verb === "runtime-install") value = yield* install(args);
@@ -328,7 +343,8 @@ export function* onRuntimeCommand(ctx: AgentCommandCtx): HostIoSteps<{ result: s
     else if (ctx.verb === "runtime-start") value = { model: yield* ensureManaged(), url: MANAGED_URL };
     else if (ctx.verb === "runtime-stop") value = yield* stopManaged();
     else throw new Error("unknown_runtime_verb");
-    return { result: JSON.stringify(value) };
-  } catch (error) { return { error: String(error) }; }
-  finally { if (!readonly) { mutating = false; mutation = ""; } }
+    out = { result: JSON.stringify(value) };
+  } catch (error) { out = { error: String(error) }; }
+  if (!readonly) { mutating = false; mutation = ""; }
+  return out;
 }

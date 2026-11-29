@@ -81,6 +81,7 @@ function* run<T>(state: unknown, questions: Record<string, { instructions: strin
     if (!Object.keys(properties).length) throw new Error("empty questions");
     responseSchema = batch ? object({ answers: object(properties) }) : properties.single as Record<string, unknown>;
   } catch { return { error: "invalid_response" }; }
+  let out: T | DecisionFailure;
   try {
     const profile = { ...selected.profile, budgets: { ...selected.profile.budgets, deadlineMs: Math.max(1, deadline - host.unixNowMs()) }, params: { temperature: 0 }, systemPrompt: "Return only JSON matching the supplied schema. Evaluate each question using the shared state. Probabilities must sum to one; confidence is your estimated certainty, or null when unknown." };
     const opts = (yield* request(selected.endpoint, profile, [{ role: "user", content: JSON.stringify({ state, questions }) }], key, Math.min(4096, profile.budgets.tokens), false));
@@ -89,30 +90,49 @@ function* run<T>(state: unknown, questions: Record<string, { instructions: strin
     body.response_format = { type: "json_schema", json_schema: { name: "domios_decision", strict: true, schema: responseSchema } };
     opts.body = JSON.stringify(body);
     opts.timeoutMs = Math.floor(deadline - host.unixNowMs());
-    if (opts.timeoutMs < 1) return { error: "timeout" };
-    return (yield* ioThen(host.io.fetch(opts), (result: FetchResult): T | DecisionFailure => {
-      if (host.unixNowMs() >= deadline || /timeout|timed out|deadline/i.test(result.error || "")) return { error: "timeout" };
-      if (result.error || !result.status || result.status < 200 || result.status >= 300) return { error: "transport" };
-      try {
-        const completion = JSON.parse(result.body || "{}");
-        const message = completion.choices?.[0]?.message;
-        if (completion.error || typeof message?.content !== "string" || message.tool_calls?.length
-          || completion.choices?.[0]?.finish_reason === "length") throw new Error("invalid decision completion");
-        return decode(JSON.parse(message.content), completion);
-      } catch { return { error: "invalid_response" }; }
-    }));
-  } catch (error) { return { error: host.unixNowMs() >= deadline || /timeout|timed out|deadline/i.test(String(error)) ? "timeout" : "transport" }; }
-  finally { if (managedLease) { try { yield* releaseManaged(managedLease); } catch {} } }
+    if (opts.timeoutMs < 1) {
+      out = { error: "timeout" };
+    } else {
+      out = (yield* ioThen(host.io.fetch(opts), (result: FetchResult): T | DecisionFailure => {
+        if (host.unixNowMs() >= deadline || /timeout|timed out|deadline/i.test(result.error || "")) return { error: "timeout" };
+        if (result.error || !result.status || result.status < 200 || result.status >= 300) return { error: "transport" };
+        try {
+          const completion = JSON.parse(result.body || "{}");
+          const message = completion.choices?.[0]?.message;
+          if (completion.error || typeof message?.content !== "string" || message.tool_calls?.length
+            || completion.choices?.[0]?.finish_reason === "length") throw new Error("invalid decision completion");
+          return decode(JSON.parse(message.content), completion);
+        } catch { return { error: "invalid_response" }; }
+      }));
+    }
+  } catch (error) {
+    out = { error: host.unixNowMs() >= deadline || /timeout|timed out|deadline/i.test(String(error)) ? "timeout" : "transport" };
+  }
+  if (managedLease) { try { yield* releaseManaged(managedLease); } catch {} }
+  return out;
 }
 const decisionModel: IoExports<DecisionModelCapability> = {
   supportsCalibratedChoiceConfidence: () => false,
   supportsQuestionBatch: () => true,
   primitives: () => ({ choice: true, noul: true, score: true }),
   models,
-  *modelId() { try { const c = config(); return c.endpoint.managed ? yield* activeModel() : c.profile.model || null; } catch { return null; } },
+  *modelId() {
+    let out: string | null = null;
+    try {
+      const c = config();
+      out = c.endpoint.managed ? (yield* activeModel()) : (c.profile.model || null);
+    } catch { out = null; }
+    return out;
+  },
   *selectModel(id) {
     if (!id) return false;
-    try { if (config().endpoint.managed) yield* selectManaged(id); else selectedModel = id; return true; } catch { return false; }
+    let ok = false;
+    try {
+      if (config().endpoint.managed) yield* selectManaged(id);
+      else selectedModel = id;
+      ok = true;
+    } catch { ok = false; }
+    return ok;
   },
   metadata() { try { return { display_name: "Rotterdom", server_address: config().endpoint.baseUrl }; } catch { return { display_name: "Rotterdom" }; } },
   *decide(input: DecisionRequest, remainingMs?: number): HostIoSteps<DecisionAnswer | DecisionFailure> {

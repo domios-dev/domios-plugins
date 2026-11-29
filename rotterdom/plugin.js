@@ -17,14 +17,14 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// rotterdom/src/plugin.ts
+// ../codeterm-plugins/rotterdom/src/plugin.ts
 var plugin_exports = {};
 __export(plugin_exports, {
   default: () => plugin_default
 });
 module.exports = __toCommonJS(plugin_exports);
 
-// ../../codeterm/packages/plugin-sdk/src/ioPrograms.ts
+// packages/plugin-sdk/src/ioPrograms.ts
 function* ioValue(request2) {
   return yield request2;
 }
@@ -51,7 +51,7 @@ function* ioThen(steps, then) {
   return yield* ioResolve(then(yield* steps));
 }
 
-// rotterdom/src/profiles.ts
+// ../codeterm-plugins/rotterdom/src/profiles.ts
 var READ = ["read_file", "glob", "search"];
 var INSPECT = ["identify", "tab_list", "plan_list", "mem_search", "blueprint_list", "tab_read"];
 function predefinedProfiles(endpoint, model, root2) {
@@ -64,204 +64,204 @@ function predefinedProfiles(endpoint, model, root2) {
   ];
 }
 
-// rotterdom/runtime/worker.ps1.txt
-var worker_ps1_default = `param([string]$Root, [string]$Action, [string]$Argument)
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-$Root = [IO.Path]::GetFullPath($Root)
-function Safe([string]$path) {
-  $full = [IO.Path]::GetFullPath($path)
-  if (!$full.StartsWith($Root + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'path_escape' }
-  $cursor = $full
-  while ($cursor -and $cursor.Length -ge $Root.Length) {
-    $item=Get-Item -LiteralPath $cursor -Force -ErrorAction SilentlyContinue
-    if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'symlink_refused' }
-    $cursor = [IO.Path]::GetDirectoryName($cursor)
-  }
-  return $full
-}
-function Atomic([string]$name, $value) {
-  $path = Safe (Join-Path $Root $name)
-  $tmp = Safe ($path + '.tmp')
-  [IO.File]::WriteAllText($tmp, ($value | ConvertTo-Json -Depth 12 -Compress), (New-Object Text.UTF8Encoding($false)))
-  if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, $null) } else { [IO.File]::Move($tmp, $path) }
-}
-function Read([string]$name) { Get-Content -LiteralPath (Safe (Join-Path $Root $name)) -Raw | ConvertFrom-Json }
-function Cancelled { if (Test-Path -LiteralPath (Safe "$Root/cancel")) { throw 'cancelled' } }
-function Expired([long]$lease, [long]$now) { return $now -ge $lease }
-function HashFile([string]$path) {
-  $stream=[IO.File]::OpenRead((Safe $path))
-  $hasher=[Security.Cryptography.SHA256]::Create()
-  try { return [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
-  finally { $hasher.Dispose(); $stream.Dispose() }
-}
-function Verify([string]$path, [string]$hash) {
-  if ($hash -notmatch '^[a-f0-9]{64}$' -or (HashFile $path) -cne $hash) { throw 'sha256_mismatch' }
-}
-function Download($item, [string]$path, [string]$stage) {
-  Cancelled
-  if ($item.url -notmatch '^https://(github.com/ggml-org/llama.cpp/releases/download/|huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/)') { throw 'download_url_refused' }
-  $path = Safe $path
-  Add-Type -AssemblyName System.Net.Http
-  $client = New-Object Net.Http.HttpClient
-  $client.Timeout = [TimeSpan]::FromSeconds(30)
-  try {
-    $response = $client.GetAsync($item.url, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-    $response.EnsureSuccessStatusCode() | Out-Null
-    $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-    $file = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-    try {
-      $buffer = New-Object byte[] 1048576
-      [long]$bytes = 0
-      while ($true) {
-        $pending = $stream.ReadAsync($buffer, 0, $buffer.Length)
-        $until = [DateTime]::UtcNow.AddSeconds(30)
-        while (!$pending.Wait(250)) { Cancelled; if([DateTime]::UtcNow -ge $until){throw 'download_read_timeout'} }
-        $count = $pending.GetAwaiter().GetResult()
-        if($count -eq 0){break}
-        Cancelled
-        $bytes += $count
-        if ($bytes -gt [long]$item.bytes) { throw 'download_size_exceeded' }
-        $file.Write($buffer, 0, $count)
-        Atomic 'progress.json' @{stage=$stage; bytesDownloaded=$bytes; totalBytes=[long]$item.bytes}
-      }
-      if ($bytes -ne [long]$item.bytes) { throw 'download_size_mismatch' }
-    } finally { $file.Dispose(); $stream.Dispose(); $response.Dispose() }
-  } finally { $client.Dispose() }
-  Atomic 'progress.json' @{stage='verifying';bytesDownloaded=$bytes;totalBytes=[long]$item.bytes}
-  Verify $path $item.sha256
-}
-function ExpandVerified([string]$archive, [string]$destination) {
-  Add-Type -AssemblyName System.IO.Compression.FileSystem
-  $zip = [IO.Compression.ZipFile]::OpenRead((Safe $archive))
-  try {
-    foreach ($entry in $zip.Entries) {
-      $name = $entry.FullName.Replace('\\','/')
-      if ($name -match '(^/|:|(^|/)\\.\\.(/|$)|(^|/)(?i:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])([./]|$))') { throw 'unsafe_archive_entry' }
-      $target = Safe (Join-Path $destination $name)
-      if (!$target.StartsWith($destination + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'unsafe_archive_entry' }
-      if ($name.EndsWith('/')) { [IO.Directory]::CreateDirectory($target) | Out-Null; continue }
-      [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target)) | Out-Null
-      [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $false)
-    }
-  } finally { $zip.Dispose() }
-}
-try {
-  Safe "$Root/progress.json" | Out-Null
-  switch ($Action) {
-    'probe' {
-      $cuda = [bool](Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue)
-      $vulkan = Test-Path -LiteralPath "$env:WINDIR/System32/vulkan-1.dll"
-      @{arch=if ([Environment]::Is64BitOperatingSystem -and $env:PROCESSOR_ARCHITECTURE -ne 'ARM64') {'x64'} else {'unsupported'}; acceleration=if($cuda){'cuda'}elseif($vulkan){'vulkan'}else{'cpu'}} | ConvertTo-Json -Compress
-    }
-    'install' {
-      $plan = Read 'install.json'
-      $lock = [IO.File]::Open((Safe "$Root/install.lock"), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-      try {
-        foreach ($name in @('runtime/binary.part','runtime/cudart.part','models/model.part')) { $p=Safe "$Root/$name"; if(Test-Path -LiteralPath $p){Remove-Item -LiteralPath $p -Force} }
-        $stage = Safe "$Root/runtime/staging"
-        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
-        [IO.Directory]::CreateDirectory($stage) | Out-Null
-        if ($plan.binary) {
-          Download $plan.binary "$Root/runtime/binary.part" 'binary'
-          ExpandVerified "$Root/runtime/binary.part" $stage
-          if ($plan.cudart) {
-            Download $plan.cudart "$Root/runtime/cudart.part" 'binary'
-            ExpandVerified "$Root/runtime/cudart.part" $stage
-          }
-          $bin = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Filter llama-server.exe)
-          if ($bin.Count -ne 1) { throw 'llama_server_missing' }
-          $target = Safe "$Root/runtime/$($plan.binary.sha256)"
-          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath (Safe $target) -Recurse -Force }
-          $relative = $bin[0].FullName.Substring($stage.Length)
-          Move-Item -LiteralPath $stage -Destination $target
-          Atomic 'binary.json' @{version=$plan.version;path=($target+$relative);acceleration=$plan.acceleration;sha256=$plan.binary.sha256}
-        }
-        if ($plan.model) {
-          Download $plan.model "$Root/models/model.part" 'model'
-          Cancelled
-          $modelPath = Safe "$Root/models/$($plan.model.id).gguf"
-          $part=Safe "$Root/models/model.part"
-          if([IO.File]::Exists($modelPath)){[IO.File]::Replace($part,$modelPath,$null)}else{[IO.File]::Move($part,$modelPath)}
-          Atomic "models/$($plan.model.id).json" @{id=$plan.model.id;sha256=$plan.model.sha256;bytes=$plan.model.bytes}
-        }
-        Atomic 'progress.json' @{stage='ready';bytesDownloaded=0;totalBytes=0}
-      } finally {
-        foreach ($name in @('runtime/binary.part','runtime/cudart.part','models/model.part')) { $p=Safe "$Root/$name"; if(Test-Path -LiteralPath $p){Remove-Item -LiteralPath $p -Force} }
-        if(Test-Path -LiteralPath $stage){Remove-Item -LiteralPath (Safe $stage) -Recurse -Force}
-        $lock.Dispose()
-      }
-    }
-    'import' {
-      $plan = Read 'import.json'
-      $source = [IO.Path]::GetFullPath($plan.source)
-      if ((Get-Item -LiteralPath $source).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'symlink_refused' }
-      $part = Safe "$Root/models/import.part"
-      try {
-        [IO.File]::Copy($source, $part, $false)
-        $stream=[IO.File]::OpenRead($part)
-        try { $magic=New-Object byte[] 4; if($stream.Read($magic,0,4) -ne 4 -or [Text.Encoding]::ASCII.GetString($magic) -cne 'GGUF'){throw 'invalid_gguf'} } finally {$stream.Dispose()}
-        $hash=HashFile $part
-        $size=(Get-Item -LiteralPath $part).Length
-        $target=Safe "$Root/models/$($plan.id).gguf"
-        if([IO.File]::Exists($target)){[IO.File]::Replace($part,$target,$null)}else{[IO.File]::Move($part,$target)}
-        Atomic "models/$($plan.id).json" @{id=$plan.id;sha256=$hash;bytes=$size;imported=$true}
-      } finally {if(Test-Path -LiteralPath $part){Remove-Item -LiteralPath $part -Force}}
-    }
-    'serve' {
-      $plan = Read 'serve.json'
-      $lock = [IO.File]::Open((Safe "$Root/server.lock"), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-      $process = $null
-      try {
-        $binary = Read 'binary.json'
-        $exe = Safe $binary.path
-        $model = Safe "$Root/models/$($plan.model).gguf"
-        # ProcessStartInfo avoids a visible window; fixed flags, quoted file path only.
-        $info = New-Object Diagnostics.ProcessStartInfo
-        $info.FileName = $exe
-        $info.UseShellExecute = $false
-        $info.CreateNoWindow = $true
-        $info.WorkingDirectory = [IO.Path]::GetDirectoryName($exe)
-        $info.Arguments = '--host 127.0.0.1 --port 18765 --ctx-size 8192 --parallel 1 --n-gpu-layers ' + $(if($binary.acceleration -eq 'cpu'){'0'}else{'99'}) + ' --alias ' + $plan.model + ' --model "' + $model + '"'
-        $process=Start-Process -FilePath $exe -ArgumentList $info.Arguments -WorkingDirectory $info.WorkingDirectory -WindowStyle Hidden -RedirectStandardOutput (Safe "$Root/runtime/server.log") -RedirectStandardError (Safe "$Root/runtime/server-error.log") -PassThru
-        Atomic 'server.json' @{state='starting';model=$plan.model;token=$plan.token;pid=$process.Id}
-        while (!$process.HasExited) {
-          $lease=[long](Get-Content -LiteralPath (Safe "$Root/lease") -Raw)
-          if ((Test-Path -LiteralPath (Safe "$Root/stop")) -or (Expired $lease ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))) { break }
-          Start-Sleep -Milliseconds 500
-        }
-      } finally {
-        if ($process -and !$process.HasExited) { $process.Kill(); $process.WaitForExit() }
-        Atomic 'server.json' @{state='stopped';model=$plan.model;token=$plan.token}
-        $lock.Dispose()
-      }
-    }
-    'wait' {
-      $until=[DateTime]::UtcNow.AddMilliseconds([int]$Argument)
-      do {
-        try {
-          $health=Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:18765/health' -TimeoutSec 2
-          if ($health.StatusCode -eq 200) { exit 0 }
-        } catch {}
-        if ((Test-Path -LiteralPath (Safe "$Root/server.json")) -and (Read 'server.json').state -eq 'stopped') { throw 'server_exited' }
-        Start-Sleep -Milliseconds 200
-      } while ([DateTime]::UtcNow -lt $until)
-      throw 'startup_timeout'
-    }
-    'stopped' {
-      for($i=0;$i -lt 10;$i++) { if((Read 'server.json').state -eq 'stopped'){exit 0}; Start-Sleep -Milliseconds 500 }
-      throw 'stop_timeout'
-    }
-    default { throw 'unknown_worker_action' }
-  }
-} catch {
-  if ($Action -eq 'install') { Atomic 'progress.json' @{stage='error';bytesDownloaded=0;totalBytes=0;error=$_.Exception.Message} }
-  [Console]::Error.WriteLine($_.Exception.Message)
-  exit 1
-}
+// ../codeterm-plugins/rotterdom/runtime/worker.ps1.txt
+var worker_ps1_default = `param([string]$Root, [string]$Action, [string]$Argument)\r
+$ErrorActionPreference = 'Stop'\r
+$ProgressPreference = 'SilentlyContinue'\r
+$Root = [IO.Path]::GetFullPath($Root)\r
+function Safe([string]$path) {\r
+  $full = [IO.Path]::GetFullPath($path)\r
+  if (!$full.StartsWith($Root + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'path_escape' }\r
+  $cursor = $full\r
+  while ($cursor -and $cursor.Length -ge $Root.Length) {\r
+    $item=Get-Item -LiteralPath $cursor -Force -ErrorAction SilentlyContinue\r
+    if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'symlink_refused' }\r
+    $cursor = [IO.Path]::GetDirectoryName($cursor)\r
+  }\r
+  return $full\r
+}\r
+function Atomic([string]$name, $value) {\r
+  $path = Safe (Join-Path $Root $name)\r
+  $tmp = Safe ($path + '.tmp')\r
+  [IO.File]::WriteAllText($tmp, ($value | ConvertTo-Json -Depth 12 -Compress), (New-Object Text.UTF8Encoding($false)))\r
+  if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, $null) } else { [IO.File]::Move($tmp, $path) }\r
+}\r
+function Read([string]$name) { Get-Content -LiteralPath (Safe (Join-Path $Root $name)) -Raw | ConvertFrom-Json }\r
+function Cancelled { if (Test-Path -LiteralPath (Safe "$Root/cancel")) { throw 'cancelled' } }\r
+function Expired([long]$lease, [long]$now) { return $now -ge $lease }\r
+function HashFile([string]$path) {\r
+  $stream=[IO.File]::OpenRead((Safe $path))\r
+  $hasher=[Security.Cryptography.SHA256]::Create()\r
+  try { return [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }\r
+  finally { $hasher.Dispose(); $stream.Dispose() }\r
+}\r
+function Verify([string]$path, [string]$hash) {\r
+  if ($hash -notmatch '^[a-f0-9]{64}$' -or (HashFile $path) -cne $hash) { throw 'sha256_mismatch' }\r
+}\r
+function Download($item, [string]$path, [string]$stage) {\r
+  Cancelled\r
+  if ($item.url -notmatch '^https://(github.com/ggml-org/llama.cpp/releases/download/|huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/)') { throw 'download_url_refused' }\r
+  $path = Safe $path\r
+  Add-Type -AssemblyName System.Net.Http\r
+  $client = New-Object Net.Http.HttpClient\r
+  $client.Timeout = [TimeSpan]::FromSeconds(30)\r
+  try {\r
+    $response = $client.GetAsync($item.url, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()\r
+    $response.EnsureSuccessStatusCode() | Out-Null\r
+    $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()\r
+    $file = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)\r
+    try {\r
+      $buffer = New-Object byte[] 1048576\r
+      [long]$bytes = 0\r
+      while ($true) {\r
+        $pending = $stream.ReadAsync($buffer, 0, $buffer.Length)\r
+        $until = [DateTime]::UtcNow.AddSeconds(30)\r
+        while (!$pending.Wait(250)) { Cancelled; if([DateTime]::UtcNow -ge $until){throw 'download_read_timeout'} }\r
+        $count = $pending.GetAwaiter().GetResult()\r
+        if($count -eq 0){break}\r
+        Cancelled\r
+        $bytes += $count\r
+        if ($bytes -gt [long]$item.bytes) { throw 'download_size_exceeded' }\r
+        $file.Write($buffer, 0, $count)\r
+        Atomic 'progress.json' @{stage=$stage; bytesDownloaded=$bytes; totalBytes=[long]$item.bytes}\r
+      }\r
+      if ($bytes -ne [long]$item.bytes) { throw 'download_size_mismatch' }\r
+    } finally { $file.Dispose(); $stream.Dispose(); $response.Dispose() }\r
+  } finally { $client.Dispose() }\r
+  Atomic 'progress.json' @{stage='verifying';bytesDownloaded=$bytes;totalBytes=[long]$item.bytes}\r
+  Verify $path $item.sha256\r
+}\r
+function ExpandVerified([string]$archive, [string]$destination) {\r
+  Add-Type -AssemblyName System.IO.Compression.FileSystem\r
+  $zip = [IO.Compression.ZipFile]::OpenRead((Safe $archive))\r
+  try {\r
+    foreach ($entry in $zip.Entries) {\r
+      $name = $entry.FullName.Replace('\\','/')\r
+      if ($name -match '(^/|:|(^|/)\\.\\.(/|$)|(^|/)(?i:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])([./]|$))') { throw 'unsafe_archive_entry' }\r
+      $target = Safe (Join-Path $destination $name)\r
+      if (!$target.StartsWith($destination + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'unsafe_archive_entry' }\r
+      if ($name.EndsWith('/')) { [IO.Directory]::CreateDirectory($target) | Out-Null; continue }\r
+      [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target)) | Out-Null\r
+      [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $false)\r
+    }\r
+  } finally { $zip.Dispose() }\r
+}\r
+try {\r
+  Safe "$Root/progress.json" | Out-Null\r
+  switch ($Action) {\r
+    'probe' {\r
+      $cuda = [bool](Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue)\r
+      $vulkan = Test-Path -LiteralPath "$env:WINDIR/System32/vulkan-1.dll"\r
+      @{arch=if ([Environment]::Is64BitOperatingSystem -and $env:PROCESSOR_ARCHITECTURE -ne 'ARM64') {'x64'} else {'unsupported'}; acceleration=if($cuda){'cuda'}elseif($vulkan){'vulkan'}else{'cpu'}} | ConvertTo-Json -Compress\r
+    }\r
+    'install' {\r
+      $plan = Read 'install.json'\r
+      $lock = [IO.File]::Open((Safe "$Root/install.lock"), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)\r
+      try {\r
+        foreach ($name in @('runtime/binary.part','runtime/cudart.part','models/model.part')) { $p=Safe "$Root/$name"; if(Test-Path -LiteralPath $p){Remove-Item -LiteralPath $p -Force} }\r
+        $stage = Safe "$Root/runtime/staging"\r
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }\r
+        [IO.Directory]::CreateDirectory($stage) | Out-Null\r
+        if ($plan.binary) {\r
+          Download $plan.binary "$Root/runtime/binary.part" 'binary'\r
+          ExpandVerified "$Root/runtime/binary.part" $stage\r
+          if ($plan.cudart) {\r
+            Download $plan.cudart "$Root/runtime/cudart.part" 'binary'\r
+            ExpandVerified "$Root/runtime/cudart.part" $stage\r
+          }\r
+          $bin = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Filter llama-server.exe)\r
+          if ($bin.Count -ne 1) { throw 'llama_server_missing' }\r
+          $target = Safe "$Root/runtime/$($plan.binary.sha256)"\r
+          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath (Safe $target) -Recurse -Force }\r
+          $relative = $bin[0].FullName.Substring($stage.Length)\r
+          Move-Item -LiteralPath $stage -Destination $target\r
+          Atomic 'binary.json' @{version=$plan.version;path=($target+$relative);acceleration=$plan.acceleration;sha256=$plan.binary.sha256}\r
+        }\r
+        if ($plan.model) {\r
+          Download $plan.model "$Root/models/model.part" 'model'\r
+          Cancelled\r
+          $modelPath = Safe "$Root/models/$($plan.model.id).gguf"\r
+          $part=Safe "$Root/models/model.part"\r
+          if([IO.File]::Exists($modelPath)){[IO.File]::Replace($part,$modelPath,$null)}else{[IO.File]::Move($part,$modelPath)}\r
+          Atomic "models/$($plan.model.id).json" @{id=$plan.model.id;sha256=$plan.model.sha256;bytes=$plan.model.bytes}\r
+        }\r
+        Atomic 'progress.json' @{stage='ready';bytesDownloaded=0;totalBytes=0}\r
+      } finally {\r
+        foreach ($name in @('runtime/binary.part','runtime/cudart.part','models/model.part')) { $p=Safe "$Root/$name"; if(Test-Path -LiteralPath $p){Remove-Item -LiteralPath $p -Force} }\r
+        if(Test-Path -LiteralPath $stage){Remove-Item -LiteralPath (Safe $stage) -Recurse -Force}\r
+        $lock.Dispose()\r
+      }\r
+    }\r
+    'import' {\r
+      $plan = Read 'import.json'\r
+      $source = [IO.Path]::GetFullPath($plan.source)\r
+      if ((Get-Item -LiteralPath $source).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'symlink_refused' }\r
+      $part = Safe "$Root/models/import.part"\r
+      try {\r
+        [IO.File]::Copy($source, $part, $false)\r
+        $stream=[IO.File]::OpenRead($part)\r
+        try { $magic=New-Object byte[] 4; if($stream.Read($magic,0,4) -ne 4 -or [Text.Encoding]::ASCII.GetString($magic) -cne 'GGUF'){throw 'invalid_gguf'} } finally {$stream.Dispose()}\r
+        $hash=HashFile $part\r
+        $size=(Get-Item -LiteralPath $part).Length\r
+        $target=Safe "$Root/models/$($plan.id).gguf"\r
+        if([IO.File]::Exists($target)){[IO.File]::Replace($part,$target,$null)}else{[IO.File]::Move($part,$target)}\r
+        Atomic "models/$($plan.id).json" @{id=$plan.id;sha256=$hash;bytes=$size;imported=$true}\r
+      } finally {if(Test-Path -LiteralPath $part){Remove-Item -LiteralPath $part -Force}}\r
+    }\r
+    'serve' {\r
+      $plan = Read 'serve.json'\r
+      $lock = [IO.File]::Open((Safe "$Root/server.lock"), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)\r
+      $process = $null\r
+      try {\r
+        $binary = Read 'binary.json'\r
+        $exe = Safe $binary.path\r
+        $model = Safe "$Root/models/$($plan.model).gguf"\r
+        # ProcessStartInfo avoids a visible window; fixed flags, quoted file path only.\r
+        $info = New-Object Diagnostics.ProcessStartInfo\r
+        $info.FileName = $exe\r
+        $info.UseShellExecute = $false\r
+        $info.CreateNoWindow = $true\r
+        $info.WorkingDirectory = [IO.Path]::GetDirectoryName($exe)\r
+        $info.Arguments = '--host 127.0.0.1 --port 18765 --ctx-size 8192 --parallel 1 --n-gpu-layers ' + $(if($binary.acceleration -eq 'cpu'){'0'}else{'99'}) + ' --alias ' + $plan.model + ' --model "' + $model + '"'\r
+        $process=Start-Process -FilePath $exe -ArgumentList $info.Arguments -WorkingDirectory $info.WorkingDirectory -WindowStyle Hidden -RedirectStandardOutput (Safe "$Root/runtime/server.log") -RedirectStandardError (Safe "$Root/runtime/server-error.log") -PassThru\r
+        Atomic 'server.json' @{state='starting';model=$plan.model;token=$plan.token;pid=$process.Id}\r
+        while (!$process.HasExited) {\r
+          $lease=[long](Get-Content -LiteralPath (Safe "$Root/lease") -Raw)\r
+          if ((Test-Path -LiteralPath (Safe "$Root/stop")) -or (Expired $lease ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))) { break }\r
+          Start-Sleep -Milliseconds 500\r
+        }\r
+      } finally {\r
+        if ($process -and !$process.HasExited) { $process.Kill(); $process.WaitForExit() }\r
+        Atomic 'server.json' @{state='stopped';model=$plan.model;token=$plan.token}\r
+        $lock.Dispose()\r
+      }\r
+    }\r
+    'wait' {\r
+      $until=[DateTime]::UtcNow.AddMilliseconds([int]$Argument)\r
+      do {\r
+        try {\r
+          $health=Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:18765/health' -TimeoutSec 2\r
+          if ($health.StatusCode -eq 200) { exit 0 }\r
+        } catch {}\r
+        if ((Test-Path -LiteralPath (Safe "$Root/server.json")) -and (Read 'server.json').state -eq 'stopped') { throw 'server_exited' }\r
+        Start-Sleep -Milliseconds 200\r
+      } while ([DateTime]::UtcNow -lt $until)\r
+      throw 'startup_timeout'\r
+    }\r
+    'stopped' {\r
+      for($i=0;$i -lt 10;$i++) { if((Read 'server.json').state -eq 'stopped'){exit 0}; Start-Sleep -Milliseconds 500 }\r
+      throw 'stop_timeout'\r
+    }\r
+    default { throw 'unknown_worker_action' }\r
+  }\r
+} catch {\r
+  if ($Action -eq 'install') { Atomic 'progress.json' @{stage='error';bytesDownloaded=0;totalBytes=0;error=$_.Exception.Message} }\r
+  [Console]::Error.WriteLine($_.Exception.Message)\r
+  exit 1\r
+}\r
 `;
 
-// rotterdom/runtime/worker.sh.txt
+// ../codeterm-plugins/rotterdom/runtime/worker.sh.txt
 var worker_sh_default = `#!/bin/sh
 set -eu
 root=$1
@@ -396,7 +396,7 @@ stopped)
 esac
 `;
 
-// rotterdom/src/catalogue.ts
+// ../codeterm-plugins/rotterdom/src/catalogue.ts
 var RELEASE = "b12843";
 var DEFAULT_MODEL = "qwen2.5-3b-instruct-q4_k_m";
 var MODELS = [{
@@ -425,7 +425,7 @@ function modelId(id) {
   return id;
 }
 
-// rotterdom/src/toolspec.ts
+// ../codeterm-plugins/rotterdom/src/toolspec.ts
 var TOOL_SPECS = [
   { name: "shell", description: "Run an arbitrary shell command in the profile root. Shell can write and is not filesystem-confined.", required: ["command"] },
   { name: "read_file", description: "Read a bounded UTF-8 file under the profile root.", required: ["path"] },
@@ -472,7 +472,7 @@ function openAiTools(names) {
   } }));
 }
 
-// rotterdom/src/policy.ts
+// ../codeterm-plugins/rotterdom/src/policy.ts
 var WRITERS = /* @__PURE__ */ new Set(["shell", "write_file", "edit_file", "tab_describe", "send", "plan_report", "report", "blueprint_input", "blueprint_stop"]);
 function permitted(profile, name, rootWritable = true) {
   return TOOL_SPECS.some((t) => t.name === name) && profile.allow.includes(name) && !profile.deny.includes(name) && !profile.deny.includes("*") && !(profile.readOnly && WRITERS.has(name)) && (rootWritable || !["shell", "write_file", "edit_file"].includes(name));
@@ -516,7 +516,7 @@ function globPattern(pattern) {
   return new RegExp(out + "$");
 }
 
-// rotterdom/src/managed.ts
+// ../codeterm-plugins/rotterdom/src/managed.ts
 var MANAGED_URL = "http://127.0.0.1:18765/v1";
 var root = () => host.dataDir().replace(/\\/g, "/").replace(/\/$/, "") + "/rotterdom";
 var windows = () => host.platform() === "windows";
@@ -547,7 +547,9 @@ function runtimeConfig() {
 function* path(name) {
   const target = relativePath(root(), name);
   let current = root();
-  for (const part of ["", ...name.split("/")]) {
+  const parts = ["", ...name.split("/")];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
     if (part) current += "/" + part;
     const link = yield* host.io.fs.isSymlink(current);
     if (link === true || (yield* host.io.fs.fileExists(current)) && link !== false) throw new Error("symlink_refused");
@@ -570,8 +572,9 @@ function* remove(name) {
   if ((yield* host.io.fs.fileExists(p)) && !(yield* host.io.fs.removeFile(p))) throw new Error("runtime_cleanup_refused");
 }
 function* prepare() {
-  for (const name2 of ["runtime", "models"]) {
-    const p = yield* path(name2);
+  const dirs = ["runtime", "models"];
+  for (let i = 0; i < dirs.length; i++) {
+    const p = yield* path(dirs[i]);
     if (!(yield* host.io.fs.makeDirs(p))) throw new Error("runtime_directory_refused");
   }
   const name = windows() ? "worker.ps1" : "worker.sh";
@@ -600,7 +603,9 @@ function* probe() {
 }
 function* installedModels() {
   const models2 = [];
-  for (const entry of yield* host.io.fs.readDir(yield* path("models"))) {
+  const entries = yield* host.io.fs.readDir(yield* path("models"));
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
     if (!entry.name.endsWith(".json")) continue;
     const id = modelId(entry.name.slice(0, -5));
     const record = yield* read(`models/${id}.json`);
@@ -647,10 +652,9 @@ function* refreshInstall() {
     }
   } catch (error) {
     yield* write("progress.json", { stage: "error", bytesDownloaded: 0, totalBytes: 0, error: String(error) });
-  } finally {
-    yield* ioValue({ op: "execClose", job: job.jobId });
-    yield* remove("install-job.json");
   }
+  yield* ioValue({ op: "execClose", job: job.jobId });
+  yield* remove("install-job.json");
 }
 function* status() {
   yield* refreshInstall();
@@ -731,7 +735,9 @@ function managedEndpoint(id = "managed") {
 function* touchManaged(remainingMs = 0) {
   const now = host.unixNowMs();
   let expiry = now + runtimeConfig().idleMs + Math.max(0, remainingMs);
-  for (const [id, deadline] of leases) {
+  const activeLeases = Array.from(leases.entries());
+  for (let i = 0; i < activeLeases.length; i++) {
+    const [id, deadline] = activeLeases[i];
     if (deadline < now) leases.delete(id);
     else expiry = Math.max(expiry, deadline + runtimeConfig().idleMs);
   }
@@ -742,11 +748,11 @@ function* acquireManaged(remainingMs) {
   leases.set(id, host.unixNowMs() + remainingMs);
   try {
     yield* touchManaged();
-    return id;
   } catch (error) {
     leases.delete(id);
     throw error;
   }
+  return id;
 }
 function* releaseManaged(id) {
   if (id) leases.delete(id);
@@ -811,9 +817,11 @@ function* ensureManaged(remainingMs = 12e4) {
       if (running.done || running.error) throw new Error(running.error || "runtime_server_exited");
     }
     yield* touchManaged();
-    return selected;
-  } finally {
     starting = false;
+    return selected;
+  } catch (error) {
+    starting = false;
+    throw error;
   }
 }
 function* selectManaged(id) {
@@ -844,6 +852,7 @@ function* testModel(id) {
   if (id && id !== (yield* activeModel())) yield* selectManaged(id);
   const started = host.unixNowMs();
   const model = yield* ensureManaged();
+  let out;
   try {
     const result2 = yield* host.io.fetch({
       url: MANAGED_URL + "/chat/completions",
@@ -867,12 +876,12 @@ function* testModel(id) {
     const completion = JSON.parse(result2.body || "{}");
     const value = JSON.parse(completion.choices?.[0]?.message?.content || "null");
     if (!value || value.ok !== true || Object.keys(value).length !== 1 || completion.choices?.[0]?.finish_reason === "length") throw new Error("json_schema_smoke_failed");
-    return { pass: true, latencyMs: host.unixNowMs() - started, model };
+    out = { pass: true, latencyMs: host.unixNowMs() - started, model };
   } catch (error) {
-    return { pass: false, latencyMs: host.unixNowMs() - started, model, error: String(error) };
-  } finally {
-    yield* touchManaged();
+    out = { pass: false, latencyMs: host.unixNowMs() - started, model, error: String(error) };
   }
+  yield* touchManaged();
+  return out;
 }
 function* onRuntimeCommand(ctx) {
   const args = ctx.args || [];
@@ -883,6 +892,7 @@ function* onRuntimeCommand(ctx) {
     mutating = true;
     mutation = ctx.verb;
   }
+  let out;
   try {
     let value;
     if (ctx.verb === "runtime-install") value = yield* install(args);
@@ -907,18 +917,18 @@ function* onRuntimeCommand(ctx) {
     } else if (ctx.verb === "runtime-start") value = { model: yield* ensureManaged(), url: MANAGED_URL };
     else if (ctx.verb === "runtime-stop") value = yield* stopManaged();
     else throw new Error("unknown_runtime_verb");
-    return { result: JSON.stringify(value) };
+    out = { result: JSON.stringify(value) };
   } catch (error) {
-    return { error: String(error) };
-  } finally {
-    if (!readonly) {
-      mutating = false;
-      mutation = "";
-    }
+    out = { error: String(error) };
   }
+  if (!readonly) {
+    mutating = false;
+    mutation = "";
+  }
+  return out;
 }
 
-// rotterdom/src/config.ts
+// ../codeterm-plugins/rotterdom/src/config.ts
 function settings() {
   const value = JSON.parse(host.settingsJson() || "{}");
   if (value.endpoints === void 0 || Array.isArray(value.endpoints) && !value.endpoints.length) {
@@ -964,7 +974,7 @@ function resolve(id, model, systemPrompt) {
   return { profile, endpoint };
 }
 
-// rotterdom/src/toolwire.ts
+// ../codeterm-plugins/rotterdom/src/toolwire.ts
 function pairToolCalls(turns) {
   const answered = /* @__PURE__ */ new Set();
   for (const t of turns) if (t.role === "tool" && t.toolCallId) answered.add(t.toolCallId);
@@ -1015,7 +1025,7 @@ function openAiMessage(t) {
   return { role: t.role, content: t.content };
 }
 
-// rotterdom/src/adapters.ts
+// ../codeterm-plugins/rotterdom/src/adapters.ts
 function endpointRequest(endpoint, path3, key) {
   if (!/^https?:\/\/[^\s?#]+$/.test(endpoint.baseUrl) || /\/\/[^/]*@/.test(endpoint.baseUrl)) throw new Error("invalid endpoint URL");
   return {
@@ -1068,7 +1078,7 @@ function response(raw) {
   return { turn: { role: "assistant", content: message.content || "", ...toolCalls.length ? { toolCalls } : {} }, tokens };
 }
 
-// rotterdom/src/decision.ts
+// ../codeterm-plugins/rotterdom/src/decision.ts
 var selectedModel = "";
 var probability = { type: "number", minimum: 0, maximum: 1 };
 function object(properties) {
@@ -1155,6 +1165,7 @@ function* run(state, questions, remainingMs, batch, decode) {
   } catch {
     return { error: "invalid_response" };
   }
+  let out;
   try {
     const profile = { ...selected.profile, budgets: { ...selected.profile.budgets, deadlineMs: Math.max(1, deadline - host.unixNowMs()) }, params: { temperature: 0 }, systemPrompt: "Return only JSON matching the supplied schema. Evaluate each question using the shared state. Probabilities must sum to one; confidence is your estimated certainty, or null when unknown." };
     const opts = yield* request(selected.endpoint, profile, [{ role: "user", content: JSON.stringify({ state, questions }) }], key, Math.min(4096, profile.budgets.tokens), false);
@@ -1164,29 +1175,32 @@ function* run(state, questions, remainingMs, batch, decode) {
     body.response_format = { type: "json_schema", json_schema: { name: "domios_decision", strict: true, schema: responseSchema } };
     opts.body = JSON.stringify(body);
     opts.timeoutMs = Math.floor(deadline - host.unixNowMs());
-    if (opts.timeoutMs < 1) return { error: "timeout" };
-    return yield* ioThen(host.io.fetch(opts), (result2) => {
-      if (host.unixNowMs() >= deadline || /timeout|timed out|deadline/i.test(result2.error || "")) return { error: "timeout" };
-      if (result2.error || !result2.status || result2.status < 200 || result2.status >= 300) return { error: "transport" };
-      try {
-        const completion = JSON.parse(result2.body || "{}");
-        const message = completion.choices?.[0]?.message;
-        if (completion.error || typeof message?.content !== "string" || message.tool_calls?.length || completion.choices?.[0]?.finish_reason === "length") throw new Error("invalid decision completion");
-        return decode(JSON.parse(message.content), completion);
-      } catch {
-        return { error: "invalid_response" };
-      }
-    });
+    if (opts.timeoutMs < 1) {
+      out = { error: "timeout" };
+    } else {
+      out = yield* ioThen(host.io.fetch(opts), (result2) => {
+        if (host.unixNowMs() >= deadline || /timeout|timed out|deadline/i.test(result2.error || "")) return { error: "timeout" };
+        if (result2.error || !result2.status || result2.status < 200 || result2.status >= 300) return { error: "transport" };
+        try {
+          const completion = JSON.parse(result2.body || "{}");
+          const message = completion.choices?.[0]?.message;
+          if (completion.error || typeof message?.content !== "string" || message.tool_calls?.length || completion.choices?.[0]?.finish_reason === "length") throw new Error("invalid decision completion");
+          return decode(JSON.parse(message.content), completion);
+        } catch {
+          return { error: "invalid_response" };
+        }
+      });
+    }
   } catch (error) {
-    return { error: host.unixNowMs() >= deadline || /timeout|timed out|deadline/i.test(String(error)) ? "timeout" : "transport" };
-  } finally {
-    if (managedLease) {
-      try {
-        yield* releaseManaged(managedLease);
-      } catch {
-      }
+    out = { error: host.unixNowMs() >= deadline || /timeout|timed out|deadline/i.test(String(error)) ? "timeout" : "transport" };
+  }
+  if (managedLease) {
+    try {
+      yield* releaseManaged(managedLease);
+    } catch {
     }
   }
+  return out;
 }
 var decisionModel = {
   supportsCalibratedChoiceConfidence: () => false,
@@ -1194,22 +1208,26 @@ var decisionModel = {
   primitives: () => ({ choice: true, noul: true, score: true }),
   models,
   *modelId() {
+    let out = null;
     try {
       const c = config();
-      return c.endpoint.managed ? yield* activeModel() : c.profile.model || null;
+      out = c.endpoint.managed ? yield* activeModel() : c.profile.model || null;
     } catch {
-      return null;
+      out = null;
     }
+    return out;
   },
   *selectModel(id) {
     if (!id) return false;
+    let ok = false;
     try {
       if (config().endpoint.managed) yield* selectManaged(id);
       else selectedModel = id;
-      return true;
+      ok = true;
     } catch {
-      return false;
+      ok = false;
     }
+    return ok;
   },
   metadata() {
     try {
@@ -1234,14 +1252,14 @@ var decisionModel = {
 };
 var decision_default = decisionModel;
 
-// shared/src/host-paths.ts
+// ../codeterm-plugins/shared/src/host-paths.ts
 function stateDir(dataDir, pluginId) {
   if (!dataDir || !dataDir.trim()) throw new Error("Host data directory is unavailable");
   if (!/^[a-z][a-z0-9-]*$/.test(pluginId)) throw new Error("Invalid plugin id");
   return `${dataDir.replace(/[\\/]+$/, "")}/${pluginId}`;
 }
 
-// rotterdom/src/history.ts
+// ../codeterm-plugins/rotterdom/src/history.ts
 function claim(history, id, signature) {
   const old = history.ledger[id];
   if (old) {
@@ -1285,7 +1303,7 @@ function* load(id) {
   return h;
 }
 
-// rotterdom/src/instanceCli.ts
+// ../codeterm-plugins/rotterdom/src/instanceCli.ts
 function instanceBinDir() {
   try {
     const dir = stateDir(host.dataDir(), "bin");
@@ -1296,7 +1314,7 @@ function instanceBinDir() {
   }
 }
 
-// rotterdom/src/domios.ts
+// ../codeterm-plugins/rotterdom/src/domios.ts
 function domiosCommand(profile, tool, a) {
   const scoped = (kind, value) => {
     if (!value || value.startsWith("-") || !profile.targets?.[kind]?.includes(value)) throw new Error(`target outside profile ${kind} scope`);
@@ -1342,7 +1360,7 @@ function* startDomios(profile, name, args, deadline) {
   return { jobId: result2.jobId };
 }
 
-// rotterdom/src/runtime.ts
+// ../codeterm-plugins/rotterdom/src/runtime.ts
 var MAX_FILE = 128 * 1024;
 function* confinedPath(profile, name, writing = false) {
   const root2 = yield* host.io.fs.canonicalPath(profile.root);
@@ -1396,14 +1414,19 @@ function* execute(profile, name, raw, deadline) {
     if (unescape(encodeURIComponent(next)).length > MAX_FILE) throw new Error("write exceeds limit");
     const lock = yield* host.io.fs.lockFile(path3);
     if (!lock) throw new Error("file lock unavailable or denied by host");
+    let failed = null;
+    let hasError = false;
     try {
       const content = (yield* host.io.fs.fileExists(path3)) ? yield* read2(path3) : "";
       if (content !== a.expected) throw new Error("stale content");
       if (!(yield* host.io.fs.writeFileAtomic(path3, next))) throw new Error("write failed or denied by host");
-      return { path: a.path, written: true };
-    } finally {
-      yield* host.io.fs.unlockFile(lock);
+    } catch (error) {
+      failed = error;
+      hasError = true;
     }
+    yield* host.io.fs.unlockFile(lock);
+    if (hasError) throw failed;
+    return { path: a.path, written: true };
   }
   if (name === "glob" || name === "search") {
     const pattern = globPattern(a.pattern || "**/*");
@@ -1448,7 +1471,7 @@ function* execute(profile, name, raw, deadline) {
   throw new Error(`unknown tool: ${name}`);
 }
 
-// rotterdom/src/transcript.ts
+// ../codeterm-plugins/rotterdom/src/transcript.ts
 function transcriptTurns(rows, skipUser) {
   const turns = [];
   let reply = null;
@@ -1482,7 +1505,7 @@ ${m.content}` });
   return turns;
 }
 
-// rotterdom/src/harness.ts
+// ../codeterm-plugins/rotterdom/src/harness.ts
 var sessions = /* @__PURE__ */ new Map();
 function row(s, type, content, extra = {}) {
   s.rows.push({ id: `${s.history.id}-${s.rows.length}`, type, content, ...extra });
@@ -1665,16 +1688,21 @@ function historyTurns(id) {
   return transcriptTurns(session(id).rows, () => false);
 }
 
-// rotterdom/src/agent.ts
+// ../codeterm-plugins/rotterdom/src/agent.ts
 var runs = /* @__PURE__ */ new Map();
 function* finish(runId, result2) {
   const run2 = runs.get(runId);
   run2.history.taskResult = result2;
+  let failed = null;
+  let hasError = false;
   try {
     yield* save(run2.history);
-  } finally {
-    runs.delete(runId);
+  } catch (error) {
+    failed = error;
+    hasError = true;
   }
+  runs.delete(runId);
+  if (hasError) throw failed;
   return result2;
 }
 function* abortAgentTask(runId) {
@@ -1793,7 +1821,7 @@ function* runAgentTask(input) {
   return yield* next();
 }
 
-// rotterdom/src/plugin.ts
+// ../codeterm-plugins/rotterdom/src/plugin.ts
 var plugin_default = defineProviderIo({
   onAgentCommand: onRuntimeCommand,
   ...decision_default,
@@ -1818,7 +1846,10 @@ var plugin_default = defineProviderIo({
   *listModels() {
     const s = settings();
     const ids = [];
-    for (const endpoint of s.endpoints) ids.push(...endpoint.managed ? yield* availableManagedModels() : endpoint.models);
+    for (let i = 0; i < s.endpoints.length; i++) {
+      const endpoint = s.endpoints[i];
+      ids.push(...endpoint.managed ? yield* availableManagedModels() : endpoint.models);
+    }
     return [...new Set(ids)].map((id) => ({ id, displayName: id }));
   },
   listPresets() {

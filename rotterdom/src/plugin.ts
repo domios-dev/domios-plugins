@@ -32,7 +32,10 @@ export default defineProviderIo({
   *listModels(): HostIoSteps<{ id: string; displayName: string }[]> {
     const s = settings();
     const ids: string[] = [];
-    for (const endpoint of s.endpoints) ids.push(...(endpoint.managed ? yield* availableManagedModels() : endpoint.models));
+    for (let i = 0; i < s.endpoints.length; i++) {
+      const endpoint = s.endpoints[i];
+      ids.push(...(endpoint.managed ? yield* availableManagedModels() : endpoint.models));
+    }
     return [...new Set(ids)].map(id => ({ id, displayName: id }));
   },
   listPresets() { return settings().profiles.map(p => ({ id: p.id, name: p.name })); },

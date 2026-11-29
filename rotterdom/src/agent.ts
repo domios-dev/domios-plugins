@@ -12,7 +12,11 @@ const runs = new Map<string, Run>();
 function* finish(runId: string, result: AgentTaskResult): HostIoSteps<AgentTaskResult> {
   const run = runs.get(runId)!;
   run.history.taskResult = result;
-  try { (yield* save(run.history)); } finally { runs.delete(runId); }
+  let failed: unknown = null;
+  let hasError = false;
+  try { (yield* save(run.history)); } catch (error) { failed = error; hasError = true; }
+  runs.delete(runId);
+  if (hasError) throw failed;
   return result;
 }
 

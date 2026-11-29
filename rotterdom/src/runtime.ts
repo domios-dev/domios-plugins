@@ -56,12 +56,19 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
     if (unescape(encodeURIComponent(next)).length > MAX_FILE) throw new Error("write exceeds limit");
     const lock = (yield* host.io.fs.lockFile(path));
     if (!lock) throw new Error("file lock unavailable or denied by host");
+    let failed: unknown = null;
+    let hasError = false;
     try {
       const content = (yield* host.io.fs.fileExists(path)) ? (yield* read(path)) : "";
       if (content !== a.expected) throw new Error("stale content");
       if (!(yield* host.io.fs.writeFileAtomic(path, next))) throw new Error("write failed or denied by host");
-      return { path: a.path, written: true };
-    } finally { (yield* host.io.fs.unlockFile(lock)); }
+    } catch (error) {
+      failed = error;
+      hasError = true;
+    }
+    yield* host.io.fs.unlockFile(lock);
+    if (hasError) throw failed;
+    return { path: a.path, written: true };
   }
   if (name === "glob" || name === "search") {
     const pattern = globPattern(a.pattern || "**/*");
