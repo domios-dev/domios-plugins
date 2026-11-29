@@ -1,8 +1,16 @@
 # Rotterdom
 
-A lightweight harness for any OpenAI-compatible `/chat/completions` endpoint: LM Studio, Ollama, OpenRouter and compatible hosted services. Includes the Supporter decision adapter; watcher mode remains unsupported.
+A local GGUF runtime and lightweight harness for OpenAI-compatible `/chat/completions` endpoints. Includes the Supporter decision adapter; watcher mode remains unsupported.
 
-Version 0.2.0 requires Domios 1.14.2. Build with `node scripts/build-plugin.mjs rotterdom`; test the built QuickJS-compatible bundle with `node rotterdom/plugin.test.cjs`.
+## Managed local inference
+
+With empty configuration (or `endpoints: [{id: managed, managed: true}]`), Rotterdom owns a loopback llama.cpp server at `http://127.0.0.1:18765/v1`. No LM Studio, Ollama or Python installation is needed. Run `domios plugin rotterdom runtime-status`, obtain approval for the ~2.1 GB Qwen model download and ~5 GB free disk requirement, then run `runtime-install --consent`. Poll `runtime-progress`; `runtime-cancel` cancels setup and removes partial downloads. All runtime/model writes stay under the instance's `rotterdom` directory. Downloads use immutable URLs and pinned SHA-256 digests from [llama.cpp release metadata](https://github.com/ggml-org/llama.cpp/releases/tag/b12843) and [official Qwen GGUF metadata](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/tree/main).
+
+Windows x64 uses PowerShell/.NET with CUDA/Vulkan detection or configurable CPU; macOS arm64 uses Metal; Linux x64/arm64 uses CPU and system sh/curl/tar/SHA-256 tools. `runtime.acceleration` defaults to `auto`; stop, change this setting and run the consented installer again to change the binary backend. Inference starts the installed server on demand; `runtime-start`, `runtime-stop`, and `runtime-test [model-id]` provide explicit control and a deterministic JSON-schema smoke test with latency. A separate native guard shuts down the process after `runtime.idleTimeoutMs` (default 600000); request leases prevent unloading during a request's deadline. Status/catalogue reads do not load a model.
+
+`runtime-import <absolute-local-gguf-path> <model-id>` copies and hashes a host-readable GGUF, for example `domios-concierge-lora`. Then `runtime-select <model-id>` selects it; stop inference first. Imports reject traversal, symlinks and Windows device names. The catalogue in `src/catalogue.ts` is extensible; remote entries require pinned SHA-256 hashes, while custom LoRA models use local import. See [agent-guide.md](agent-guide.md) for setup commands and consent rules. Existing external endpoint configurations retain their behavior; external `/models` probes have a five-second total timeout.
+
+Build with `node scripts/build-plugin.mjs rotterdom`; test the built QuickJS-compatible bundle with `node rotterdom/plugin.test.cjs`.
 
 Configure `endpoints: [{id, baseUrl, models, secret?}]`, `profiles: [{id, name, endpoint, model, systemPrompt, root, allow, deny, readOnly?, params?, budgets}]` and `defaultProfile`. `baseUrl` includes the API prefix (usually `/v1`). Optional `secret` names a plugin-scoped stored secret; secrets never belong in config or history. Remote endpoints require `codeterm plugin settings rotterdom --allow-host host:port`.
 

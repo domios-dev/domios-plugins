@@ -1,0 +1,194 @@
+param([string]$Root, [string]$Action, [string]$Argument)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$Root = [IO.Path]::GetFullPath($Root)
+function Safe([string]$path) {
+  $full = [IO.Path]::GetFullPath($path)
+  if (!$full.StartsWith($Root + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'path_escape' }
+  $cursor = $full
+  while ($cursor -and $cursor.Length -ge $Root.Length) {
+    $item=Get-Item -LiteralPath $cursor -Force -ErrorAction SilentlyContinue
+    if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'symlink_refused' }
+    $cursor = [IO.Path]::GetDirectoryName($cursor)
+  }
+  return $full
+}
+function Atomic([string]$name, $value) {
+  $path = Safe (Join-Path $Root $name)
+  $tmp = Safe ($path + '.tmp')
+  [IO.File]::WriteAllText($tmp, ($value | ConvertTo-Json -Depth 12 -Compress), (New-Object Text.UTF8Encoding($false)))
+  if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, $null) } else { [IO.File]::Move($tmp, $path) }
+}
+function Read([string]$name) { Get-Content -LiteralPath (Safe (Join-Path $Root $name)) -Raw | ConvertFrom-Json }
+function Cancelled { if (Test-Path -LiteralPath (Safe "$Root/cancel")) { throw 'cancelled' } }
+function Expired([long]$lease, [long]$now) { return $now -ge $lease }
+function HashFile([string]$path) {
+  $stream=[IO.File]::OpenRead((Safe $path))
+  $hasher=[Security.Cryptography.SHA256]::Create()
+  try { return [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
+  finally { $hasher.Dispose(); $stream.Dispose() }
+}
+function Verify([string]$path, [string]$hash) {
+  if ($hash -notmatch '^[a-f0-9]{64}$' -or (HashFile $path) -cne $hash) { throw 'sha256_mismatch' }
+}
+function Download($item, [string]$path, [string]$stage) {
+  Cancelled
+  if ($item.url -notmatch '^https://(github.com/ggml-org/llama.cpp/releases/download/|huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/)') { throw 'download_url_refused' }
+  $path = Safe $path
+  Add-Type -AssemblyName System.Net.Http
+  $client = New-Object Net.Http.HttpClient
+  $client.Timeout = [TimeSpan]::FromSeconds(30)
+  try {
+    $response = $client.GetAsync($item.url, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+    $response.EnsureSuccessStatusCode() | Out-Null
+    $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+    $file = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    try {
+      $buffer = New-Object byte[] 1048576
+      [long]$bytes = 0
+      while ($true) {
+        $pending = $stream.ReadAsync($buffer, 0, $buffer.Length)
+        $until = [DateTime]::UtcNow.AddSeconds(30)
+        while (!$pending.Wait(250)) { Cancelled; if([DateTime]::UtcNow -ge $until){throw 'download_read_timeout'} }
+        $count = $pending.GetAwaiter().GetResult()
+        if($count -eq 0){break}
+        Cancelled
+        $bytes += $count
+        if ($bytes -gt [long]$item.bytes) { throw 'download_size_exceeded' }
+        $file.Write($buffer, 0, $count)
+        Atomic 'progress.json' @{stage=$stage; bytesDownloaded=$bytes; totalBytes=[long]$item.bytes}
+      }
+      if ($bytes -ne [long]$item.bytes) { throw 'download_size_mismatch' }
+    } finally { $file.Dispose(); $stream.Dispose(); $response.Dispose() }
+  } finally { $client.Dispose() }
+  Atomic 'progress.json' @{stage='verifying';bytesDownloaded=$bytes;totalBytes=[long]$item.bytes}
+  Verify $path $item.sha256
+}
+function ExpandVerified([string]$archive, [string]$destination) {
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $zip = [IO.Compression.ZipFile]::OpenRead((Safe $archive))
+  try {
+    foreach ($entry in $zip.Entries) {
+      $name = $entry.FullName.Replace('\','/')
+      if ($name -match '(^/|:|(^|/)\.\.(/|$)|(^|/)(?i:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])([./]|$))') { throw 'unsafe_archive_entry' }
+      $target = Safe (Join-Path $destination $name)
+      if (!$target.StartsWith($destination + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'unsafe_archive_entry' }
+      if ($name.EndsWith('/')) { [IO.Directory]::CreateDirectory($target) | Out-Null; continue }
+      [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target)) | Out-Null
+      [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $false)
+    }
+  } finally { $zip.Dispose() }
+}
+try {
+  Safe "$Root/progress.json" | Out-Null
+  switch ($Action) {
+    'probe' {
+      $cuda = [bool](Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue)
+      $vulkan = Test-Path -LiteralPath "$env:WINDIR/System32/vulkan-1.dll"
+      @{arch=if ([Environment]::Is64BitOperatingSystem -and $env:PROCESSOR_ARCHITECTURE -ne 'ARM64') {'x64'} else {'unsupported'}; acceleration=if($cuda){'cuda'}elseif($vulkan){'vulkan'}else{'cpu'}} | ConvertTo-Json -Compress
+    }
+    'install' {
+      $plan = Read 'install.json'
+      $lock = [IO.File]::Open((Safe "$Root/install.lock"), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+      try {
+        foreach ($name in @('runtime/binary.part','runtime/cudart.part','models/model.part')) { $p=Safe "$Root/$name"; if(Test-Path -LiteralPath $p){Remove-Item -LiteralPath $p -Force} }
+        $stage = Safe "$Root/runtime/staging"
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+        [IO.Directory]::CreateDirectory($stage) | Out-Null
+        if ($plan.binary) {
+          Download $plan.binary "$Root/runtime/binary.part" 'binary'
+          ExpandVerified "$Root/runtime/binary.part" $stage
+          if ($plan.cudart) {
+            Download $plan.cudart "$Root/runtime/cudart.part" 'binary'
+            ExpandVerified "$Root/runtime/cudart.part" $stage
+          }
+          $bin = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Filter llama-server.exe)
+          if ($bin.Count -ne 1) { throw 'llama_server_missing' }
+          $target = Safe "$Root/runtime/$($plan.binary.sha256)"
+          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath (Safe $target) -Recurse -Force }
+          $relative = $bin[0].FullName.Substring($stage.Length)
+          Move-Item -LiteralPath $stage -Destination $target
+          Atomic 'binary.json' @{version=$plan.version;path=($target+$relative);acceleration=$plan.acceleration;sha256=$plan.binary.sha256}
+        }
+        if ($plan.model) {
+          Download $plan.model "$Root/models/model.part" 'model'
+          Cancelled
+          $modelPath = Safe "$Root/models/$($plan.model.id).gguf"
+          $part=Safe "$Root/models/model.part"
+          if([IO.File]::Exists($modelPath)){[IO.File]::Replace($part,$modelPath,$null)}else{[IO.File]::Move($part,$modelPath)}
+          Atomic "models/$($plan.model.id).json" @{id=$plan.model.id;sha256=$plan.model.sha256;bytes=$plan.model.bytes}
+        }
+        Atomic 'progress.json' @{stage='ready';bytesDownloaded=0;totalBytes=0}
+      } finally {
+        foreach ($name in @('runtime/binary.part','runtime/cudart.part','models/model.part')) { $p=Safe "$Root/$name"; if(Test-Path -LiteralPath $p){Remove-Item -LiteralPath $p -Force} }
+        if(Test-Path -LiteralPath $stage){Remove-Item -LiteralPath (Safe $stage) -Recurse -Force}
+        $lock.Dispose()
+      }
+    }
+    'import' {
+      $plan = Read 'import.json'
+      $source = [IO.Path]::GetFullPath($plan.source)
+      if ((Get-Item -LiteralPath $source).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'symlink_refused' }
+      $part = Safe "$Root/models/import.part"
+      try {
+        [IO.File]::Copy($source, $part, $false)
+        $stream=[IO.File]::OpenRead($part)
+        try { $magic=New-Object byte[] 4; if($stream.Read($magic,0,4) -ne 4 -or [Text.Encoding]::ASCII.GetString($magic) -cne 'GGUF'){throw 'invalid_gguf'} } finally {$stream.Dispose()}
+        $hash=HashFile $part
+        $size=(Get-Item -LiteralPath $part).Length
+        $target=Safe "$Root/models/$($plan.id).gguf"
+        if([IO.File]::Exists($target)){[IO.File]::Replace($part,$target,$null)}else{[IO.File]::Move($part,$target)}
+        Atomic "models/$($plan.id).json" @{id=$plan.id;sha256=$hash;bytes=$size;imported=$true}
+      } finally {if(Test-Path -LiteralPath $part){Remove-Item -LiteralPath $part -Force}}
+    }
+    'serve' {
+      $plan = Read 'serve.json'
+      $lock = [IO.File]::Open((Safe "$Root/server.lock"), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+      $process = $null
+      try {
+        $binary = Read 'binary.json'
+        $exe = Safe $binary.path
+        $model = Safe "$Root/models/$($plan.model).gguf"
+        # ProcessStartInfo avoids a visible window; fixed flags, quoted file path only.
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = $exe
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.WorkingDirectory = [IO.Path]::GetDirectoryName($exe)
+        $info.Arguments = '--host 127.0.0.1 --port 18765 --ctx-size 8192 --parallel 1 --n-gpu-layers ' + $(if($binary.acceleration -eq 'cpu'){'0'}else{'99'}) + ' --alias ' + $plan.model + ' --model "' + $model + '"'
+        $process=Start-Process -FilePath $exe -ArgumentList $info.Arguments -WorkingDirectory $info.WorkingDirectory -WindowStyle Hidden -RedirectStandardOutput (Safe "$Root/runtime/server.log") -RedirectStandardError (Safe "$Root/runtime/server-error.log") -PassThru
+        Atomic 'server.json' @{state='starting';model=$plan.model;token=$plan.token;pid=$process.Id}
+        while (!$process.HasExited) {
+          $lease=[long](Get-Content -LiteralPath (Safe "$Root/lease") -Raw)
+          if ((Test-Path -LiteralPath (Safe "$Root/stop")) -or (Expired $lease ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))) { break }
+          Start-Sleep -Milliseconds 500
+        }
+      } finally {
+        if ($process -and !$process.HasExited) { $process.Kill(); $process.WaitForExit() }
+        Atomic 'server.json' @{state='stopped';model=$plan.model;token=$plan.token}
+        $lock.Dispose()
+      }
+    }
+    'wait' {
+      $until=[DateTime]::UtcNow.AddMilliseconds([int]$Argument)
+      do {
+        try {
+          $health=Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:18765/health' -TimeoutSec 2
+          if ($health.StatusCode -eq 200) { exit 0 }
+        } catch {}
+        if ((Test-Path -LiteralPath (Safe "$Root/server.json")) -and (Read 'server.json').state -eq 'stopped') { throw 'server_exited' }
+        Start-Sleep -Milliseconds 200
+      } while ([DateTime]::UtcNow -lt $until)
+      throw 'startup_timeout'
+    }
+    'stopped' {
+      for($i=0;$i -lt 10;$i++) { if((Read 'server.json').state -eq 'stopped'){exit 0}; Start-Sleep -Milliseconds 500 }
+      throw 'stop_timeout'
+    }
+    default { throw 'unknown_worker_action' }
+  }
+} catch {
+  if ($Action -eq 'install') { Atomic 'progress.json' @{stage='error';bytesDownloaded=0;totalBytes=0;error=$_.Exception.Message} }
+  [Console]::Error.WriteLine($_.Exception.Message)
+  exit 1
+}

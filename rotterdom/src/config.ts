@@ -1,9 +1,14 @@
 import type { Endpoint, Profile } from "./types";
 import { predefinedProfiles } from "./profiles";
+import { managedEndpoint } from "./managed";
 export interface Settings { endpoints: Endpoint[]; profiles: Profile[]; defaultProfile?: string; decision?: { profile?: string }; root?: string; model?: string }
 export function settings(): Settings {
   const value = JSON.parse(host.settingsJson() || "{}");
-  if (!Array.isArray(value.endpoints)) throw new Error("configure endpoints first");
+  if (value.endpoints === undefined || (Array.isArray(value.endpoints) && !value.endpoints.length)) {
+    value.endpoints = value.baseUrl ? [{ id: "local", baseUrl: value.baseUrl, models: value.model ? [value.model] : [] }] : [managedEndpoint()];
+  }
+  if (!Array.isArray(value.endpoints)) throw new Error("invalid endpoints");
+  value.endpoints = value.endpoints.map((e: Endpoint) => e && (e.managed === true || !e.baseUrl) ? managedEndpoint(e.id) : e);
   if (value.profiles === undefined) {
     value.profiles = predefinedProfiles(value.endpoints[0]?.id || "", value.model || value.endpoints[0]?.models?.[0] || "", value.root || "");
     value.defaultProfile ||= "coding";
