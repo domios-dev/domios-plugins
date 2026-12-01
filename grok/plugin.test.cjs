@@ -416,6 +416,60 @@ const tests = [
     assert.equal(plugin.readStructuredChat(cwd, id, first.cursor).messages.length, 0);
   }],
 
+  ["structured chat does not treat host/tab frames as owner user turns", () => {
+    const cwd = "/work/app";
+    const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    const jsonl = [
+      JSON.stringify({
+        params: { update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "plain owner" } } },
+        _meta: { eventId: "owner", agentTimestampMs: 1 },
+      }),
+      JSON.stringify({
+        params: { update: { sessionUpdate: "user_message_chunk", content: { type: "text",
+          text: '<domios from="tab" label="Vera" tab="ff1f03d0" model="grok-4.5">ACK tip d3555b66ed' } } },
+        _meta: { eventId: "tab-partial", agentTimestampMs: 2 },
+      }),
+      JSON.stringify({
+        params: { update: { sessionUpdate: "user_message_chunk", content: { type: "text",
+          text: '<domios from="system" context="provider-handoff" label="Codex">Provider handoff.</domios>' } } },
+        _meta: { eventId: "sys", agentTimestampMs: 3 },
+      }),
+      JSON.stringify({
+        params: { update: { sessionUpdate: "user_message_chunk", content: { type: "text",
+          text: '<domios from="user">Fix the bug.</domios>' } } },
+        _meta: { eventId: "host-user", agentTimestampMs: 4 },
+      }),
+    ].join("\n");
+    const plugin = load(hostFor({
+      files: { [`/tmp/home/.grok/sessions/${encodeURIComponent(cwd)}/${id}/updates.jsonl`]: jsonl },
+    }));
+    const messages = plugin.readStructuredChat(cwd, id, null).messages;
+    assert.equal(messages[0].type, "user");
+    assert.equal(messages[0].inboundKind, undefined);
+    assert.equal(messages[1].type, "user");
+    assert.equal(messages[1].inboundKind, "tab");
+    assert.equal(messages[1].fromLabel, "Vera");
+    assert.equal(messages[1].fromTab, "ff1f03d0");
+    assert.equal(messages[1].fromModel, "grok-4.5");
+    assert.equal(messages[1].segments[0].type, "frame");
+    assert.equal(messages[1].segments[0].kind, "tab");
+    assert.equal(messages[1].segments[0].body, "ACK tip d3555b66ed");
+    assert.ok(messages[1].content.endsWith("</domios>"));
+    assert.equal(messages[1].closed, undefined);
+    assert.equal(messages[2].inboundKind, "system");
+    assert.equal(messages[2].fromContext, "provider-handoff");
+    assert.equal(messages[2].fromLabel, "Codex");
+    assert.equal(messages[2].segments[0].kind, "system");
+    assert.equal(messages[2].segments[0].body, "Provider handoff.");
+    assert.equal(messages[3].inboundKind, undefined);
+    assert.equal(messages[3].content, '<domios from="user">Fix the bug.</domios>');
+    const parsed = plugin.parseSessionMessages(jsonl);
+    assert.equal(parsed[0].isMeta, false);
+    assert.equal(parsed[1].isMeta, true);
+    assert.equal(parsed[2].isMeta, true);
+    assert.equal(parsed[3].isMeta, false);
+  }],
+
   ["session compute cost is never advertised as account-cycle spending", () => {
     const cwd = "/work/app";
     const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
