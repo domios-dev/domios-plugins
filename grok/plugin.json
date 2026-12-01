@@ -1,6 +1,6 @@
 {
   "id": "grok",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "minCodeterm": "1.19.0",
   "hostApi": 2,
   "displayName": "Grok",
