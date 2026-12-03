@@ -58,7 +58,14 @@
         "default": 50,
         "min": 1,
         "max": 2000,
-        "description": "send-file refuses a file larger than this many MiB with file-too-large before uploading. Telegram's own limit is 2000 MiB."
+        "description": "send-file and download refuse files larger than this many MiB with file-too-large. Telegram's own limit is 2000 MiB."
+      },
+      {
+        "kind": "textarea",
+        "key": "downloadAllowedDirs",
+        "label": "Additional allowed download directories",
+        "default": "",
+        "description": "Optional extra absolute directory paths (one per line) where download may save files, in addition to the plugin's uploadsDir."
       }
     ]
   }

@@ -34,9 +34,9 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 ));
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// node_modules/qrcode-generator/qrcode.js
+// ../task-hutp2j/node_modules/qrcode-generator/qrcode.js
 var require_qrcode = __commonJS({
-  "node_modules/qrcode-generator/qrcode.js"(exports, module2) {
+  "../task-hutp2j/node_modules/qrcode-generator/qrcode.js"(exports, module2) {
     var qrcode2 = (function() {
       var qrcode3 = function(typeNumber, errorCorrectionLevel) {
         var PAD0 = 236;
@@ -2301,6 +2301,400 @@ function searchHits(data, query, scope, chat) {
   return { hits, chatAttribution: complete ? "complete" : "partial" };
 }
 
+// telegram-client/src/download.ts
+var DOWNLOAD_USAGE = "Usage: download <chat-id-or-name> <message-id> [--out <path> | --dir <dir>] [--max-bytes <bytes>].";
+var MAX_ALLOWED_BYTES = FILE_MAX_MIB * 1024 * 1024;
+function parseDownloadArgs(args) {
+  if (args.length < 2) return { error: DOWNLOAD_USAGE };
+  const chat = String(args[0] || "").trim();
+  const messageId = String(args[1] || "").trim();
+  if (!chat) return { error: DOWNLOAD_USAGE };
+  if (!/^[1-9][0-9]{0,19}$/.test(messageId) || !Number.isSafeInteger(Number(messageId))) {
+    return { error: `Message id must be a positive integer. ${DOWNLOAD_USAGE}` };
+  }
+  let out;
+  let outIsDir = false;
+  let maxBytes;
+  for (let i = 2; i < args.length; i += 2) {
+    const flag = String(args[i] ?? "");
+    const value = args[i + 1];
+    if (flag !== "--out" && flag !== "--dir" && flag !== "--max-bytes") {
+      return { error: `Unexpected argument ${JSON.stringify(flag)}. ${DOWNLOAD_USAGE}` };
+    }
+    if (value === void 0 || value === "") {
+      return { error: `${flag} needs a value. ${DOWNLOAD_USAGE}` };
+    }
+    if (flag === "--out" || flag === "--dir") {
+      if (out !== void 0) {
+        return { error: `Specify at most one of --out or --dir. ${DOWNLOAD_USAGE}` };
+      }
+      if (/[\0\r\n]/.test(value)) {
+        return { error: `${flag} must not contain control characters.` };
+      }
+      out = value;
+      outIsDir = flag === "--dir";
+    } else {
+      if (maxBytes !== void 0) {
+        return { error: `--max-bytes may be given once. ${DOWNLOAD_USAGE}` };
+      }
+      if (!/^[1-9][0-9]{0,15}$/.test(value)) {
+        return { error: `--max-bytes must be a positive integer up to ${MAX_ALLOWED_BYTES}. ${DOWNLOAD_USAGE}` };
+      }
+      const parsed = Number(value);
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_ALLOWED_BYTES) {
+        return { error: `--max-bytes must be a positive integer up to ${MAX_ALLOWED_BYTES}. ${DOWNLOAD_USAGE}` };
+      }
+      maxBytes = parsed;
+    }
+  }
+  return { chat, messageId, out, outIsDir, maxBytes };
+}
+function hasTraversalSegment(raw) {
+  return raw.split(/[\\/]/).some((segment) => segment === "..");
+}
+function isWindowsDeviceOrUnc(raw) {
+  return /^\\\\[?.][\\/]/.test(raw) || /^\/\/[?.][\\/]/.test(raw) || /^\\\\/.test(raw) || /^\/\//.test(raw);
+}
+function isWindowsDriveAbsolute(raw) {
+  return /^[A-Za-z]:[\\/]/.test(raw);
+}
+function isWindowsDriveRelative(raw) {
+  return /^[A-Za-z]:(?![\\/])/.test(raw);
+}
+function normalizeAbsolutePath(raw, isWindows) {
+  if (!raw || /[\0\r\n]/.test(raw)) {
+    return { error: "Path must be non-empty and free of control characters." };
+  }
+  if (hasTraversalSegment(raw)) {
+    return { error: 'Path traversal ("..") is not allowed.' };
+  }
+  if (isWindows) {
+    if (isWindowsDeviceOrUnc(raw)) {
+      return { error: "Device and UNC paths are not allowed." };
+    }
+    if (isWindowsDriveRelative(raw)) {
+      return { error: "Drive-relative paths are not allowed." };
+    }
+    if (!isWindowsDriveAbsolute(raw)) {
+      return { error: "Path must be an absolute path with a drive letter." };
+    }
+    const drive = raw.slice(0, 2).toUpperCase();
+    const rest = raw.slice(2);
+    if (rest.includes(":")) {
+      return { error: "Alternate data streams and embedded colons are not allowed." };
+    }
+    const segments2 = rest.split(/[\\/]+/).filter((part) => part !== "" && part !== ".");
+    return { path: `${drive}\\${segments2.join("\\")}` };
+  }
+  if (!raw.startsWith("/")) {
+    return { error: "Path must be absolute." };
+  }
+  const segments = raw.split(/\/+/).filter((part) => part !== "" && part !== ".");
+  return { path: `/${segments.join("/")}` };
+}
+function isFilesystemRoot(normalizedPath, isWindows) {
+  return isWindows ? /^[A-Z]:\\$/i.test(normalizedPath) : normalizedPath === "/";
+}
+function comparablePath(normalizedPath, isWindows) {
+  return isWindows ? normalizedPath.toLowerCase() : normalizedPath;
+}
+function isPathInsideRoot(candidateRaw, rootRaw, isWindows, allowEqualRoot = false) {
+  const candidate = normalizeAbsolutePath(candidateRaw, isWindows);
+  const root = normalizeAbsolutePath(rootRaw, isWindows);
+  if ("error" in candidate || "error" in root) return false;
+  if (isFilesystemRoot(root.path, isWindows)) return false;
+  const candCmp = comparablePath(candidate.path, isWindows);
+  const rootCmp = comparablePath(root.path, isWindows);
+  if (candCmp === rootCmp) return allowEqualRoot;
+  const sep = isWindows ? "\\" : "/";
+  const prefix = rootCmp.endsWith(sep) ? rootCmp : `${rootCmp}${sep}`;
+  return candCmp.startsWith(prefix);
+}
+function parseAllowedRoots(uploadsDir, extraDirs, isWindows) {
+  const roots = [];
+  const seen = /* @__PURE__ */ new Set();
+  const add = (raw) => {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return;
+    const norm = normalizeAbsolutePath(trimmed, isWindows);
+    if ("error" in norm) return;
+    if (isFilesystemRoot(norm.path, isWindows)) return;
+    const key = comparablePath(norm.path, isWindows);
+    if (seen.has(key)) return;
+    seen.add(key);
+    roots.push(norm.path);
+  };
+  add(uploadsDir);
+  const rawExtras = Array.isArray(extraDirs) ? extraDirs : typeof extraDirs === "string" ? extraDirs.split(/[\r\n]+/) : [];
+  for (const item of rawExtras) add(item);
+  return roots;
+}
+function isRelativeInput(raw, isWindows) {
+  if (isWindows) {
+    return !isWindowsDriveAbsolute(raw) && !isWindowsDriveRelative(raw) && !isWindowsDeviceOrUnc(raw) && !raw.startsWith("\\") && !raw.startsWith("/");
+  }
+  return !raw.startsWith("/");
+}
+function joinUnderRoot(root, relative, isWindows) {
+  if (!relative || /[\0\r\n]/.test(relative)) {
+    return { error: "Output path must not be empty or contain control characters." };
+  }
+  if (relative.startsWith("~")) {
+    return { error: "Home-relative (~) paths are not allowed; use a path inside uploadsDir." };
+  }
+  if (hasTraversalSegment(relative)) {
+    return { error: 'Path traversal ("..") is not allowed.' };
+  }
+  if (isWindows && relative.includes(":")) {
+    return { error: "Alternate data streams and colons are not allowed in relative paths." };
+  }
+  const sep = isWindows ? "\\" : "/";
+  const segments = relative.split(/[\\/]+/).filter((part) => part !== "" && part !== ".");
+  if (!segments.length) return { path: root };
+  const combined = `${root.replace(/[\\/]+$/, "")}${sep}${segments.join(sep)}`;
+  return normalizeAbsolutePath(combined, isWindows);
+}
+function resolveDownloadTarget(uploadsDir, extraDirs, out, outIsDir, isWindows) {
+  const roots = parseAllowedRoots(uploadsDir, extraDirs, isWindows);
+  if (!roots.length) {
+    return { error: "path-not-allowed: The plugin uploadsDir is unavailable." };
+  }
+  const defaultRoot = roots[0];
+  if (out === void 0) {
+    return { path: defaultRoot, root: defaultRoot, mode: "dir" };
+  }
+  const trimmed = out.trim();
+  if (!trimmed || /[\0\r\n]/.test(out)) {
+    return { error: "path-not-allowed: Output path must be non-empty and free of control characters." };
+  }
+  if (hasTraversalSegment(trimmed)) {
+    return { error: `path-not-allowed: Path traversal ("..") is refused. Save files inside ${defaultRoot}.` };
+  }
+  const trailingSep = /[\\/]$/.test(trimmed);
+  let resolved;
+  if (isRelativeInput(trimmed, isWindows)) {
+    resolved = joinUnderRoot(defaultRoot, trimmed, isWindows);
+  } else {
+    resolved = normalizeAbsolutePath(trimmed, isWindows);
+  }
+  if ("error" in resolved) {
+    return { error: `path-not-allowed: ${resolved.error} Save files inside ${defaultRoot}.` };
+  }
+  const matchedRoot = roots.find((root) => isPathInsideRoot(resolved.path, root, isWindows, true));
+  if (!matchedRoot) {
+    return {
+      error: `path-not-allowed: ${resolved.path} is outside the allowed download directories. Save files inside ${defaultRoot}${roots.length > 1 ? " (or a configured allowed download directory)" : ""}.`
+    };
+  }
+  const isEqualRoot = comparablePath(resolved.path, isWindows) === comparablePath(matchedRoot, isWindows);
+  const canonicalizedPath = isEqualRoot ? matchedRoot : `${matchedRoot}${resolved.path.slice(matchedRoot.length)}`;
+  return {
+    path: canonicalizedPath,
+    root: matchedRoot,
+    mode: outIsDir || trailingSep || isEqualRoot ? "dir" : "auto"
+  };
+}
+function ancestorDirsWithinRoot(targetPath, root, isWindows) {
+  const target = normalizeAbsolutePath(targetPath, isWindows);
+  const normRoot = normalizeAbsolutePath(root, isWindows);
+  if ("error" in target || "error" in normRoot) return [];
+  if (!isPathInsideRoot(target.path, normRoot.path, isWindows, true)) return [];
+  if (comparablePath(target.path, isWindows) === comparablePath(normRoot.path, isWindows)) return [normRoot.path];
+  const sep = isWindows ? "\\" : "/";
+  const suffix = target.path.slice(normRoot.path.length).replace(/^[\\/]+/, "");
+  const parts = suffix.split(/[\\/]+/).filter(Boolean);
+  const chain = [normRoot.path];
+  let current = normRoot.path;
+  for (const part of parts) {
+    current = `${current}${sep}${part}`;
+    chain.push(current);
+  }
+  return chain;
+}
+function verifyDownloadedFilePath(reportedPath, targetPath, targetMode, matchedRoot, isWindows) {
+  const raw = typeof reportedPath === "string" ? reportedPath.trim() : "";
+  let candidate;
+  if (raw) {
+    if (hasTraversalSegment(raw)) {
+      return { error: `path-not-allowed: Downloaded path contained traversal ("..") and was refused.` };
+    }
+    if (isRelativeInput(raw, isWindows)) {
+      const base = targetMode === "dir" ? targetPath : parentDir(targetPath);
+      candidate = joinUnderRoot(base, raw, isWindows);
+    } else {
+      candidate = normalizeAbsolutePath(raw, isWindows);
+    }
+  } else if (targetMode === "file") {
+    candidate = normalizeAbsolutePath(targetPath, isWindows);
+  } else {
+    return { error: "upstream-rejected: tg download did not report the saved file path." };
+  }
+  if ("error" in candidate) {
+    return { error: `path-not-allowed: Downloaded path was rejected (${candidate.error}).` };
+  }
+  if (!isPathInsideRoot(candidate.path, matchedRoot, isWindows, false)) {
+    return {
+      error: `path-not-allowed: Downloaded path ${candidate.path} is outside the allowed download root ${matchedRoot}.`
+    };
+  }
+  const canonicalPath = `${matchedRoot}${candidate.path.slice(matchedRoot.length)}`;
+  const name = baseName(canonicalPath);
+  if (!name || name === "." || name === "..") {
+    return { error: "path-not-allowed: Downloaded file name is invalid." };
+  }
+  return { path: canonicalPath, name };
+}
+function effectiveDownloadMaxBytes(configuredMaxBytes, requestedMaxBytes) {
+  const safeConfigured = Math.max(1, Math.min(MAX_ALLOWED_BYTES, Math.floor(configuredMaxBytes)));
+  if (requestedMaxBytes === void 0) return safeConfigured;
+  return Math.max(1, Math.min(safeConfigured, Math.floor(requestedMaxBytes)));
+}
+function downloadTimeoutMs(maxBytes) {
+  return Math.min(10 * 6e4, 6e4 + Math.ceil(Math.max(1, maxBytes) / (256 * 1024)) * 1e3);
+}
+var MIME_BY_EXT = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  gif: "image/gif",
+  webp: "image/webp",
+  bmp: "image/bmp",
+  svg: "image/svg+xml",
+  heic: "image/heic",
+  heif: "image/heif",
+  avif: "image/avif",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  opus: "audio/ogg",
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  wav: "audio/wav",
+  flac: "audio/flac",
+  aac: "audio/aac",
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  webm: "video/webm",
+  mov: "video/quicktime",
+  mkv: "video/x-matroska",
+  avi: "video/x-msvideo",
+  pdf: "application/pdf",
+  txt: "text/plain",
+  md: "text/markdown",
+  csv: "text/csv",
+  json: "application/json",
+  xml: "application/xml",
+  html: "text/html",
+  htm: "text/html",
+  zip: "application/zip",
+  gz: "application/gzip",
+  tar: "application/x-tar",
+  "7z": "application/x-7z-compressed",
+  rar: "application/vnd.rar",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ppt: "application/vnd.ms-powerpoint",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+};
+function inferMimeType(fileName, upstreamMime) {
+  const cleanUpstream = typeof upstreamMime === "string" ? upstreamMime.trim() : "";
+  if (cleanUpstream && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(cleanUpstream)) {
+    return cleanUpstream.toLowerCase();
+  }
+  const dot = fileName.lastIndexOf(".");
+  if (dot > 0 && dot < fileName.length - 1) {
+    const ext = fileName.slice(dot + 1).toLowerCase();
+    if (MIME_BY_EXT[ext]) return MIME_BY_EXT[ext];
+  }
+  return "application/octet-stream";
+}
+function scrubDownloadSecrets(text, values) {
+  let out = String(text || "");
+  for (const value of values) {
+    if (value) out = out.split(value).join("[redacted]");
+  }
+  out = out.replace(/\b(?:bot)?[0-9]{6,15}:[A-Za-z0-9_-]{20,}\b/g, "[redacted]");
+  out = out.replace(/(tg:\/\/login\?token=)[A-Za-z0-9_=-]+/gi, "$1[redacted]");
+  out = out.replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1[redacted]");
+  return out;
+}
+function cleanOptionalSize(value) {
+  const num = Number(value);
+  return Number.isSafeInteger(num) && num >= 0 ? num : null;
+}
+function cleanOptionalName(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+function historyMediaMarker(raw) {
+  if (!raw || raw.media === void 0 || raw.media === null) return null;
+  if (typeof raw.media === "string") {
+    const type = raw.media.trim();
+    if (!type) return null;
+    return {
+      type,
+      size: cleanOptionalSize(raw.media_size ?? raw.file_size ?? raw.size),
+      name: cleanOptionalName(raw.media_name ?? raw.file_name ?? raw.filename)
+    };
+  }
+  if (typeof raw.media === "object") {
+    const type = cleanOptionalName(raw.media.type ?? raw.media.kind);
+    if (!type) return null;
+    return {
+      type,
+      size: cleanOptionalSize(raw.media.size ?? raw.media.file_size ?? raw.media_size),
+      name: cleanOptionalName(raw.media.name ?? raw.media.file_name ?? raw.media.filename ?? raw.media_name)
+    };
+  }
+  return null;
+}
+function classifyDownloadFailure(message) {
+  const text = String(message || "").trim();
+  if (/not authorized|auth_key_unregistered|session_revoked|session_expired|user_deactivated|authorization key/i.test(text)) {
+    return {
+      kind: "reauth-needed",
+      detail: "Telegram authorization expired or was revoked. Complete login in Telegram Client before downloading again."
+    };
+  }
+  if (/not logged in|no active session|run tg login/i.test(text)) {
+    return {
+      kind: "not-logged-in",
+      detail: "Sign in to Telegram Client before downloading files."
+    };
+  }
+  const flood = text.match(/FLOOD_WAIT_(\d+)/i) || text.match(/wait of\s+(\d+)\s+seconds/i);
+  if (flood) {
+    return {
+      kind: "rate-limited",
+      detail: `Telegram asked this account to wait ${flood[1]} seconds before downloading again.`
+    };
+  }
+  if (/message\s+#?\d+\s+not found|MESSAGE_ID_INVALID|MSG_ID_INVALID/i.test(text)) {
+    return {
+      kind: "message-not-found",
+      detail: text || "The requested message was not found in this chat."
+    };
+  }
+  if (/no downloadable media|has no media|no media/i.test(text)) {
+    return {
+      kind: "no-media",
+      detail: text || "The message has no downloadable media attachment."
+    };
+  }
+  if (/FILE_TOO_BIG|file is too big|too large|exceeds.*size.*limit/i.test(text)) {
+    return {
+      kind: "file-too-large",
+      detail: text || "The file exceeds Telegram's download size limit."
+    };
+  }
+  return {
+    kind: "upstream-rejected",
+    detail: text || "Telegram download did not complete."
+  };
+}
+
 // telegram-client/src/plugin.ts
 var VERSION = "0.11.0";
 var CONFIG_NAME = "gotd.cli.yaml";
@@ -2496,10 +2890,12 @@ function settings() {
   const count = Number(value.historyCount);
   const bytes = Number(value.historyMaxBytes);
   const fileMiB = Number(value.fileMaxMiB);
+  const downloadAllowedDirs = Array.isArray(value.downloadAllowedDirs) ? value.downloadAllowedDirs.map((item) => String(item || "")) : typeof value.downloadAllowedDirs === "string" ? value.downloadAllowedDirs : "";
   return {
     historyCount: Number.isInteger(count) ? Math.max(1, Math.min(MAX_COUNT, count)) : 20,
     historyMaxBytes: Number.isInteger(bytes) ? Math.max(1024, Math.min(MAX_BYTES, bytes)) : MAX_BYTES,
-    fileMaxBytes: (Number.isInteger(fileMiB) ? Math.max(1, Math.min(FILE_MAX_MIB, fileMiB)) : FILE_DEFAULT_MIB) * 1024 * 1024
+    fileMaxBytes: (Number.isInteger(fileMiB) ? Math.max(1, Math.min(FILE_MAX_MIB, fileMiB)) : FILE_DEFAULT_MIB) * 1024 * 1024,
+    downloadAllowedDirs
   };
 }
 function utf8Bytes(text) {
@@ -2669,6 +3065,8 @@ function boundedHistory(chatId2, source, count, maxBytes) {
       out: !!(raw && raw.out)
     };
     if (raw && typeof raw.text === "string") msg.text = raw.text;
+    const media = historyMediaMarker(raw);
+    if (media) msg.media = media;
     if (raw && Number.isFinite(Number(raw.reply_to))) msg.replyTo = Number(raw.reply_to);
     const before = out.messages.length;
     out.messages.push(msg);
@@ -2690,7 +3088,8 @@ function boundedHistory(chatId2, source, count, maxBytes) {
         low = mid + 1;
       } else high = mid - 1;
     }
-    if (best || utf8Bytes(JSON.stringify({ ...out, messages: out.messages.concat([{ id: msg.id, date: msg.date, out: msg.out }]) })) <= maxBytes) {
+    const minimal = msg.media ? { id: msg.id, date: msg.date, out: msg.out, media: msg.media } : { id: msg.id, date: msg.date, out: msg.out };
+    if (best || utf8Bytes(JSON.stringify({ ...out, messages: out.messages.concat([minimal]) })) <= maxBytes) {
       if (best) msg.text = best;
       else delete msg.text;
       out.messages.push(msg);
@@ -3403,6 +3802,175 @@ function* searchMessagesCommand(args) {
     }
   }
   return { result: JSON.stringify(out) };
+}
+function* optionalIsSymlink(path) {
+  try {
+    return (yield* host.io.fs.isSymlink(path)) ?? null;
+  } catch {
+    return null;
+  }
+}
+function* optionalCanonicalPath(path) {
+  try {
+    return (yield* host.io.fs.canonicalPath(path)) ?? null;
+  } catch {
+    return null;
+  }
+}
+function* dirEntryFor(path) {
+  const dir = parentDir(path);
+  if (!dir) return null;
+  let entries = [];
+  try {
+    entries = (yield* host.io.fs.readDir(dir)) || [];
+  } catch {
+    entries = [];
+  }
+  const isWin = host.path.isWindows;
+  const targetNorm = nativePath(path);
+  const entry = entries.find((item) => {
+    if (!item || !item.path) return false;
+    const itemNorm = nativePath(String(item.path));
+    return host.path.equal(itemNorm, targetNorm) || isWin && itemNorm.toLowerCase() === targetNorm.toLowerCase();
+  });
+  if (!entry) return null;
+  return {
+    isFile: !!entry.isFile,
+    isDir: !!entry.isDir,
+    size: Number(entry.size),
+    path: nativePath(String(entry.path))
+  };
+}
+function* checkConfinementChain(targetPath, root, allowEqualRoot) {
+  const isWin = host.path.isWindows;
+  const rootSymlink = yield* optionalIsSymlink(root);
+  if (rootSymlink === true) {
+    return `path-not-allowed: Allowed download root ${root} is a symbolic link and was refused.`;
+  }
+  const canonRoot = yield* optionalCanonicalPath(root);
+  const chain = ancestorDirsWithinRoot(targetPath, root, isWin);
+  for (const step of chain) {
+    const isLink = yield* optionalIsSymlink(step);
+    if (isLink === true) {
+      return `path-not-allowed: Symbolic link at ${step} is refused to prevent escaping ${root}.`;
+    }
+    if (canonRoot) {
+      const canonStep = yield* optionalCanonicalPath(step);
+      if (canonStep && !isPathInsideRoot(canonStep, canonRoot, isWin, true)) {
+        return `path-not-allowed: Path ${step} resolves outside the allowed download root ${root}.`;
+      }
+    }
+  }
+  if (!allowEqualRoot && canonRoot) {
+    const canonTarget = yield* optionalCanonicalPath(targetPath);
+    if (canonTarget && !isPathInsideRoot(canonTarget, canonRoot, isWin, false)) {
+      return `path-not-allowed: Downloaded file resolved outside the allowed download root ${root}.`;
+    }
+  }
+  return null;
+}
+function* downloadCommand(args) {
+  const parsed = parseDownloadArgs(args);
+  if ("error" in parsed) return { error: `invalid-request: ${parsed.error}` };
+  const p = paths();
+  if (!p || !(yield* host.io.fs.fileExists(p.binary))) {
+    return { error: `upstream-rejected: ${notInstalledMessage(p)}` };
+  }
+  const configured = settings();
+  const isWin = host.path.isWindows;
+  const uploadsDir = childPath(p.root, "uploads");
+  const target = resolveDownloadTarget(uploadsDir, configured.downloadAllowedDirs, parsed.out, parsed.outIsDir, isWin);
+  if ("error" in target) return { error: target.error };
+  const maxBytes = effectiveDownloadMaxBytes(configured.fileMaxBytes, parsed.maxBytes);
+  let peer;
+  let chatIdValue;
+  if (SAVED_MESSAGES.test(parsed.chat)) {
+    peer = "me";
+    chatIdValue = "me";
+  } else if (validChatId(parsed.chat)) {
+    peer = parsed.chat;
+    chatIdValue = parsed.chat;
+  } else {
+    const found = yield* chatByIdOrName(parsed.chat);
+    if ("error" in found) return { error: found.error.replace(/nothing was sent\./, "nothing was downloaded.") };
+    peer = found.chat.id;
+    chatIdValue = found.chat.id;
+  }
+  const preCheckError = yield* checkConfinementChain(target.path, target.root, true);
+  if (preCheckError) return { error: preCheckError };
+  const existingTarget = yield* dirEntryFor(target.path);
+  if (target.mode === "dir" && existingTarget && existingTarget.isFile && !existingTarget.isDir) {
+    return { error: `invalid-request: ${target.path} is an existing file, not a directory.` };
+  }
+  const mode = target.mode === "dir" || existingTarget !== null && existingTarget.isDir ? "dir" : "file";
+  const dirToEnsure = mode === "dir" ? target.path : parentDir(target.path);
+  if (!dirToEnsure || !isPathInsideRoot(dirToEnsure, target.root, isWin, true)) {
+    return { error: `path-not-allowed: Target directory is outside the allowed download root ${target.root}.` };
+  }
+  try {
+    if (!(yield* host.io.fs.makeDirs(dirToEnsure))) {
+      return { error: `upstream-rejected: Could not create download directory ${dirToEnsure}.` };
+    }
+  } catch {
+    return { error: `upstream-rejected: Could not create download directory ${dirToEnsure}.` };
+  }
+  const postDirError = yield* checkConfinementChain(dirToEnsure, target.root, true);
+  if (postDirError) return { error: postDirError };
+  const values = yield* redactionValues();
+  const opts = yield* options(
+    ["--output", "json", "download", "--out", target.path, "--", peer, parsed.messageId],
+    void 0,
+    { timeoutMs: downloadTimeoutMs(maxBytes) }
+  );
+  if (!opts) return { error: `upstream-rejected: ${notInstalledMessage(p)}` };
+  const execRaw = JSON.stringify(yield* host.io.exec(opts));
+  const execResult = parseJson(execRaw);
+  if (!execResult) return { error: "upstream-rejected: tg download returned an unreadable process result." };
+  const stdout = scrubDownloadSecrets(execResult.stdout || "", values);
+  const stderr = scrubDownloadSecrets(execResult.stderr || "", values);
+  if (execResult.error || typeof execResult.code !== "number" || execResult.code !== 0) {
+    const detail = scrubDownloadSecrets(execResult.error || stderr || stdout || `tg exited ${execResult.code}`, values).trim().slice(0, 600);
+    const classified = classifyDownloadFailure(detail);
+    return { error: `${classified.kind}: ${classified.detail}` };
+  }
+  const envelope = parseJson(String(execResult.stdout || "").trim());
+  if (!envelope || envelope.schema !== 1 || envelope.data === void 0) {
+    return { error: "upstream-rejected: tg download returned an unreadable JSON response." };
+  }
+  const rawData = envelope.data;
+  const reportedPath = typeof rawData?.path === "string" ? rawData.path : "";
+  const verified = verifyDownloadedFilePath(reportedPath, target.path, mode, target.root, isWin);
+  if ("error" in verified) return { error: scrubDownloadSecrets(verified.error, values) };
+  const postFileError = yield* checkConfinementChain(verified.path, target.root, false);
+  if (postFileError) return { error: scrubDownloadSecrets(postFileError, values) };
+  const stat = yield* dirEntryFor(verified.path);
+  if (!stat || stat.isDir || !stat.isFile || !Number.isFinite(stat.size) || stat.size < 0) {
+    return { error: `upstream-rejected: tg download did not produce a regular file at ${scrubDownloadSecrets(verified.path, values)}.` };
+  }
+  const reportedSize = Number(rawData?.size);
+  const observedMax = Number.isFinite(reportedSize) && reportedSize > stat.size ? reportedSize : stat.size;
+  if (stat.size > maxBytes || Number.isFinite(reportedSize) && reportedSize > maxBytes) {
+    try {
+      yield* host.io.fs.removeFile(verified.path);
+    } catch {
+    }
+    return {
+      error: `file-too-large: ${verified.name} is ${mib(observedMax)} MiB (${observedMax} bytes), over the ${mib(maxBytes)} MiB (${maxBytes} bytes) limit. The downloaded file was removed. Raise "Maximum file size" in Telegram Client settings to allow larger downloads.`
+    };
+  }
+  const data = redactDeep(rawData, values);
+  const upstreamMime = typeof data?.mime_type === "string" ? data.mime_type : typeof data?.mime === "string" ? data.mime : null;
+  return {
+    result: JSON.stringify({
+      status: "downloaded",
+      chatId: chatIdValue,
+      messageId: parsed.messageId,
+      path: verified.path,
+      name: verified.name,
+      size: stat.size,
+      mime: inferMimeType(verified.name, upstreamMime)
+    })
+  };
 }
 function* agentHistory(args) {
   if (args.length < 1 || args.length > 2 || !validChatId(args[0])) return { error: "Usage: history id:<numeric-chat-id> [count]. Select an id from chats." };
@@ -4394,6 +4962,8 @@ function* onAgentCommand(ctx) {
       return yield* sendFileCommand("agent", args, ctx.body);
     case "send-file-status":
       return yield* sendFileStatus(args);
+    case "download":
+      return yield* downloadCommand(args);
     default:
       return { error: `Unknown Telegram verb: ${ctx.verb}` };
   }
