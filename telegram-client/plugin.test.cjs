@@ -90,6 +90,7 @@ function mockHost(options = {}) {
   let whoamiError = options.whoamiError || "";
   let historyMessages = options.historyMessages || [{ id: 1, date: 10, out: false, text: "A recent message" }];
   let uploadMode = options.uploadMode || "sent";
+  let downloadHandler = options.downloadHandler || null;
   let searchData = options.searchData || { peer: { id: 0, type: "unknown" }, messages: [] };
 
   function commandArgs(args) {
@@ -136,6 +137,14 @@ function mockHost(options = {}) {
         const limit = global ? flags.slice(1) : flags;
         return end > 0 && limit.length === 2 && limit[0] === "--limit" && /^[0-9]+$/.test(limit[1])
           && words.length === end + (global ? 2 : 3) && (global || /^(id:-?[0-9]+|me)$/.test(words[end + 1]));
+      }
+      case "download": {
+        const end = words.indexOf("--");
+        const flags = words.slice(1, end);
+        return end > 0 && flags.length === 2 && flags[0] === "--out" && flags[1].length > 0
+          && words.length === end + 3
+          && /^(id:-?[0-9]+|me)$/.test(words[end + 1])
+          && /^[1-9][0-9]{0,19}$/.test(words[end + 2]);
       }
       default: return false;
     }
@@ -195,6 +204,18 @@ function mockHost(options = {}) {
       return { code: 0, stdout: envelope({ files: [{ path: file, message_id: 9100 }] }), stderr: "" };
     }
     if (words[0] === "search") return { code: 0, stdout: envelope(searchData), stderr: "" };
+    if (words[0] === "download") {
+      const outArg = words[2];
+      const peer = words[4];
+      const msgId = words[5];
+      if (downloadHandler) return downloadHandler({ outArg, peer, msgId, words, opts, envelope });
+      const targetIsDir = existsSync(outArg) && statSync(outArg).isDirectory();
+      const dest = targetIsDir ? join(outArg, `photo_${msgId}.jpg`) : outArg;
+      const payload = Buffer.from(`fixture-media-${peer}-${msgId}`);
+      mkdirSync(path.dirname(dest), { recursive: true });
+      writeFileSync(dest, payload);
+      return { code: 0, stdout: envelope({ path: dest, size: payload.length }), stderr: "" };
+    }
     if (words[0] === "login" && options.loginLog !== undefined) return { code: options.loginExitCode || 0, stdout: "", stderr: options.loginLog };
     if (words[0] === "login") {
       loginCount++;
@@ -285,6 +306,8 @@ function mockHost(options = {}) {
       writeFile: (file, body) => { mkdirSync(path.dirname(file), { recursive: true }); writeFileSync(file, body, { mode: 0o600 }); return true; },
       removeFile: (file) => { try { rmSync(file); return true; } catch { return false; } },
       makeDirs: (file) => { mkdirSync(file, { recursive: true, mode: 0o700 }); return true; },
+      isSymlink: (file) => { try { return fs.lstatSync(file).isSymbolicLink(); } catch { return null; } },
+      canonicalPath: (file) => { try { return fs.realpathSync(file); } catch { return null; } },
       readFileHead: (file, maxBytes) => { try { return readFileSync(file, "utf8").slice(0, maxBytes); } catch { return null; } },
       readDir: (dir) => { try { return fs.readdirSync(dir, { withFileTypes: true }).map((entry) => ({ name: entry.name, path: join(dir, entry.name), isFile: entry.isFile(), isDir: entry.isDirectory(), size: statSync(join(dir, entry.name)).size })); } catch { return []; } },
     },
@@ -296,6 +319,7 @@ function mockHost(options = {}) {
     setHistoryMessages(value) { historyMessages = value; },
     setSendMode(value) { sendMode = value; },
     setUploadMode(value) { uploadMode = value; },
+    setDownloadHandler(fn) { downloadHandler = fn; },
     setSearchData(value) { searchData = value; },
     finishJob(id) { jobs.set(id, { ...(jobs.get(id) || {}), done: true }); },
     finishLogin(id) { loginJobs.set(id, { ...(loginJobs.get(id) || {}), done: true }); },
@@ -2672,6 +2696,344 @@ test("Domios 1.24 detached spawn semantics: loginPoll never closes live detached
     assert.equal(liveDetached.has(started.jobId), false, "completed login job is closed after sign-in finishes");
     assert.deepEqual(env.execWrites.map((w) => w.data), [`${phone}\n`, `${code}\n`, `${password}\n`]);
   } finally { env.cleanup(); }
+});
+
+const downloadMod = require("./src/download.ts");
+const crypto = require("node:crypto");
+
+function downloadCalls(env) { return env.calls.filter((call) => call.words[0] === "download"); }
+
+test("pure download arg parsing validates chat, positive message id, --out/--dir, and --max-bytes", () => {
+  assert.deepEqual(downloadMod.parseDownloadArgs(["id:4242", "123"]), {
+    chat: "id:4242", messageId: "123", out: undefined, outIsDir: false, maxBytes: undefined,
+  });
+  assert.deepEqual(downloadMod.parseDownloadArgs(["Anna Ivanova", "99", "--out", "sub/doc.pdf", "--max-bytes", "4096"]), {
+    chat: "Anna Ivanova", messageId: "99", out: "sub/doc.pdf", outIsDir: false, maxBytes: 4096,
+  });
+  assert.deepEqual(downloadMod.parseDownloadArgs(["me", "7", "--dir", "voice"]), {
+    chat: "me", messageId: "7", out: "voice", outIsDir: true, maxBytes: undefined,
+  });
+  assert.match(downloadMod.parseDownloadArgs(["id:4242"]).error, /^Usage: download/);
+  for (const badId of ["0", "-5", "abc", "12.3", "../1", ""]) {
+    assert.match(downloadMod.parseDownloadArgs(["id:4242", badId]).error, /positive integer/, badId);
+  }
+  assert.match(downloadMod.parseDownloadArgs(["id:4242", "5", "--out", "a", "--dir", "b"]).error, /at most one of --out or --dir/);
+  assert.match(downloadMod.parseDownloadArgs(["id:4242", "5", "--out", "a\nb"]).error, /control characters/);
+  assert.match(downloadMod.parseDownloadArgs(["id:4242", "5", "--out", "a\0b"]).error, /control characters/);
+  assert.match(downloadMod.parseDownloadArgs(["id:4242", "5", "--max-bytes", "0"]).error, /positive integer/);
+  assert.match(downloadMod.parseDownloadArgs(["id:4242", "5", "--bogus", "x"]).error, /Unexpected argument/);
+  assert.equal(downloadMod.effectiveDownloadMaxBytes(50 * 1024 * 1024, 1024), 1024);
+  assert.equal(downloadMod.effectiveDownloadMaxBytes(1024, 50 * 1024 * 1024), 1024, "caller cannot raise cap above configured limit");
+});
+
+test("pure path confinement allows uploadsDir and configured roots, and refuses traversal, sibling prefix, ADS, device, and root escapes on Windows and POSIX", () => {
+  // POSIX confinement
+  const posixUploads = "/home/user/.domios/telegram-client/uploads";
+  const posixExtra = "/data/tg-extra";
+  assert.deepEqual(downloadMod.resolveDownloadTarget(posixUploads, "", undefined, false, false), {
+    path: posixUploads, root: posixUploads, mode: "dir",
+  });
+  assert.deepEqual(downloadMod.resolveDownloadTarget(posixUploads, "", "sub/photo.jpg", false, false), {
+    path: `${posixUploads}/sub/photo.jpg`, root: posixUploads, mode: "auto",
+  });
+  assert.deepEqual(downloadMod.resolveDownloadTarget(posixUploads, "", "sub/", false, false), {
+    path: `${posixUploads}/sub`, root: posixUploads, mode: "dir",
+  });
+  assert.deepEqual(downloadMod.resolveDownloadTarget(posixUploads, posixExtra, "/data/tg-extra/voice.ogg", false, false), {
+    path: "/data/tg-extra/voice.ogg", root: posixExtra, mode: "auto",
+  });
+  for (const bad of [
+    "../gotd.cli.yaml",
+    "sub/../../outbox.json",
+    "/home/user/.domios/telegram-client/uploads-evil/a.txt",
+    "/home/user/.domios/telegram-client/gotd.cli.yaml",
+    "/etc/passwd",
+    "~/Desktop/evil.txt",
+    "/home/user/.domios/telegram-client/uploads/../secret",
+  ]) {
+    const res = downloadMod.resolveDownloadTarget(posixUploads, posixExtra, bad, false, false);
+    assert.match(res.error || "", /^path-not-allowed:/, `POSIX must refuse ${bad}`);
+  }
+  assert.deepEqual(downloadMod.parseAllowedRoots(posixUploads, "/\nrelative/dir\n/valid/../bad\n/data/ok", false), [
+    posixUploads, "/data/ok",
+  ]);
+
+  // Windows confinement
+  const winUploads = "C:\\Users\\User\\.domios\\telegram-client\\uploads";
+  const winExtra = "D:\\Allowed\\Telegram";
+  assert.deepEqual(downloadMod.resolveDownloadTarget(winUploads, "", "docs\\report.pdf", false, true), {
+    path: `${winUploads}\\docs\\report.pdf`, root: winUploads, mode: "auto",
+  });
+  assert.deepEqual(downloadMod.resolveDownloadTarget(winUploads, winExtra, "c:/users/user/.domios/telegram-client/uploads/Voice.ogg", false, true), {
+    path: "C:\\Users\\User\\.domios\\telegram-client\\uploads\\Voice.ogg", root: winUploads, mode: "auto",
+  });
+  assert.deepEqual(downloadMod.resolveDownloadTarget(winUploads, winExtra, "D:\\Allowed\\Telegram\\sub\\a.bin", false, true), {
+    path: "D:\\Allowed\\Telegram\\sub\\a.bin", root: winExtra, mode: "auto",
+  });
+  for (const bad of [
+    "..\\gotd.cli.yaml",
+    "a\\..\\..\\outbox.json",
+    "C:\\Users\\User\\.domios\\telegram-client\\uploads-evil\\a.txt",
+    "C:\\Users\\User\\.domios\\telegram-client\\gotd.cli.yaml",
+    "C:\\Windows\\System32\\evil.dll",
+    "\\\\?\\C:\\Users\\User\\.domios\\telegram-client\\uploads\\a.txt",
+    "\\\\.\\pipe\\evil",
+    "\\\\server\\share\\file.bin",
+    "C:relative.txt",
+    "C:\\Users\\User\\.domios\\telegram-client\\uploads\\file.txt:ads",
+    "file.txt:stream",
+    "\\rooted-without-drive\\a.txt",
+  ]) {
+    const res = downloadMod.resolveDownloadTarget(winUploads, winExtra, bad, false, true);
+    assert.match(res.error || "", /^path-not-allowed:/, `Windows must refuse ${bad}`);
+  }
+  assert.deepEqual(downloadMod.parseAllowedRoots(winUploads, "C:\\\nD:\\Ok\\Dir", true), [
+    winUploads, "D:\\Ok\\Dir",
+  ]);
+
+  // Post-download path verification catches traversal or escape reported by tg
+  assert.match(downloadMod.verifyDownloadedFilePath("../../gotd.cli.yaml", posixUploads, "dir", posixUploads, false).error, /^path-not-allowed:/);
+  assert.match(downloadMod.verifyDownloadedFilePath("/etc/passwd", posixUploads, "dir", posixUploads, false).error, /^path-not-allowed:/);
+  assert.match(downloadMod.verifyDownloadedFilePath(posixUploads, posixUploads, "dir", posixUploads, false).error, /^path-not-allowed:/);
+  assert.deepEqual(downloadMod.verifyDownloadedFilePath(`${posixUploads}/photo_1.jpg`, posixUploads, "dir", posixUploads, false), {
+    path: `${posixUploads}/photo_1.jpg`, name: "photo_1.jpg",
+  });
+});
+
+test("pure mime inference, failure classification, and token/secret scrubbing", () => {
+  assert.equal(downloadMod.inferMimeType("photo_12.jpg"), "image/jpeg");
+  assert.equal(downloadMod.inferMimeType("voice_7.ogg"), "audio/ogg");
+  assert.equal(downloadMod.inferMimeType("report.pdf"), "application/pdf");
+  assert.equal(downloadMod.inferMimeType("archive.bin"), "application/octet-stream");
+  assert.equal(downloadMod.inferMimeType("archive.bin", "application/vnd.custom+json"), "application/vnd.custom+json");
+
+  assert.equal(downloadMod.classifyDownloadFailure("tg: message #42 not found").kind, "message-not-found");
+  assert.equal(downloadMod.classifyDownloadFailure("tg: message has no downloadable media (*tg.MessageMediaWebPage)").kind, "no-media");
+  assert.equal(downloadMod.classifyDownloadFailure("rpc error: FILE_TOO_BIG").kind, "file-too-large");
+  assert.equal(downloadMod.classifyDownloadFailure("tg: FLOOD_WAIT_25").kind, "rate-limited");
+  assert.equal(downloadMod.classifyDownloadFailure("not authorized: AUTH_KEY_UNREGISTERED").kind, "reauth-needed");
+  assert.equal(downloadMod.classifyDownloadFailure("no active session; run tg login").kind, "not-logged-in");
+
+  const botToken = "123456789:AAHfakeBotTokenSecretValue123456";
+  const scrubbed = downloadMod.scrubDownloadSecrets(
+    `err api=998877 hash=abcdef0123456789abcdef0123456789 bot=${botToken} url=tg://login?token=abc_XYZ-12= auth=Bearer secret-bearer-val`,
+    ["998877", "abcdef0123456789abcdef0123456789"],
+  );
+  for (const leak of ["998877", "abcdef0123456789abcdef0123456789", botToken, "abc_XYZ-12=", "secret-bearer-val"]) {
+    assert.equal(scrubbed.includes(leak), false, `must scrub ${leak} from: ${scrubbed}`);
+  }
+});
+
+test("history preserves structured media markers (type, size, name) so agents can discover downloadable attachments", () => {
+  assert.equal(downloadMod.historyMediaMarker({ id: 1, text: "plain" }), null);
+  assert.deepEqual(downloadMod.historyMediaMarker({ media: "photo" }), { type: "photo", size: null, name: null });
+  assert.deepEqual(
+    downloadMod.historyMediaMarker({ media: "document", media_size: 4096, file_name: "screenshot.png" }),
+    { type: "document", size: 4096, name: "screenshot.png" },
+  );
+  assert.deepEqual(
+    downloadMod.historyMediaMarker({ media: { type: "voice", size: 8192, name: "voice_13.ogg" } }),
+    { type: "voice", size: 8192, name: "voice_13.ogg" },
+  );
+
+  const env = mockHost({
+    historyMessages: [
+      { id: 10, date: 1000, out: false, text: "plain text" },
+      { id: 11, date: 1001, out: false, text: "see attached", media: "document", media_size: 2048, media_name: "spec.pdf" },
+      { id: 12, date: 1002, out: false, media: "photo" },
+      { id: 13, date: 1003, out: false, media: { type: "voice", size: 5120, file_name: "note.ogg" } },
+    ],
+  });
+  try {
+    configureLoggedInFixture(env);
+    const out = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "history", args: ["id:4242", "10"] }).result);
+    assert.deepEqual(
+      out.messages.map((m) => ({ id: m.id, media: m.media || null })),
+      [
+        { id: 10, media: null },
+        { id: 11, media: { type: "document", size: 2048, name: "spec.pdf" } },
+        { id: 12, media: { type: "photo", size: null, name: null } },
+        { id: 13, media: { type: "voice", size: 5120, name: "note.ogg" } },
+      ],
+    );
+  } finally { env.cleanup(); }
+});
+
+test("download saves photos, documents and voice notes under uploadsDir byte-identically with name, size and mime", () => {
+  const env = mockHost({ platform: process.platform, chats: sendFixtureChats });
+  try {
+    configureLoggedInFixture(env);
+    const payloads = {
+      "101": { name: "photo_101.jpg", bytes: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]), mime: "image/jpeg" },
+      "102": { name: "invoice.pdf", bytes: Buffer.from("%PDF-1.7\nfixture-invoice-body\n"), mime: "application/pdf" },
+      "103": { name: "voice_103.ogg", bytes: Buffer.from("OggS\x00\x02fixture-voice-note"), mime: "audio/ogg" },
+    };
+    env.setDownloadHandler(({ outArg, msgId, envelope: wrap }) => {
+      const spec = payloads[msgId];
+      const isDir = existsSync(outArg) && statSync(outArg).isDirectory();
+      const dest = isDir ? join(outArg, spec.name) : outArg;
+      mkdirSync(path.dirname(dest), { recursive: true });
+      writeFileSync(dest, spec.bytes);
+      return { code: 0, stdout: wrap({ path: dest, size: spec.bytes.length }), stderr: "" };
+    });
+
+    const uploadsDir = join(env.root, "uploads");
+    for (const [msgId, spec] of Object.entries(payloads)) {
+      const reply = plugin.onAgentCommand({ sessionId: "s", verb: "download", args: ["id:4242", msgId] });
+      assert.equal(reply.error, undefined, reply.error);
+      const data = JSON.parse(reply.result);
+      assert.equal(data.status, "downloaded");
+      assert.equal(data.chatId, "id:4242");
+      assert.equal(data.messageId, msgId);
+      assert.equal(data.name, spec.name);
+      assert.equal(data.size, spec.bytes.length);
+      assert.equal(data.mime, spec.mime);
+      assert.equal(path.dirname(data.path).toLowerCase(), uploadsDir.toLowerCase());
+      const diskHash = crypto.createHash("sha256").update(readFileSync(data.path)).digest("hex");
+      const expectedHash = crypto.createHash("sha256").update(spec.bytes).digest("hex");
+      assert.equal(diskHash, expectedHash, "downloaded bytes match sha256");
+    }
+
+    // Chat name resolution + Saved Messages + relative --out file path
+    const byName = JSON.parse(plugin.onAgentCommand({
+      sessionId: "s", verb: "download", args: ["Anna Ivanova", "102", "--out", "nested/custom-invoice.pdf"],
+    }).result);
+    assert.equal(byName.chatId, "id:4242");
+    assert.equal(byName.name, "custom-invoice.pdf");
+    assert.equal(readFileSync(byName.path).equals(payloads["102"].bytes), true);
+
+    const saved = JSON.parse(plugin.onAgentCommand({
+      sessionId: "s", verb: "download", args: ["me", "103", "--dir", "voice-notes"],
+    }).result);
+    assert.equal(saved.chatId, "me");
+    assert.equal(saved.name, "voice_103.ogg");
+    assert.equal(saved.mime, "audio/ogg");
+    assert.equal(downloadCalls(env).pop().words[4], "me");
+  } finally { env.cleanup(); }
+});
+
+test("download accepts owner-configured downloadAllowedDirs and refuses traversal, outside paths, and symlink escapes", () => {
+  const extraRoot = mkdtempSync(join(os.tmpdir(), "tg-download-extra-"));
+  const outsideDir = mkdtempSync(join(os.tmpdir(), "tg-download-outside-"));
+  const env = mockHost({
+    platform: process.platform,
+    chats: sendFixtureChats,
+    settings: { fileMaxMiB: 50, downloadAllowedDirs: extraRoot },
+  });
+  try {
+    configureLoggedInFixture(env);
+    // Allowed extra dir succeeds
+    const inExtra = plugin.onAgentCommand({
+      sessionId: "s", verb: "download", args: ["id:4242", "55", "--out", join(extraRoot, "ok.jpg")],
+    });
+    assert.equal(inExtra.error, undefined, inExtra.error);
+    assert.equal(existsSync(JSON.parse(inExtra.result).path), true);
+
+    const callsBefore = downloadCalls(env).length;
+    // Traversal and outside-root requests are refused BEFORE running tg
+    for (const badOut of [
+      "../gotd.cli.yaml",
+      join(env.root, "gotd.cli.yaml"),
+      join(outsideDir, "escape.jpg"),
+      `${join(env.root, "uploads")}-evil${path.sep}escape.jpg`,
+    ]) {
+      const refused = plugin.onAgentCommand({ sessionId: "s", verb: "download", args: ["id:4242", "55", "--out", badOut] });
+      assert.match(refused.error, /^path-not-allowed:/, `must refuse ${badOut}`);
+    }
+    assert.equal(downloadCalls(env).length, callsBefore, "refused paths must never invoke tg");
+
+    // Pre-exec symlink escape inside uploadsDir is refused before running tg
+    const origIsSymlink = host.fs.isSymlink;
+    const origCanonical = host.fs.canonicalPath;
+    const linkDir = join(env.root, "uploads", "escape-link");
+    mkdirSync(linkDir, { recursive: true });
+    host.fs.isSymlink = (file) => path.normalize(file).toLowerCase() === path.normalize(linkDir).toLowerCase() ? true : origIsSymlink(file);
+    const symRefused = plugin.onAgentCommand({
+      sessionId: "s", verb: "download", args: ["id:4242", "55", "--out", join(linkDir, "file.jpg")],
+    });
+    assert.match(symRefused.error, /^path-not-allowed:.*symbolic link/i);
+    assert.equal(downloadCalls(env).length, callsBefore, "symlink target must not invoke tg");
+
+    // Post-exec canonicalPath escape (tg writes through a symlink resolving outside root) is refused
+    host.fs.isSymlink = origIsSymlink;
+    host.fs.canonicalPath = (file) => {
+      if (file.endsWith("escaped.jpg")) return join(outsideDir, "escaped.jpg");
+      return origCanonical(file);
+    };
+    const postEscape = plugin.onAgentCommand({
+      sessionId: "s", verb: "download", args: ["id:4242", "55", "--out", "escaped.jpg"],
+    });
+    assert.match(postEscape.error, /^path-not-allowed:/);
+  } finally {
+    env.cleanup();
+    rmSync(extraRoot, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test("download enforces size limits, removes oversized files, maps tg errors, and never leaks secrets or bot tokens", () => {
+  const apiId = "77665544";
+  const apiHash = "0123456789abcdef0123456789abcdef";
+  const botToken = "987654321:AAHSecretBotTokenNeverPrintThis12345";
+  const env = mockHost({
+    platform: process.platform,
+    chats: sendFixtureChats,
+    secrets: { api_id: apiId, api_hash: apiHash },
+    settings: { fileMaxMiB: 1 },
+  });
+  try {
+    configureLoggedInFixture(env);
+    // Oversized file over --max-bytes is removed from disk and refused with file-too-large
+    let writtenOversized = "";
+    env.setDownloadHandler(({ outArg, envelope: wrap }) => {
+      const dest = join(outArg, "big.pdf");
+      writeFileSync(dest, Buffer.alloc(2048, 0x41));
+      writtenOversized = dest;
+      return { code: 0, stdout: wrap({ path: dest, size: 2048 }), stderr: "" };
+    });
+    const tooBig = plugin.onAgentCommand({
+      sessionId: "s", verb: "download", args: ["id:4242", "80", "--max-bytes", "1024"],
+    });
+    assert.match(tooBig.error, /^file-too-large:.*removed/i);
+    assert.equal(existsSync(writtenOversized), false, "oversized file must be removed");
+
+    // Upstream errors map honestly and scrub secrets + bot tokens
+    for (const [stderr, expected] of [
+      [`tg: message #81 not found (api=${apiId} hash=${apiHash} token=${botToken})`, /^message-not-found:/],
+      [`tg: message has no downloadable media (*tg.MessageMediaEmpty) ${botToken}`, /^no-media:/],
+      [`tg: rpc error: FILE_TOO_BIG ${apiHash}`, /^file-too-large:/],
+      [`tg: FLOOD_WAIT_12 ${botToken}`, /^rate-limited:/],
+      [`tg: not authorized: SESSION_REVOKED ${apiHash}`, /^reauth-needed:/],
+    ]) {
+      env.setDownloadHandler(() => ({ code: 1, stdout: "", stderr }));
+      const failed = plugin.onAgentCommand({ sessionId: "s", verb: "download", args: ["id:4242", "81"] });
+      assert.match(failed.error, expected, stderr);
+      for (const secret of [apiId, apiHash, botToken]) {
+        assert.equal(failed.error.includes(secret), false, `error leaked secret ${secret}: ${failed.error}`);
+      }
+    }
+
+    // Ambiguous chat name refuses without running tg
+    const before = downloadCalls(env).length;
+    const amb = plugin.onAgentCommand({ sessionId: "s", verb: "download", args: ["anna", "81"] });
+    assert.match(amb.error, /^invalid-request: Several chats match "anna".*nothing was downloaded/);
+    assert.equal(downloadCalls(env).length, before);
+  } finally { env.cleanup(); }
+});
+
+test("manifest, docs, package and channel agree on download verb and version 1.0.10", () => {
+  const manifest = JSON.parse(readFileSync(join(__dirname, "plugin.json"), "utf8"));
+  const pkg = JSON.parse(readFileSync(join(__dirname, "package.json"), "utf8"));
+  const channel = JSON.parse(readFileSync(join(__dirname, "..", "channel.json"), "utf8"));
+  const channelEntry = channel.plugins.find((entry) => entry.id === "telegram-client");
+  assert.equal(manifest.version, "1.0.10");
+  assert.equal(pkg.version, manifest.version);
+  assert.equal(channelEntry.version, manifest.version);
+  assert.ok(manifest.agentVerbs.some((v) => v.startsWith("download ")), "agentVerbs lists download");
+  assert.equal(manifest.agentReadOnlyVerbs.includes("download"), false, "download writes a file so it is not read-only");
+  assert.match(manifest.configHelp, /`download <chat-id-or-name> <message-id>/);
+  assert.match(readFileSync(join(__dirname, "AGENT.md"), "utf8"), /`download <chat-id-or-name> <message-id>/);
+  assert.match(readFileSync(join(__dirname, "README.md"), "utf8"), /`download <chat-id-or-name> <message-id>/);
 });
 
 async function main() {
