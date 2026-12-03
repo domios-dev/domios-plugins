@@ -30,10 +30,13 @@ export type NextLoginAction =
   | "start-login";
 
 const PROMPT_LABEL = /^(.*\S)\s*:\s*$/;
-const LIVE_2FA_PROMPT = /^2FA password:\s*$/i;
-const LIVE_CODE_PROMPT = /^Code(?:\s*\((sent via [^)]+)\))?:\s*$/i;
-const LIVE_PHONE_PROMPT = /^Phone(?:\s*\([^)]+\))?:\s*$/i;
-const INVALID_PASSWORD_RETRY = /^Invalid password,\s*try again\.?$/i;
+// With piped stdin (no TTY echo), tg writes consecutive prompts on the same stderr line
+// without an intervening newline (e.g. "Phone (...): Code (sent via Telegram): ").
+const LIVE_2FA_PROMPT = /(?:^|:\s+)2FA password:\s*$/i;
+const LIVE_CODE_PROMPT = /(?:^|:\s+)(Code(?:\s*\((sent via [^)]+)\))?):\s*$/i;
+const LIVE_PHONE_PROMPT = /(?:^|:\s+)(Phone(?:\s*\([^)]+\))?):\s*$/i;
+const INVALID_PASSWORD_RETRY = /(?:^|:\s+)Invalid password,\s*try again\.?$/i;
+const TRAILING_KNOWN_PROMPT = /(?:^|:\s+)((?:2FA password|Code(?:\s*\([^)]+\))?|Phone(?:\s*\([^)]+\))?)):\s*$/i;
 
 export function inputSlotForStep(step: LoginStep | null | undefined): { slot: LoginInputSlot; kind: LoginInputKind } | null {
   if (!step || !step.submittable) return null;
@@ -85,11 +88,13 @@ function matchLivePrompt(line: string, prevCompleteLine: string): LoginStep | nu
     const retry = INVALID_PASSWORD_RETRY.test(stripAnsi(prevCompleteLine).trim());
     return stepForPrompt("2FA password", retry, true);
   }
-  if (LIVE_CODE_PROMPT.test(clean)) {
-    return stepForPrompt(clean.replace(/:\s*$/, ""), false, true);
+  const codeMatch = clean.match(LIVE_CODE_PROMPT);
+  if (codeMatch) {
+    return stepForPrompt(codeMatch[1], false, true);
   }
-  if (LIVE_PHONE_PROMPT.test(clean)) {
-    return stepForPrompt(clean.replace(/:\s*$/, ""), false, true);
+  const phoneMatch = clean.match(LIVE_PHONE_PROMPT);
+  if (phoneMatch) {
+    return stepForPrompt(phoneMatch[1], false, true);
   }
   return null;
 }
@@ -97,9 +102,19 @@ function matchLivePrompt(line: string, prevCompleteLine: string): LoginStep | nu
 function classifyFinalLine(last: string): LoginOutcome | null {
   if (!last) return null;
   const prompted = last.match(/^(.*?:)\s*tg: (.*)$/);
-  if (prompted && prompted[1].trim() && /\bEOF\b/.test(prompted[2])) {
-    const label = prompted[1].match(PROMPT_LABEL);
-    if (label) return { phase: "input-required", step: stepForPrompt(label[1], false, false) };
+  if (prompted && prompted[1].trim()) {
+    const failure = prompted[2].trim();
+    if (/\bEOF\b/.test(failure)) {
+      const prefix = prompted[1].trim();
+      const known = prefix.match(TRAILING_KNOWN_PROMPT);
+      if (known) return { phase: "input-required", step: stepForPrompt(known[1], false, false) };
+      const label = prefix.match(PROMPT_LABEL);
+      if (label) return { phase: "input-required", step: stepForPrompt(label[1], false, false) };
+    }
+    if (/2fa password/i.test(failure) && /invalid password|PASSWORD_HASH_INVALID/i.test(failure)) {
+      return { phase: "input-required", step: stepForPrompt("2FA password", true, false) };
+    }
+    return { phase: "failed", failure };
   }
   if (/^tg: /.test(last)) {
     const failure = last.slice(4).trim();

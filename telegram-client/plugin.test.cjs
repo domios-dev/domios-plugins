@@ -2417,6 +2417,263 @@ test("health reports uploadsDir and send-file outside runtimeDir tells the calle
   } finally { env.cleanup(); }
 });
 
+test("pure cancel recovery, poll liveness, config init decisions, and piped-stdin concatenated prompts", () => {
+  // Job-unavailable and poll-running helpers.
+  assert.equal(loginFlight.isJobUnavailableError("await job is foreign, unavailable or denied"), true);
+  assert.equal(loginFlight.isJobUnavailableError("host job belongs to another invocation"), true);
+  assert.equal(loginFlight.isJobUnavailableError("exec job not found"), true);
+  assert.equal(loginFlight.isJobUnavailableError("exec is no longer running"), true);
+  assert.equal(loginFlight.isJobUnavailableError("permission denied writing file"), false);
+
+  assert.equal(loginFlight.isPollStillRunning({ done: false }), true);
+  assert.equal(loginFlight.isPollStillRunning({ done: true }), false);
+  assert.equal(loginFlight.isPollStillRunning({ error: "host job belongs to another invocation" }), false);
+  assert.equal(loginFlight.isPollStillRunning({ done: false, error: "unavailable" }), false);
+  assert.equal(loginFlight.isPollStillRunning(null), false);
+
+  // Config-init decision matrix.
+  assert.deepEqual(loginFlight.decideConfigInit({ configFileExists: true }), { action: "ready" });
+  assert.deepEqual(loginFlight.decideConfigInit({ configFileExists: false }), { action: "probe" });
+  assert.deepEqual(
+    loginFlight.decideConfigInit({ configFileExists: false, accountsProbed: true, accountsProbeError: null }),
+    { action: "ready" },
+  );
+  assert.deepEqual(
+    loginFlight.decideConfigInit({
+      configFileExists: false,
+      accountsProbed: true,
+      accountsProbeError: "tg: no config at /tmp/gotd.cli.yaml; run `tg init` first",
+    }),
+    { action: "init" },
+  );
+  assert.deepEqual(
+    loginFlight.decideConfigInit({
+      configFileExists: false,
+      accountsProbed: true,
+      accountsProbeError: "permission denied",
+    }),
+    { action: "error", error: "permission denied" },
+  );
+
+  // Piped stdin (no TTY echo): consecutive prompts and tg errors land on the same stderr line.
+  const sameLineCode = steps.classifyLoginOutput(
+    "Phone (international, e.g. +123456789): Code (sent via Telegram): ",
+    { liveStdin: true },
+  );
+  assert.equal(sameLineCode.phase, "input-required");
+  assert.equal(sameLineCode.step.kind, "code");
+  assert.equal(sameLineCode.step.liveStdin, true);
+  assert.equal(sameLineCode.step.prompt, "Enter the code sent via Telegram");
+
+  const sameLinePw = steps.classifyLoginOutput(
+    "Phone (international, e.g. +123456789): Code (sent via Telegram): 2FA password: ",
+    { liveStdin: true },
+  );
+  assert.equal(sameLinePw.phase, "input-required");
+  assert.equal(sameLinePw.step.kind, "password");
+  assert.equal(sameLinePw.step.retry, false);
+  assert.equal(sameLinePw.step.liveStdin, true);
+
+  const sameLinePwRetry = steps.classifyLoginOutput(
+    "Phone (international, e.g. +123456789): Code (sent via Telegram): 2FA password: Invalid password, try again.\n2FA password: ",
+    { liveStdin: true },
+  );
+  assert.equal(sameLinePwRetry.phase, "input-required");
+  assert.equal(sameLinePwRetry.step.kind, "password");
+  assert.equal(sameLinePwRetry.step.retry, true);
+
+  const sameLineError = steps.classifyLoginOutput(
+    "Phone (international, e.g. +123456789): tg: callback: phone login: send code: rpc error code 400: API_ID_INVALID\n",
+    { liveStdin: true },
+  );
+  assert.deepEqual(sameLineError, {
+    phase: "failed",
+    failure: "callback: phone login: send code: rpc error code 400: API_ID_INVALID",
+  });
+
+  // Partial concatenated prompt prefix must not fire prematurely.
+  assert.deepEqual(
+    steps.classifyLoginOutput("Phone (international, e.g. +123456789): Code (sent via", { liveStdin: true }),
+    { phase: "running" },
+  );
+});
+
+test("cancelLoginJob never polls or awaits a closed job, treats unavailable as gone, and always clears state", () => {
+  const env = mockHost({
+    loginPending: true,
+    loginLog: "Phone (international, e.g. +123456789): ",
+    secrets: { api_id: "887766", api_hash: "1234567890abcdef1234567890abcdef" },
+    execWrite: true,
+  });
+  try {
+    plugin.__test_resetLoginJobs();
+    const first = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login", args: [] }).result);
+    assert.equal(first.method, "code");
+    assert.ok(existsSync(join(env.root, "login-state-default.json")));
+
+    // Simulate Domios 1.24 host where execClose throws "unavailable", execPoll on the
+    // closed job returns a cross-invocation error without `done`, and awaitJob would
+    // throw the fatal VmError ("await job is foreign, unavailable or denied").
+    const origClose = host.exec.close;
+    const origPoll = host.exec.poll;
+    let polledClosedJob = false;
+    let awaitedClosedJob = false;
+    host.exec.close = (id) => {
+      origClose(id);
+      if (id === first.jobId) throw new Error("job unavailable");
+    };
+    host.exec.poll = (id) => {
+      if (id === first.jobId) {
+        polledClosedJob = true;
+        return { error: "host job belongs to another invocation" };
+      }
+      return origPoll(id);
+    };
+    host.awaitJob = (id) => {
+      if (id === first.jobId) {
+        awaitedClosedJob = true;
+        throw new Error("plugin script error: await job is foreign, unavailable or denied");
+      }
+      throw new Error(`unexpected awaitJob(${id})`);
+    };
+
+    // Second login cancels the stale job without throwing or wedging and starts fresh.
+    const second = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login", args: [] }).result);
+    assert.notEqual(second.jobId, first.jobId);
+    assert.equal(second.method, "code");
+    assert.equal(second.next, "ask-phone");
+    assert.equal(polledClosedJob, false, "cancelLoginJob must never poll a closed job");
+    assert.equal(awaitedClosedJob, false, "cancelLoginJob must never await a closed job");
+    assert.match(plugin.__test_loginPoll(first.jobId).error, /Unknown login job/);
+
+    // Direct cancelLoginJob with throwing execClose still clears both in-memory & persisted state.
+    host.exec.close = () => { throw new Error("await job is foreign, unavailable or denied"); };
+    const p = plugin.__test_paths();
+    plugin.__test_cancelLoginJob(p, "default", second.jobId, null);
+    assert.match(plugin.__test_loginPoll(second.jobId).error, /Unknown login job/);
+    assert.equal(existsSync(join(env.root, "login-state-default.json")), false);
+  } finally { env.cleanup(); }
+});
+
+test("ensureAccount runs tg init via env when gotd.cli.yaml is missing even if config_initialized secret is stale true", () => {
+  const apiId = "55443322";
+  const apiHash = "fedcba9876543210fedcba9876543210";
+  const env = mockHost({
+    loginPending: true,
+    loginLog: "Phone (international, e.g. +123456789): ",
+    // Stale config_initialized marker in secrets, but NO gotd.cli.yaml on disk!
+    secrets: { api_id: apiId, api_hash: apiHash, config_initialized: "true" },
+    execWrite: true,
+  });
+  try {
+    plugin.__test_resetLoginJobs();
+    assert.equal(existsSync(env.config), false, "gotd.cli.yaml starts missing on disk");
+    const started = plugin.onAgentCommand({ sessionId: "s", verb: "login", args: ["--code"] });
+    assert.equal(started.error, undefined, started.error);
+    const parsed = JSON.parse(started.result);
+    assert.equal(parsed.method, "code");
+    assert.equal(parsed.next, "ask-phone");
+    assert.equal(parsed.inputSlot, "login_phone");
+
+    const initCall = env.calls.find((call) => call.words[0] === "init");
+    assert.ok(initCall, "ensureAccount must run tg init when gotd.cli.yaml is missing");
+    assert.equal(initCall.env.APP_ID, apiId);
+    assert.equal(initCall.env.APP_HASH, apiHash);
+    assert.equal(existsSync(env.config), true, "gotd.cli.yaml created by tg init");
+    for (const call of env.calls) {
+      for (const arg of call.args) {
+        assert.equal(arg.includes(apiId), false, `apiId must never enter argv: ${arg}`);
+        assert.equal(arg.includes(apiHash), false, `apiHash must never enter argv: ${arg}`);
+      }
+    }
+
+    // When gotd.cli.yaml DOES exist on disk but host sandbox hides it from fileExists
+    // (declared credential file), ensureAccount probes `tg accounts` and does NOT re-run `tg init`.
+    const initCountBefore = env.calls.filter((call) => call.words[0] === "init").length;
+    host.fs.fileExists = (file) => file !== env.config && existsSync(file);
+    const ensured = plugin.__test_ensureAccount("default", apiId, apiHash);
+    assert.equal(ensured.error, undefined, ensured.error);
+    assert.equal(env.calls.filter((call) => call.words[0] === "init").length, initCountBefore, "existing hidden config is not re-initialized");
+  } finally { env.cleanup(); }
+});
+
+test("Domios 1.24 detached spawn semantics: loginPoll never closes live detached tg and same-line phone/code/2FA prompts complete via plugin-input", () => {
+  const phone = "+37129998877";
+  const code = "54321";
+  const password = "live-124-2fa-password";
+  const liveDetached = new Set();
+  const env = mockHost({
+    loginPending: false, // Domios 1.24 spawn_detached returns { done: true, code: 0 } immediately!
+    loginLog: "Phone (international, e.g. +123456789): ",
+    secrets: { api_id: "887766", api_hash: "1234567890abcdef1234567890abcdef" },
+    execWrite(id, data, close, ctx) {
+      if (!liveDetached.has(id)) return { ok: false, error: "exec job not found" };
+      ctx.execWrites.push({ id, data, close });
+      return { ok: true };
+    },
+  });
+  try {
+    plugin.__test_resetLoginJobs();
+    const origStart = host.exec.start;
+    const origClose = host.exec.close;
+    const origPoll = host.exec.poll;
+    const consumedPolls = new Set();
+    host.exec.start = (opts) => {
+      const started = origStart(opts);
+      if (opts.detach && started.jobId) liveDetached.add(started.jobId);
+      return started;
+    };
+    host.exec.close = (id) => {
+      // On Domios 1.24, execClose kills the detached child process tree immediately.
+      liveDetached.delete(id);
+      return origClose(id);
+    };
+    host.exec.poll = (id) => {
+      if (consumedPolls.has(id)) return { error: "host job belongs to another invocation" };
+      const res = origPoll(id);
+      if (res && res.done) consumedPolls.add(id);
+      return res;
+    };
+
+    // Primary login (no flags) chooses code login and leaves detached tg ALIVE.
+    const started = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login", args: [] }).result);
+    assert.equal(started.method, "code");
+    assert.equal(started.next, "ask-phone");
+    assert.equal(started.inputSlot, "login_phone");
+    assert.equal(started.inputKind, "token");
+    assert.match(started.message, /plugin-input:telegram-client:login_phone/);
+    assert.equal(liveDetached.has(started.jobId), true, "loginPoll must NOT execClose a live detached login job");
+
+    // Owner submits phone via plugin-input; tg prints Code prompt on the SAME line (piped stdin).
+    assert.deepEqual(plugin.onPluginInput({ slot: "login_phone", kind: "token", requestId: "r1", value: phone }), { ok: true });
+    env.appendLoginLog(started.jobId, "Code (sent via Telegram): ");
+    const askCode = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login-status", args: [] }).result);
+    assert.equal(askCode.next, "ask-code");
+    assert.equal(askCode.inputSlot, "login_code");
+    assert.equal(askCode.inputKind, "code");
+    assert.match(askCode.message, /plugin-input:telegram-client:login_code/);
+
+    // Owner submits code via plugin-input; tg prints 2FA prompt on the SAME line.
+    assert.deepEqual(plugin.onPluginInput({ slot: "login_code", kind: "code", requestId: "r2", value: code }), { ok: true });
+    env.appendLoginLog(started.jobId, "2FA password: ");
+    const askPw = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login-status", args: [] }).result);
+    assert.equal(askPw.state, "password-required");
+    assert.equal(askPw.next, "ask-password");
+    assert.equal(askPw.inputSlot, "login_password");
+    assert.equal(askPw.inputKind, "password");
+    assert.match(askPw.message, /plugin-input:telegram-client:login_password/);
+
+    // Owner submits 2FA password via plugin-input; tg outputs identity JSON.
+    assert.deepEqual(plugin.onPluginInput({ slot: "login_password", kind: "password", requestId: "r3", value: password }), { ok: true });
+    env.appendLoginLog(started.jobId, `${envelope({ id: 777, first_name: "Owner" })}\n`);
+    const done = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login-status", args: [] }).result);
+    assert.equal(done.state, "logged-in");
+    assert.equal(done.next, "done");
+    assert.equal(liveDetached.has(started.jobId), false, "completed login job is closed after sign-in finishes");
+    assert.deepEqual(env.execWrites.map((w) => w.data), [`${phone}\n`, `${code}\n`, `${password}\n`]);
+  } finally { env.cleanup(); }
+});
+
 async function main() {
   let failures = 0;
   for (const [name, fn] of tests) {

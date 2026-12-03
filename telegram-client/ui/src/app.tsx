@@ -90,7 +90,7 @@ export function App() {
       setApiHash("");
       setTwoFactorPassword("");
       setHealth((current) => current ? { ...current, loginStep: null } : current);
-      setMessage(result.message || "Login started. Select Show QR to view the code.");
+      setMessage(result.message || "Sign-in started. Follow the next prompt below.");
     } catch (error) {
       setMessage(String(error));
     } finally {
@@ -118,7 +118,7 @@ export function App() {
       await refresh();
     } else {
       if (result.jobId) setJobId(result.jobId);
-      setMessage("Login is running. Scan the latest QR shown below; this page checks progress automatically.");
+      setMessage("Sign-in is running; this page checks progress automatically.");
     }
   }
 
@@ -316,9 +316,9 @@ export function App() {
       </label>
       <Actions>
         <Btn kind="primary" disabled={busy || (showCredentialInputs && (!apiId || !apiHash)) || !confirmed} onClick={() => void startLogin()}>
-          {busy ? "Working…" : "Start QR login"}
+          {busy ? "Working…" : "Start sign-in"}
         </Btn>
-        {jobId && <Btn disabled={busy} onClick={() => void pollLogin()}>Show QR</Btn>}
+        {jobId && <Btn disabled={busy} onClick={() => void pollLogin()}>Check progress</Btn>}
       </Actions>
       {loginOutput && <pre aria-label="Login progress" style={{ ...codeBlock, maxHeight: 280, overflow: "auto", background: "rgba(0,0,0,.24)" }}>{loginOutput}</pre>}
     </>
@@ -345,7 +345,7 @@ export function App() {
           </Actions>
         </Section>
       ) : (
-        <Section title="Sign in" hint="Sign in with a QR code from the Telegram app on your phone.">
+        <Section title="Sign in" hint="Sign in with your phone number and Telegram code (or QR code on older hosts).">
           {accounts.length > 0 && <AccountList accounts={accounts} busy={busy} onUse={(id) => void selectAccount(id)} />}
           {loginForm}
         </Section>
