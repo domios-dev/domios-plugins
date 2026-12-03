@@ -82,6 +82,38 @@ export function isExecWriteUnsupportedError(error: unknown): boolean {
   return /unknown variant.*execWrite|unknown op.*execWrite|no host operation.*execWrite|execWrite.*not (?:supported|implemented)|unsupported.*execWrite/i.test(text);
 }
 
+export function isJobUnavailableError(error: unknown): boolean {
+  const text = String(error && typeof error === "object" && "message" in error ? (error as { message?: unknown }).message : error || "");
+  return /unavailable|not found|missing job|unknown job|no such job|belongs to another invocation|foreign|already closed|no longer running/i.test(text);
+}
+
+export function isPollStillRunning(polled: { done?: boolean; error?: string } | null | undefined): boolean {
+  return !!(polled && polled.done === false && !polled.error);
+}
+
+export function isMissingConfigError(error: unknown): boolean {
+  const text = String(error && typeof error === "object" && "message" in error ? (error as { message?: unknown }).message : error || "");
+  return /no config at .*tg init|run [`'"]?tg init[`'"]? first/i.test(text);
+}
+
+export type ConfigInitDecision =
+  | { action: "ready" }
+  | { action: "probe" }
+  | { action: "init" }
+  | { action: "error"; error: string };
+
+export function decideConfigInit(input: {
+  configFileExists: boolean;
+  accountsProbed?: boolean;
+  accountsProbeError?: string | null;
+}): ConfigInitDecision {
+  if (input.configFileExists) return { action: "ready" };
+  if (!input.accountsProbed) return { action: "probe" };
+  if (!input.accountsProbeError) return { action: "ready" };
+  if (isMissingConfigError(input.accountsProbeError)) return { action: "init" };
+  return { action: "error", error: input.accountsProbeError };
+}
+
 export function chooseLoginMethod(input: {
   requested: "auto" | LoginMethod;
   execWriteSupported: boolean;

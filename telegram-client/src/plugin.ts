@@ -5,9 +5,12 @@ import { qrSvg } from "./qr";
 import { extractLatestQrLink } from "./login-qr";
 import {
   chooseLoginMethod,
+  decideConfigInit,
   decideLoginFlight,
   decideReloadAdoption,
   isExecWriteUnsupportedError,
+  isJobUnavailableError,
+  isPollStillRunning,
   parsePersistedLoginJob,
   scrubSecrets,
   type LoginMethod,
@@ -1216,7 +1219,7 @@ function* status(): HostIoSteps<any> {
     const wasConfigured = (yield* ioValue<string | null>({ op: "secretGet", name: "configured_once" })) === "true";
     return {
       state: wasConfigured ? "logged-out" : "installed-but-not-configured",
-      message: wasConfigured ? "Signed out. Store your Telegram API ID and hash again, then start QR login." : "Store your own Telegram API ID and hash (secrets api_id and api_hash), then start QR login.",
+      message: wasConfigured ? "Signed out. Store your Telegram API ID and hash again, then start login." : "Store your own Telegram API ID and hash (secrets api_id and api_hash), then start login.",
       storage, accounts: [], currentAccount: null,
     };
   }
@@ -1224,8 +1227,8 @@ function* status(): HostIoSteps<any> {
   if (listed.error) {
     const state = authFailure(listed.error) ? "reauth-needed" : "logged-out";
     const message = state === "reauth-needed"
-      ? "Telegram needs authorization again. Start QR login again."
-      : "Telegram account config could not be read. Store your own API credentials again, then start QR login.";
+      ? "Telegram needs authorization again. Start login again."
+      : "Telegram account config could not be read. Store your own API credentials again, then start login.";
     return { state, message, storage, accounts: [], currentAccount: null };
   }
   const result = (yield* jsonCommand(["whoami"]));
@@ -1244,9 +1247,9 @@ function* status(): HostIoSteps<any> {
     const hasSession = active && active.hasSession;
     const state = authFailure(result.error) ? "reauth-needed" : (hasSession ? "logged-in" : "logged-out");
     const message = state === "reauth-needed"
-      ? "The Telegram session expired or was revoked. Start QR login again."
+      ? "The Telegram session expired or was revoked. Start login again."
       : state === "logged-out"
-        ? "No signed-in Telegram session is selected. Start QR login."
+        ? "No signed-in Telegram session is selected. Start login."
         : "A session is present, but Telegram could not be reached. Refresh status when the connection is available.";
     return { state, message, storage, accounts: accountRows, currentAccount: active && active.label, resolvedAccount: null };
   }
@@ -1264,23 +1267,34 @@ function* ensureAccount(label: string, apiId: string, apiHash: string): HostIoSt
   const p = paths();
   if (!p) return { error: "The host home directory is unavailable." };
   if (!(yield* host.io.fs.fileExists(p.binDir))) return { error: notInstalledMessage(p) };
-  let configExists = false;
-  try { configExists = (yield* ioValue<string | null>({ op: "secretGet", name: "config_initialized" })) === "true"; } catch { configExists = false; }
-  if (!configExists) {
+  // Always verify that gotd.cli.yaml actually exists on disk rather than trusting
+  // the config_initialized secret alone. Declared credential files can be hidden
+  // from fileExists by the host sandbox, so fall back to `tg accounts` when
+  // fileExists returns false, and run `tg init` with env credentials when missing.
+  let configFileExists = false;
+  try { configFileExists = !!(yield* host.io.fs.fileExists(p.config)); } catch { configFileExists = false; }
+  let decision = decideConfigInit({ configFileExists });
+  if (decision.action === "probe") {
     const existing = (yield* jsonCommand(["accounts"]));
-    if (!existing.error) {
-      configExists = true;
-      try { if (!(yield* ioValue<boolean>({ op: "secretSet", name: "config_initialized", value: "true" }))) return { error: "Could not record Telegram config state in the host secret store." }; }
-      catch { return { error: "Could not record Telegram config state in the host secret store." }; }
-    } else if (!/no config at .*tg init first|run `tg init` first/i.test(existing.error)) {
-      return { error: existing.error };
-    }
+    decision = decideConfigInit({
+      configFileExists: false,
+      accountsProbed: true,
+      accountsProbeError: existing.error || null,
+    });
   }
-  if (!configExists) {
+  if (decision.action === "error") return { error: decision.error };
+  if (decision.action === "init") {
     const init = (yield* runTg(["init"], { APP_ID: apiId, APP_HASH: apiHash }));
     if (!init.ok) return { error: (yield* safeError(init)) };
-    try { if (!(yield* ioValue<boolean>({ op: "secretSet", name: "config_initialized", value: "true" }))) return { error: "tg created the config, but CodeTerm could not record its state. Retry login to recover." }; }
-    catch { return { error: "tg created the config, but CodeTerm could not record its state. Retry login to recover." }; }
+  }
+  let markerSet = false;
+  try { markerSet = (yield* ioValue<string | null>({ op: "secretGet", name: "config_initialized" })) === "true"; } catch { markerSet = false; }
+  if (!markerSet) {
+    const failMsg = decision.action === "init"
+      ? "tg created the config, but CodeTerm could not record its state. Retry login to recover."
+      : "Could not record Telegram config state in the host secret store.";
+    try { if (!(yield* ioValue<boolean>({ op: "secretSet", name: "config_initialized", value: "true" }))) return { error: failMsg }; }
+    catch { return { error: failMsg }; }
   }
   if (label !== "default") {
     const listed = (yield* accountLabels());
@@ -1433,7 +1447,12 @@ function* adoptPersistedLoginJobs(): HostIoSteps<ActiveLoginJob | null> {
     }
     let polled: PollResult | null = null;
     try { polled = (yield* ioValue<HostIoResult<"execPoll">>({ op: "execPoll", job: persisted.jobId })); } catch { polled = null; }
-    const hostRunning = !!(polled && !polled.done);
+    const pollRunning = isPollStillRunning(polled);
+    let hostRunning = pollRunning;
+    if (!hostRunning && persisted.interactiveStdin) {
+      const probe = (yield* execWrite(persisted.jobId, ""));
+      if (probe.ok) hostRunning = true;
+    }
     const rawLog = (yield* host.io.fs.readFileTail(persisted.logFile, LOGIN_LOG_TAIL_BYTES)) || "";
     const identity = loginIdentity(rawLog);
     const eofOutcome = classifyLoginOutput(rawLog, { liveStdin: false, exited: true });
@@ -1450,7 +1469,7 @@ function* adoptPersistedLoginJobs(): HostIoSteps<ActiveLoginJob | null> {
         logFile: persisted.logFile,
         method: persisted.method,
         interactiveStdin: persisted.interactiveStdin,
-        launchPending: true,
+        launchPending: pollRunning,
         startedAt: persisted.startedAt,
         answeredLogLength: persisted.answeredLogLength,
         answeredStepKind: persisted.answeredStepKind,
@@ -1494,7 +1513,7 @@ function* loginStart(args: any, fromAgent = false): HostIoSteps<any> {
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(label) || label === "all") return { error: "Account label must use letters, numbers, hyphens, or underscores." };
   const requestedMethod: "auto" | LoginMethod = args.method === "code" || args.method === "qr" || args.method === "auto"
     ? args.method
-    : (fromAgent ? "auto" : "qr");
+    : "auto";
   const execWriteSupported = (yield* detectExecWrite());
   const chosen = chooseLoginMethod({ requested: requestedMethod, execWriteSupported });
   if (!chosen.ok) return { error: chosen.error };
@@ -1609,27 +1628,31 @@ function stepMessage(step: LoginStep): string {
   return `Telegram asked for one more sign-in step (${step.prompt}). The pinned tg release cannot accept it outside an interactive terminal, so tell the user, then start login again or finish in the Telegram Client view.`;
 }
 
-function forgetLoginJob(jobId: string): void {
+function forgetLoginJob(jobId: string, accountLabel?: string): void {
   const job = loginJobsById[jobId];
-  if (job && loginJobIdByAccount[job.accountLabel] === jobId) {
-    delete loginJobIdByAccount[job.accountLabel];
+  const label = accountLabel || (job ? job.accountLabel : "");
+  if (label && loginJobIdByAccount[label] === jobId) {
+    delete loginJobIdByAccount[label];
+  }
+  for (const key of Object.keys(loginJobIdByAccount)) {
+    if (loginJobIdByAccount[key] === jobId) delete loginJobIdByAccount[key];
   }
   delete loginJobsById[jobId];
   delete loginSecretsByJob[jobId];
 }
 
 function* cancelLoginJob(p: Paths, label: string, jobId: string, logFile: string | null): HostIoSteps<void> {
-  try { (yield* ioValue<HostIoResult<"execClose">>({ op: "execClose", job: jobId })); } catch { }
-  // Await/verify job teardown so the previous login is closed before spawning a replacement.
+  // On Domios 1.24, execClose kills the whole process tree synchronously. Never
+  // poll or await a closed job (awaiting a closed/foreign job triggers a fatal
+  // VmError), treat unavailable/already-gone errors as no-ops, and always clear
+  // in-memory and persisted state in finally so single-flight never wedges.
   try {
-    const polled = (yield* ioValue<HostIoResult<"execPoll">>({ op: "execPoll", job: jobId }));
-    if (polled && !polled.done) {
-      try { (yield* ioValue<unknown>({ op: "awaitJob", job: jobId })); } catch { }
-    }
-  } catch { }
-  forgetLoginJob(jobId);
-  (yield* removePersistedLoginJob(p, label));
-  if (logFile) try { (yield* host.io.fs.removeFile(logFile)); } catch { }
+    try { (yield* ioValue<HostIoResult<"execClose">>({ op: "execClose", job: jobId })); } catch { }
+  } finally {
+    forgetLoginJob(jobId, label);
+    (yield* removePersistedLoginJob(p, label));
+    if (logFile) try { (yield* host.io.fs.removeFile(logFile)); } catch { }
+  }
 }
 
 function* removeLoginLogs(p: Paths, label: string): HostIoSteps<void> {
@@ -1651,7 +1674,11 @@ function* pendingLoginStep(): HostIoSteps<{ label: string; step: LoginStep; jobI
       && (!active.answeredLogDigest || sha256Hex(rawLog) === active.answeredLogDigest);
     if (!unchanged) {
       const outcome = classifyLoginOutput(rawLog, { liveStdin: true, exited: false });
-      if (outcome.phase === "input-required") {
+      const duplicateAnsweredPhone = active.answeredStepKind === "phone"
+        && outcome.phase === "input-required"
+        && outcome.step.kind === "phone"
+        && !outcome.step.retry;
+      if (outcome.phase === "input-required" && !duplicateAnsweredPhone) {
         return { label: active.accountLabel, step: outcome.step, jobId: active.jobId };
       }
     }
@@ -1876,10 +1903,10 @@ function* loginPoll(jobId: string): HostIoSteps<any> {
   };
 
   if (job.launchPending) {
-    let launch: PollResult;
+    let launch: PollResult | null = null;
     try { launch = (yield* ioValue<HostIoResult<"execPoll">>({ op: "execPoll", job: jobId })); }
-    catch { return { error: "Could not read the login job." }; }
-    if (!launch.done) {
+    catch { launch = null; }
+    if (isPollStillRunning(launch)) {
       const rawPartial = (yield* host.io.fs.readFileTail(job.logFile, LOGIN_LOG_TAIL_BYTES)) || "";
       const output = (yield* redactOutput(rawPartial));
       const unchanged = job.answeredLogLength !== undefined
@@ -1887,7 +1914,11 @@ function* loginPoll(jobId: string): HostIoSteps<any> {
         && (!job.answeredLogDigest || sha256Hex(rawPartial) === job.answeredLogDigest);
       if (job.interactiveStdin && !unchanged) {
         const liveOutcome = classifyLoginOutput(rawPartial, { liveStdin: true, exited: false });
-        if (liveOutcome.phase === "input-required") {
+        const duplicateAnsweredPhone = job.answeredStepKind === "phone"
+          && liveOutcome.phase === "input-required"
+          && liveOutcome.step.kind === "phone"
+          && !liveOutcome.step.retry;
+        if (liveOutcome.phase === "input-required" && !duplicateAnsweredPhone) {
           return stepResult(liveOutcome.step, job.accountLabel, output, job.jobId, job.method);
         }
       }
@@ -1900,20 +1931,24 @@ function* loginPoll(jobId: string): HostIoSteps<any> {
         ...artifacts,
       };
     }
-    try { (yield* ioValue<HostIoResult<"execClose">>({ op: "execClose", job: jobId })); } catch { }
     job.launchPending = false;
-    // A host that waits on detached jobs reports tg's own exit, so a prompt or tg error in the log wins.
-    const rawExited = (yield* host.io.fs.readFileTail(job.logFile, LOGIN_LOG_TAIL_BYTES)) || "";
-    const exited = classifyLoginOutput(yield* redactOutput(rawExited), { liveStdin: false, exited: true });
-    if ((launch.error || launch.code !== 0) && exited.phase === "running") {
-      forgetLoginJob(jobId);
-      (yield* removePersistedLoginJob(p, job.accountLabel));
-      return {
-        done: true,
-        output: (yield* redactOutput(launch.stderr || "")),
-        error: (yield* redactOutput(launch.error || launch.stderr || "tg login could not start.")),
-        state: "reauth-needed",
-      };
+    // Do NOT call execClose here when launch succeeded: on Domios 1.24, execPoll
+    // already reaped the launch wrapper while execClose kills the live detached tg
+    // process tree. Close only when login terminates or fails to launch.
+    if (launch && launch.done === true) {
+      const rawExited = (yield* host.io.fs.readFileTail(job.logFile, LOGIN_LOG_TAIL_BYTES)) || "";
+      const exited = classifyLoginOutput(yield* redactOutput(rawExited), { liveStdin: false, exited: true });
+      const launchFailed = (!!launch.error && !isJobUnavailableError(launch.error))
+        || (launch.code !== undefined && launch.code !== 0);
+      if (launchFailed && exited.phase === "running") {
+        (yield* cancelLoginJob(p, job.accountLabel, jobId, null));
+        return {
+          done: true,
+          output: (yield* redactOutput(launch.stderr || "")),
+          error: (yield* redactOutput(launch.error || launch.stderr || "tg login could not start.")),
+          state: "reauth-needed",
+        };
+      }
     }
   }
 
@@ -1923,21 +1958,26 @@ function* loginPoll(jobId: string): HostIoSteps<any> {
   const unchanged = job.answeredLogLength !== undefined
     && rawOutput.length === job.answeredLogLength
     && (!job.answeredLogDigest || sha256Hex(rawOutput) === job.answeredLogDigest);
-  const outcome = unchanged
+  const rawOutcome = unchanged
     ? { phase: "running" as const }
     : classifyLoginOutput(output, { liveStdin: job.interactiveStdin, exited: false });
+  const outcome = (job.answeredStepKind === "phone"
+    && rawOutcome.phase === "input-required"
+    && rawOutcome.step.kind === "phone"
+    && !rawOutcome.step.retry)
+    ? { phase: "running" as const }
+    : rawOutcome;
 
   if (outcome.phase === "input-required") {
     if (outcome.step.liveStdin) {
       return stepResult(outcome.step, label, output, job.jobId, job.method);
     }
-    forgetLoginJob(jobId);
-    (yield* removePersistedLoginJob(p, label));
+    // Keep the log file on disk so the EOF step survives reload, while closing & clearing the job.
+    (yield* cancelLoginJob(p, label, jobId, null));
     return stepResult(outcome.step, label, output, undefined, job.method);
   }
   if (outcome.phase === "failed") {
-    forgetLoginJob(jobId);
-    (yield* removePersistedLoginJob(p, label));
+    (yield* cancelLoginJob(p, label, jobId, null));
     if (rejectedCredentials(outcome.failure)) (yield* resetRejectedConfig(p, label));
     return {
       done: true,
@@ -1964,9 +2004,7 @@ function* loginPoll(jobId: string): HostIoSteps<any> {
   const selected = (yield* runTg(["accounts", "default", label]));
   if (!selected.ok) return { done: false, output, state: "login-in-progress", method: job.method, message: (yield* safeError(selected)), ...artifacts };
   const log = job.logFile;
-  forgetLoginJob(jobId);
-  (yield* removePersistedLoginJob(p, label));
-  try { if (log) (yield* host.io.fs.removeFile(log)); } catch { }
+  (yield* cancelLoginJob(p, label, jobId, log));
   try { (yield* ioValue<boolean>({ op: "secretSet", name: "configured_once", value: "true" })); } catch { }
   (yield* rememberLoginState({ state: "logged-in", currentAccount: label }));
   return { done: true, output, state: "logged-in", currentAccount: label, method: job.method, ...artifacts };
@@ -2233,6 +2271,8 @@ const plugin = defineProviderIo({
   __test_loginIdentity: loginIdentity,
   __test_loginStart: loginStart,
   __test_loginPoll: loginPoll,
+  __test_cancelLoginJob: cancelLoginJob,
+  __test_ensureAccount: ensureAccount,
   __test_loginFailure: loginFailure,
   __test_pendingLoginStep: pendingLoginStep,
   __test_resetLoginJobs: () => {

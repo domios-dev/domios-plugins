@@ -22,7 +22,7 @@ verification; if so, collect `login_password` before running `login` so `tg`
 starts with `TG_PASSWORD` set and one scan is enough. Pinned `tg v0.11.0` prints
 rotated QR links to stderr without expiry metadata; `login-status` parses the
 newest complete stderr line (ignoring partial trailing lines) and makes no
-freshness or remaining-TTL guarantee. Starting `login` again cancels and awaits
+freshness or remaining-TTL guarantee. Starting `login` again cancels
 the previous login job for that account before spawning a new one.
 
 ## Discovery, reads, and sends
