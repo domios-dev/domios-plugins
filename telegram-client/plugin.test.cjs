@@ -79,8 +79,10 @@ function mockHost(options = {}) {
   const calls = [];
   const jobs = new Map();
   const closedJobs = [];
+  const execWrites = [];
   const continuations = new Map();
   const loginJobs = new Map();
+  const loginLogFiles = new Map();
   let sequence = 0;
   let loginCount = 0;
   let continuationSequence = 0;
@@ -219,6 +221,7 @@ function mockHost(options = {}) {
     if (opts.detach && opts.logFile) {
       mkdirSync(path.dirname(opts.logFile), { recursive: true });
       writeFileSync(opts.logFile, `${value.stdout || ""}${value.stderr || ""}`, { mode: 0o600 });
+      if (commandArgs(opts.args || [])[0] === "login") loginLogFiles.set(id, opts.logFile);
     }
     const loginPending = !!options.loginPending && commandArgs(opts.args || [])[0] === "login";
     const uploadPending = uploadMode === "pending" && commandArgs(opts.args || [])[0] === "upload";
@@ -227,7 +230,21 @@ function mockHost(options = {}) {
     return { jobId: id };
   };
   exec.poll = pollResult;
-  exec.close = (id) => { closedJobs.push(id); };
+  exec.close = (id) => {
+    closedJobs.push(id);
+    if (!options.asyncClose) {
+      if (jobs.has(id)) jobs.set(id, { done: true, error: "job not found" });
+      if (loginJobs.has(id)) loginJobs.set(id, { done: true, error: "job not found" });
+    }
+  };
+  if (options.execWrite) {
+    exec.write = (id, data, close) => {
+      if (typeof options.execWrite === "function") return options.execWrite(id, data, close, { loginLogFiles, loginJobs, jobs, execWrites });
+      if (!jobs.has(id) && !loginJobs.has(id)) return { ok: false, error: "job not found" };
+      execWrites.push({ id, data, close });
+      return { ok: true };
+    };
+  }
   exec.async = (opts, then) => {
     const started = exec.start(opts);
     return started.jobId ? host.awaitJob(started.jobId, then) : then({ error: "exec.start failed" });
@@ -274,7 +291,7 @@ function mockHost(options = {}) {
   };
 
   return {
-    root, binary, config, secrets, secretReads, calls, accounts, chats, jobs, loginJobs, closedJobs,
+    root, binary, config, secrets, secretReads, calls, accounts, chats, jobs, loginJobs, loginLogFiles, closedJobs, execWrites,
     setWhoamiError(value) { whoamiError = value; },
     setHistoryMessages(value) { historyMessages = value; },
     setSendMode(value) { sendMode = value; },
@@ -282,6 +299,10 @@ function mockHost(options = {}) {
     setSearchData(value) { searchData = value; },
     finishJob(id) { jobs.set(id, { ...(jobs.get(id) || {}), done: true }); },
     finishLogin(id) { loginJobs.set(id, { ...(loginJobs.get(id) || {}), done: true }); },
+    appendLoginLog(id, text) {
+      const file = loginLogFiles.get(id);
+      if (file) fs.appendFileSync(file, text);
+    },
     cleanup() { globalThis.host = new Proxy({}, { get: () => () => { throw new Error("host called at load time"); } }); rmSync(dataDir, { recursive: true, force: true }); },
   };
 }
@@ -339,6 +360,8 @@ function drive(value) {
 
 const rawOnAgentCommand = plugin.onAgentCommand.bind(plugin);
 plugin.onAgentCommand = (ctx) => drive(rawOnAgentCommand(ctx));
+const rawOnPluginInput = plugin.onPluginInput.bind(plugin);
+plugin.onPluginInput = (ctx) => drive(rawOnPluginInput(ctx));
 const rawViewCall = plugin.viewCall.bind(plugin);
 plugin.viewCall = (...args) => drive(rawViewCall(...args));
 
@@ -379,7 +402,19 @@ test("plugin data paths stay rooted across macOS, Linux, and Windows host mappin
 
 test("manifest exposes only Telegram capabilities and the helper binary", () => {
   const manifest = JSON.parse(readFileSync(join(__dirname, "plugin.json"), "utf8"));
-  assert.deepEqual(manifest.capabilities, { view: true, glanceView: true });
+  assert.equal(manifest.capabilities.view, true);
+  assert.equal(manifest.capabilities.glanceView, true);
+  assert.deepEqual(
+    manifest.capabilities.inputSlots.map((slot) => [slot.id, slot.kind, slot.mode]),
+    [
+      ["login_phone", "token", "one_shot"],
+      ["login_code", "code", "one_shot"],
+      ["login_password", "password", "one_shot"],
+    ],
+  );
+  assert.equal(manifest.minCodeterm, "1.20.0", "minCodeterm stays unchanged for older-host fallback");
+  assert.match(manifest.configHelp, /domios secret request --target plugin-input:telegram-client:login_password --kind password/);
+  assert.match(manifest.configHelp, /no freshness or remaining-TTL guarantee/i);
   assert.equal(manifest.permissions.secrets, true);
   assert.deepEqual(manifest.permissions.subprocess.allow, ["tg", "tg.exe"]);
   assert.match(manifest.configHelp, /accounts.*use.*chats.*history.*health.*logout/is);
@@ -2051,6 +2086,335 @@ test("oversized dialog output reduces discovery with explicit coverage on old an
       assert.match(missing.next, /reduced/);
     } finally { env.cleanup(); }
   }
+});
+
+const loginQr = require("./src/login-qr.ts");
+const loginFlight = require("./src/login-flight.ts");
+
+test("pure QR parser: no token, one token, multiple rotated tokens, ANSI and partial trailing line", () => {
+  assert.equal(loginQr.extractLatestQrLink(""), null);
+  assert.equal(loginQr.extractLatestQrLink("Scan this QR in Telegram\n"), null);
+  assert.equal(loginQr.extractLatestQrLink("or open: tg://login?token=only-one\n"), "tg://login?token=only-one");
+  assert.equal(
+    loginQr.extractLatestQrLink([
+      "or open: tg://login?token=stale-1",
+      "or open: tg://login?token=stale-2",
+      "or open: tg://login?token=newest-3",
+      "",
+    ].join("\n")),
+    "tg://login?token=newest-3",
+  );
+  // ANSI escapes stripped; newest complete line wins; partial trailing line is NEVER parsed.
+  assert.equal(
+    loginQr.extractLatestQrLink(
+      "\u001b[32mor open: tg://login?token=old-ansi\u001b[0m\n"
+      + "\u001b[1mor open: (tg://login?token=complete-ansi_42-=).\u001b[0m\n"
+      + "or open: tg://login?token=partial-unterminated",
+    ),
+    "tg://login?token=complete-ansi_42-=",
+  );
+  // A single partial line without trailing newline yields null.
+  assert.equal(loginQr.extractLatestQrLink("or open: tg://login?token=partial-only"), null);
+  // Multiple tokens on the same complete line pick the last one.
+  assert.equal(
+    loginQr.extractLatestQrLink("tg://login?token=first tg://login?token=second\n"),
+    "tg://login?token=second",
+  );
+});
+
+test("pure prompt detection distinguishes complete live prompts, retries, partial lines and EOF prompts", () => {
+  // Live open-stdin complete prompts (fmt.Fprint without trailing newline).
+  const phone = steps.classifyLoginOutput("Phone (international, e.g. +123456789): ", { liveStdin: true });
+  assert.equal(phone.phase, "input-required");
+  assert.equal(phone.step.kind, "phone");
+  assert.equal(phone.step.submittable, true);
+  assert.equal(phone.step.liveStdin, true);
+  assert.equal(steps.nextLoginAction({ state: "input-required", step: phone.step }), "ask-phone");
+
+  const code = steps.classifyLoginOutput("Phone (international, e.g. +123456789): \nCode (sent via Telegram): ", { liveStdin: true });
+  assert.equal(code.phase, "input-required");
+  assert.equal(code.step.kind, "code");
+  assert.equal(code.step.submittable, true);
+  assert.equal(steps.nextLoginAction({ state: "input-required", step: code.step }), "ask-code");
+
+  const pw = steps.classifyLoginOutput("or open: tg://login?token=t1\n2FA password: ", { liveStdin: true });
+  assert.equal(pw.phase, "input-required");
+  assert.equal(pw.step.kind, "password");
+  assert.equal(pw.step.retry, false);
+  assert.equal(pw.step.liveStdin, true);
+  assert.equal(steps.nextLoginAction({ state: "password-required", step: pw.step }), "ask-password");
+
+  const pwRetry = steps.classifyLoginOutput("2FA password: \nInvalid password, try again.\n2FA password: ", { liveStdin: true });
+  assert.equal(pwRetry.phase, "input-required");
+  assert.equal(pwRetry.step.kind, "password");
+  assert.equal(pwRetry.step.retry, true);
+  assert.match(pwRetry.step.hint, /rejected/i);
+
+  // Partial/truncated trailing prompt prefixes must never fire prematurely.
+  for (const partial of ["2FA pass", "Code (sent via", "Phone (internat", "or open: tg://login?token=t1\n2FA pass"]) {
+    assert.deepEqual(steps.classifyLoginOutput(partial, { liveStdin: true }), { phase: "running" }, partial);
+  }
+  // Partial tg: error line after complete lines while process is still running is not treated as final.
+  assert.deepEqual(steps.classifyLoginOutput("or open: tg://login?token=t1\ntg: partial", { liveStdin: false }), { phase: "running" });
+});
+
+test("pure single-flight, reload adoption and feature-detect decisions", () => {
+  assert.deepEqual(
+    loginFlight.decideLoginFlight({ lockAcquired: false, accountLabel: "default", inMemoryJob: null, persistedJob: null }).action,
+    "busy",
+  );
+  assert.deepEqual(
+    loginFlight.decideLoginFlight({ lockAcquired: true, accountLabel: "default", inMemoryJob: null, persistedJob: null }),
+    { action: "start-fresh" },
+  );
+  assert.deepEqual(
+    loginFlight.decideLoginFlight({
+      lockAcquired: true,
+      accountLabel: "default",
+      inMemoryJob: { jobId: "j-1", logFile: "/tmp/a.log" },
+      persistedJob: null,
+    }),
+    { action: "cancel-then-start", cancelJobId: "j-1", cancelLogFile: "/tmp/a.log", reason: "replace-active" },
+  );
+  const persisted = { schema: 1, accountLabel: "default", jobId: "j-old", logFile: "/tmp/old.log", method: "qr", interactiveStdin: false, startedAt: 1 };
+  assert.deepEqual(
+    loginFlight.decideLoginFlight({ lockAcquired: true, accountLabel: "default", inMemoryJob: null, persistedJob: persisted }),
+    { action: "cancel-then-start", cancelJobId: "j-old", cancelLogFile: "/tmp/old.log", reason: "replace-persisted" },
+  );
+  // Persisted job for a different account does not cancel this account.
+  assert.deepEqual(
+    loginFlight.decideLoginFlight({ lockAcquired: true, accountLabel: "work", inMemoryJob: null, persistedJob: persisted }),
+    { action: "start-fresh" },
+  );
+
+  // Reload adoption matrix.
+  assert.equal(loginFlight.decideReloadAdoption({ persistedJob: persisted, hostRunning: true, hasIdentityInLog: false, hasPersistedEofStep: false }).action, "adopt");
+  assert.equal(loginFlight.decideReloadAdoption({ persistedJob: persisted, hostRunning: false, hasIdentityInLog: true, hasPersistedEofStep: false }).action, "finalize-logged-in");
+  assert.equal(loginFlight.decideReloadAdoption({ persistedJob: persisted, hostRunning: false, hasIdentityInLog: false, hasPersistedEofStep: true }).action, "surface-pending-step");
+  assert.equal(loginFlight.decideReloadAdoption({ persistedJob: persisted, hostRunning: false, hasIdentityInLog: false, hasPersistedEofStep: false }).action, "cleanup-stale");
+
+  // Feature-detect & method choice.
+  assert.equal(loginFlight.isExecWriteUnsupportedError(new Error("Fixture has no host operation: execWrite")), true);
+  assert.equal(loginFlight.isExecWriteUnsupportedError("unknown variant `execWrite`"), true);
+  assert.equal(loginFlight.isExecWriteUnsupportedError("job not found"), false);
+  assert.deepEqual(loginFlight.chooseLoginMethod({ requested: "auto", execWriteSupported: true }), { ok: true, method: "code" });
+  assert.deepEqual(loginFlight.chooseLoginMethod({ requested: "qr", execWriteSupported: true }), { ok: true, method: "qr" });
+  assert.deepEqual(loginFlight.chooseLoginMethod({ requested: "auto", execWriteSupported: false }), { ok: true, method: "qr" });
+  const denied = loginFlight.chooseLoginMethod({ requested: "code", execWriteSupported: false });
+  assert.equal(denied.ok, false);
+  assert.match(denied.error, /Domios 1\.24/);
+  assert.equal(loginFlight.scrubSecrets("bad secret-pw here", ["secret-pw"]), "bad [redacted] here");
+});
+
+test("Domios 1.24 primary phone-code flow delivers phone, code, wrong-password retry and right password via plugin-input + execWrite in one live process with zero leaks", () => {
+  const phone = "+37129123456";
+  const code = "88442";
+  const wrongPw = "wrong-cloud-pass-999";
+  const rightPw = "right-cloud-pass-777";
+  const env = mockHost({
+    loginPending: true,
+    loginLog: "Phone (international, e.g. +123456789): ",
+    secrets: { api_id: "887766", api_hash: "1234567890abcdef1234567890abcdef" },
+    execWrite(id, data, close, ctx) {
+      if (!ctx.loginJobs.has(id)) return { ok: false, error: "job not found" };
+      ctx.execWrites.push({ id, data, close });
+      return { ok: true };
+    },
+  });
+  try {
+    plugin.__test_resetLoginJobs();
+    const started = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login", args: [] }).result);
+    assert.equal(started.method, "code");
+    assert.equal(started.next, "ask-phone");
+    assert.equal(started.inputSlot, "login_phone");
+    const loginCall = env.calls.find((call) => call.words[0] === "login");
+    assert.ok(loginCall.args.includes("--phone="), "phone-code login passes --phone= so phone never enters argv");
+    assert.equal(loginCall.stdin, "pipe", "interactive stdin pipe is requested on Domios 1.24");
+
+    // Deliver phone via Vault onPluginInput.
+    const phoneAck = plugin.onPluginInput({ slot: "login_phone", kind: "token", requestId: "req-1", value: phone });
+    assert.deepEqual(phoneAck, { ok: true });
+    assert.deepEqual(env.execWrites[0], { id: started.jobId, data: `${phone}\n`, close: undefined });
+
+    // Immediate poll before tg writes new output reports wait, never re-asks phone.
+    const waitingAfterPhone = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login-status", args: [] }).result);
+    assert.equal(waitingAfterPhone.next, "wait");
+
+    // tg advances to code prompt.
+    env.appendLoginLog(started.jobId, "\nCode (sent via Telegram): ");
+    const askCode = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login-status", args: [] }).result);
+    assert.equal(askCode.next, "ask-code");
+    assert.equal(askCode.inputSlot, "login_code");
+    assert.deepEqual(plugin.onPluginInput({ slot: "login_code", kind: "code", requestId: "req-2", value: code }), { ok: true });
+    assert.deepEqual(env.execWrites[1], { id: started.jobId, data: `${code}\n`, close: undefined });
+
+    // tg advances to 2FA password prompt in the same live process.
+    env.appendLoginLog(started.jobId, "\n2FA password: ");
+    const askPw = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login-status", args: [] }).result);
+    assert.equal(askPw.state, "password-required");
+    assert.equal(askPw.passwordRequired, true);
+    assert.equal(askPw.next, "ask-password");
+    assert.equal(askPw.step.liveStdin, true);
+    assert.equal(askPw.jobId, started.jobId);
+
+    // Wrong password retries in the same live process (no relaunch!).
+    assert.deepEqual(plugin.onPluginInput({ slot: "login_password", kind: "password", requestId: "req-3", value: wrongPw }), { ok: true });
+    env.appendLoginLog(started.jobId, "\nInvalid password, try again.\n2FA password: ");
+    const retryPw = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login-status", args: [] }).result);
+    assert.equal(retryPw.state, "password-required");
+    assert.equal(retryPw.step.retry, true);
+    assert.equal(retryPw.jobId, started.jobId);
+
+    // Correct password finishes sign-in in the same live process.
+    assert.deepEqual(plugin.onPluginInput({ slot: "login_password", kind: "password", requestId: "req-4", value: rightPw }), { ok: true });
+    env.appendLoginLog(started.jobId, `\nLogin successful; session saved.\n${envelope({ id: 777, first_name: "Owner" })}\n`);
+    env.finishLogin(started.jobId);
+    const done = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login-status", args: [] }).result);
+    assert.equal(done.state, "logged-in");
+    assert.equal(done.next, "done");
+
+    // Exactly ONE tg login process spawned across the entire flow.
+    assert.equal(env.calls.filter((call) => call.words[0] === "login").length, 1);
+
+    // Zero secret leakage in argv, secrets store, results, or any files left on disk.
+    const serialized = JSON.stringify([env.calls, env.secrets, started, askCode, askPw, retryPw, done]);
+    for (const secret of [phone, code, wrongPw, rightPw]) {
+      assert.equal(serialized.includes(secret), false, `secret leaked: ${secret}`);
+      for (const entry of fs.readdirSync(env.root)) {
+        const file = join(env.root, entry);
+        if (statSync(file).isFile()) assert.equal(readFileSync(file, "utf8").includes(secret), false, `${entry} leaked secret`);
+      }
+    }
+  } finally { env.cleanup(); }
+});
+
+test("Domios 1.24 QR alternative picks newest complete QR line and completes 2FA via execWrite without rescan", () => {
+  const password = "qr-live-2fa-no-rescan-secret";
+  const env = mockHost({
+    loginPending: true,
+    loginLog: [
+      "or open: tg://login?token=stale-qr-1",
+      "or open: tg://login?token=current-qr-2",
+      "or open: tg://login?token=partial-qr-3",
+    ].join("\n"),
+    secrets: { api_id: "887766", api_hash: "1234567890abcdef1234567890abcdef" },
+    execWrite: true,
+  });
+  try {
+    plugin.__test_resetLoginJobs();
+    const started = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login", args: ["--qr"] }).result);
+    assert.equal(started.method, "qr");
+    assert.equal(started.qrPayload, "tg://login?token=current-qr-2");
+    assert.equal(decodeQrSvg(started.qrSvg), "tg://login?token=current-qr-2");
+
+    // Scan reaches 2FA in the same live process.
+    env.appendLoginLog(started.jobId, "\n2FA password: ");
+    const askPw = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login-status", args: [] }).result);
+    assert.equal(askPw.state, "password-required");
+    assert.equal(askPw.step.liveStdin, true);
+    assert.equal(askPw.qrSvg, undefined);
+
+    assert.deepEqual(plugin.onPluginInput({ slot: "login_password", kind: "password", requestId: "req-qr", value: password }), { ok: true });
+    assert.deepEqual(env.execWrites, [{ id: started.jobId, data: `${password}\n`, close: undefined }]);
+
+    env.appendLoginLog(started.jobId, `\n${envelope({ id: 777 })}\n`);
+    env.finishLogin(started.jobId);
+    const done = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login-status", args: [] }).result);
+    assert.equal(done.state, "logged-in");
+    assert.equal(env.calls.filter((call) => call.words[0] === "login").length, 1, "no relaunch and no rescan");
+    assert.equal(JSON.stringify(done).includes(password), false);
+  } finally { env.cleanup(); }
+});
+
+test("older host without execWrite refuses phone-code login honestly and uses pre-staged login_password on the first QR login", () => {
+  const password = "pre-staged-one-scan-secret";
+  const env = mockHost({
+    loginPending: true,
+    secrets: { api_id: "887766", api_hash: "1234567890abcdef1234567890abcdef" },
+  });
+  try {
+    plugin.__test_resetLoginJobs();
+    const denied = plugin.onAgentCommand({ sessionId: "s", verb: "login", args: ["--code"] });
+    assert.match(denied.error, /Domios 1\.24/);
+    assert.equal(env.calls.filter((call) => call.words[0] === "login").length, 0);
+
+    // Pre-stage via onPluginInput before calling login -> consumed into TG_PASSWORD on first launch.
+    assert.deepEqual(plugin.onPluginInput({ slot: "login_password", kind: "password", requestId: "pre-1", value: password }), { ok: true });
+    assert.equal(Object.values(env.secrets).includes(password), false, "pre-staged password stays in memory only, never persisted");
+    const started = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login", args: [] }).result);
+    assert.equal(started.method, "qr");
+    const launch = env.calls.find((call) => call.words[0] === "login");
+    assert.equal(launch.env.TG_PASSWORD, password);
+    assert.equal(launch.stdin, undefined, "older host does not receive stdin: pipe");
+    assert.equal(JSON.stringify(started).includes(password), false);
+    for (const entry of fs.readdirSync(env.root)) {
+      const file = join(env.root, entry);
+      if (statSync(file).isFile()) assert.equal(readFileSync(file, "utf8").includes(password), false, `${entry} never persists password`);
+    }
+  } finally { env.cleanup(); }
+});
+
+test("single-flight persists login state across reload, adopts running jobs, cancels persisted jobs on new login, and scrubs secrets from errors", () => {
+  const secret = "never-in-error-message-secret";
+  const env = mockHost({
+    loginPending: true,
+    secrets: { api_id: "887766", api_hash: "1234567890abcdef1234567890abcdef" },
+    execWrite(id, data, close, ctx) {
+      if (id === "__domios_exec_write_probe__") return { ok: false, error: "job not found" };
+      return { ok: false, error: `broken pipe writing ${data}` };
+    },
+  });
+  try {
+    plugin.__test_resetLoginJobs();
+    const first = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login", args: ["--qr"] }).result);
+    assert.ok(existsSync(join(env.root, "login-state-default.json")), "login job state persisted for reload recovery");
+
+    // Simulate plugin reload: clear in-memory maps while disk state & host job remain.
+    plugin.__test_resetLoginJobs();
+    const adopted = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login-status", args: [] }).result);
+    assert.equal(adopted.jobId, first.jobId, "login-status adopts persisted running job after reload");
+    assert.equal(adopted.qrPayload, first.qrPayload);
+
+    // Broken-pipe error from execWrite never leaks the submitted secret.
+    env.appendLoginLog(first.jobId, "\n2FA password: ");
+    const failedWrite = plugin.onPluginInput({ slot: "login_password", kind: "password", requestId: "err-1", value: secret });
+    assert.equal(failedWrite.ok, false);
+    assert.equal(String(failedWrite.error || "").includes(secret), false, "secret is scrubbed from execWrite error");
+
+    // Simulate another reload, then start a fresh login: must cancel the persisted job before spawning.
+    plugin.__test_resetLoginJobs();
+    const second = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login", args: ["--qr"] }).result);
+    assert.notEqual(second.jobId, first.jobId);
+    assert.ok(env.closedJobs.includes(first.jobId), "persisted job from before reload is cancelled before spawning");
+
+    // Simulate full Domios restart (job gone on host, stale log) -> login-status cleans up persisted state.
+    plugin.__test_resetLoginJobs();
+    env.loginJobs.set(second.jobId, { done: true, error: "job not found" });
+    env.jobs.set(second.jobId, { done: true, error: "job not found" });
+    const afterRestart = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "login-status", args: [] }).result);
+    assert.equal(afterRestart.done, true);
+    assert.equal(existsSync(join(env.root, "login-state-default.json")), false, "stale persisted login state cleaned up after restart");
+
+    // Invalid slot / empty / multiline rejections.
+    assert.equal(plugin.onPluginInput({ slot: "unknown_slot", value: "x" }).ok, false);
+    assert.equal(plugin.onPluginInput({ slot: "login_password", value: "" }).ok, false);
+    assert.equal(plugin.onPluginInput({ slot: "login_password", value: "line1\nline2" }).ok, false);
+  } finally { env.cleanup(); }
+});
+
+test("health reports uploadsDir and send-file outside runtimeDir tells the caller to stage under uploadsDir", () => {
+  const env = mockHost({ chats: sendFixtureChats });
+  try {
+    configureLoggedInFixture(env);
+    const health = JSON.parse(plugin.onAgentCommand({ sessionId: "s", verb: "health", args: [] }).result);
+    assert.equal(health.uploadsDir, join(env.root, "uploads"));
+    const outside = join(os.tmpdir(), "outside-desktop-archive.zip");
+    const refused = plugin.onAgentCommand({ sessionId: "s", verb: "send-file", args: ["id:4242", outside] });
+    assert.match(refused.error, /^file-not-found:/);
+    assert.ok(refused.error.includes(health.uploadsDir), `error should name uploadsDir: ${refused.error}`);
+    assert.match(refused.error, /stage a copy/i);
+    assert.equal(uploadCalls(env).length, 0);
+  } finally { env.cleanup(); }
 });
 
 async function main() {

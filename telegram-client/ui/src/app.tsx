@@ -100,7 +100,7 @@ export function App() {
 
   async function applyLoginProgress(result: LoginProgress) {
     if (result.step) {
-      setJobId("");
+      setJobId(result.jobId || "");
       setLoginOutput("");
       setPolledStep(result.step);
       setMessage("");
@@ -118,7 +118,7 @@ export function App() {
       await refresh();
     } else {
       if (result.jobId) setJobId(result.jobId);
-      setMessage("Login is running. Scan the QR; this page checks progress automatically.");
+      setMessage("Login is running. Scan the latest QR shown below; this page checks progress automatically.");
     }
   }
 
@@ -134,11 +134,14 @@ export function App() {
     }
   }
 
-  async function submitPassword(password: string) {
+  async function submitStepValue(kind: string, value: string) {
     setBusy(true);
     setMessage("");
     try {
-      const result = await window.ct!.invoke("loginPassword", { password }) as LoginProgress;
+      const result = (kind === "password"
+        ? await window.ct!.invoke("loginPassword", { password: value })
+        : await window.ct!.invoke("loginInput", { slot: kind === "code" ? "login_code" : "login_phone", value })
+      ) as LoginProgress;
       if (result.error && !result.step && !result.jobId) setMessage(result.error);
       else await applyLoginProgress(result);
     } catch (error) {
@@ -328,8 +331,8 @@ export function App() {
       <SetupSummary health={health} />
 
       {layout.primary === "step" && layout.step ? (
-        <Section title="Finish signing in" hint="Telegram accepted the QR scan and needs one more step for this account.">
-          <LoginStepForm step={layout.step} busy={busy} onSubmit={(password) => void submitPassword(password)} />
+        <Section title="Finish signing in" hint="Telegram needs one more step to finish signing in to this account.">
+          <LoginStepForm step={layout.step} busy={busy} onSubmit={(value) => void submitStepValue(layout.step!.kind, value)} />
           <Disclosure summary="Start over with a new QR">{loginForm}</Disclosure>
         </Section>
       ) : signedIn ? (
@@ -455,15 +458,18 @@ export function LoginStepForm({ step, busy, onSubmit }: { step: LoginStepInfo; b
   if (!step.submittable) {
     return (
       <p role="alert" style={{ margin: 0, fontSize: 12.5 }}>
-        Telegram asked: <strong>{step.prompt}</strong>. This sign-in client cannot take that step outside an interactive terminal, so start over with a new QR.
+        Telegram asked: <strong>{step.prompt}</strong>. This host does not support interactive stdin for that step; start over with QR login (enter your optional two-step verification password before starting if enabled).
       </p>
     );
   }
+  const isPassword = step.kind === "password";
+  const inputType = isPassword ? "password" : "text";
+  const autoComplete = isPassword ? "current-password" : step.kind === "code" ? "one-time-code" : "tel";
   return (
     <form onSubmit={(event) => { event.preventDefault(); if (value) { onSubmit(value); setValue(""); } }}>
       {step.hint && <p role="alert" style={{ margin: "0 0 8px", fontSize: 12.5, color: ROW_TONE.warn }}>{step.hint}</p>}
       <Field label={step.prompt}>
-        <input style={inputStyle} type="password" autoComplete="current-password" value={value} onChange={(event) => setValue(event.target.value)} />
+        <input style={inputStyle} type={inputType} autoComplete={autoComplete} value={value} onChange={(event) => setValue(event.target.value)} />
       </Field>
       <Actions>
         <Btn kind="primary" type="submit" disabled={busy || !value}>{busy ? "Working…" : "Continue"}</Btn>

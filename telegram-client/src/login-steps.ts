@@ -1,4 +1,8 @@
+import { completeLines, stripAnsi } from "./login-qr";
+
 export type LoginStepKind = "password" | "code" | "phone" | "input";
+export type LoginInputSlot = "login_password" | "login_code" | "login_phone";
+export type LoginInputKind = "password" | "code" | "token";
 
 export type LoginStep = {
   kind: LoginStepKind;
@@ -6,6 +10,7 @@ export type LoginStep = {
   hint: string | null;
   retry: boolean;
   submittable: boolean;
+  liveStdin?: boolean;
 };
 
 export type LoginOutcome =
@@ -17,14 +22,28 @@ export type NextLoginAction =
   | "done"
   | "show-qr"
   | "wait"
+  | "ask-phone"
+  | "ask-code"
   | "ask-password"
   | "unsupported-step"
   | "fix-credentials"
   | "start-login";
 
 const PROMPT_LABEL = /^(.*\S)\s*:\s*$/;
+const LIVE_2FA_PROMPT = /^2FA password:\s*$/i;
+const LIVE_CODE_PROMPT = /^Code(?:\s*\((sent via [^)]+)\))?:\s*$/i;
+const LIVE_PHONE_PROMPT = /^Phone(?:\s*\([^)]+\))?:\s*$/i;
+const INVALID_PASSWORD_RETRY = /^Invalid password,\s*try again\.?$/i;
 
-function stepForPrompt(label: string, retry: boolean): LoginStep {
+export function inputSlotForStep(step: LoginStep | null | undefined): { slot: LoginInputSlot; kind: LoginInputKind } | null {
+  if (!step || !step.submittable) return null;
+  if (step.kind === "password") return { slot: "login_password", kind: "password" };
+  if (step.kind === "code") return { slot: "login_code", kind: "code" };
+  if (step.kind === "phone") return { slot: "login_phone", kind: "token" };
+  return null;
+}
+
+function stepForPrompt(label: string, retry: boolean, liveStdin: boolean): LoginStep {
   if (/^2FA password$/i.test(label)) {
     return {
       kind: "password",
@@ -32,35 +51,106 @@ function stepForPrompt(label: string, retry: boolean): LoginStep {
       hint: retry ? "Telegram rejected that password. Enter it again." : null,
       retry,
       submittable: true,
+      ...(liveStdin ? { liveStdin: true } : {}),
     };
   }
   if (/^Code\b/i.test(label)) {
     const via = label.match(/\(sent via ([^)]+)\)/i);
-    return { kind: "code", prompt: via ? `Enter the code sent via ${via[1]}` : "Enter the login code", hint: null, retry, submittable: false };
+    return {
+      kind: "code",
+      prompt: via ? `Enter the code sent via ${via[1]}` : "Enter the login code",
+      hint: null,
+      retry,
+      submittable: liveStdin,
+      ...(liveStdin ? { liveStdin: true } : {}),
+    };
   }
   if (/^Phone\b/i.test(label)) {
-    return { kind: "phone", prompt: "Enter the account phone number", hint: null, retry, submittable: false };
+    return {
+      kind: "phone",
+      prompt: "Enter the account phone number",
+      hint: null,
+      retry,
+      submittable: liveStdin,
+      ...(liveStdin ? { liveStdin: true } : {}),
+    };
   }
   return { kind: "input", prompt: label, hint: null, retry, submittable: false };
 }
 
-// tg writes prompts to stderr and reads stdin; a detached login has no stdin, so a prompt
-// ends the log as `<Label>: tg: <error>EOF` on one line.
-export function classifyLoginOutput(output: string): LoginOutcome {
-  const lines = String(output || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  const last = lines[lines.length - 1] || "";
+function matchLivePrompt(line: string, prevCompleteLine: string): LoginStep | null {
+  const clean = stripAnsi(line).trim();
+  if (!clean) return null;
+  if (LIVE_2FA_PROMPT.test(clean)) {
+    const retry = INVALID_PASSWORD_RETRY.test(stripAnsi(prevCompleteLine).trim());
+    return stepForPrompt("2FA password", retry, true);
+  }
+  if (LIVE_CODE_PROMPT.test(clean)) {
+    return stepForPrompt(clean.replace(/:\s*$/, ""), false, true);
+  }
+  if (LIVE_PHONE_PROMPT.test(clean)) {
+    return stepForPrompt(clean.replace(/:\s*$/, ""), false, true);
+  }
+  return null;
+}
+
+function classifyFinalLine(last: string): LoginOutcome | null {
+  if (!last) return null;
   const prompted = last.match(/^(.*?:)\s*tg: (.*)$/);
   if (prompted && prompted[1].trim() && /\bEOF\b/.test(prompted[2])) {
     const label = prompted[1].match(PROMPT_LABEL);
-    if (label) return { phase: "input-required", step: stepForPrompt(label[1], false) };
+    if (label) return { phase: "input-required", step: stepForPrompt(label[1], false, false) };
   }
   if (/^tg: /.test(last)) {
     const failure = last.slice(4).trim();
     if (/2fa password/i.test(failure) && /invalid password|PASSWORD_HASH_INVALID/i.test(failure)) {
-      return { phase: "input-required", step: stepForPrompt("2FA password", true) };
+      return { phase: "input-required", step: stepForPrompt("2FA password", true, false) };
     }
     return { phase: "failed", failure };
   }
+  return null;
+}
+
+// tg writes prompts to stderr (`fmt.Fprint`) and reads stdin (`ReadString('\n')`):
+// - With an open stdin pipe (Domios 1.24 / Reaper), tg blocks right after writing the
+//   complete prompt token (`2FA password: `, `Code (sent via Telegram): `, `Phone (...): `),
+//   which may sit on a complete line or as the exact prompt at the end of stderr.
+// - With closed stdin (older hosts), tg immediately gets EOF and exits, ending the log with
+//   `<Label>: tg: <error>EOF` on one line.
+export function classifyLoginOutput(
+  output: string,
+  opts?: { liveStdin?: boolean; exited?: boolean },
+): LoginOutcome {
+  const raw = String(output || "");
+  const liveStdin = opts?.liveStdin === true;
+  const exited = opts?.exited === true;
+
+  const doneLines = completeLines(raw).map((line) => stripAnsi(line).trim()).filter(Boolean);
+  const lastNewline = raw.lastIndexOf("\n");
+  const trailing = stripAnsi(lastNewline >= 0 ? raw.slice(lastNewline + 1) : raw).trim();
+
+  if (trailing) {
+    if (liveStdin && !exited) {
+      const live = matchLivePrompt(trailing, doneLines[doneLines.length - 1] || "");
+      if (live) return { phase: "input-required", step: live };
+      return { phase: "running" };
+    }
+    if (exited || doneLines.length === 0) {
+      return classifyFinalLine(trailing) || { phase: "running" };
+    }
+    return { phase: "running" };
+  }
+
+  const last = doneLines[doneLines.length - 1] || "";
+  const final = classifyFinalLine(last);
+  if (final) return final;
+
+  if (liveStdin && !exited && last) {
+    const prev = doneLines.length > 1 ? doneLines[doneLines.length - 2] : "";
+    const live = matchLivePrompt(last, prev);
+    if (live) return { phase: "input-required", step: live };
+  }
+
   return { phase: "running" };
 }
 
@@ -68,9 +158,21 @@ export function loginStateForStep(step: LoginStep): string {
   return step.kind === "password" ? "password-required" : "input-required";
 }
 
-export function nextLoginAction(current: { state?: string; done?: boolean; qr?: boolean; step?: LoginStep | null; credentialsRejected?: boolean }): NextLoginAction {
+export function nextLoginAction(current: {
+  state?: string;
+  done?: boolean;
+  qr?: boolean;
+  step?: LoginStep | null;
+  credentialsRejected?: boolean;
+}): NextLoginAction {
   if (current.state === "logged-in") return "done";
-  if (current.step) return current.step.submittable ? "ask-password" : "unsupported-step";
+  if (current.step) {
+    if (!current.step.submittable) return "unsupported-step";
+    if (current.step.kind === "password") return "ask-password";
+    if (current.step.kind === "code") return "ask-code";
+    if (current.step.kind === "phone") return "ask-phone";
+    return "unsupported-step";
+  }
   if (current.credentialsRejected) return "fix-credentials";
   if (current.state === "login-in-progress") return current.qr ? "show-qr" : "wait";
   return "start-login";

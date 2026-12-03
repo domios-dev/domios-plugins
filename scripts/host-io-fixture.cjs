@@ -21,6 +21,11 @@ function attachHostIo(host) {
       if (r.op === 'execStart') return host.exec?.start ? host.exec.start(r.options) : parse(host.execStart(JSON.stringify(r.options)));
       if (r.op === 'execPoll') return host.exec?.poll ? host.exec.poll(r.job) : parse(host.execPoll(r.job));
       if (r.op === 'execClose') return host.exec?.close ? host.exec.close(r.job) : host.execClose?.(r.job);
+      if (r.op === 'execWrite') {
+        if (typeof host.exec?.write === 'function') return host.exec.write(r.id, r.data, r.close);
+        if (typeof host.execWrite === 'function') return host.execWrite(r.id, r.data, r.close);
+        throw new Error('Fixture has no host operation: ' + r.op);
+      }
       if (r.op === 'fetchStart') return parse(host.fetchStart(JSON.stringify(r.options)));
       if (r.op === 'fetchStreamStart') return host.fetch.stream(r.options);
       if (r.op === 'fetchStreamPoll') return host.fetch.streamPoll(r.job);
