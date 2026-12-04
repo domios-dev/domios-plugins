@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "description": "Andrey's CodeTerm capability plugins \u2014 Git, Transcriber, Bitwarden. Authored in TypeScript against @codeterm/plugin-sdk, built to QuickJS-compatible plugin.js + split UI bundles.",
-  "license": "PolyForm-Shield-1.0.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/domios-dev/domios-plugins.git"
