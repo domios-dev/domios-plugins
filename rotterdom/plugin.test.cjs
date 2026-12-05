@@ -7,7 +7,7 @@ const profile = { id:'coding',name:'Coding',endpoint:'local',model:'fixture',sys
 function fixture(replies = []) {
  const files = new Map(); const requests=[]; const writes=[]; let clock=100; let job=0;
  const config={endpoints:[{id:'local',baseUrl:'http://localhost:1234/v1',models:['fixture']}],profiles:[profile],defaultProfile:'coding'};
- const host={settingsJson:()=>JSON.stringify(config),unixNowMs:()=>clock,platform:()=> 'linux',secretGet:()=>null,
+ const host={manifestJson:()=>JSON.stringify({id:'rotterdom'}),settingsJson:()=>JSON.stringify(config),unixNowMs:()=>clock,platform:()=> 'linux',secretGet:()=>null,
   projectWriteAllowed:()=>true,canonicalPath:p => p==='/project'||files.has(p) ? p : null,isSymlink:()=>false,fileExists:p=>files.has(p),
   readFile:p=>files.get(p)??null,readFileHead:(p,n)=>(files.get(p)??null)?.slice(0,n),
   writeFileAtomic:(p,s)=>{files.set(p,s);writes.push(p);return true},makeDirs:()=>true,lockFile:()=> 'lock',unlockFile:()=>true,
@@ -27,6 +27,19 @@ function sseReply(value) {
 }
 function reply(content, calls) {return {choices:[{message:{content,tool_calls:calls}}],usage:{total_tokens:10}}}
 function call(id,name,args) {return {id,type:'function',function:{name,arguments:JSON.stringify(args)}}}
+
+test('history follows validated host plugin identity without crossing namespaces',()=>{
+ const f=fixture();
+ f.host.manifestJson=()=>JSON.stringify({id:'rotterdom-qa'});
+ f.plugin.openSession({tabId:'isolated',config:{profile:'coding'}});
+ assert.ok(f.files.has('/instance/rotterdom-qa/session-isolated.json'));
+ assert.equal([...f.files.keys()].some(p=>p.startsWith('/instance/rotterdom/')),false);
+ for(const manifest of [null, '{}', '{"id":"../rotterdom"}']) {
+  const invalid=fixture(); invalid.host.manifestJson=()=>manifest;
+  assert.throws(()=>invalid.plugin.openSession({tabId:'invalid',config:{profile:'coding'}}));
+  assert.equal(invalid.writes.length,0);
+ }
+});
 test('deny wins, reader gets no shell, unknown tools are refused',()=>{
  const t=fixture().plugin.__test;
  assert.equal(t.permitted({...profile,deny:['read_file']},'read_file'),false);

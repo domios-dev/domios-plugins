@@ -36,7 +36,10 @@ export function recover(history: History): void {
 }
 function* path(id: string): HostIoSteps<string> {
   if (!/^[A-Za-z0-9_-]{1,120}$/.test(id)) throw new Error("invalid session id");
-  const dir = stateDir(host.dataDir(), "rotterdom");
+  const manifest = host.manifestJson();
+  const pluginId: unknown = manifest ? JSON.parse(manifest).id : null;
+  if (typeof pluginId !== "string") throw new Error("Host plugin identity is unavailable");
+  const dir = stateDir(host.dataDir(), pluginId);
   if (!dir || !(yield* host.io.fs.makeDirs(dir))) throw new Error("history directory unavailable");
   return `${dir}/session-${id}.json`;
 }
