@@ -26,6 +26,7 @@ export function resolve(id?: string, model?: string, systemPrompt?: string): { p
     systemPrompt: systemPrompt === undefined ? p.systemPrompt : systemPrompt };
   const endpoint = s.endpoints.find(e => e.id === p.endpoint);
   if (!endpoint || typeof endpoint.baseUrl !== "string" || !Array.isArray(endpoint.models)) throw new Error("unknown or invalid endpoint");
+  if (!endpoint.models.includes(profile.model)) throw new Error("model is not configured on the selected profile endpoint");
   if (!profile.model || typeof profile.systemPrompt !== "string" || typeof profile.root !== "string"
     || !/^(\/|[A-Za-z]:[\\/])/.test(profile.root) || !Array.isArray(profile.allow) || !Array.isArray(profile.deny)) throw new Error("invalid profile");
   for (const [key, ceiling] of [["tokens", 1000000], ["turns", 100], ["deadlineMs", 3600000]] as const) {

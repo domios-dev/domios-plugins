@@ -1,0 +1,80 @@
+import type { ChatTurn, NativeToolCall } from "./types";
+
+// Host fetch streaming supplies UTF-8 decoded strings and carries partial codepoints.
+export class CompletionStream {
+  private buffer = "";
+  private data: string[] = [];
+  private size = 0;
+  private ended = false;
+  private finish: string | null = null;
+  private tokens: number | null = null;
+  private calls: { id: string; name: string; args: string }[] = [];
+  content = "";
+
+  push(chunk: string): void {
+    this.size += chunk.length;
+    if (this.size > 2 * 1024 * 1024) throw new Error("response exceeds limit");
+    this.buffer += chunk;
+    let end: number;
+    while ((end = this.buffer.indexOf("\n")) >= 0) {
+      let line = this.buffer.slice(0, end); this.buffer = this.buffer.slice(end + 1);
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      if (!line) { this.event(); continue; }
+      if (line[0] === ":") continue;
+      const colon = line.indexOf(":");
+      const field = colon < 0 ? line : line.slice(0, colon);
+      let value = colon < 0 ? "" : line.slice(colon + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "data") this.data.push(value);
+    }
+  }
+  private event(): void {
+    if (!this.data.length) return;
+    const raw = this.data.join("\n"); this.data = [];
+    if (this.ended) throw new Error("data after stream end");
+    if (raw === "[DONE]") { this.ended = true; return; }
+    const value = JSON.parse(raw);
+    if (value.error) throw new Error(String(value.error.message || "endpoint error"));
+    if (value.usage != null) {
+      const n = value.usage.total_tokens;
+      if (!Number.isInteger(n) || n < 0) throw new Error("invalid token usage");
+      this.tokens = n;
+    }
+    if (!Array.isArray(value.choices)) throw new Error("invalid stream choices");
+    for (const choice of value.choices) {
+      if (choice.index !== undefined && choice.index !== 0) throw new Error("multiple choices unsupported");
+      if (choice.finish_reason != null) {
+        if (this.finish || !["stop", "tool_calls", "length"].includes(choice.finish_reason)) throw new Error("invalid finish reason");
+        this.finish = choice.finish_reason;
+      }
+      const delta = choice.delta;
+      if (!delta || typeof delta !== "object") throw new Error("invalid stream delta");
+      if (delta.content != null) {
+        if (typeof delta.content !== "string") throw new Error("invalid stream content");
+        this.content += delta.content;
+      }
+      if (delta.tool_calls !== undefined) {
+        if (!Array.isArray(delta.tool_calls)) throw new Error("invalid tool calls");
+        for (const part of delta.tool_calls) {
+          if (!Number.isInteger(part.index) || part.index < 0 || part.index >= 16) throw new Error("invalid tool call index");
+          const slot = this.calls[part.index] ||= { id: "", name: "", args: "" };
+          if (part.type != null && part.type !== "function") throw new Error("invalid tool type");
+          for (const [key, val] of [["id", part.id], ["name", part.function?.name], ["args", part.function?.arguments]] as const) {
+            if (val != null) { if (typeof val !== "string") throw new Error("invalid tool fragment"); slot[key] += val; }
+          }
+        }
+      }
+    }
+  }
+  result(): { turn: ChatTurn; tokens: number } {
+    if (this.buffer || this.data.length || !this.ended || !this.finish || this.tokens === null) throw new Error("incomplete stream or missing usage");
+    const ids = new Set<string>(); const calls: NativeToolCall[] = [];
+    for (let i = 0; i < this.calls.length; i++) {
+      const c = this.calls[i];
+      if (!c || !c.id || !c.name || !c.args || ids.has(c.id)) throw new Error("invalid tool call");
+      ids.add(c.id); calls.push({ id: c.id, name: c.name, arguments: c.args });
+    }
+    if ((this.finish === "tool_calls") !== (calls.length > 0)) throw new Error("tool call finish mismatch");
+    return { turn: { role: "assistant", content: this.content, ...(calls.length ? { toolCalls: calls } : {}) }, tokens: this.tokens };
+  }
+}
