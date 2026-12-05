@@ -1,7 +1,7 @@
 {
   "id": "rotterdom",
-  "version": "0.2.2",
-  "minCodeterm": "1.20.0",
+  "version": "0.2.3",
+  "minCodeterm": "1.24.0",
   "hostApi": 2,
   "displayName": "Rotterdom",
   "description": "A lightweight profile harness for OpenAI-compatible endpoints.",

@@ -73,8 +73,8 @@
     {
       "id": "rotterdom",
       "path": "rotterdom",
-      "version": "0.2.0",
-      "minCodeterm": "1.14.2"
+      "version": "0.2.3",
+      "minCodeterm": "1.24.0"
     }
   ]
 }
