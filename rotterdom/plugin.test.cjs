@@ -1,3 +1,4 @@
+require("../scripts/host-io-fixture.cjs").installTestHostIo();
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -10,12 +11,19 @@ function fixture(replies = []) {
   projectWriteAllowed:()=>true,canonicalPath:p => p==='/project'||files.has(p) ? p : null,isSymlink:()=>false,fileExists:p=>files.has(p),
   readFile:p=>files.get(p)??null,readFileHead:(p,n)=>(files.get(p)??null)?.slice(0,n),
   writeFileAtomic:(p,s)=>{files.set(p,s);writes.push(p);return true},makeDirs:()=>true,lockFile:()=> 'lock',unlockFile:()=>true,
-  fs:{expandHome:()=>'/state',readDir:()=>[]},shell:{quoteFor:s=>`'${s}'`},
-  fetch:{stream:opts=>{requests.push(JSON.parse(opts.body));return {jobId:String(job++)}},streamPoll:()=>({done:true,status:200,chunks:[JSON.stringify(replies.shift())]}),streamClose:()=>{}},
+  dataDir:()=>'/instance',fs:{expandHome:()=>{throw new Error('home alias must not be used')},readDir:()=>[]},shell:{quoteFor:s=>`'${s}'`},
+  fetch:{stream:opts=>{requests.push(JSON.parse(opts.body));return {jobId:String(job++)}},streamPoll:()=>({done:true,status:200,chunks:[sseReply(replies.shift())]}),streamClose:()=>{}},
   exec:{start:()=>({jobId:'exec'}),poll:()=>({done:true,code:0,stdout:'ok'}),close:()=>{}} };
+ require("../scripts/host-io-fixture.cjs").attachHostIo(host);
  const context={host,module:{exports:{}},exports:{}};
+ require('../scripts/host-io-fixture.cjs').attachHostIo(context.host);
  vm.runInNewContext(fs.readFileSync(__dirname+'/plugin.js','utf8'),context);
  return {host,plugin:context.module.exports.default,files,requests,writes,config,advance:()=>clock+=20000};
+}
+function sseReply(value) {
+ const m=value.choices[0].message;
+ const delta={content:m.content, ...(m.tool_calls ? {tool_calls:m.tool_calls.map((c,index)=>({...c,index}))} : {})};
+ return `data: ${JSON.stringify({choices:[{index:0,delta,finish_reason:m.tool_calls?.length?'tool_calls':'stop'}]})}\n\ndata: ${JSON.stringify({choices:[],usage:value.usage})}\n\ndata: [DONE]\n\n`;
 }
 function reply(content, calls) {return {choices:[{message:{content,tool_calls:calls}}],usage:{total_tokens:10}}}
 function call(id,name,args) {return {id,type:'function',function:{name,arguments:JSON.stringify(args)}}}
@@ -42,6 +50,7 @@ test('native wire preserves exact prompt and policy',()=>{
  const b=JSON.parse(r.body);
  assert.equal(b.messages[0].content,profile.systemPrompt);
  assert.equal(b.max_tokens,123);
+ assert.equal(b.stream,false);
  assert.equal(b.tools.some(t=>t.function.name==='shell'),false);
  assert.throws(()=>t.response(JSON.stringify({choices:[{message:{content:'x'}}]})),/usage/);
 });
@@ -61,7 +70,7 @@ test('tool loop writes, edits, persists history and returns final response',()=>
  assert.equal(f.files.get('/project/a.txt'),'two');
  assert.equal(p.profilePoll('session').done,true);
  assert.equal(p.profilePoll('session').messages.at(-1).content,'finished');
- const h=JSON.parse(f.files.get('/state/session-session.json'));
+ const h=JSON.parse(f.files.get('/instance/rotterdom/session-session.json'));
  assert.equal(h.ledger.write.state,'completed');assert.equal(h.ledger.edit.state,'completed');
  assert.equal(f.requests[1].messages.at(-1).role,'tool');
  p.profileClose('session');p.profileOpen('session','coding',true);
@@ -120,8 +129,9 @@ test('Blueprint Agent entry returns structured output, executes native tools and
   projectWriteAllowed:()=>true,canonicalPath:path=>path==='/project'||files.has(path)?path:null,isSymlink:()=>false,fileExists:path=>files.has(path),
   readFile:path=>files.get(path)??null,readFileHead:(path,n)=>(files.get(path)??null)?.slice(0,n),
   writeFileAtomic:(path,text)=>{files.set(path,text);return true},makeDirs:()=>true,lockFile:()=> 'lock',unlockFile:()=>true,
-  fs:{expandHome:()=>'/state'},fetchStart:()=>JSON.stringify({jobId:'fetch'}),
+  dataDir:()=>'/instance',fs:{expandHome:()=>{throw new Error('home alias must not be used')}},fetchStart:()=>JSON.stringify({jobId:'fetch'}),
   awaitJob:(job,then)=>then({status:200,body:JSON.stringify(replies.shift())}),exec:{close:()=>{}}});
+ require('../scripts/host-io-fixture.cjs').attachHostIo(context.host);
  vm.runInNewContext(fs.readFileSync(__dirname+'/plugin.js','utf8'),context);
  const agent=context.module.exports.default;
  const result=agent.runAgentTask(hostInput);
@@ -248,4 +258,36 @@ test('decision malformed and transport failures fail closed',()=>{
  }
  f.result(completion({type:'noul',p:1.1}));assert.equal(f.plugin.decide(decisionFixtures[0].request,500).error,'invalid_response');
  assert.equal(f.plugin.decide({...input,question:{type:'choice',options:{}}},500).error,'invalid_response');
+});
+
+test('chat streams snapshots with stable ids before EOF and rejects endpoint mismatch',()=>{
+ const f=fixture(); const polls=[
+  {done:false,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"content":"hel"},"finish_reason":null}]}\n\n']},
+  {done:true,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":{"total_tokens":10}}\n\ndata: [DONE]\n\n']}
+ ];
+ f.host.fetch.streamPoll=()=>polls.shift();
+ const p=f.plugin;p.openSession({tabId:'stream',config:{profile:'coding'}});p.sendMessage('stream','hello');
+ assert.equal(f.requests[0].stream,true);assert.equal(f.requests[0].stream_options.include_usage,true);
+ p.pump('stream'); const first=p.poll('stream'); const partial=first.messages.at(-1);
+ assert.equal(first.done,false);assert.equal(partial.content,'hel');
+ p.pump('stream');const last=p.poll('stream',first.cursor);
+ assert.equal(last.done,true);assert.equal(last.messages.length,1);assert.equal(last.messages[0].id,partial.id);assert.equal(last.messages[0].content,'hello');
+ const h=JSON.parse(f.files.get('/instance/rotterdom/session-stream.json'));
+ assert.equal(h.turns.filter(t=>t.role==='assistant').length,1);assert.equal(h.turns.at(-1).content,'hello');
+ f.config.endpoints.push({id:'other',baseUrl:'http://localhost:1235/v1',models:['other-model']});
+ assert.throws(()=>p.openSession({tabId:'mismatch',model:'other-model',config:{profile:'coding'}}),/selected profile endpoint/);
+});
+
+test('stream failure and cancellation close the job without executing partial tool calls',()=>{
+ for(const cancel of [false,true]) {
+  const f=fixture();let closed=0;
+  f.host.fetch.streamClose=()=>{closed++};
+  f.host.fetch.streamPoll=()=>({done:false,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"late","type":"function","function":{"name":"write_file","arguments":"{}"}}]},"finish_reason":null}]}\n\n']});
+  const p=f.plugin;p.profileOpen('interrupted','coding');p.profileSend('interrupted','test');p.profilePump('interrupted');
+  if(cancel) p.profileClose('interrupted');
+  else { f.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[],error:'connection lost'});p.profilePump('interrupted');assert.match(JSON.stringify(p.profilePoll('interrupted').messages),/connection lost/); }
+  assert.equal(closed,1);assert.equal(f.files.has('/project/a.txt'),false);
+  const h=JSON.parse(f.files.get('/instance/rotterdom/session-interrupted.json'));
+  assert.equal(h.turns.filter(t=>t.role==='assistant').length,0);
+ }
 });
