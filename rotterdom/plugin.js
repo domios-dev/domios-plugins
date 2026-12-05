@@ -101,6 +101,10 @@ function resolve(id, model, systemPrompt) {
   }
   if (profile.params) {
     for (const [key, value] of Object.entries(profile.params)) {
+      if (key === "enable_thinking") {
+        if (typeof value !== "boolean") throw new Error("invalid thinking parameter");
+        continue;
+      }
       if (!["temperature", "top_p", "seed"].includes(key) || typeof value !== "number" || !Number.isFinite(value) || key === "temperature" && (value < 0 || value > 2) || key === "top_p" && (value < 0 || value > 1) || key === "seed" && !Number.isInteger(value)) throw new Error("invalid sampling parameter");
     }
   }
@@ -274,6 +278,7 @@ function* request(endpoint, profile, turns, key, remainingTokens, enableTools = 
       model: profile.model,
       stream,
       ...stream ? { stream_options: { include_usage: true } } : {},
+      ...profile.params?.enable_thinking === void 0 ? {} : { chat_template_kwargs: { enable_thinking: profile.params.enable_thinking } },
       max_tokens: Math.min(4096, remainingTokens),
       messages: [{ role: "system", content: profile.systemPrompt }, ...pairToolCalls(turns).map(openAiMessage)],
       ...tools.length ? { tools, tool_choice: "auto" } : {}
@@ -540,6 +545,7 @@ var CompletionStream = class {
       calls.push({ id: c.id, name: c.name, arguments: c.args });
     }
     if (this.finish === "tool_calls" !== calls.length > 0) throw new Error("tool call finish mismatch");
+    if (this.finish === "length" && !this.content && !calls.length) throw new Error("response budget exhausted before visible output");
     return { turn: { role: "assistant", content: this.content, ...calls.length ? { toolCalls: calls } : {} }, tokens: this.tokens };
   }
 };

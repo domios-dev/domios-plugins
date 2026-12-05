@@ -59,13 +59,16 @@ test('path and stale edit decisions',()=>{
 });
 test('native wire preserves exact prompt and policy',()=>{
  const t=fixture().plugin.__test;
- const r=t.request({baseUrl:'http://localhost:1234/v1'}, {...profile,readOnly:true},[],null,123);
+ const r=t.request({baseUrl:'http://localhost:1234/v1'}, {...profile,readOnly:true,params:{enable_thinking:false}},[],null,123);
  const b=JSON.parse(r.body);
  assert.equal(b.messages[0].content,profile.systemPrompt);
  assert.equal(b.max_tokens,123);
  assert.equal(b.stream,false);
+ assert.deepEqual(b.chat_template_kwargs,{enable_thinking:false});
  assert.equal(b.tools.some(t=>t.function.name==='shell'),false);
  assert.throws(()=>t.response(JSON.stringify({choices:[{message:{content:'x'}}]})),/usage/);
+ const f=fixture();f.config.profiles=[{...profile,params:{enable_thinking:'false'}}];
+ assert.throws(()=>f.plugin.openSession({tabId:'invalid-thinking',config:{profile:'coding'}}),/thinking/);
 });
 test('completed and unconfirmed ledger calls never replay',()=>{
  const t=fixture().plugin.__test, h={ledger:{},turns:[]};
@@ -138,7 +141,7 @@ test('Blueprint Agent entry returns structured output, executes native tools and
  // The fixture drives the same continuation bridge that QuickJS resumes on job completion.
  const context={host:{},module:{exports:{}},exports:{}};
  const files=f.files;
- Object.assign(context.host,{settingsJson:()=>JSON.stringify(f.config),unixNowMs:()=>100,platform:()=> 'linux',secretGet:()=>null,
+ Object.assign(context.host,{manifestJson:()=>JSON.stringify({id:'rotterdom'}),settingsJson:()=>JSON.stringify(f.config),unixNowMs:()=>100,platform:()=> 'linux',secretGet:()=>null,
   projectWriteAllowed:()=>true,canonicalPath:path=>path==='/project'||files.has(path)?path:null,isSymlink:()=>false,fileExists:path=>files.has(path),
   readFile:path=>files.get(path)??null,readFileHead:(path,n)=>(files.get(path)??null)?.slice(0,n),
   writeFileAtomic:(path,text)=>{files.set(path,text);return true},makeDirs:()=>true,lockFile:()=> 'lock',unlockFile:()=>true,

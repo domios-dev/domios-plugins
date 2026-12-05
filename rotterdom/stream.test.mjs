@@ -11,7 +11,7 @@ test('fragmented SSE delivers content before EOF and assembles tool calls', () =
  assert.equal(s.content,'Привет '); assert.deepEqual(s.result(),{turn:{role:'assistant',content:'Привет ',toolCalls:[{id:'call_1',name:'read_file',arguments:'{"path":"x"}'}]},tokens:12});
 });
 test('errors, incomplete streams, missing usage and oversized streams fail closed',()=>{
- for(const wire of [event({error:{message:'failure'}}),delta({content:'x'},'stop')+done,delta({content:'x'},'stop')+usage]) {
+ for(const wire of [event({error:{message:'failure'}}),delta({content:'x'},'stop')+done,delta({content:'x'},'stop')+usage,delta({reasoning_content:'opaque'},'length')+usage+done]) {
   const s=new CompletionStream();assert.throws(()=>{s.push(wire);s.result()});
  }
  assert.throws(()=>new CompletionStream().push('x'.repeat(2*1024*1024+1)),/limit/);

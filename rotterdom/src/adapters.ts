@@ -17,6 +17,7 @@ export function* request(endpoint: Endpoint, profile: Profile, turns: ChatTurn[]
   const tools = enableTools ? openAiTools(offeredTools(profile, (yield* ioValue<boolean>({ op: "projectWriteAllowed", root: profile.root })))) : [];
   return { ...endpointRequest(endpoint, "/chat/completions", key), method: "POST",
     body: JSON.stringify({ temperature: profile.params?.temperature, top_p: profile.params?.top_p, seed: profile.params?.seed, model: profile.model, stream, ...(stream ? { stream_options: { include_usage: true } } : {}),
+      ...(profile.params?.enable_thinking === undefined ? {} : { chat_template_kwargs: { enable_thinking: profile.params.enable_thinking } }),
       max_tokens: Math.min(4096, remainingTokens),
       messages: [{ role: "system", content: profile.systemPrompt }, ...pairToolCalls(turns).map(openAiMessage)],
       ...(tools.length ? { tools, tool_choice: "auto" } : {}) }), timeoutMs: profile.budgets.deadlineMs };

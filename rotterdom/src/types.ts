@@ -17,7 +17,7 @@ export interface Profile {
   allow: string[];
   deny: string[];
   readOnly?: boolean;
-  params?: { temperature?: number; top_p?: number; seed?: number };
+  params?: { temperature?: number; top_p?: number; seed?: number; enable_thinking?: boolean };
   budgets: { tokens: number; turns: number; deadlineMs: number };
   targets?: { tabs?: string[]; plans?: string[]; blueprints?: string[] };
 }

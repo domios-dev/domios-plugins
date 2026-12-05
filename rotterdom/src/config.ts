@@ -35,6 +35,10 @@ export function resolve(id?: string, model?: string, systemPrompt?: string): { p
   }
   if (profile.params) {
     for (const [key, value] of Object.entries(profile.params)) {
+      if (key === "enable_thinking") {
+        if (typeof value !== "boolean") throw new Error("invalid thinking parameter");
+        continue;
+      }
       if (!["temperature", "top_p", "seed"].includes(key) || typeof value !== "number" || !Number.isFinite(value)
         || (key === "temperature" && (value < 0 || value > 2)) || (key === "top_p" && (value < 0 || value > 1))
         || (key === "seed" && !Number.isInteger(value))) throw new Error("invalid sampling parameter");

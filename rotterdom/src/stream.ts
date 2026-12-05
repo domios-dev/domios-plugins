@@ -75,6 +75,7 @@ export class CompletionStream {
       ids.add(c.id); calls.push({ id: c.id, name: c.name, arguments: c.args });
     }
     if ((this.finish === "tool_calls") !== (calls.length > 0)) throw new Error("tool call finish mismatch");
+    if (this.finish === "length" && !this.content && !calls.length) throw new Error("response budget exhausted before visible output");
     return { turn: { role: "assistant", content: this.content, ...(calls.length ? { toolCalls: calls } : {}) }, tokens: this.tokens };
   }
 }
