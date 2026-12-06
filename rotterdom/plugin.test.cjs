@@ -606,7 +606,7 @@ test('shell and file effects retain canonical cross-id claims after uncertain ex
 test('schema-invalid effectful calls produce recoverable results and keep siblings in both loops',()=>{
  for(const mode of ['chat','task']){
   const replies=[reply('',[
-   call('missing','write_file',{path:'missing.txt',content:'must-not-write'}),
+   call('missing','write_file',{path:'missing.txt'}),
    call('extra','write_file',{path:'extra.txt',content:'must-not-write',expected:'',surprise:'refuse'}),
    call('sibling','write_file',{path:'sibling.txt',content:'written-once',expected:''}),
   ]),reply('{"finished":true}')];

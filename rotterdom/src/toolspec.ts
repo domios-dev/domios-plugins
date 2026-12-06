@@ -12,10 +12,10 @@ export interface ToolSpec {
   values?: Record<string, readonly string[]>;
 }
 export const TOOL_SPECS: readonly ToolSpec[] = [
-  { name: "shell", description: "Run an arbitrary shell command in the profile root. Shell can write and is not filesystem-confined.", required: ["command"], effect: "write" },
+  { name: "shell", description: "Run a shell command in the profile root (builds, tests, git, domios CLI). Always pass a short description of what and why. Do not use shell for file reads/writes/edits inside the project root; use read_file, write_file, edit_file, glob, or search instead.", required: ["command"], optional: ["description"], effect: "write" },
   { name: "read_file", description: "Read a bounded UTF-8 file under the profile root.", required: ["path"], effect: "read" },
-  { name: "write_file", description: "Create or replace a file. expected must equal its entire current content (empty for a new file).", required: ["path", "content", "expected"], effect: "write" },
-  { name: "edit_file", description: "Replace one unique occurrence after checking the entire current content against expected.", required: ["path", "old", "new", "expected"], effect: "write" },
+  { name: "write_file", description: "Create or replace a file under the profile root. Prefer this over shell for creating or rewriting files. Optional expected checks current content before writing.", required: ["path", "content"], optional: ["expected"], effect: "write" },
+  { name: "edit_file", description: "Replace one unique occurrence in a file under the profile root. Prefer this over shell for editing files. Optional expected checks current content before editing.", required: ["path", "old", "new"], optional: ["expected"], effect: "write" },
   { name: "glob", description: "List files matching a root-relative glob (*, **, ?).", required: ["pattern"], effect: "read" },
   { name: "search", description: "Find literal text in root-confined files.", required: ["text"], optional: ["pattern"], effect: "read" },
   { name: "identify", description: "Identify this Domios instance.", required: [], effect: "read", domios: true },

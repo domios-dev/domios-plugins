@@ -51,6 +51,51 @@ interface Session extends LoopState, inbound.BoundarySession {
 
 const sessions = new Map<string, Session>();
 
+function toolPresentation(
+  name: string,
+  input: unknown,
+): { toolKind?: string; toolDescription?: string } {
+  const obj = input && typeof input === "object" && !Array.isArray(input)
+    ? (input as Record<string, unknown>)
+    : null;
+  if (name === "shell") {
+    const desc = typeof obj?.description === "string" && obj.description.trim()
+      ? obj.description.trim()
+      : typeof obj?.command === "string" && obj.command.trim()
+        ? obj.command.trim().slice(0, 120)
+        : undefined;
+    return { toolKind: "command", ...(desc ? { toolDescription: desc } : {}) };
+  }
+  if (name === "read_file") return { toolKind: "read" };
+  if (name === "write_file" || name === "edit_file") return { toolKind: "edit" };
+  if (name === "glob" || name === "search") return { toolKind: "search" };
+  return {};
+}
+
+function formatShellDisplayResult(value: unknown, raw: string): string {
+  if (!value || typeof value !== "object") return raw;
+  const v = value as { stdout?: unknown; stderr?: unknown; error?: unknown };
+  if (typeof v.stdout !== "string" && typeof v.stderr !== "string") return raw;
+  const parts: string[] = [];
+  if (typeof v.stdout === "string" && v.stdout.trim()) parts.push(v.stdout.trimEnd());
+  if (typeof v.stderr === "string" && v.stderr.trim()) parts.push(v.stderr.trimEnd());
+  if (typeof v.error === "string" && v.error.trim()) parts.push(`error: ${v.error.trim()}`);
+  return parts.length ? parts.join("\n") : "";
+}
+
+function resolveToolCallStatus(s: Session, toolId: string, status: string): void {
+  for (let i = s.rows.length - 1; i >= 0; i--) {
+    const entry = s.rows[i];
+    if (entry.type === "tool_call" && entry.toolId === toolId) {
+      if (entry.toolStatus !== status) {
+        entry.toolStatus = status;
+        s.revisions[i] = ++s.revision;
+      }
+      return;
+    }
+  }
+}
+
 function addRow(
   s: Session,
   type: string,
@@ -58,9 +103,12 @@ function addRow(
   extra: {
     id?: string;
     seq?: number;
+    timestamp?: string;
     toolId?: string;
     replyId?: string;
     toolName?: string;
+    toolKind?: string;
+    toolDescription?: string;
     toolArgs?: string;
     systemSubtype?: string;
     timelineMarker?: ChatTimelineMarker;
@@ -79,7 +127,8 @@ function addRow(
   const { seq: _ignoredSeq, ...rest } = extra;
   const id = rest.id ?? `row_${s.history.id}_${seq}`;
   if (s.rows.some((entry) => entry.id === id)) throw new Error("source row identity already exists");
-  s.rows.push({ id, type, content, ...rest });
+  const timestamp = rest.timestamp ?? new Date(host.unixNowMs()).toISOString();
+  s.rows.push({ id, type, content, timestamp, ...rest });
   s.revisions.push(++s.revision);
   if (type === "tool_call" || type === "tool_result") host.log("debug", `[rotterdom.projection] ${type}=1`);
   return { id, seq };
@@ -153,13 +202,15 @@ function restoredRows(s: Session): void {
       ...(turn.role === "tool" ? { toolResult: turn.content } : {}),
     });
     for (const c of turn.toolCalls || []) {
+      const parsedInput = JSON.parse(c.arguments);
       row(s, "tool_call", c.arguments, {
         id: c.sourceId ?? `${s.history.id}-${s.rows.length}`,
         seq: item.seq,
         toolId: c.id,
         toolName: c.name,
         toolArgs: c.arguments,
-        toolInput: JSON.parse(c.arguments),
+        toolInput: parsedInput,
+        ...toolPresentation(c.name, parsedInput),
         replyId,
       });
     }
@@ -395,13 +446,17 @@ function* recordResult(
     effectUnconfirmed,
     process,
     onRow: (raw, unconfirmed) => {
-      const meta = addRow(s, "tool_result", raw, {
+      const displayResult = call.name === "shell" ? formatShellDisplayResult(value, raw) : raw;
+      const isError = Boolean(observed.error || unconfirmed || (typeof observed.code === "number" && observed.code !== 0));
+      const finalStatus = unconfirmed ? "unknown" : isError ? "failed" : "completed";
+      resolveToolCallStatus(s, call.id, finalStatus);
+      const meta = addRow(s, "tool_result", displayResult, {
         toolId: call.id,
-        toolResult: raw,
+        toolResult: displayResult,
         ...(typeof observed.code === "number" ? { toolExitCode: observed.code } : {}),
-        toolError: Boolean(observed.error || unconfirmed || (typeof observed.code === "number" && observed.code !== 0)),
+        toolError: isError,
         ...(unconfirmed ? { toolInterrupted: true } : {}),
-        toolStatus: unconfirmed ? "unknown" : "completed",
+        toolStatus: finalStatus,
       });
       resultRowId = meta.id;
       return meta;
@@ -413,6 +468,7 @@ function* recordResult(
 function recordRefusedCalls(s: Session, calls: NativeToolCall[], reason: string): void {
   const raw = JSON.stringify({ error: reason });
   for (const call of calls) {
+    resolveToolCallStatus(s, call.id, "failed");
     const meta = addRow(s, "tool_result", raw, {
       toolId: call.id,
       toolResult: raw,
@@ -479,11 +535,13 @@ export function* pump(id: string): HostIoSteps<void> {
       s.history.turns.push(turn);
       s.calls = [...(turn.toolCalls || [])];
       for (const call of s.calls) {
+        const parsedInput = JSON.parse(call.arguments);
         call.sourceId = row(s, "tool_call", call.arguments, {
           toolId: call.id,
           toolName: call.name,
           toolArgs: call.arguments,
-          toolInput: JSON.parse(call.arguments),
+          toolInput: parsedInput,
+          ...toolPresentation(call.name, parsedInput),
           toolStatus: "pending",
           replyId,
         });

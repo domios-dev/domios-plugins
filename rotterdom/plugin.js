@@ -67,8 +67,8 @@ var profiles_data_default = {
       withTools: "Issue structured calls only. Prose is not an executed action. Match each result to its call before continuing; report actual failures and uncertain effects without replaying them.",
       withoutTools: "No tools are available for this request. Answer without claiming actions or tool execution.",
       readFile: "Read relevant current files before making changes; keep discovery inside the approved project root.",
-      writeOrEdit: "Read current content before writing. Supply the entire expected content; replacements must match exactly once. Re-read after stale-content refusal.",
-      shell: "Shell can write outside the project root and is not filesystem-confined. Use it only with explicit user and profile permission; obtain consent for broader or irreversible effects. Never use it to bypass a refused structured action.",
+      writeOrEdit: "Prefer read_file, write_file, edit_file, glob, and search over shell for all file inspection and edits inside the project root. Read current content before editing; replacements must match exactly once.",
+      shell: "Use shell only for commands (builds, tests, package installs, git, domios CLI), never to read or edit project files. Always include a short description explaining what the command does and why. Never use shell to bypass a refused structured action.",
       domios: "Use Domios tools under the host-provided own-tab authority and approved targets. Follow the delivered Domios instructions; do not invent commands, override caller identity, or resend uncertain input or notifications.",
       external: "External plugin tools run through the authenticated Domios instance CLI under the owning plugin's own grants and policy. Never treat external tool errors as permission to bypass policy."
     }
@@ -817,10 +817,10 @@ function* saveProfileRevision(record) {
 
 // rotterdom/src/toolspec.ts
 var TOOL_SPECS = [
-  { name: "shell", description: "Run an arbitrary shell command in the profile root. Shell can write and is not filesystem-confined.", required: ["command"], effect: "write" },
+  { name: "shell", description: "Run a shell command in the profile root (builds, tests, git, domios CLI). Always pass a short description of what and why. Do not use shell for file reads/writes/edits inside the project root; use read_file, write_file, edit_file, glob, or search instead.", required: ["command"], optional: ["description"], effect: "write" },
   { name: "read_file", description: "Read a bounded UTF-8 file under the profile root.", required: ["path"], effect: "read" },
-  { name: "write_file", description: "Create or replace a file. expected must equal its entire current content (empty for a new file).", required: ["path", "content", "expected"], effect: "write" },
-  { name: "edit_file", description: "Replace one unique occurrence after checking the entire current content against expected.", required: ["path", "old", "new", "expected"], effect: "write" },
+  { name: "write_file", description: "Create or replace a file under the profile root. Prefer this over shell for creating or rewriting files. Optional expected checks current content before writing.", required: ["path", "content"], optional: ["expected"], effect: "write" },
+  { name: "edit_file", description: "Replace one unique occurrence in a file under the profile root. Prefer this over shell for editing files. Optional expected checks current content before editing.", required: ["path", "old", "new"], optional: ["expected"], effect: "write" },
   { name: "glob", description: "List files matching a root-relative glob (*, **, ?).", required: ["pattern"], effect: "read" },
   { name: "search", description: "Find literal text in root-confined files.", required: ["text"], optional: ["pattern"], effect: "read" },
   { name: "identify", description: "Identify this Domios instance.", required: [], effect: "read", domios: true },
@@ -3689,15 +3689,16 @@ function* execute(profile, name, raw, deadline) {
   if (name === "write_file" || name === "edit_file") {
     const path2 = yield* confinedPath(profile, a.path, name === "write_file");
     const before = (yield* host.io.fs.fileExists(path2)) ? yield* read(path2) : "";
-    if (before !== a.expected) throw new Error("stale content");
-    const next = name === "edit_file" ? edited(before, a.expected, a.old, a.new) : a.content;
+    const expected = a.expected !== void 0 ? a.expected : before;
+    if (before !== expected) throw new Error("stale content");
+    const next = name === "edit_file" ? edited(before, expected, a.old, a.new) : a.content;
     if (unescape(encodeURIComponent(next)).length > MAX_FILE) throw new Error("write exceeds limit");
     const lock = yield* host.io.fs.lockFile(path2);
     if (!lock) throw new Error("file lock unavailable or denied by host");
     let attempted = false;
     try {
       const content = (yield* host.io.fs.fileExists(path2)) ? yield* read(path2) : "";
-      if (content !== a.expected) throw new Error("stale content");
+      if (content !== expected) throw new Error("stale content");
       attempted = true;
       if (!(yield* host.io.fs.writeFileAtomic(path2, next))) throw new Error("write failed or denied by host");
       return { path: a.path, written: true };
@@ -3986,6 +3987,39 @@ function* inboundBoundaryStatus(s, boundaryId) {
 
 // rotterdom/src/harness.ts
 var sessions = /* @__PURE__ */ new Map();
+function toolPresentation(name, input) {
+  const obj = input && typeof input === "object" && !Array.isArray(input) ? input : null;
+  if (name === "shell") {
+    const desc = typeof obj?.description === "string" && obj.description.trim() ? obj.description.trim() : typeof obj?.command === "string" && obj.command.trim() ? obj.command.trim().slice(0, 120) : void 0;
+    return { toolKind: "command", ...desc ? { toolDescription: desc } : {} };
+  }
+  if (name === "read_file") return { toolKind: "read" };
+  if (name === "write_file" || name === "edit_file") return { toolKind: "edit" };
+  if (name === "glob" || name === "search") return { toolKind: "search" };
+  return {};
+}
+function formatShellDisplayResult(value, raw) {
+  if (!value || typeof value !== "object") return raw;
+  const v = value;
+  if (typeof v.stdout !== "string" && typeof v.stderr !== "string") return raw;
+  const parts = [];
+  if (typeof v.stdout === "string" && v.stdout.trim()) parts.push(v.stdout.trimEnd());
+  if (typeof v.stderr === "string" && v.stderr.trim()) parts.push(v.stderr.trimEnd());
+  if (typeof v.error === "string" && v.error.trim()) parts.push(`error: ${v.error.trim()}`);
+  return parts.length ? parts.join("\n") : "";
+}
+function resolveToolCallStatus(s, toolId, status) {
+  for (let i = s.rows.length - 1; i >= 0; i--) {
+    const entry = s.rows[i];
+    if (entry.type === "tool_call" && entry.toolId === toolId) {
+      if (entry.toolStatus !== status) {
+        entry.toolStatus = status;
+        s.revisions[i] = ++s.revision;
+      }
+      return;
+    }
+  }
+}
 function addRow(s, type, content, extra = {}) {
   const seq = extra.seq ?? (s.history.nextRow ?? 0);
   if (extra.seq === void 0) {
@@ -3994,7 +4028,8 @@ function addRow(s, type, content, extra = {}) {
   const { seq: _ignoredSeq, ...rest } = extra;
   const id = rest.id ?? `row_${s.history.id}_${seq}`;
   if (s.rows.some((entry) => entry.id === id)) throw new Error("source row identity already exists");
-  s.rows.push({ id, type, content, ...rest });
+  const timestamp = rest.timestamp ?? new Date(host.unixNowMs()).toISOString();
+  s.rows.push({ id, type, content, timestamp, ...rest });
   s.revisions.push(++s.revision);
   if (type === "tool_call" || type === "tool_result") host.log("debug", `[rotterdom.projection] ${type}=1`);
   return { id, seq };
@@ -4052,13 +4087,15 @@ function restoredRows(s) {
       ...turn.role === "tool" ? { toolResult: turn.content } : {}
     });
     for (const c of turn.toolCalls || []) {
+      const parsedInput = JSON.parse(c.arguments);
       row(s, "tool_call", c.arguments, {
         id: c.sourceId ?? `${s.history.id}-${s.rows.length}`,
         seq: item.seq,
         toolId: c.id,
         toolName: c.name,
         toolArgs: c.arguments,
-        toolInput: JSON.parse(c.arguments),
+        toolInput: parsedInput,
+        ...toolPresentation(c.name, parsedInput),
         replyId
       });
     }
@@ -4249,13 +4286,17 @@ function* recordResult(s, call, value, domios = false, effectUnconfirmed = false
     effectUnconfirmed,
     process,
     onRow: (raw, unconfirmed) => {
-      const meta = addRow(s, "tool_result", raw, {
+      const displayResult = call.name === "shell" ? formatShellDisplayResult(value, raw) : raw;
+      const isError = Boolean(observed.error || unconfirmed || typeof observed.code === "number" && observed.code !== 0);
+      const finalStatus = unconfirmed ? "unknown" : isError ? "failed" : "completed";
+      resolveToolCallStatus(s, call.id, finalStatus);
+      const meta = addRow(s, "tool_result", displayResult, {
         toolId: call.id,
-        toolResult: raw,
+        toolResult: displayResult,
         ...typeof observed.code === "number" ? { toolExitCode: observed.code } : {},
-        toolError: Boolean(observed.error || unconfirmed || typeof observed.code === "number" && observed.code !== 0),
+        toolError: isError,
         ...unconfirmed ? { toolInterrupted: true } : {},
-        toolStatus: unconfirmed ? "unknown" : "completed"
+        toolStatus: finalStatus
       });
       resultRowId = meta.id;
       return meta;
@@ -4266,6 +4307,7 @@ function* recordResult(s, call, value, domios = false, effectUnconfirmed = false
 function recordRefusedCalls(s, calls, reason) {
   const raw = JSON.stringify({ error: reason });
   for (const call of calls) {
+    resolveToolCallStatus(s, call.id, "failed");
     const meta = addRow(s, "tool_result", raw, {
       toolId: call.id,
       toolResult: raw,
@@ -4329,11 +4371,13 @@ function* pump(id) {
       s.history.turns.push(turn);
       s.calls = [...turn.toolCalls || []];
       for (const call2 of s.calls) {
+        const parsedInput = JSON.parse(call2.arguments);
         call2.sourceId = row(s, "tool_call", call2.arguments, {
           toolId: call2.id,
           toolName: call2.name,
           toolArgs: call2.arguments,
-          toolInput: JSON.parse(call2.arguments),
+          toolInput: parsedInput,
+          ...toolPresentation(call2.name, parsedInput),
           toolStatus: "pending",
           replyId
         });

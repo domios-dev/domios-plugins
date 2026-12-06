@@ -78,15 +78,16 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
   if (name === "write_file" || name === "edit_file") {
     const path = yield* confinedPath(profile, a.path, name === "write_file");
     const before = (yield* host.io.fs.fileExists(path)) ? (yield* read(path)) : "";
-    if (before !== a.expected) throw new Error("stale content");
-    const next = name === "edit_file" ? edited(before, a.expected, a.old, a.new) : a.content;
+    const expected = a.expected !== undefined ? a.expected : before;
+    if (before !== expected) throw new Error("stale content");
+    const next = name === "edit_file" ? edited(before, expected, a.old, a.new) : a.content;
     if (unescape(encodeURIComponent(next)).length > MAX_FILE) throw new Error("write exceeds limit");
     const lock = yield* host.io.fs.lockFile(path);
     if (!lock) throw new Error("file lock unavailable or denied by host");
     let attempted = false;
     try {
       const content = (yield* host.io.fs.fileExists(path)) ? (yield* read(path)) : "";
-      if (content !== a.expected) throw new Error("stale content");
+      if (content !== expected) throw new Error("stale content");
       attempted = true;
       if (!(yield* host.io.fs.writeFileAtomic(path, next))) throw new Error("write failed or denied by host");
       return { path: a.path, written: true };

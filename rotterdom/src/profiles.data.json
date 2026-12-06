@@ -6,8 +6,8 @@
       "withTools": "Issue structured calls only. Prose is not an executed action. Match each result to its call before continuing; report actual failures and uncertain effects without replaying them.",
       "withoutTools": "No tools are available for this request. Answer without claiming actions or tool execution.",
       "readFile": "Read relevant current files before making changes; keep discovery inside the approved project root.",
-      "writeOrEdit": "Read current content before writing. Supply the entire expected content; replacements must match exactly once. Re-read after stale-content refusal.",
-      "shell": "Shell can write outside the project root and is not filesystem-confined. Use it only with explicit user and profile permission; obtain consent for broader or irreversible effects. Never use it to bypass a refused structured action.",
+      "writeOrEdit": "Prefer read_file, write_file, edit_file, glob, and search over shell for all file inspection and edits inside the project root. Read current content before editing; replacements must match exactly once.",
+      "shell": "Use shell only for commands (builds, tests, package installs, git, domios CLI), never to read or edit project files. Always include a short description explaining what the command does and why. Never use shell to bypass a refused structured action.",
       "domios": "Use Domios tools under the host-provided own-tab authority and approved targets. Follow the delivered Domios instructions; do not invent commands, override caller identity, or resend uncertain input or notifications.",
       "external": "External plugin tools run through the authenticated Domios instance CLI under the owning plugin's own grants and policy. Never treat external tool errors as permission to bypass policy."
     }
