@@ -338,7 +338,10 @@ export function validateSpecializationContext(raw: unknown): SpecializationConte
   }
   if (
     raw.compactInstructions !== undefined &&
-    (typeof raw.compactInstructions !== "string" || byteLength(raw.compactInstructions) > 4096)
+    (typeof raw.compactInstructions !== "string" ||
+      !raw.compactInstructions.trim() ||
+      raw.compactInstructions.includes("\0") ||
+      byteLength(raw.compactInstructions) > 4096)
   ) {
     throw new Error("invalid context compactInstructions");
   }

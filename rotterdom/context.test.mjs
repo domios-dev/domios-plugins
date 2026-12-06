@@ -883,11 +883,13 @@ test("9. Arbitrary turns.length > 1000 brick wall is removed for long sessions",
 });
 
 test("10. compactInstructions (default vs custom, <= 4 KiB cap, strictly tool-less) and History v2 restore of specialized full_custom session", () => {
-  // 10a. Validation enforces <= 4096 bytes and default prompt omits domain section when absent.
-  assert.throws(
-    () => validateSpecializationContext({ mode: "compact", compactInstructions: "x".repeat(4097) }),
-    /compactInstructions/,
-  );
+  // 10a. Validation enforces non-empty, NUL-free, <= 4096 bytes and default prompt omits domain section when absent.
+  for (const bad of ["", "   \n\t ", "has\0nul", "x".repeat(4097)]) {
+    assert.throws(
+      () => validateSpecializationContext({ mode: "compact", compactInstructions: bad }),
+      /compactInstructions/,
+    );
+  }
   const defaultPrompt = buildCompactionSystemPrompt(undefined);
   assert.equal(defaultPrompt.includes("Domain-specific compaction instructions"), false);
   const customPromptText = buildCompactionSystemPrompt("Preserve BPM, bar ranges, clip IDs, and project handle.");
