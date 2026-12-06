@@ -494,15 +494,20 @@ function* recordResult(
     process,
     onRow: (raw, unconfirmed) => {
       const displayResult = call.name === "shell" ? formatShellDisplayResult(value, raw) : raw;
-      const isError = Boolean(observed.error || unconfirmed || (typeof observed.code === "number" && observed.code !== 0));
-      const finalStatus = unconfirmed ? "unknown" : isError ? "failed" : "completed";
+      const actuallyInterrupted = Boolean(
+        effectUnconfirmed ||
+        (domios && unconfirmed) ||
+        (process && typeof observed.code !== "number"),
+      );
+      const isError = Boolean(observed.error || actuallyInterrupted || (typeof observed.code === "number" && observed.code !== 0));
+      const finalStatus = actuallyInterrupted ? "unknown" : isError ? "failed" : "completed";
       resolveToolCallStatus(s, call.id, finalStatus);
       const meta = addRow(s, "tool_result", displayResult, {
         toolId: call.id,
         toolResult: displayResult,
         ...(typeof observed.code === "number" ? { toolExitCode: observed.code } : {}),
         toolError: isError,
-        ...(unconfirmed ? { toolInterrupted: true } : {}),
+        ...(actuallyInterrupted ? { toolInterrupted: true } : {}),
         toolStatus: finalStatus,
       });
       resultRowId = meta.id;
