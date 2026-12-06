@@ -215,7 +215,25 @@ export function resolve(
     },
   );
 
-  const endpoint = s.endpoints.find((e) => e.id === working.endpoint);
+  let endpoint = s.endpoints.find((e) => e.id === working.endpoint);
+  if (
+    rawProfile.source === "bundled" &&
+    endpoint &&
+    Array.isArray(endpoint.models) &&
+    !isModelDeclaredOnEndpoint(endpoint, profile.model)
+  ) {
+    const owner = s.endpoints.find(
+      (e) =>
+        typeof e.baseUrl === "string" &&
+        Array.isArray(e.models) &&
+        e.kind !== "decision_only" &&
+        isModelDeclaredOnEndpoint(e, profile.model),
+    );
+    if (owner) {
+      endpoint = owner;
+      profile.endpoint = owner.id;
+    }
+  }
   if (!endpoint || typeof endpoint.baseUrl !== "string" || !Array.isArray(endpoint.models)) {
     throw new Error("unknown or invalid endpoint");
   }
