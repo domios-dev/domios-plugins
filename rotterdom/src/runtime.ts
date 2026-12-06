@@ -9,11 +9,40 @@ import { parseExternalToolRef } from "./specializations";
 export type Pending = { jobId: string; domios?: true };
 const MAX_FILE = 128 * 1024;
 
+function ownPadDir(profile: Profile): string | null {
+  const tabId = profile.ownTab?.id || profile.identity?.tabId;
+  if (!tabId || !/^[A-Za-z0-9_-]{4,64}$/.test(tabId)) return null;
+  const dataDir = typeof host.dataDir === "function" ? host.dataDir() : "";
+  if (!dataDir) return null;
+  return `${dataDir.replace(/[\\/]+$/, "")}/runtime/agent-pads/${tabId}`;
+}
+
+function matchOwnPadRelative(padRoot: string, name: string, windows: boolean): string | null {
+  if (name.startsWith("pad:")) return name.slice(4).replace(/^[\\/]+/, "");
+  const norm = (s: string) => s.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const pNorm = windows ? norm(padRoot).toLowerCase() : norm(padRoot);
+  const nNorm = windows ? norm(name).toLowerCase() : norm(name);
+  if (nNorm.startsWith(`${pNorm}/`)) return norm(name).slice(norm(padRoot).length + 1);
+  return null;
+}
+
 export function* confinedPath(profile: Profile, name: string, writing = false): HostIoSteps<string> {
-  const root = yield* host.io.fs.canonicalPath(profile.root);
-  if (!root) throw new Error("root unavailable or denied by host");
-  const path = relativePath(root, name);
   const windows = host.platform() === "windows";
+  const padDir = ownPadDir(profile);
+  const padRel = padDir ? matchOwnPadRelative(padDir, name, windows) : null;
+  let root: string | null;
+  let relName: string;
+  if (padDir && padRel !== null) {
+    if (writing) yield* host.io.fs.makeDirs(padDir);
+    root = yield* host.io.fs.canonicalPath(padDir);
+    if (!root) throw new Error("agent pad unavailable or denied by host");
+    relName = padRel;
+  } else {
+    root = yield* host.io.fs.canonicalPath(profile.root);
+    if (!root) throw new Error("root unavailable or denied by host");
+    relName = name;
+  }
+  const path = relativePath(root, relName);
   const parts = path.slice(root.length + 1).split("/");
   let current = root;
   for (let i = 0; i < parts.length; i++) {

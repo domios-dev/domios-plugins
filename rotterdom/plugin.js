@@ -827,7 +827,7 @@ var TOOL_SPECS = [
   },
   {
     name: "read_file",
-    description: "Read a bounded UTF-8 file under the profile root. Use optional 1-indexed offset and limit to read a specific line range with line numbers.",
+    description: "Read a bounded UTF-8 file under the profile root or your own agent pad (`pad:<name>` or `<padDir>/<name>`). Use optional 1-indexed offset and limit to read a specific line range with line numbers.",
     required: ["path"],
     optional: ["offset", "limit", "numbered"],
     types: { offset: "integer", limit: "integer", numbered: "boolean" },
@@ -835,14 +835,14 @@ var TOOL_SPECS = [
   },
   {
     name: "write_file",
-    description: "Create or replace a file under the profile root. Prefer this over shell for creating or rewriting files. Optional expected checks current content before writing.",
+    description: "Create or replace a file under the profile root or your own agent pad (`pad:<name>` or `<padDir>/<name>`). Prefer this over shell for creating or rewriting files. Optional expected checks current content before writing.",
     required: ["path", "content"],
     optional: ["expected"],
     effect: "write"
   },
   {
     name: "edit_file",
-    description: "Edit a file under the profile root atomically. Pass either {old, new, replace_all?} for a single replacement or {edits: [{old, new, replace_all?}]} for multiple replacements in one call. Prefer this over shell.",
+    description: "Edit a file under the profile root or your own agent pad atomically. Pass either {old, new, replace_all?} for a single replacement or {edits: [{old, new, replace_all?}]} for multiple replacements in one call. Prefer this over shell.",
     required: ["path"],
     optional: ["old", "new", "replace_all", "edits", "expected"],
     types: { replace_all: "boolean", edits: "edits" },
@@ -3728,11 +3728,38 @@ function nativeOutcome(name, raw) {
 
 // rotterdom/src/runtime.ts
 var MAX_FILE = 128 * 1024;
+function ownPadDir(profile) {
+  const tabId = profile.ownTab?.id || profile.identity?.tabId;
+  if (!tabId || !/^[A-Za-z0-9_-]{4,64}$/.test(tabId)) return null;
+  const dataDir = typeof host.dataDir === "function" ? host.dataDir() : "";
+  if (!dataDir) return null;
+  return `${dataDir.replace(/[\\/]+$/, "")}/runtime/agent-pads/${tabId}`;
+}
+function matchOwnPadRelative(padRoot, name, windows) {
+  if (name.startsWith("pad:")) return name.slice(4).replace(/^[\\/]+/, "");
+  const norm = (s) => s.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const pNorm = windows ? norm(padRoot).toLowerCase() : norm(padRoot);
+  const nNorm = windows ? norm(name).toLowerCase() : norm(name);
+  if (nNorm.startsWith(`${pNorm}/`)) return norm(name).slice(norm(padRoot).length + 1);
+  return null;
+}
 function* confinedPath(profile, name, writing = false) {
-  const root = yield* host.io.fs.canonicalPath(profile.root);
-  if (!root) throw new Error("root unavailable or denied by host");
-  const path2 = relativePath(root, name);
   const windows = host.platform() === "windows";
+  const padDir = ownPadDir(profile);
+  const padRel = padDir ? matchOwnPadRelative(padDir, name, windows) : null;
+  let root;
+  let relName;
+  if (padDir && padRel !== null) {
+    if (writing) yield* host.io.fs.makeDirs(padDir);
+    root = yield* host.io.fs.canonicalPath(padDir);
+    if (!root) throw new Error("agent pad unavailable or denied by host");
+    relName = padRel;
+  } else {
+    root = yield* host.io.fs.canonicalPath(profile.root);
+    if (!root) throw new Error("root unavailable or denied by host");
+    relName = name;
+  }
+  const path2 = relativePath(root, relName);
   const parts = path2.slice(root.length + 1).split("/");
   let current = root;
   for (let i = 0; i < parts.length; i++) {

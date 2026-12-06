@@ -760,3 +760,32 @@ test('Claude-grade tools: line-range read_file, multi-edit/replace_all edit_file
  assert.ok(execCalls[0].args.join(' ').includes('/project/src'));
  assert.ok(execCalls[0].timeoutMs<=15000);
 });
+
+test('own agent pad allows write_file/read_file via pad: prefix or absolute path while refusing foreign pads',()=>{
+ const f=fixture([
+  reply('',[
+   call('p1','write_file',{path:'pad:report.md',content:'hello pad'}),
+   call('p2','read_file',{path:'/instance/runtime/agent-pads/pad-tab/report.md'}),
+   call('p3','write_file',{path:'/instance/runtime/agent-pads/other-tab/evil.md',content:'nope'}),
+   call('p4','write_file',{path:'pad:../other-tab/evil.md',content:'nope'}),
+  ]),
+  reply('pad verified'),
+ ]);
+ f.files.set('/instance/runtime/agent-pads/pad-tab','');
+ f.files.set('/instance/runtime/agent-pads/other-tab','');
+ const p=f.plugin;
+ openBound(f,'pad-tab');
+ p.sendMessage('pad-tab','test pad');
+ for(let i=0;i<16;i++)advance(p,'pad-tab');
+ const polled=p.poll('pad-tab');
+ assert.equal(polled.done,true);
+ const p1=JSON.parse(polled.messages.find(m=>m.type==='tool_result'&&m.toolId==='p1').toolResult);
+ const p2=JSON.parse(polled.messages.find(m=>m.type==='tool_result'&&m.toolId==='p2').toolResult);
+ const p3=JSON.parse(polled.messages.find(m=>m.type==='tool_result'&&m.toolId==='p3').toolResult);
+ const p4=JSON.parse(polled.messages.find(m=>m.type==='tool_result'&&m.toolId==='p4').toolResult);
+ assert.equal(p1.written,true);
+ assert.equal(p2.content,'hello pad');
+ assert.ok(p3.error&&p3.error.includes('root-relative'));
+ assert.ok(p4.error&&p4.error.includes('unsafe path'));
+ assert.equal(f.files.has('/instance/runtime/agent-pads/other-tab/evil.md'),false);
+});

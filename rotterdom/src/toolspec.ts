@@ -29,7 +29,7 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
   },
   {
     name: "read_file",
-    description: "Read a bounded UTF-8 file under the profile root. Use optional 1-indexed offset and limit to read a specific line range with line numbers.",
+    description: "Read a bounded UTF-8 file under the profile root or your own agent pad (`pad:<name>` or `<padDir>/<name>`). Use optional 1-indexed offset and limit to read a specific line range with line numbers.",
     required: ["path"],
     optional: ["offset", "limit", "numbered"],
     types: { offset: "integer", limit: "integer", numbered: "boolean" },
@@ -37,14 +37,14 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
   },
   {
     name: "write_file",
-    description: "Create or replace a file under the profile root. Prefer this over shell for creating or rewriting files. Optional expected checks current content before writing.",
+    description: "Create or replace a file under the profile root or your own agent pad (`pad:<name>` or `<padDir>/<name>`). Prefer this over shell for creating or rewriting files. Optional expected checks current content before writing.",
     required: ["path", "content"],
     optional: ["expected"],
     effect: "write",
   },
   {
     name: "edit_file",
-    description: "Edit a file under the profile root atomically. Pass either {old, new, replace_all?} for a single replacement or {edits: [{old, new, replace_all?}]} for multiple replacements in one call. Prefer this over shell.",
+    description: "Edit a file under the profile root or your own agent pad atomically. Pass either {old, new, replace_all?} for a single replacement or {edits: [{old, new, replace_all?}]} for multiple replacements in one call. Prefer this over shell.",
     required: ["path"],
     optional: ["old", "new", "replace_all", "edits", "expected"],
     types: { replace_all: "boolean", edits: "edits" },
