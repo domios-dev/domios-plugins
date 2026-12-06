@@ -29,6 +29,25 @@ function* collectJob(): HostIoSteps<void> {
   }
 }
 
+export function* collectDictationJob(): HostIoSteps<void> {
+  yield* collectJob();
+}
+
+export function activeDictationJob(): { mode: "install" | "test"; model: Model; cancelled: boolean } | null {
+  return job ? { mode: job.mode, model: job.model, cancelled: job.cancelled } : null;
+}
+
+export function* cancelActiveDictationJob(): HostIoSteps<boolean> {
+  yield* collectJob();
+  if (!job || job.mode !== "install" || job.cancelled) return false;
+  const expected = job;
+  if ((yield* fs().writeFileAtomic(root() + "/.cancel-" + expected.nonce, "")) && job === expected) {
+    job.cancelled = true;
+    return true;
+  }
+  return false;
+}
+
 export function* modelGlance(clip: HostIoSteps<GlanceView>, bundle?: string): HostIoSteps<GlanceView> {
   yield* collectJob();
   const selected = yield* selectedModel();

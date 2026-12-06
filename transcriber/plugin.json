@@ -12,7 +12,8 @@
   "capabilities": {
     "transcriber": true,
     "glanceView": true,
-    "dictation": true
+    "dictation": true,
+    "titlebarTray": true
   },
   "permissions": {
     "subprocess": {

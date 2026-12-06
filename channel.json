@@ -75,6 +75,12 @@
       "path": "rotterdom",
       "version": "0.2.5",
       "minCodeterm": "1.24.0"
+    },
+    {
+      "id": "local-inference",
+      "path": "local-inference",
+      "version": "0.1.0",
+      "minCodeterm": "1.24.0"
     }
   ]
 }

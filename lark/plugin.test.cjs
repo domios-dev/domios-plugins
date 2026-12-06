@@ -60,7 +60,8 @@ const { button, ...trigger } = manifest.capabilities.localRecordingTrigger;
 assert.equal(button.pressUsage, 0xe9);
 assert.deepEqual(trigger,
   { vendorId: 0x3547, productId: 8, usagePage: 12, usage: 1 });
-assert.deepEqual(Object.keys(plugin), ["renderGlance", "statusBubble", "onAgentCommand", "viewCall"]);
+assert.deepEqual(Object.keys(plugin), ["renderGlance", "statusBubble", "trayStatus", "trayAction", "onAgentCommand", "viewCall"]);
+assert.equal(manifest.capabilities.titlebarTray, true);
 status.granted = true; status.enabled = true; status.devicesSelected = true; status.available = true;
 assert.equal(plugin.statusBubble({tabId:"selected-tab"}).label, "LARK 97%");
 assert.equal(plugin.statusBubble({tabId:"foreign-tab"}), null);
@@ -132,4 +133,54 @@ assert.equal(rendered, 1);
 mountSandbox.module.exports.mountView({ getElementById() { return null; } }, () => rendered += 1);
 assert.equal(rendered, 1);
 assert.ok(fs.readFileSync(path.join(__dirname, "ui/index.html"), "utf8").includes('id="ct-root"'));
-console.log("lark plugin: 10 connection-state fixtures, diagnostic commands/report gating, release metadata and UI mount passed");
+
+// titlebarTray contract tests
+status = { ...completeStatus, captureActive: false };
+batteryReport[10] = 97;
+const trayConnected = plugin.trayStatus();
+assert.equal(trayConnected.visible, true);
+assert.equal(trayConnected.badge, "97%");
+assert.equal(trayConnected.tone, "ok");
+assert.equal(trayConnected.title, "LARK M2");
+assert.ok(trayConnected.metrics.some(m => m.label === "Status" && m.value === "Connected"));
+assert.ok(trayConnected.metrics.some(m => m.label === "Audio" && m.value === "Standby"));
+assert.equal(trayConnected.items.length, 2);
+assert.equal(trayConnected.items[1].title, "Microphone 2");
+assert.ok(trayConnected.items[1].detail.includes("97%"));
+assert.ok(trayConnected.actions.some(a => a.id === "toggle" && a.label === "Disable LARK"));
+assert.ok(trayConnected.actions.some(a => a.id === "refresh"));
+
+// Active capture state
+status = { ...completeStatus, captureActive: true };
+const trayRecording = plugin.trayStatus();
+assert.equal(trayRecording.badge, "REC");
+assert.equal(trayRecording.tone, "danger");
+assert.ok(trayRecording.metrics.some(m => m.label === "Audio" && m.value === "Capture active"));
+
+// Low battery warning
+status = { ...completeStatus, captureActive: false };
+batteryReport[10] = 12;
+assert.equal(plugin.trayStatus().tone, "warn");
+batteryReport[10] = 97;
+
+// Quick toggle disables then enables LARK cleanly
+const callsBeforeToggle = calls.length;
+const afterDisable = plugin.trayAction("toggle");
+assert.equal(status.enabled, false);
+assert.equal(afterDisable.badge, "Off");
+assert.equal(afterDisable.tone, "muted");
+assert.ok(afterDisable.actions.some(a => a.id === "toggle" && a.label === "Enable LARK"));
+
+const afterEnable = plugin.trayAction("toggle");
+assert.equal(status.enabled, true);
+assert.equal(afterEnable.badge, "97%");
+assert.equal(calls.length, callsBeforeToggle + 2);
+
+// Clear target + refresh
+const afterClearTarget = plugin.trayAction("clear-target");
+assert.equal(calls.at(-1).clear, true);
+assert.ok(afterClearTarget.subtitle.includes("General Agent"));
+const afterRefresh = plugin.trayAction("refresh");
+assert.ok(afterRefresh.subtitle.includes("Connected"));
+
+console.log("lark plugin: 10 connection-state fixtures, titlebarTray, diagnostic commands/report gating, release metadata and UI mount passed");
