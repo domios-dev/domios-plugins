@@ -3715,28 +3715,37 @@ function* execute(profile, name, raw, deadline) {
     }
   }
   if (name === "glob" || name === "search") {
-    const pattern = globPattern(a.pattern || "**/*");
+    const rawPattern = a.pattern || "**/*";
+    const pattern = globPattern(rawPattern);
     const root = yield* host.io.fs.canonicalPath(profile.root);
     if (!root) throw new Error("root unavailable or denied by host");
+    const SKIP_DIRS = /* @__PURE__ */ new Set(["node_modules", ".git", "target", "dist", ".next", ".turbo", ".venv", "__pycache__"]);
+    const maxDepth = rawPattern.includes("**") ? 8 : Math.min(8, rawPattern.split("/").length - 1);
     const files = [];
     const queue = [{ path: root, depth: 0 }];
     let visited = 0;
-    while (queue.length) {
+    let budgetExceeded = false;
+    while (queue.length && !budgetExceeded) {
       const dir = queue.shift();
       const entries = yield* host.io.fs.readDir(dir.path);
       for (const entry of entries.sort((x, y) => x.path.localeCompare(y.path))) {
-        if (++visited > 2e3) throw new Error("search exceeds entry budget");
         const rel = entry.path.replace(/\\/g, "/").slice(root.replace(/\\/g, "/").length + 1);
+        const seg = rel.split("/").pop() || "";
+        if (entry.isDir && SKIP_DIRS.has(seg) && !rawPattern.includes(seg)) continue;
+        if (++visited > 2e3) {
+          budgetExceeded = true;
+          break;
+        }
         try {
           yield* confinedPath(profile, rel);
         } catch {
           continue;
         }
-        if (entry.isDir && dir.depth < 8) queue.push({ path: entry.path, depth: dir.depth + 1 });
+        if (entry.isDir && dir.depth < maxDepth) queue.push({ path: entry.path, depth: dir.depth + 1 });
         if (entry.isFile && pattern.test(rel)) files.push(rel);
       }
     }
-    if (name === "glob") return { files: files.sort().slice(0, 200), truncated: files.length > 200 };
+    if (name === "glob") return { files: files.sort().slice(0, 200), truncated: budgetExceeded || files.length > 200 };
     if (!a.text || a.text.length > 4096) throw new Error("invalid search text");
     const matches = [];
     for (const file of files.sort()) {
