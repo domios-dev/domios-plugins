@@ -953,9 +953,10 @@ test("titlebarTray: quick toggle switches between installed Parakeet models and 
   execHandler = () => JSON.stringify({ code: 0, stdout: "", stderr: "" });
 
   const readyTray = plugin.trayStatus();
-  assert(readyTray.badge === "STT" && readyTray.tone === "ok", "both Parakeet and Whisper ready shows STT/ok");
+  assert(readyTray.badge === "Parakeet" && readyTray.tone === "ok", "when Parakeet is installed and auto-selected, badge shows Parakeet/ok: " + JSON.stringify(readyTray));
   assert(readyTray.items[0].title === "Parakeet TDT 0.6B v3", "starts on v3");
   assert(readyTray.actions.some(a => a.id === "toggle-model"), "offers quick switch when second Parakeet model is installed");
+  assert(!readyTray.actions.some(a => a.id === "install-whisper"), "never pushes install-whisper when Parakeet is ready");
 
   const switched = plugin.trayAction("toggle-model");
   assert(switched.items[0].title === "Parakeet TDT 0.6B v2", "switched to v2");
@@ -972,6 +973,160 @@ test("titlebarTray: install-whisper action bootstraps local Whisper and updates 
   const installed = plugin.trayAction("install-whisper");
   assert(installed.badge === "small" && installed.tone === "ok", "after Whisper install badge shows model id: " + JSON.stringify(installed));
   assert(installed.subtitle.includes("ggml-small ready"), "install notice shown");
+});
+
+function installFakeParakeet(platform = "windows", includeBundleScript = true) {
+  const root = DATA_DIR + "/transcriber/live-dictation";
+  const v3 = root + "/parakeet-tdt-0.6b-v3-int8-1495e91b59d7";
+  const py = root + "/runtime-py312-sherpa-2.0.2/" + (platform === "windows" ? "Scripts/python.exe" : "bin/python3.12");
+  files[py] = "";
+  files[v3 + "/.verified"] = "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9";
+  for (const asset of ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]) {
+    files[v3 + "/" + asset] = "";
+  }
+  const bundleScript = DATA_DIR + "/plugins/transcriber/runtime/parakeet.py";
+  if (includeBundleScript) files[bundleScript] = "# parakeet.py";
+  return { root, v3, py, bundleScript };
+}
+
+test("parakeet voice notes: routes .oga via ffmpeg to parakeet.py and applies custom dictionary", () => {
+  reset({ dictionary: [{ from: "в доме все", to: "в Domios" }] }, "windows");
+  const { v3, py, bundleScript } = installFakeParakeet("windows", true);
+  execHandler = withSandbox((opts) => {
+    if (opts.bin === py && (opts.args || []).includes("transcribe-file")) {
+      return JSON.stringify({ code: 0, stdout: JSON.stringify({ text: "Привет в доме все" }) + "\n", stderr: "" });
+    }
+    return JSON.stringify({ code: 0, stdout: "", stderr: "" });
+  });
+
+  const status = plugin.transcribeStatus();
+  assert(status.state === "ready" && /parakeet/i.test(status.reason || ""),
+    "transcribeStatus reports Parakeet ready: " + JSON.stringify(status));
+
+  const res = plugin.transcribe("/tmp/voice.oga", "ru");
+  assert(res.text === "Привет в Domios", "Parakeet voice-note transcript with dictionary: " + JSON.stringify(res));
+  assert(!execCalls.some(c => /whisper-cli/.test(c.bin)), "must not invoke whisper-cli when Parakeet handles voice notes");
+  const conv = execCalls.find(c => /ffmpeg/.test(c.bin) && (c.args || []).includes("-ar"));
+  assert(conv && conv.args.includes("16000") && conv.args.includes("pcm_s16le"),
+    "converts compressed audio to 16kHz mono PCM16 WAV: " + JSON.stringify(conv));
+  const pyCall = execCalls.find(c => c.bin === py);
+  assert(pyCall && pyCall.args[0] === "-I" && pyCall.args[1] === bundleScript && pyCall.args[2] === "transcribe-file" && pyCall.args[3] === v3,
+    "invokes bundled parakeet.py transcribe-file with selected model: " + JSON.stringify(pyCall));
+  assert(removedFiles.some(p => /\/parakeet-\d+\.wav$/.test(p)), "cleans up temporary converted wav");
+});
+
+test("parakeet voice notes: 16kHz mono .wav skips ffmpeg; non-16k .wav converts on exit 4", () => {
+  reset({}, "windows");
+  const { py } = installFakeParakeet("windows", true);
+  execHandler = withSandbox((opts) => {
+    if (opts.bin === py) {
+      return JSON.stringify({ code: 0, stdout: JSON.stringify({ text: "already wav" }), stderr: "" });
+    }
+    return JSON.stringify({ error: "unexpected call: " + opts.bin });
+  });
+  const direct = plugin.transcribe("/tmp/direct.wav");
+  assert(direct.text === "already wav", "direct 16kHz mono wav succeeds without ffmpeg: " + JSON.stringify(direct));
+  assert(!execCalls.some(c => /ffmpeg/.test(c.bin)), "must not call ffmpeg when input wav is already 16kHz mono PCM");
+
+  // Non-16k WAV triggers NeedsConvert (exit 4) -> converts via ffmpeg -> succeeds on second call.
+  reset({}, "windows");
+  const second = installFakeParakeet("windows", false); // also exercises staged fallback worker
+  let pyRuns = 0;
+  execHandler = withSandbox((opts) => {
+    if (opts.bin === second.py) {
+      pyRuns += 1;
+      if (pyRuns === 1) {
+        return JSON.stringify({ code: 4, stdout: JSON.stringify({ needs_convert: true }), stderr: "" });
+      }
+      return JSON.stringify({ code: 0, stdout: JSON.stringify({ text: "converted wav" }), stderr: "" });
+    }
+    return JSON.stringify({ code: 0, stdout: "", stderr: "" });
+  });
+  const converted = plugin.transcribe("/tmp/stereo44k.wav");
+  assert(converted.text === "converted wav", "converts incompatible wav on exit 4: " + JSON.stringify(converted));
+  assert(pyRuns === 2, "runs parakeet before and after conversion");
+  assert(execCalls.some(c => /ffmpeg/.test(c.bin) && (c.args || []).includes("/tmp/stereo44k.wav")),
+    "runs ffmpeg fallback conversion for non-16k wav");
+  assert(files[second.root + "/transcribe-file-worker.py"], "stages fallback file worker when bundle script absent");
+});
+
+test("engine choice: explicit parakeet vs whisper routing and remote endpoint precedence", () => {
+  // Explicit whisper overrides installed Parakeet.
+  reset({ engine: "whisper" }, "macos");
+  installFakeParakeet("macos", true);
+  files[MODEL] = "x";
+  files[MODEL + ".done"] = "x";
+  execHandler = happyHandler(["whisper won"]);
+  const wRes = plugin.transcribe("/tmp/note.oga");
+  assert(wRes.text === "whisper won", "engine=whisper uses whisper-cli even when Parakeet is installed: " + JSON.stringify(wRes));
+  assert(!execCalls.some(c => /python/.test(c.bin)), "engine=whisper does not call python");
+
+  // Explicit parakeet without Parakeet installed fails clearly and never installs Whisper.
+  reset({ engine: "parakeet" }, "windows");
+  execHandler = () => JSON.stringify({ error: "should not run" });
+  const pMissing = plugin.transcribe("/tmp/note.oga");
+  assert(pMissing.error && /Parakeet/i.test(pMissing.error), "missing Parakeet surfaces clear setup error: " + JSON.stringify(pMissing));
+  assert(execCalls.length === 0, "explicit parakeet never bootstraps whisper/ffmpeg when Parakeet is missing");
+
+  // Remote endpoint always takes precedence even when engine=parakeet and Parakeet is installed.
+  reset({ engine: "parakeet", endpoint: "http://gpu:7891/transcribe" }, "windows");
+  installFakeParakeet("windows", true);
+  execHandler = remoteHandler({ text: "remote wins" });
+  const rRes = plugin.transcribe("/tmp/note.oga");
+  assert(rRes.text === "remote wins", "remote endpoint beats local parakeet: " + JSON.stringify(rRes));
+  assert(execCalls.every(c => c.bin === "curl"), "remote endpoint runs only curl");
+});
+
+test("titlebarTray & glance: Parakeet ready shows Live + Voice active with zero Install Whisper CTA", () => {
+  reset({}, "windows");
+  installFakeParakeet("windows", true);
+  // Simulate whisper-cli and ffmpeg not installed; trayStatus must not need them or nag to install Whisper.
+  execHandler = () => JSON.stringify({ error: "not found" });
+
+  const tray = plugin.trayStatus();
+  assert(tray.badge === "Parakeet" && tray.tone === "ok", "badge is Parakeet/ok: " + JSON.stringify(tray));
+  assert(
+    tray.metrics.some(m => m.label === "Live + Voice" && m.value === "Ready (Parakeet TDT 0.6B v3)"),
+    "shows unified Live + Voice metric: " + JSON.stringify(tray.metrics),
+  );
+  assert(
+    tray.actions.every(a => a.id !== "install-whisper" && !/install whisper/i.test(a.label)),
+    "tray footer has zero Install Whisper CTA: " + JSON.stringify(tray.actions),
+  );
+  assert(
+    tray.items.every(item => !item.id.startsWith("whisper:") && (item.actions || []).every(a => a.id !== "install-whisper")),
+    "tray items hide missing Whisper and never show Install Whisper: " + JSON.stringify(tray.items),
+  );
+  assert(execCalls.length === 0, "trayStatus skips whisper/ffmpeg probes when Parakeet is active and no Whisper model exists");
+
+  // Glance view also shows Parakeet Ready for both Live + Voice with zero Install Whisper button or missing warning.
+  const glance = plugin.renderGlance({}, "C:/plugin/bundle");
+  assert(!buttonLabels(glance).includes("Install") && !buttonLabels(glance).includes("Reinstall"),
+    "glance hides Whisper Install/Reinstall when Parakeet is active: " + JSON.stringify(buttonLabels(glance)));
+  assert(JSON.stringify(badgeLabels(glance)) === JSON.stringify(["Ready"]),
+    "glance shows Ready badge instead of Not installed: " + JSON.stringify(badgeLabels(glance)));
+
+  // User can explicitly switch engine to Whisper via trayAction, which then offers Install Whisper.
+  const switchedToWhisper = plugin.trayAction("use-whisper");
+  assert(switchedToWhisper.badge === "Setup" && switchedToWhisper.tone === "warn",
+    "after switching to uninstalled Whisper, tray reflects selected Whisper engine: " + JSON.stringify(switchedToWhisper));
+  assert(switchedToWhisper.actions.some(a => a.id === "install-whisper"),
+    "only offers installing the selected engine (Whisper): " + JSON.stringify(switchedToWhisper.actions));
+
+  // Switching back to Parakeet restores Parakeet Ready with zero Install Whisper CTA.
+  const backToParakeet = plugin.trayAction("use-parakeet");
+  assert(backToParakeet.badge === "Parakeet" && backToParakeet.tone === "ok",
+    "switching back restores Parakeet/ok: " + JSON.stringify(backToParakeet));
+  assert(backToParakeet.actions.every(a => a.id !== "install-whisper"),
+    "zero Install Whisper CTA after switching back to Parakeet");
+
+  // Explicit engine=parakeet when Parakeet is NOT installed never pushes Install Whisper.
+  reset({ engine: "parakeet" }, "windows");
+  execHandler = () => JSON.stringify({ error: "not found" });
+  const parakeetMissingTray = plugin.trayStatus();
+  assert(parakeetMissingTray.badge === "Setup" && parakeetMissingTray.tone === "warn", "uninstalled parakeet shows Setup/warn");
+  assert(parakeetMissingTray.actions.every(a => a.id !== "install-whisper"), "no Install Whisper CTA when Parakeet is selected");
+  assert(parakeetMissingTray.items.every(i => !i.id.startsWith("whisper:")), "no missing Whisper item when Parakeet is selected");
 });
 
 for (const [name, fn] of tests) {
