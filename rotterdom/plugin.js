@@ -253,6 +253,114 @@ function globPattern(pattern) {
   return new RegExp(out + "$");
 }
 
+// rotterdom/src/stream.ts
+function usageTokens(value) {
+  if (!value || typeof value !== "object") return;
+  const usage = value;
+  const valid = (count) => typeof count === "number" && Number.isSafeInteger(count) && count >= 0;
+  if (!valid(usage.prompt_tokens) || !valid(usage.completion_tokens)) return;
+  const cached = usage.prompt_tokens_details?.cached_tokens;
+  if (cached !== void 0 && (!valid(cached) || cached > usage.prompt_tokens)) return;
+  return { input: usage.prompt_tokens, uncached_input: usage.prompt_tokens - (cached ?? 0), output: usage.completion_tokens };
+}
+var CompletionStream = class {
+  constructor() {
+    this.buffer = "";
+    this.data = [];
+    this.size = 0;
+    this.ended = false;
+    this.finish = null;
+    this.tokens = null;
+    this.calls = [];
+    this.content = "";
+  }
+  summary() {
+    return { finish: this.finish ?? "pending", calls: this.calls.length };
+  }
+  push(chunk) {
+    this.size += chunk.length;
+    if (this.size > 2 * 1024 * 1024) throw new Error("response exceeds limit");
+    this.buffer += chunk;
+    let end;
+    while ((end = this.buffer.indexOf("\n")) >= 0) {
+      let line = this.buffer.slice(0, end);
+      this.buffer = this.buffer.slice(end + 1);
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      if (!line) {
+        this.event();
+        continue;
+      }
+      if (line[0] === ":") continue;
+      const colon = line.indexOf(":");
+      const field = colon < 0 ? line : line.slice(0, colon);
+      let value = colon < 0 ? "" : line.slice(colon + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "data") this.data.push(value);
+    }
+  }
+  event() {
+    var _a, _b;
+    if (!this.data.length) return;
+    const raw = this.data.join("\n");
+    this.data = [];
+    if (this.ended) throw new Error("data after stream end");
+    if (raw === "[DONE]") {
+      this.ended = true;
+      return;
+    }
+    const value = JSON.parse(raw);
+    if (value.error) throw new Error(String(value.error.message || "endpoint error"));
+    if (value.usage != null) {
+      const n = value.usage.total_tokens;
+      if (!Number.isInteger(n) || n < 0) throw new Error("invalid token usage");
+      this.tokens = n;
+      this.usage = usageTokens(value.usage);
+    }
+    if (!Array.isArray(value.choices)) throw new Error("invalid stream choices");
+    for (const choice of value.choices) {
+      if (choice.index !== void 0 && choice.index !== 0) throw new Error("multiple choices unsupported");
+      if (choice.finish_reason != null) {
+        if (this.finish || !["stop", "tool_calls", "length"].includes(choice.finish_reason)) throw new Error("invalid finish reason");
+        this.finish = choice.finish_reason;
+      }
+      const delta = choice.delta;
+      if (!delta || typeof delta !== "object") throw new Error("invalid stream delta");
+      if (delta.content != null) {
+        if (typeof delta.content !== "string") throw new Error("invalid stream content");
+        this.content += delta.content;
+      }
+      if (delta.tool_calls !== void 0) {
+        if (!Array.isArray(delta.tool_calls)) throw new Error("invalid tool calls");
+        for (const part of delta.tool_calls) {
+          if (!Number.isInteger(part.index) || part.index < 0 || part.index >= 16) throw new Error("invalid tool call index");
+          const slot = (_a = this.calls)[_b = part.index] || (_a[_b] = { id: "", name: "", args: "" });
+          if (part.type != null && part.type !== "function") throw new Error("invalid tool type");
+          for (const [key, val] of [["id", part.id], ["name", part.function?.name], ["args", part.function?.arguments]]) {
+            if (val != null) {
+              if (typeof val !== "string") throw new Error("invalid tool fragment");
+              slot[key] += val;
+            }
+          }
+        }
+      }
+    }
+  }
+  result() {
+    if (this.buffer || this.data.length || !this.ended || !this.finish || this.tokens === null) throw new Error("incomplete stream or missing usage");
+    const ids = /* @__PURE__ */ new Set();
+    const calls = [];
+    for (let i = 0; i < this.calls.length; i++) {
+      const c = this.calls[i];
+      if (!c || !c.id || !c.name || !c.args || ids.has(c.id)) throw new Error("invalid tool call");
+      ids.add(c.id);
+      calls.push({ id: c.id, name: c.name, arguments: c.args });
+    }
+    if (this.finish === "tool_calls" !== calls.length > 0) throw new Error("tool call finish mismatch");
+    if (this.finish === "length" && !this.content && !calls.length) throw new Error("response budget exhausted before visible output");
+    return { turn: { role: "assistant", content: this.content, ...calls.length ? { toolCalls: calls } : {} }, tokens: this.tokens, ...this.usage ? { usage: this.usage } : {} };
+  }
+};
+
 // rotterdom/src/adapters.ts
 function endpointRequest(endpoint, path2, key) {
   if (!/^https?:\/\/[^\s?#]+$/.test(endpoint.baseUrl) || /\/\/[^/]*@/.test(endpoint.baseUrl)) throw new Error("invalid endpoint URL");
@@ -267,7 +375,9 @@ function* endpointKey(endpoint) {
   return key;
 }
 function* request(endpoint, profile, turns, key, remainingTokens, enableTools = true, stream = false) {
-  const tools = enableTools ? openAiTools(offeredTools(profile, yield* ioValue({ op: "projectWriteAllowed", root: profile.root }))) : [];
+  const names = enableTools ? offeredTools(profile, yield* ioValue({ op: "projectWriteAllowed", root: profile.root })) : [];
+  const tools = openAiTools(names);
+  host.log("debug", `[rotterdom.request] tools=${tools.length} tab_list=${Number(names.includes("tab_list"))}`);
   return {
     ...endpointRequest(endpoint, "/chat/completions", key),
     method: "POST",
@@ -303,7 +413,7 @@ function response(raw) {
   });
   const tokens = data.usage?.total_tokens;
   if (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 0) throw new Error("endpoint must report token usage for the token budget");
-  return { turn: { role: "assistant", content: message.content || "", ...toolCalls.length ? { toolCalls } : {} }, tokens };
+  return { turn: { role: "assistant", content: message.content || "", ...toolCalls.length ? { toolCalls } : {} }, tokens, usage: usageTokens(data.usage) };
 }
 
 // rotterdom/src/decision.ts
@@ -454,101 +564,6 @@ var decisionModel = {
   }
 };
 var decision_default = decisionModel;
-
-// rotterdom/src/stream.ts
-var CompletionStream = class {
-  constructor() {
-    this.buffer = "";
-    this.data = [];
-    this.size = 0;
-    this.ended = false;
-    this.finish = null;
-    this.tokens = null;
-    this.calls = [];
-    this.content = "";
-  }
-  push(chunk) {
-    this.size += chunk.length;
-    if (this.size > 2 * 1024 * 1024) throw new Error("response exceeds limit");
-    this.buffer += chunk;
-    let end;
-    while ((end = this.buffer.indexOf("\n")) >= 0) {
-      let line = this.buffer.slice(0, end);
-      this.buffer = this.buffer.slice(end + 1);
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-      if (!line) {
-        this.event();
-        continue;
-      }
-      if (line[0] === ":") continue;
-      const colon = line.indexOf(":");
-      const field = colon < 0 ? line : line.slice(0, colon);
-      let value = colon < 0 ? "" : line.slice(colon + 1);
-      if (value.startsWith(" ")) value = value.slice(1);
-      if (field === "data") this.data.push(value);
-    }
-  }
-  event() {
-    var _a, _b;
-    if (!this.data.length) return;
-    const raw = this.data.join("\n");
-    this.data = [];
-    if (this.ended) throw new Error("data after stream end");
-    if (raw === "[DONE]") {
-      this.ended = true;
-      return;
-    }
-    const value = JSON.parse(raw);
-    if (value.error) throw new Error(String(value.error.message || "endpoint error"));
-    if (value.usage != null) {
-      const n = value.usage.total_tokens;
-      if (!Number.isInteger(n) || n < 0) throw new Error("invalid token usage");
-      this.tokens = n;
-    }
-    if (!Array.isArray(value.choices)) throw new Error("invalid stream choices");
-    for (const choice of value.choices) {
-      if (choice.index !== void 0 && choice.index !== 0) throw new Error("multiple choices unsupported");
-      if (choice.finish_reason != null) {
-        if (this.finish || !["stop", "tool_calls", "length"].includes(choice.finish_reason)) throw new Error("invalid finish reason");
-        this.finish = choice.finish_reason;
-      }
-      const delta = choice.delta;
-      if (!delta || typeof delta !== "object") throw new Error("invalid stream delta");
-      if (delta.content != null) {
-        if (typeof delta.content !== "string") throw new Error("invalid stream content");
-        this.content += delta.content;
-      }
-      if (delta.tool_calls !== void 0) {
-        if (!Array.isArray(delta.tool_calls)) throw new Error("invalid tool calls");
-        for (const part of delta.tool_calls) {
-          if (!Number.isInteger(part.index) || part.index < 0 || part.index >= 16) throw new Error("invalid tool call index");
-          const slot = (_a = this.calls)[_b = part.index] || (_a[_b] = { id: "", name: "", args: "" });
-          if (part.type != null && part.type !== "function") throw new Error("invalid tool type");
-          for (const [key, val] of [["id", part.id], ["name", part.function?.name], ["args", part.function?.arguments]]) {
-            if (val != null) {
-              if (typeof val !== "string") throw new Error("invalid tool fragment");
-              slot[key] += val;
-            }
-          }
-        }
-      }
-    }
-  }
-  result() {
-    if (this.buffer || this.data.length || !this.ended || !this.finish || this.tokens === null) throw new Error("incomplete stream or missing usage");
-    const ids = /* @__PURE__ */ new Set();
-    const calls = [];
-    for (let i = 0; i < this.calls.length; i++) {
-      const c = this.calls[i];
-      if (!c || !c.id || !c.name || !c.args || ids.has(c.id)) throw new Error("invalid tool call");
-      ids.add(c.id);
-      calls.push({ id: c.id, name: c.name, arguments: c.args });
-    }
-    if (this.finish === "tool_calls" !== calls.length > 0) throw new Error("tool call finish mismatch");
-    if (this.finish === "length" && !this.content && !calls.length) throw new Error("response budget exhausted before visible output");
-    return { turn: { role: "assistant", content: this.content, ...calls.length ? { toolCalls: calls } : {} }, tokens: this.tokens };
-  }
-};
 
 // shared/src/host-paths.ts
 function stateDir(dataDir, pluginId) {
@@ -803,9 +818,11 @@ ${m.content}` });
 
 // rotterdom/src/harness.ts
 var sessions = /* @__PURE__ */ new Map();
+var COMPLETED_USAGE_LIMIT = 1024;
 function row(s, type, content, extra = {}) {
   s.rows.push({ id: `${s.history.id}-${s.rows.length}`, type, content, ...extra });
   s.revisions.push(++s.revision);
+  if (type === "tool_call" || type === "tool_result") host.log("debug", `[rotterdom.projection] ${type}=1`);
 }
 function restoredRows(s) {
   for (const turn of s.history.turns) {
@@ -826,6 +843,7 @@ function* open(id, profile, endpoint, resume = false) {
   const history = old || { version: 1, id, profile, turns: [], ledger: {}, run: 0 };
   if (old && (old.profile.id !== profile.id || old.profile.root !== profile.root)) throw new Error("resume profile or root changed");
   history.profile = profile;
+  if (history.usage) history.usage = history.usage.slice(-COMPLETED_USAGE_LIMIT);
   const s = { history, rows: [], revisions: [], revision: 0, endpoint, deadline: 0, tokens: 0, rounds: 0, done: true, calls: [] };
   restoredRows(s);
   yield* save(history);
@@ -839,12 +857,27 @@ function* cancel(s) {
   s.execution = void 0;
   s.calls = [];
 }
-function* stop(s, reason) {
+function* stop(s, reason, interrupted = false) {
   yield* cancel(s);
   recover(s.history);
-  row(s, "assistant", reason);
+  row(s, interrupted ? "system" : "assistant", reason, interrupted ? { systemSubtype: "turn_stop_reason" } : {});
   s.done = true;
   yield* save(s.history);
+}
+var StreamInterrupted = class extends Error {
+  constructor(classification) {
+    super("Response interrupted");
+    this.classification = classification;
+  }
+};
+function partial(s, current) {
+  if (current.stream.content && current.row === void 0) {
+    row(s, "assistant", current.stream.content);
+    current.row = s.rows.length - 1;
+  } else if (current.row !== void 0 && s.rows[current.row].content !== current.stream.content) {
+    s.rows[current.row].content = current.stream.content;
+    s.revisions[current.row] = ++s.revision;
+  }
 }
 function* startRequest(s) {
   if (host.unixNowMs() >= s.deadline) throw new Error("deadline budget exhausted");
@@ -878,6 +911,8 @@ function* send(id, text) {
   }
 }
 function* result(s, call, value) {
+  const outcome = value && typeof value === "object" ? value : {};
+  host.log("debug", `[rotterdom.executor] result=${outcome.error || typeof outcome.code === "number" && outcome.code !== 0 ? "failed" : "returned"}`);
   const raw = JSON.stringify(value).slice(0, 32768);
   complete(s.history, call.id, raw);
   s.history.turns.push({ role: "tool", toolCallId: call.id, content: raw });
@@ -885,6 +920,7 @@ function* result(s, call, value) {
   yield* save(s.history);
 }
 function* pump(id) {
+  var _a;
   const s = session(id);
   if (s.done) return;
   try {
@@ -892,22 +928,39 @@ function* pump(id) {
     if (s.request) {
       const current = s.request;
       const poll2 = yield* ioValue({ op: "fetchStreamPoll", job: current.job });
-      if (poll2.error || poll2.status && (poll2.status < 200 || poll2.status >= 300)) throw new Error(poll2.error || `endpoint HTTP ${poll2.status}`);
-      for (const chunk of poll2.chunks || []) current.stream.push(chunk);
-      if (current.stream.content && current.row === void 0) {
-        row(s, "assistant", current.stream.content);
-        current.row = s.rows.length - 1;
-      } else if (current.row !== void 0 && s.rows[current.row].content !== current.stream.content) {
-        s.rows[current.row].content = current.stream.content;
-        s.revisions[current.row] = ++s.revision;
+      if (poll2.status && (poll2.status < 200 || poll2.status >= 300)) throw new StreamInterrupted(`http_${poll2.status}`);
+      try {
+        for (const chunk of poll2.chunks || []) current.stream.push(chunk);
+      } catch {
+        throw new StreamInterrupted("invalid_sse");
+      } finally {
+        partial(s, current);
       }
+      if (poll2.error) throw new StreamInterrupted(poll2.error.startsWith("stream failed") ? "body_read_failed" : "transport_failed");
       if (!poll2.done) return;
+      if (!poll2.status) throw new StreamInterrupted("http_status_unavailable");
+      let completed;
+      try {
+        completed = current.stream.result();
+      } catch {
+        const summary2 = current.stream.summary();
+        host.log("debug", `[rotterdom.response] parser=refused finish=${summary2.finish} calls=${summary2.calls}`);
+        throw new StreamInterrupted("incomplete_response");
+      }
+      const summary = current.stream.summary();
+      host.log("debug", `[rotterdom.response] parser=accepted finish=${summary.finish} calls=${summary.calls}`);
       yield* ioValue({ op: "fetchStreamClose", job: current.job });
       s.request = void 0;
-      if (!poll2.status) throw new Error("endpoint HTTP unknown");
-      const { turn, tokens } = current.stream.result();
+      const { turn, tokens, usage } = completed;
       s.tokens += tokens;
-      if (s.tokens > s.history.profile.budgets.tokens) throw new Error("token budget exhausted");
+      if (usage) {
+        ((_a = s.history).usage ?? (_a.usage = [])).push({ response_id: `${s.history.run}:${s.rounds}`, timestamp: Math.floor(host.unixNowMs() / 1e3), model: s.history.profile.model, tokens: usage });
+        s.history.usage = s.history.usage.slice(-COMPLETED_USAGE_LIMIT);
+      }
+      if (s.tokens > s.history.profile.budgets.tokens) {
+        if (usage) yield* save(s.history);
+        throw new Error("token budget exhausted");
+      }
       s.history.turns.push(turn);
       if (current.row === void 0) {
         row(s, "assistant", turn.content);
@@ -945,14 +998,20 @@ function* pump(id) {
         } catch (e) {
           value = { error: String(e) };
         }
-        if (value && typeof value === "object" && "jobId" in value) s.execution = { job: String(value.jobId), call };
-        else yield* result(s, call, value);
+        if (value && typeof value === "object" && "jobId" in value) {
+          host.log("debug", "[rotterdom.executor] process_started=1");
+          s.execution = { job: String(value.jobId), call };
+        } else yield* result(s, call, value);
       }
       return;
     }
     if (!s.execution) yield* startRequest(s);
   } catch (e) {
-    yield* stop(s, String(e));
+    if (e instanceof StreamInterrupted) {
+      if (e.classification === "invalid_sse") host.log("debug", "[rotterdom.response] parser=error");
+      host.log("debug", `[rotterdom.stream] ${e.classification}`);
+      yield* stop(s, "Response interrupted", true);
+    } else yield* stop(s, String(e));
   }
 }
 function poll(id, cursor) {
@@ -968,6 +1027,9 @@ function* close(id) {
 }
 function info(id) {
   return { model: session(id).history.profile.model };
+}
+function completedUsage(id) {
+  return (session(id).history.usage ?? []).slice(-COMPLETED_USAGE_LIMIT);
 }
 function* setModel(id, model) {
   const s = session(id);
@@ -1128,6 +1190,7 @@ var plugin_default = defineProviderIo({
   poll,
   closeSession: close,
   sessionInfo: info,
+  completedUsage,
   setModel,
   listModels() {
     const s = settings();
