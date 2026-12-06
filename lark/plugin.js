@@ -77,7 +77,7 @@ function selectRecordingDevices(value) {
   };
 }
 
-// ../codeterm/codeterm/packages/plugin-sdk/src/ioPrograms.ts
+// ../codeterm/codeterm-worktrees/pl-7lsisa-task-s5iucl-163f927f/packages/plugin-sdk/src/ioPrograms.ts
 function* ioValue(request) {
   return yield request;
 }
@@ -122,6 +122,9 @@ function* buildLarkTray() {
     tone = lowBattery ? "warn" : "ok";
   } else if (connection.state === "disabled") {
     badge = "Off";
+    tone = "muted";
+  } else if (connection.state === "not_found") {
+    badge = "";
     tone = "muted";
   } else if (connection.state === "error" || connection.state === "unsupported") {
     badge = "Error";

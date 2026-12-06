@@ -170,6 +170,15 @@ batteryReport[10] = 12;
 assert.equal(plugin.trayStatus().tone, "warn");
 batteryReport[10] = 97;
 
+// Receiver not connected is a normal idle state (no warning badge/dot)
+status = { ...completeStatus, available: false };
+const trayNotConnected = plugin.trayStatus();
+assert.equal(trayNotConnected.badge, "");
+assert.equal(trayNotConnected.tone, "muted");
+assert.equal(trayNotConnected.items[0].title, "Not connected");
+assert.equal(trayNotConnected.items[0].tone, "muted");
+status = { ...completeStatus, captureActive: false };
+
 // Quick toggle disables then enables LARK cleanly
 const callsBeforeToggle = calls.length;
 const afterDisable = plugin.trayAction("toggle");

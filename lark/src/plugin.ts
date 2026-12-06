@@ -76,6 +76,9 @@ function* buildLarkTray(): HostIoSteps<LarkTrayStatus> {
   } else if (connection.state === "disabled") {
     badge = "Off";
     tone = "muted";
+  } else if (connection.state === "not_found") {
+    badge = "";
+    tone = "muted";
   } else if (connection.state === "error" || connection.state === "unsupported") {
     badge = "Error";
     tone = "danger";
