@@ -9,7 +9,7 @@ export interface BoundaryReceipt extends BoundaryIdentity {
   sendIds: string[]; state: "consumed" | "released" | "refused_before_acceptance" | "unknown" | "ready";
 }
 export interface InboundClaim { sendId: string; text: string }
-export interface ConsumeRequest extends BoundaryIdentity { claims: InboundClaim[] }
+export interface ConsumeRequest extends Omit<BoundaryIdentity,"sessionId"> { sessionId?: string; claims: InboundClaim[] }
 export interface InboundState {
   ready?: ReadyBoundary;
   receipts: Record<string, BoundaryReceipt>;
@@ -45,12 +45,12 @@ export function* pauseForResult(s: BoundarySession, callId: string, resultId: st
   s.history=next;s.boundary=ready;
 }
 function hashes(claims: InboundClaim[]): Map<string,string> {
-  if (!Array.isArray(claims) || claims.length > 8 || (claims.length > 0 && !host.sha256)) throw new Error("invalid inbound batch");
+  if (!Array.isArray(claims) || claims.length > 32 || (claims.length > 0 && !host.sha256)) throw new Error("invalid inbound batch");
   const values=new Map<string,string>();let bytes=0;
   for (const claim of claims) {
     if (!claim || Object.keys(claim).some(key=>key !== "sendId" && key !== "text") || typeof claim.sendId !== "string" || !claim.sendId || claim.sendId.length > 256 || typeof claim.text !== "string" || !claim.text || claim.text.length > 32768 || values.has(claim.sendId)) throw new Error("invalid inbound claim");
     bytes+=unescape(encodeURIComponent(claim.text)).length;
-    if (bytes > 128*1024) throw new Error("inbound batch exceeds limit");
+    if (bytes > 32*1024) throw new Error("inbound batch exceeds limit");
     const hash=host.sha256!(claim.text);
     if (!/^[a-f0-9]{64}$/i.test(hash)) throw new Error("claim identity unavailable");
     values.set(claim.sendId,hash);
@@ -60,18 +60,19 @@ function hashes(claims: InboundClaim[]): Map<string,string> {
 export function* consumeInboundBoundary(s:BoundarySession, request:ConsumeRequest):HostIoSteps<BoundaryReceipt> {
   const sendIds=Array.isArray(request?.claims) ? request.claims.map(claim=>claim?.sendId).filter(id=>typeof id === "string") : [];
   const ready=inboundBoundary(s);
-  const reject=()=>receipt(ready ?? request,sendIds,"refused_before_acceptance");
+  const identity={...request,sessionId:s.history.id};
+  const reject=()=>receipt(identity,sendIds,"refused_before_acceptance");
   if (s.frozen) return s.frozen;
-  if (!request || Object.keys(request).some(key=>key !== "claims" && !identityKeys.some(allowed=>allowed === key)) || request.sessionId !== s.history.id || request.bindingNonce !== s.history.profile.ownTab?.bindingNonce) return reject();
+  if (!request || Object.keys(request).some(key=>key !== "claims" && !identityKeys.some(allowed=>allowed === key)) || (request.sessionId !== undefined && request.sessionId !== s.history.id) || request.bindingNonce !== s.history.profile.ownTab?.bindingNonce) return reject();
   let digests:Map<string,string>;
   try { digests=hashes(request.claims); } catch { return reject(); }
   const inbound=s.history.inbound ?? {receipts:Object.create(null),claims:Object.create(null)};
   const previous=own(inbound.receipts,request.boundaryId);
   if (previous) {
-    if (!sameIdentity(previous,request) || previous.sendIds.length !== sendIds.length || previous.sendIds.some((id,i)=>id !== sendIds[i] || own(inbound.claims,id)?.hash !== digests.get(id))) return reject();
+    if (!sameIdentity(previous,identity) || previous.sendIds.length !== sendIds.length || previous.sendIds.some((id,i)=>id !== sendIds[i] || own(inbound.claims,id)?.hash !== digests.get(id))) return reject();
     return previous;
   }
-  if (!ready || !sameIdentity(ready,request) || s.history.turns.length+sendIds.length > 1000 || Object.keys(inbound.receipts).length >= 2048 || Object.keys(inbound.claims).length+sendIds.length > 1024) return reject();
+  if (!ready || !sameIdentity(ready,identity) || s.history.turns.length+sendIds.length > 1000 || Object.keys(inbound.receipts).length >= 2048 || Object.keys(inbound.claims).length+sendIds.length > 1024) return reject();
   if (sendIds.some(id=>own(inbound.claims,id) || s.history.turns.some(turn=>turn.sourceId === id || turn.toolCalls?.some(call=>call.sourceId === id)))) return reject();
   if (ready.kind === "idle" && !sendIds.length) return receipt(ready,[],"released");
   const accepted=receipt(ready,sendIds,sendIds.length ? "consumed" : "released");

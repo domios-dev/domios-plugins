@@ -7,9 +7,8 @@ export function permitted(profile: Profile, name: string, rootWritable = true): 
   if (!rootWritable && (name === "shell" || name === "write_file" || name === "edit_file")) return false;
   if (spec.domios) {
     if (!profile.ownTab?.bindingNonce) return false;
-    if (spec.payload && !profile.ownTab.padDir) return false;
     if (spec.target && !profile.targets?.[spec.target]?.length) return false;
-    if (spec.effect === "write" && (!rootWritable || !profile.allow.includes("shell") || profile.deny.includes("shell"))) return false;
+    if (spec.effect === "write" && (!rootWritable || profile.deny.includes("shell"))) return false;
   }
   return true;
 }

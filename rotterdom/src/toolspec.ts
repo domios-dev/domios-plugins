@@ -1,7 +1,7 @@
 export type TargetKind = "tabs" | "plans" | "blueprints" | "providers" | "memoryAreas";
 export interface ToolSpec {
   name: string; description: string; required: string[]; optional?: string[];
-  effect: "read" | "write"; domios?: boolean; target?: TargetKind; payload?: boolean;
+  effect: "read" | "write"; domios?: boolean; target?: TargetKind;
   values?: Record<string, readonly string[]>;
 }
 export const TOOL_SPECS: readonly ToolSpec[] = [
@@ -18,19 +18,19 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
   { name: "blueprint_list", description: "List this caller's Blueprints.", required: [], effect: "read", domios: true },
   { name: "tab_read", description: "Read a profile-approved tab.", required: ["tab"], effect: "read", domios: true, target: "tabs" },
   { name: "tab_describe", description: "Describe a profile-approved tab.", required: ["tab", "description"], effect: "write", domios: true, target: "tabs" },
-  { name: "send", description: "Send a message to a profile-approved agent tab.", required: ["tab", "text"], effect: "write", domios: true, target: "tabs", payload: true },
-  { name: "plan_report", description: "Report to a profile-approved plan.", required: ["plan", "text"], effect: "write", domios: true, target: "plans", payload: true },
-  { name: "report", description: "Report to this agent's assigned parent and task.", required: ["text"], effect: "write", domios: true, payload: true },
-  { name: "blueprint_input", description: "Submit text to a profile-approved Blueprint.", required: ["blueprint", "text"], effect: "write", domios: true, target: "blueprints", payload: true },
+  { name: "send", description: "Send a message to a profile-approved agent tab.", required: ["tab", "text"], effect: "write", domios: true, target: "tabs" },
+  { name: "plan_report", description: "Report to a profile-approved plan.", required: ["plan", "text"], effect: "write", domios: true, target: "plans" },
+  { name: "report", description: "Report to this agent's assigned parent and task.", required: ["text"], effect: "write", domios: true },
+  { name: "blueprint_input", description: "Submit text to a profile-approved Blueprint.", required: ["blueprint", "text"], effect: "write", domios: true, target: "blueprints" },
   { name: "blueprint_stop", description: "Stop a profile-approved Blueprint.", required: ["blueprint"], effect: "write", domios: true, target: "blueprints" },
   { name: "agent_list", description: "Read this caller's durable agent ledger.", required: [], effect: "read", domios: true },
   { name: "agent_inspect", description: "Inspect one approved agent tab.", required: ["tab"], effect: "read", domios: true, target: "tabs" },
   { name: "agent_compact", description: "Request compaction of an approved agent tab. Daemon authority still applies.", required: ["tab"], effect: "write", domios: true, target: "tabs" },
-  { name: "agent_spawn", description: "Spawn an approved provider in this caller's workspace with an exact task and description.", required: ["provider", "task", "description"], optional: ["model"], effect: "write", domios: true, target: "providers", payload: true },
+  { name: "agent_spawn", description: "Spawn an approved provider in this caller's workspace with an exact task and description.", required: ["provider", "task", "description"], optional: ["model"], effect: "write", domios: true, target: "providers" },
   { name: "plan_get", description: "Read a profile-approved Domios plan.", required: ["plan"], effect: "read", domios: true, target: "plans" },
   { name: "mem_get", description: "Read one memory item available to this caller.", required: ["id"], effect: "read", domios: true },
-  { name: "mem_save", description: "Save an explicitly requested fact or note in an approved memory area.", required: ["kind", "area", "title", "text"], effect: "write", domios: true, target: "memoryAreas", payload: true, values: { kind: ["fact", "note"] } },
-  { name: "notify", description: "Notify this caller's owner with an approved message. An uncertain outcome must never be retried.", required: ["title", "text"], optional: ["level", "severity"], effect: "write", domios: true, payload: true, values: { level: ["verbose", "action_needed", "failure"], severity: ["info", "warning", "error"] } },
+  { name: "mem_save", description: "Save an explicitly requested fact or note in an approved memory area.", required: ["kind", "area", "title", "text"], effect: "write", domios: true, target: "memoryAreas", values: { kind: ["fact", "note"] } },
+  { name: "notify", description: "Notify this caller's owner with an approved message. An uncertain outcome must never be retried.", required: ["title", "text"], optional: ["level", "severity"], effect: "write", domios: true, values: { level: ["verbose", "action_needed", "failure"], severity: ["info", "warning", "error"] } },
 
 ];
 export function checkToolArgs(name: string, raw: unknown): Record<string, string> {
@@ -61,4 +61,12 @@ export function openAiTools(names: string[]): unknown[] {
 
 export const DOMIOS_READ_TOOLS = TOOL_SPECS.filter(tool => tool.domios && tool.effect === "read").map(tool => tool.name);
 export const DOMIOS_WRITE_TOOLS = TOOL_SPECS.filter(tool => tool.domios && tool.effect === "write").map(tool => tool.name);
-export const isDomiosEffect = (name: string): boolean => TOOL_SPECS.some(tool => tool.name === name && tool.domios && tool.effect === "write");
+
+export const isEffectful = (name: string): boolean => TOOL_SPECS.some(tool => tool.name === name && tool.effect === "write");
+export function canonicalToolArgs(name: string, raw: unknown, ownTabId?: string): Record<string,string> {
+  const args={...checkToolArgs(name,raw)};
+  if (name === "notify") { args.level ||= "verbose";args.severity ||= "info"; }
+  const spec=TOOL_SPECS.find(tool=>tool.name === name);
+  if (spec?.target === "tabs" && args.tab === "self" && ownTabId) args.tab=ownTabId;
+  return Object.fromEntries(Object.keys(args).sort().map(key=>[key,args[key]]));
+}

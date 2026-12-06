@@ -3,12 +3,12 @@ import type { NormalizedChatMessage } from "@codeterm/plugin-sdk";
 import type { Endpoint, NativeToolCall, Profile } from "./types";
 import { endpointKey, request } from "./adapters";
 import { CompletionStream } from "./stream";
-import { callSignature, claim, complete, load, recover, save, type History } from "./history";
+import { EffectUnconfirmed, callSignature, claim, complete, load, recover, save, type History } from "./history";
 import { execute } from "./runtime";
 import { toolCallScope } from "./toolwire";
 import { withPromptSettings, type PromptSettings } from "./prompt";
-import { nativeOutcome, NativeEffectUnconfirmed } from "./domios";
-import { isDomiosEffect } from "./toolspec";
+import { nativeOutcome } from "./domios";
+import { isEffectful } from "./toolspec";
 import * as inbound from "./inbound";
 import { transcriptTurns, type TranscriptRow } from "./transcript";
 interface Session extends inbound.BoundarySession {
@@ -125,16 +125,17 @@ export function* send(id: string, text: string): HostIoSteps<void> {
   (yield* save(s.history));
   try { (yield* startRequest(s)); } catch (e) { (yield* stop(s, String(e))); }
 }
-function* result(s: Session, call: NativeToolCall, value: unknown, domios = false, startUnconfirmed = false): HostIoSteps<void> {
+function* result(s: Session, call: NativeToolCall, value: unknown, domios = false, effectUnconfirmed = false, process = false): HostIoSteps<void> {
   const outcome = value && typeof value === "object" ? value as { error?: unknown; code?: number } : {};
   host.log("debug", `[rotterdom.executor] result=${outcome.error || (typeof outcome.code === "number" && outcome.code !== 0) ? "failed" : "returned"}`);
   const raw = JSON.stringify(value).slice(0, 32768);
-  const unconfirmed=isDomiosEffect(call.name) && (startUnconfirmed || (domios && nativeOutcome(call.name,value) === "unconfirmed"));
+  const confirmedNative=domios && nativeOutcome(call.name,value) === "confirmed";
+  const unconfirmed=isEffectful(call.name) && (effectUnconfirmed || (process && (domios ? !confirmedNative : outcome.code !== 0 || Boolean(outcome.error))));
   complete(s.history, call.id, raw,unconfirmed);
   const observed=value && typeof value === "object" ? value as {code?:number;error?:unknown} : {};
   const sourceId=row(s,"tool_result",raw,{toolId:call.id,toolResult:raw,...(typeof observed.code === "number" ? {toolExitCode:observed.code}:{}),toolError:Boolean(observed.error || unconfirmed || (typeof observed.code === "number" && observed.code !== 0)),...(unconfirmed ? {toolInterrupted:true}:{}),toolStatus:unconfirmed ? "unknown" : "completed"});
   s.history.turns.push({ role: "tool", toolCallId: call.id, content: raw, sourceId });
-  if (domios) s.candidate={callId:call.id,resultId:sourceId};
+  if (confirmedNative) s.candidate={callId:call.id,resultId:sourceId};
   (yield* save(s.history));
 }
 export function* pump(id: string): HostIoSteps<void> {
@@ -195,25 +196,25 @@ export function* pump(id: string): HostIoSteps<void> {
       if (!polled.done) return;
       (yield* ioValue<HostIoResult<"execClose">>({ op: "execClose", job: pending.job }));
       s.execution = undefined;
-      (yield* result(s, pending.call, polled,pending.domios));
+      (yield* result(s, pending.call, polled,pending.domios,false,true));
     }
     const call = s.calls.shift();
     if (call) {
-      const previous = claim(s.history, call.id, callSignature(call.name,call.arguments));
+      const previous = claim(s.history, call.id, callSignature(call.name,call.arguments,s.history.profile));
       if (previous !== null) {
         const sourceId=row(s, "tool_result", previous, { toolId: call.id,toolResult:previous });
         s.history.turns.push({ role: "tool", toolCallId: call.id, content: previous,sourceId });
         (yield* save(s.history));
       } else {
         (yield* save(s.history));
-        let value: unknown, startUnconfirmed=false;
-        try { value = (yield* execute(s.history.profile, call.name, JSON.parse(call.arguments), s.deadline,call.id)); }
-        catch (e) { startUnconfirmed=e instanceof NativeEffectUnconfirmed;value = { error: String(e) }; }
+        let value: unknown, effectUnconfirmed=false;
+        try { value = (yield* execute(s.history.profile, call.name, JSON.parse(call.arguments), s.deadline)); }
+        catch (e) { effectUnconfirmed=e instanceof EffectUnconfirmed;value = { error: String(e) }; }
         if (value && typeof value === "object" && "jobId" in value) {
           host.log("debug", "[rotterdom.executor] process_started=1");
           s.execution = { job: String(value.jobId), call, domios: "domios" in value && value.domios === true };
         }
-        else (yield* result(s, call, value,false,startUnconfirmed));
+        else (yield* result(s, call, value,false,effectUnconfirmed));
       }
       return;
     }

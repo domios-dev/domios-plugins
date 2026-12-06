@@ -23,7 +23,7 @@ export interface Profile {
   hostContext?: string;
   customPrompt?: string;
   promptMode?: PromptMode;
-  ownTab?: { id: string; bindingNonce: string; padDir?: string };
+  ownTab?: { id: string; bindingNonce: string };
   params?: { temperature?: number; top_p?: number; seed?: number; enable_thinking?: boolean };
   budgets: { tokens: number; turns: number; deadlineMs: number };
   targets?: { tabs?: string[]; plans?: string[]; blueprints?: string[]; providers?: string[]; memoryAreas?: string[] };

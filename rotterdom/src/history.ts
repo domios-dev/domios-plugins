@@ -3,7 +3,7 @@ import { type HostIoSteps } from "@codeterm/plugin-sdk";
 import type { AgentTaskResult, UsageTokens } from "@codeterm/plugin-sdk";
 import type { ChatTurn, Profile } from "./types";
 import type { InboundState } from "./inbound";
-import { isDomiosEffect } from "./toolspec";
+import { canonicalToolArgs, isEffectful } from "./toolspec";
 export interface CallRecord { signature: string; state: "claimed" | "completed"; result?: string }
 export interface CompletedUsage { response_id: string; timestamp: number; model: string; tokens: UsageTokens }
 export interface History {
@@ -18,10 +18,12 @@ export interface History {
   inbound?: InboundState;
   usage?: CompletedUsage[];
 }
-export function callSignature(name: string, argumentsText: string): string {
-  if (!isDomiosEffect(name)) return `${name}:${argumentsText}`;
-  const args=JSON.parse(argumentsText);
-  return `${name}:${JSON.stringify(Object.fromEntries(Object.keys(args).sort().map(key=>[key,args[key]])))}`;
+export class EffectUnconfirmed extends Error {
+  constructor() { super("tool effect outcome unconfirmed; never replayed"); }
+}
+export function callSignature(name: string, argumentsText: string, profile?: Profile): string {
+  if (!isEffectful(name)) return `${name}:${argumentsText}`;
+  return `${name}:${JSON.stringify(canonicalToolArgs(name,JSON.parse(argumentsText),profile?.ownTab?.id))}`;
 }
 export function claim(history: History, id: string, signature: string): string | null {
   const old = history.ledger[id];
@@ -29,8 +31,8 @@ export function claim(history: History, id: string, signature: string): string |
     if (old.signature !== signature) return JSON.stringify({ error: "call id reused with different arguments" });
     return old.state === "completed" ? old.result! : JSON.stringify({ error: "call outcome unconfirmed; never replayed" });
   }
-  if (isDomiosEffect(signature.split(":", 1)[0]) && Object.values(history.ledger).some(record => record.signature === signature && record.state === "claimed")) {
-    return JSON.stringify({ error: "same native effect remains unconfirmed; never replayed" });
+  if (isEffectful(signature.split(":", 1)[0]) && Object.values(history.ledger).some(record => record.signature === signature && record.state === "claimed")) {
+    return JSON.stringify({ error: "same effect remains unconfirmed; never replayed" });
   }
   history.ledger[id] = { signature, state: "claimed" };
   return null;

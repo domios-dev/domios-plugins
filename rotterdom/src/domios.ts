@@ -2,19 +2,17 @@ import { ioValue, type HostIoSteps, type HostIoResult } from "@codeterm/plugin-s
 import type { Profile } from "./types";
 import { instanceBinDir } from "./instanceCli";
 import { permitted } from "./policy";
-import { TOOL_SPECS, checkToolArgs, type TargetKind } from "./toolspec";
-export interface DomiosCommand { args: string[]; stdin?: string; payloadFlag?: "--from-pad" | "--task-file" | "--body-file" }
-export class NativeEffectUnconfirmed extends Error {
-  constructor() { super("native command outcome unconfirmed; never replayed"); }
-}
+import { TOOL_SPECS, canonicalToolArgs, type TargetKind } from "./toolspec";
+import { EffectUnconfirmed } from "./history";
+export interface DomiosCommand { args: string[]; stdin?: string }
 export function domiosCommand(profile: Profile, tool: string, a: Record<string, string>): DomiosCommand | null {
   const spec = TOOL_SPECS.find(spec => spec.name === tool && spec.domios);
   if (!spec) return null;
-  checkToolArgs(tool, a);
+  a=canonicalToolArgs(tool,a,profile.ownTab?.id);
   if (!permitted(profile, tool)) throw new Error("native Domios action refused before acceptance");
   const scoped = (kind: TargetKind, value: string) => {
-    if (!value || value.startsWith("-") || !profile.targets?.[kind]?.includes(value)) throw new Error(`target outside profile ${kind} scope`);
-    return kind === "tabs" && value === "self" ? profile.ownTab!.id : value;
+    if (!value || value.startsWith("-") || !(profile.targets?.[kind]?.includes(value) || (kind === "tabs" && value === profile.ownTab?.id && profile.targets?.tabs?.includes("self")))) throw new Error(`target outside profile ${kind} scope`);
+    return value;
   };
   const id = (value: string) => {
     if (!value || value.length > 256 || !/^[A-Za-z0-9_.:-]+$/.test(value) || value.startsWith("-")) throw new Error("invalid native identity");
@@ -27,46 +25,33 @@ export function domiosCommand(profile: Profile, tool: string, a: Record<string, 
     case "plan_get": return { args: ["plan", "get", id(scoped("plans", a.plan)), "--json"] };
     case "mem_search": return { args: ["mem", "search", "--json", "--", a.query] };
     case "mem_get": return { args: ["mem", "get", id(a.id), "--json"] };
-    case "mem_save": return { args: ["mem", "save", "--kind", a.kind, "--area", scoped("memoryAreas", a.area), "--title", a.title, "--body-file", "-", "--json"], stdin: a.text, payloadFlag: "--body-file" };
+    case "mem_save": return { args: ["mem", "save", "--kind", a.kind, "--area", scoped("memoryAreas", a.area), `--title=${a.title}`, "--json", "-"], stdin: a.text };
     case "blueprint_list": return { args: ["blueprint", "list", "--json"] };
     case "tab_read": return { args: ["tab", "get-text", "--tab", id(scoped("tabs", a.tab))] };
     case "agent_list": return { args: ["agent", "ledger", "--json"] };
     case "agent_inspect": return { args: ["tab", "inspect", "--tab", id(scoped("tabs", a.tab)), "--json"] };
     case "agent_compact": return { args: ["agent", "compact", "--tab", id(scoped("tabs", a.tab)), "--json"] };
-    case "agent_spawn": return { args: ["agent", "spawn", id(scoped("providers", a.provider)), "--parent-tab", id(profile.ownTab!.id), "--description", a.description, "--task-file", "-", ...(a.model ? ["--model", a.model] : []), "--json"], stdin: a.task, payloadFlag: "--task-file" };
+    case "agent_spawn": return { args: ["agent", "spawn", id(scoped("providers", a.provider)), "--parent-tab", id(profile.ownTab!.id), `--description=${a.description}`, "--task-file", "-", ...(a.model ? [`--model=${a.model}`] : []), "--json"], stdin: a.task };
     case "tab_describe": return { args: ["tab", "describe", "--tab", id(scoped("tabs", a.tab)), "--", a.description] };
-    case "send": return { args: ["send", "--tab", id(scoped("tabs", a.tab)), "--require-agent", "--from-pad", "-", "--json"], stdin: a.text, payloadFlag: "--from-pad" };
-    case "report": return { args: ["agent", "report", "--from-pad", "-", "--json"], stdin: a.text, payloadFlag: "--from-pad" };
-    case "plan_report": return { args: ["agent", "report", "--plan", id(scoped("plans", a.plan)), "--from-pad", "-", "--json"], stdin: a.text, payloadFlag: "--from-pad" };
-    case "blueprint_input": return { args: ["blueprint", "input", id(scoped("blueprints", a.blueprint)), "--from-pad", "-", "--json"], stdin: a.text, payloadFlag: "--from-pad" };
+    case "send": return { args: ["send", "--tab", id(scoped("tabs", a.tab)), "--require-agent", "--from-pad", "-", "--json"], stdin: a.text };
+    case "report": return { args: ["agent", "report", "--from-pad", "-", "--json"], stdin: a.text };
+    case "plan_report": return { args: ["agent", "report", "--plan", id(scoped("plans", a.plan)), "--from-pad", "-", "--json"], stdin: a.text };
+    case "blueprint_input": return { args: ["blueprint", "input", id(scoped("blueprints", a.blueprint)), "--from-pad", "-", "--json"], stdin: a.text };
     case "blueprint_stop": return { args: ["blueprint", "stop", id(scoped("blueprints", a.blueprint)), "--json"] };
-    case "notify": return { args: ["notify", "send", "--from-pad", "-", "--level", a.level || "verbose", "--severity", a.severity || "info", "--json", "--", a.title], stdin: a.text, payloadFlag: "--from-pad" };
+    case "notify": return { args: ["notify", "send", "--from-pad", "-", "--level", a.level, "--severity", a.severity, "--json", "--", a.title], stdin: a.text };
     default: return null;
   }
 }
-export function* startDomios(profile: Profile, name: string, args: Record<string, string>, deadline: number, callId: string): HostIoSteps<{ jobId: string; domios: true } | null> {
+export function* startDomios(profile: Profile, name: string, args: Record<string, string>, deadline: number): HostIoSteps<{ jobId: string; domios: true } | null> {
   const command = domiosCommand(profile, name, args);
   if (!command) return null;
   const dir = instanceBinDir();
   if (!dir) throw new Error("instance CLI directory unavailable");
-  const argv = [...command.args];
-  if (command.stdin !== undefined) {
-    const pad = profile.ownTab?.padDir;
-    if (!pad || !host.sha256 || !callId) throw new Error("own-tab payload storage unavailable before acceptance");
-    const digest = host.sha256(`${profile.ownTab!.bindingNonce}:${callId}`);
-    if (!/^[a-f0-9]{64}$/i.test(digest)) throw new Error("native call identity unavailable");
-    const file = `native-${digest}.md`;
-    const path = `${pad.replace(/[\\/]+$/, "")}/${file}`;
-    if (!(yield* host.io.fs.writeFileAtomic(path, command.stdin))) throw new Error("native payload persistence failed; outcome unconfirmed");
-    const flag = argv.indexOf(command.payloadFlag!);
-    if (flag < 0 || argv[flag + 1] !== "-") throw new Error("invalid native payload channel");
-    argv[flag + 1] = command.payloadFlag === "--from-pad" ? file : path;
-  }
   const bin = `${dir.replace(/[\\/]+$/, "")}/${host.platform() === "windows" ? "codeterm.exe" : "codeterm"}`;
   let result: HostIoResult<"execStart">;
-  try { result = yield* ioValue<HostIoResult<"execStart">>({ op: "execStart", options: { bin, args: argv, timeoutMs: Math.max(1, Math.min(30000, deadline - host.unixNowMs())) } }); }
-  catch { throw new NativeEffectUnconfirmed(); }
-  if (!result.jobId) throw new NativeEffectUnconfirmed();
+  try { result = yield* ioValue<HostIoResult<"execStart">>({ op: "execStart", options: { bin, args: command.args, ...(command.stdin === undefined ? {} : {stdin:command.stdin}), timeoutMs: Math.max(1, Math.min(30000, deadline - host.unixNowMs())) } }); }
+  catch { throw new EffectUnconfirmed(); }
+  if (!result.jobId) throw new EffectUnconfirmed();
   return { jobId: result.jobId, domios: true };
 }
 export function nativeOutcome(name: string, raw: unknown): "confirmed" | "unconfirmed" {
@@ -77,6 +62,6 @@ export function nativeOutcome(name: string, raw: unknown): "confirmed" | "unconf
   try {
     const envelope = JSON.parse(result.stdout || "null");
     const receipt = envelope?.result ?? envelope;
-    return receipt?.bytes_written === true && receipt.pending !== true && receipt.ok !== false ? "confirmed" : "unconfirmed";
+    return receipt?.ok === true && receipt.bytes_written === true && receipt.delivery === "sent" ? "confirmed" : "unconfirmed";
   } catch { return "unconfirmed"; }
 }

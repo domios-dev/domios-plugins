@@ -28,8 +28,8 @@ function sseReply(value) {
 }
 function reply(content, calls) {return {choices:[{message:{content,tool_calls:calls},finish_reason:calls?.length?'tool_calls':'stop'}],usage:{total_tokens:10}}}
 function call(id,name,args) {return {id,type:'function',function:{name,arguments:JSON.stringify(args)}}}
-function openBound(f,id,config={}) {return f.plugin.openSession({tabId:id,bindingNonce:`nonce-${id}`,padDir:'/pad',systemPrompt:`opaque-host-${id}`,config:{profile:'coding',...config}})}
-function consume(p,id,ready,claims=[]) {const {state,...identity}=ready;return p.consumeInboundBoundary(id,{...identity,claims})}
+function openBound(f,id,config={}) {return f.plugin.openSession({tabId:id,bindingNonce:`nonce-${id}`,systemPrompt:`opaque-host-${id}`,config:{profile:'coding',...config}})}
+function consume(p,id,ready,claims=[]) {const {state,sessionId,...identity}=ready;return p.consumeInboundBoundary(id,{...identity,claims})}
 function advance(p,id) {p.pump(id);const ready=p.inboundBoundary(id);if(ready?.kind==='domios_result')consume(p,id,ready)}
 
 
@@ -166,7 +166,7 @@ test('predefined profiles separate read and operator capabilities',()=>{
  const t=fixture().plugin.__test, profiles=t.predefinedProfiles('local','fixture','/project');
  assert.equal(profiles.length,4);
  for(const p of profiles.filter(p=>p.readOnly)) for(const name of ['shell','write_file','send','report']) assert.equal(t.permitted(p,name),false);
- const operator={...profiles[3],allow:[...profiles[3].allow,"shell"],ownTab:{id:"owner",bindingNonce:"nonce",padDir:"/pad"}};assert.throws(()=>t.domiosCommand(operator,'send',{tab:'outside',text:'hello'}),/refused|scope/);
+ const operator={...profiles[3],ownTab:{id:"owner",bindingNonce:"nonce"}};assert.throws(()=>t.domiosCommand(operator,'send',{tab:'outside',text:'hello'}),/refused|scope/);
  const scoped={...operator,targets:{tabs:['inside']}};
  assert.equal(t.domiosCommand(scoped,'send',{tab:'inside',text:'$(unsafe)'}).stdin,'$(unsafe)');
  assert.equal(t.domiosCommand(scoped,'send',{tab:'inside',text:'hello'}).args.includes('sh'),false);
@@ -412,11 +412,11 @@ test('ordered prompt layers preserve opaque host context and replace only idle c
  assert.throws(()=>p.__test.composedPrompt({...profile,customPrompt:'x'.repeat(262145)},[]),/limit/);
 });
 
-test('effective native catalog requires own host context and shell-equivalent effect policy',()=>{
+test('effective native catalog requires own context, per-tool permission and host grant',()=>{
  const t=fixture().plugin.__test;
- const owned={...profile,allow:['shell','tab_list','send','notify','agent_spawn','mem_save'],ownTab:{id:'actual-caller',bindingNonce:'nonce',padDir:'/pad'},targets:{tabs:['inside'],providers:['codex'],memoryAreas:['project']}};
- assert.equal(t.offeredTools(owned).includes('send'),true);
- for(const denied of [{...owned,ownTab:undefined},{...owned,readOnly:true},{...owned,deny:['shell']},{...owned,allow:['send']}])assert.equal(t.offeredTools(denied).includes('send'),false);
+ const owned={...profile,allow:['shell','tab_list','send','notify','agent_spawn','mem_save'],ownTab:{id:'actual-caller',bindingNonce:'nonce'},targets:{tabs:['inside'],providers:['codex'],memoryAreas:['project']}};
+ assert.equal(t.offeredTools(owned).includes('send'),true);assert.equal(t.offeredTools({...owned,allow:['send']}).includes('send'),true);
+ for(const denied of [{...owned,ownTab:undefined},{...owned,readOnly:true},{...owned,deny:['shell']}])assert.equal(t.offeredTools(denied).includes('send'),false);
  assert.equal(t.offeredTools(owned,false).includes('send'),false);
  assert.equal(t.offeredTools({...owned,targets:{}}).includes('send'),false);
  assert.equal(t.offeredTools({...owned,readOnly:true}).includes('tab_list'),true);
@@ -480,16 +480,16 @@ test('uncertain context persistence freezes then reconciles without replaying pa
  }
 });
 
-test('native send and notify use own pad argv and never repeat uncertain effects under new ids',()=>{
- const calls=[call('send-once','send',{tab:'inside',text:'$(opaque)'}),call('notify-once','notify',{title:'opaque-title',text:'opaque-notice'})];
- const again=[call('send-again','send',{text:'$(opaque)',tab:'inside'}),call('notify-again','notify',{title:'opaque-title',text:'opaque-notice'}),call('send-once','send',{tab:'inside',text:'changed'})];
- const f=fixture([reply('',calls),reply('',again),reply('finished')]);f.config.profiles[0]={...profile,allow:['shell','send','notify'],targets:{tabs:['inside']}};
+test('native stdin tools never repeat uncertain defaults or self aliases under new ids',()=>{
+ const calls=[call('send-once','send',{tab:'self',text:'$(opaque)'}),call('notify-once','notify',{title:'opaque-title',text:'opaque-notice'})];
+ const again=[call('send-again','send',{text:'$(opaque)',tab:'no-replay'}),call('notify-again','notify',{severity:'info',level:'verbose',text:'opaque-notice',title:'opaque-title'}),call('send-once','send',{tab:'self',text:'changed'})];
+ const f=fixture([reply('',calls),reply('',again),reply('finished')]);f.config.profiles[0]={...profile,allow:['send','notify'],targets:{tabs:['self']}};
  const starts=[];f.host.exec.start=opts=>{starts.push(opts);return {jobId:`native-${starts.length}`}};
- f.host.exec.poll=job=>job==='native-1'?{done:true,code:0,stdout:JSON.stringify({result:{bytes_written:true,pending:true,send_id:'retained'}})}:{done:true,error:'outcome unconfirmed'};
+ f.host.exec.poll=job=>job==='native-1'?{done:true,code:0,stdout:JSON.stringify({result:{ok:true,bytes_written:true,delivery:'pending',send_id:'retained'}})}:{done:true,error:'outcome unconfirmed'};
  const p=f.plugin;openBound(f,'no-replay');p.sendMessage('no-replay','one');for(let i=0;i<12;i++)advance(p,'no-replay');
  assert.equal(starts.length,2);assert.equal(p.poll('no-replay').done,true);
- for(const start of starts){assert.equal(start.env,undefined);assert.equal(start.stdin,undefined);assert.equal(start.bin,'/instance/bin/codeterm');assert.equal(start.args.some(arg=>arg==='$(opaque)'||arg==='opaque-notice'),false);assert.ok(start.args.includes('--from-pad'))}
- assert.ok([...f.files.keys()].filter(path=>path.startsWith('/pad/native-')).length===2);
+ for(const start of starts){assert.equal(start.env,undefined);assert.ok(['$(opaque)','opaque-notice'].includes(start.stdin));assert.equal(start.bin,'/instance/bin/codeterm');assert.equal(start.args.some(arg=>arg==='$(opaque)'||arg==='opaque-notice'),false);assert.ok(start.args.includes('--from-pad'))}
+ assert.equal([...f.files.keys()].some(path=>path.startsWith('/pad/')),false);
  const history=JSON.parse(f.files.get('/instance/rotterdom/session-no-replay.json'));
  assert.equal(history.ledger['send-once'].state,'claimed');
  assert.equal(history.ledger['notify-once'].state,'claimed');
@@ -533,4 +533,52 @@ test('history uses the host bounded-read ceiling and refuses oversized stored da
  openBound(f,'storage-bound');p.closeSession('storage-bound');openBound(f,'storage-bound');assert.ok(reads>0);
  const path='/instance/rotterdom/session-storage-bound.json';p.closeSession('storage-bound');
  const oversized='x'.repeat(1024*1024);f.files.set(path,oversized);assert.throws(()=>openBound(f,'storage-bound'),/history exceeds/);assert.equal(f.files.get(path),oversized);
+});
+
+
+test('positional session binding admits 32 claims and refusal preserves requested identity',()=>{
+ const f=fixture(),p=f.plugin;openBound(f,'positional');const ready=p.inboundBoundary('positional');
+ const wrong={...ready,boundaryId:'requested-foreign',run:17,bindingNonce:'foreign'};const refused=consume(p,'positional',wrong,[{sendId:'refused',text:'opaque'}]);
+ assert.equal(refused.state,'refused_before_acceptance');assert.equal(refused.sessionId,'positional');assert.equal(refused.boundaryId,'requested-foreign');assert.equal(refused.run,17);assert.equal(refused.bindingNonce,'foreign');
+ const claims=Array.from({length:32},(_,i)=>({sendId:`batch-${i}`,text:'x'.repeat(1024)}));
+ assert.equal(consume(p,'positional',ready,[...claims,{sendId:'too-many',text:'x'}]).state,'refused_before_acceptance');
+ assert.equal(consume(p,'positional',ready,claims.map((claim,i)=>i?claim:{...claim,text:claim.text+'x'})).state,'refused_before_acceptance');
+ assert.equal(consume(p,'positional',ready,claims).state,'consumed');assert.equal(p.poll('positional').messages.length,32);
+ const busy=consume(p,'positional',{...ready,boundaryId:'busy-request'},[]);assert.equal(busy.state,'refused_before_acceptance');assert.equal(busy.sessionId,'positional');assert.equal(busy.boundaryId,'busy-request');
+ const {state,...identity}=ready;assert.equal(p.consumeInboundBoundary('positional',{...identity,sessionId:'foreign',claims:[]}).state,'refused_before_acceptance');
+});
+
+test('native argv keeps option-looking labels literal and sends payloads only through stdin',()=>{
+ const f=fixture(),t=f.plugin.__test,owned={...profile,allow:['send','notify','agent_spawn','mem_save'],ownTab:{id:'own',bindingNonce:'nonce'},targets:{tabs:['self'],providers:['codex'],memoryAreas:['project']}};
+ const spawn=t.domiosCommand(owned,'agent_spawn',{provider:'codex',description:'--task-file',model:'--json',task:'opaque-task'});
+ assert.ok(spawn.args.includes('--description=--task-file'));assert.ok(spawn.args.includes('--model=--json'));assert.equal(spawn.args[spawn.args.indexOf('--task-file')+1],'-');assert.equal(spawn.stdin,'opaque-task');
+ const mem=t.domiosCommand(owned,'mem_save',{kind:'note',area:'project',title:'--body-file',text:'opaque-note'});assert.ok(mem.args.includes('--title=--body-file'));assert.equal(mem.args.at(-1),'-');assert.equal(mem.args.includes('--body-file'),false);assert.equal(mem.stdin,'opaque-note');
+ const send=t.domiosCommand(owned,'send',{tab:'self',text:'opaque-send'});assert.equal(send.args[send.args.indexOf('--tab')+1],'own');assert.equal(send.args[send.args.indexOf('--from-pad')+1],'-');assert.equal(send.stdin,'opaque-send');
+});
+
+test('only a sent CLI receipt opens a native send boundary; pending continues without a pause',()=>{
+ for(const delivery of ['sent','pending']){
+  const f=fixture([reply('',[call('send-call','send',{tab:'self',text:'opaque'})]),reply('done')]),p=f.plugin,id=`receipt-${delivery}`;
+  f.config.profiles[0]={...profile,allow:['send'],targets:{tabs:['self']}};
+  f.host.exec.poll=()=>({done:true,code:0,stdout:JSON.stringify({result:{ok:true,bytes_written:true,delivery}})});
+  f.host.writeFileAtomic=(path,body)=>{assert.equal(path.startsWith('/pad/'),false);f.files.set(path,body);return true};
+  openBound(f,id);p.sendMessage(id,'one');p.pump(id);p.pump(id);
+  const ready=p.inboundBoundary(id);
+  if(delivery==='sent'){assert.equal(ready.kind,'domios_result');consume(p,id,ready);p.pump(id)}else{assert.equal(ready,null);assert.equal(p.poll(id).messages.at(-1).toolInterrupted,true)}
+  p.pump(id);assert.equal(p.poll(id).done,true);assert.equal(f.requests.length,2);
+  const record=JSON.parse(f.files.get(`/instance/rotterdom/session-${id}.json`)).ledger['send-call'];assert.equal(record.state,delivery==='sent'?'completed':'claimed');
+ }
+ const t=fixture().plugin.__test;
+ for(const receipt of [{ok:false,bytes_written:true,delivery:'sent'},{ok:true,bytes_written:false,delivery:'sent'},{bytes_written:true,delivery:'sent'}])assert.equal(t.nativeOutcome('send',{code:0,stdout:JSON.stringify({result:receipt})}),'unconfirmed');
+});
+
+test('shell and file effects retain canonical cross-id claims after uncertain execution',()=>{
+ for(const tool of ['shell','write_file']){
+  const args=tool==='shell'?{command:'opaque-command'}:{path:'uncertain.txt',content:'opaque',expected:''};
+  const f=fixture([reply('',[call('original',tool,args)]),reply('',[call('new-id',tool,Object.fromEntries(Object.entries(args).reverse()))]),reply('done')]);let effects=0;
+  if(tool==='shell'){f.host.exec.start=()=>{effects++;return {jobId:'shell'}};f.host.exec.poll=()=>({done:true,code:1,stdout:'partial'})}
+  else{const write=f.host.writeFileAtomic;f.host.writeFileAtomic=(path,body)=>{if(path==='/project/uncertain.txt'){effects++;return false}return write(path,body)}}
+  const p=f.plugin,id=`uncertain-${tool.replace('_','-')}`;p.profileOpen(id,'coding');p.profileSend(id,'one');for(let i=0;i<8;i++)p.profilePump(id);
+  assert.equal(effects,1);assert.equal(p.profilePoll(id).done,true);assert.equal(JSON.parse(f.files.get(`/instance/rotterdom/session-${id}.json`)).ledger.original.state,'claimed');
+ }
 });
