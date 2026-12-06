@@ -237,17 +237,20 @@ test("trayStatus reports VRAM badge, Ollama models, and running llama-server wit
   assert.ok(tray.actions.some((a) => a.id === "unload-all"));
 });
 
-test("trayStatus escalates tone to warn (>=75%) and danger (>=90%) VRAM pressure", () => {
-  const mk = (usedMiB) =>
+test("trayStatus keeps active models healthy green and idle muted regardless of VRAM fill", () => {
+  const mk = (usedMiB, running) =>
     loadPlugin({
       platform: "linux",
       onExec: () => ({ code: 0, stdout: `${usedMiB}, 24576, RTX 4090\n`, stderr: "" }),
-      onFetch: () => ({ error: "refused" }),
+      onFetch: (req) =>
+        running && req.url === "http://127.0.0.1:18084/v1/models"
+          ? { status: 200, body: JSON.stringify({ data: [{ id: "qwen4-35b-a3b" }] }) }
+          : { error: "refused" },
     }).plugin.trayStatus();
 
-  assert.equal(mk(19660).tone, "warn"); // 80%
-  assert.equal(mk(23000).tone, "danger"); // 94%
-  assert.equal(mk(1024).tone, "muted"); // 4% and 0 active models
+  assert.equal(mk(23000, true).tone, "ok"); // 94% with running model is normal healthy green
+  assert.equal(mk(19660, false).tone, "muted"); // idle
+  assert.equal(mk(1024, false).tone, "muted"); // 4% and 0 active models
 });
 
 test("graceful fallback on macOS (skips nvidia-smi) and Linux without GPU", () => {

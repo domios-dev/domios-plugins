@@ -789,11 +789,7 @@ function countActiveModels(snapshot) {
   }
   return total;
 }
-function trayTone(snapshot, activeCount) {
-  if (snapshot.vram.available) {
-    if (snapshot.vram.percent >= 90) return "danger";
-    if (snapshot.vram.percent >= 75) return "warn";
-  }
+function trayTone(_snapshot, activeCount) {
   if (activeCount > 0) return "ok";
   return "muted";
 }

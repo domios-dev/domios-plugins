@@ -126,11 +126,7 @@ function countActiveModels(snapshot: InferenceSnapshot): number {
   return total;
 }
 
-function trayTone(snapshot: InferenceSnapshot, activeCount: number): TrayTone {
-  if (snapshot.vram.available) {
-    if (snapshot.vram.percent >= 90) return "danger";
-    if (snapshot.vram.percent >= 75) return "warn";
-  }
+function trayTone(_snapshot: InferenceSnapshot, activeCount: number): TrayTone {
   if (activeCount > 0) return "ok";
   return "muted";
 }
