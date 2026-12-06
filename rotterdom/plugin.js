@@ -121,9 +121,9 @@ var profiles_data_default = {
         deny: []
       },
       budgets: {
-        tokens: 64e3,
-        turns: 24,
-        deadlineMs: 3e5
+        tokens: 1e6,
+        turns: 64,
+        deadlineMs: 9e5
       }
     },
     {
@@ -151,9 +151,9 @@ var profiles_data_default = {
         deny: []
       },
       budgets: {
-        tokens: 64e3,
-        turns: 24,
-        deadlineMs: 3e5
+        tokens: 1e6,
+        turns: 64,
+        deadlineMs: 9e5
       }
     },
     {
@@ -188,9 +188,9 @@ var profiles_data_default = {
         deny: []
       },
       budgets: {
-        tokens: 64e3,
-        turns: 24,
-        deadlineMs: 3e5
+        tokens: 1e6,
+        turns: 64,
+        deadlineMs: 9e5
       }
     },
     {
@@ -230,9 +230,9 @@ var profiles_data_default = {
         deny: []
       },
       budgets: {
-        tokens: 64e3,
-        turns: 24,
-        deadlineMs: 3e5
+        tokens: 1e6,
+        turns: 64,
+        deadlineMs: 9e5
       },
       targets: {
         tabs: [],
@@ -277,9 +277,9 @@ var profiles_data_default = {
         deny: []
       },
       budgets: {
-        tokens: 64e3,
-        turns: 24,
-        deadlineMs: 3e5
+        tokens: 1e6,
+        turns: 64,
+        deadlineMs: 9e5
       }
     }
   ]
@@ -2166,7 +2166,7 @@ function resolve(idOrOptions, model, customPrompt, hostContext, promptMode) {
     throw new Error("invalid profile");
   }
   for (const [key, ceiling] of [
-    ["tokens", 1e6],
+    ["tokens", 1e7],
     ["turns", 100],
     ["deadlineMs", 36e5]
   ]) {

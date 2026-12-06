@@ -60,9 +60,9 @@
         "deny": []
       },
       "budgets": {
-        "tokens": 64000,
-        "turns": 24,
-        "deadlineMs": 300000
+        "tokens": 1000000,
+        "turns": 64,
+        "deadlineMs": 900000
       }
     },
     {
@@ -90,9 +90,9 @@
         "deny": []
       },
       "budgets": {
-        "tokens": 64000,
-        "turns": 24,
-        "deadlineMs": 300000
+        "tokens": 1000000,
+        "turns": 64,
+        "deadlineMs": 900000
       }
     },
     {
@@ -127,9 +127,9 @@
         "deny": []
       },
       "budgets": {
-        "tokens": 64000,
-        "turns": 24,
-        "deadlineMs": 300000
+        "tokens": 1000000,
+        "turns": 64,
+        "deadlineMs": 900000
       }
     },
     {
@@ -169,9 +169,9 @@
         "deny": []
       },
       "budgets": {
-        "tokens": 64000,
-        "turns": 24,
-        "deadlineMs": 300000
+        "tokens": 1000000,
+        "turns": 64,
+        "deadlineMs": 900000
       },
       "targets": {
         "tabs": [],
@@ -216,9 +216,9 @@
         "deny": []
       },
       "budgets": {
-        "tokens": 64000,
-        "turns": 24,
-        "deadlineMs": 300000
+        "tokens": 1000000,
+        "turns": 64,
+        "deadlineMs": 900000
       }
     }
   ]

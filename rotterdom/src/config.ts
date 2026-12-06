@@ -235,7 +235,7 @@ export function resolve(
     throw new Error("invalid profile");
   }
   for (const [key, ceiling] of [
-    ["tokens", 1000000],
+    ["tokens", 10000000],
     ["turns", 100],
     ["deadlineMs", 3600000],
   ] as const) {
