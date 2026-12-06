@@ -23,7 +23,8 @@ export class EffectUnconfirmed extends Error {
 }
 export function callSignature(name: string, argumentsText: string, profile?: Profile): string {
   if (!isEffectful(name)) return `${name}:${argumentsText}`;
-  return `${name}:${JSON.stringify(canonicalToolArgs(name,JSON.parse(argumentsText),profile?.ownTab?.id))}`;
+  try { return `${name}:${JSON.stringify(canonicalToolArgs(name,JSON.parse(argumentsText),profile?.ownTab?.id))}`; }
+  catch { return `${name}:${argumentsText}`; }
 }
 export function claim(history: History, id: string, signature: string): string | null {
   const old = history.ledger[id];

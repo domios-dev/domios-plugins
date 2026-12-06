@@ -582,3 +582,32 @@ test('shell and file effects retain canonical cross-id claims after uncertain ex
   assert.equal(effects,1);assert.equal(p.profilePoll(id).done,true);assert.equal(JSON.parse(f.files.get(`/instance/rotterdom/session-${id}.json`)).ledger.original.state,'claimed');
  }
 });
+
+
+test('schema-invalid effectful calls produce recoverable results and keep siblings in both loops',()=>{
+ for(const mode of ['chat','task']){
+  const replies=[reply('',[
+   call('missing','write_file',{path:'missing.txt',content:'must-not-write'}),
+   call('extra','write_file',{path:'extra.txt',content:'must-not-write',expected:'',surprise:'refuse'}),
+   call('sibling','write_file',{path:'sibling.txt',content:'written-once',expected:''}),
+  ]),reply('{"finished":true}')];
+  const f=fixture(replies),p=f.plugin;let historyId;
+  if(mode==='chat'){
+   historyId='invalid-effect-chat';p.profileOpen(historyId,'coding');p.profileSend(historyId,'one');
+   for(let i=0;i<8&&!p.profilePoll(historyId).done;i++)p.profilePump(historyId);
+   assert.equal(p.profilePoll(historyId).done,true);assert.equal(p.profilePoll(historyId).messages.at(-1).content,'{"finished":true}');
+  }else{
+   f.host.fetchStart=()=>JSON.stringify({jobId:'fetch'});f.host.awaitJob=(job,then)=>then({status:200,body:JSON.stringify(replies.shift())});
+   const result=p.runAgentTask({runId:'invalid-effect-task',tabId:'owner',workspaceId:'workspace',profile:'coding',task:'write',input:'',timeoutMs:10000,maxTokens:1000,maxTurns:4});
+   assert.equal(result.status,'done');assert.equal(result.output.finished,true);historyId='task_invalid-effect-task';
+  }
+  assert.equal(f.files.has('/project/missing.txt'),false);assert.equal(f.files.has('/project/extra.txt'),false);
+  assert.equal(f.files.get('/project/sibling.txt'),'written-once');assert.equal(f.writes.filter(path=>path==='/project/sibling.txt').length,1);
+  const history=JSON.parse(f.files.get(`/instance/rotterdom/session-${historyId}.json`));
+  assert.deepEqual(Object.keys(history.ledger),['missing','extra','sibling']);
+  for(const id of ['missing','extra','sibling'])assert.equal(history.ledger[id].state,'completed');
+  const results=history.turns.filter(turn=>turn.role==='tool');assert.equal(results.length,3);
+  for(const result of results.slice(0,2)){assert.ok(JSON.parse(result.content).error);assert.equal(result.content.includes('unconfirmed'),false)}
+  assert.equal(JSON.parse(results[2].content).written,true);
+ }
+});
