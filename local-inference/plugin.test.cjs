@@ -209,7 +209,8 @@ test("trayStatus reports VRAM badge, Ollama models, and running llama-server wit
   assert.equal(tray.tone, "ok");
   assert.equal(tray.title, "Llama");
   assert.ok(tray.subtitle.includes("RTX 4090"));
-  assert.ok(tray.subtitle.includes("14.2 / 24.0 GB"));
+  assert.ok(!tray.subtitle.includes("14.2 / 24.0 GB"));
+  assert.ok(tray.metrics.find(m => m.label === "VRAM").value.includes("14.2 / 24.0 GB"));
   assert.ok(tray.tooltip.includes("14.2 / 24.0 GB"));
   assert.ok(tray.tooltip.includes("2 models loaded"));
 

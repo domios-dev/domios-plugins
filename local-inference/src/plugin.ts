@@ -187,8 +187,9 @@ function buildTrayStatus(snapshot: InferenceSnapshot, settings: LocalInferenceSe
   );
   if (gpuLabel) tooltipParts.push(gpuLabel);
 
+  // The GPU names the machine; its memory is the VRAM fact below, so the subtitle does not repeat it.
   const defaultSubtitle = snapshot.vram.available
-    ? (gpuLabel ? gpuLabel + " · " : "") + snapshot.vram.summary
+    ? (gpuLabel || snapshot.vram.summary)
     : activeCount > 0
       ? (activeCount === 1 ? "1 active model" : String(activeCount) + " active models") + " · " + snapshot.vram.summary
       : snapshot.vram.summary;

@@ -17,14 +17,14 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// local-inference/src/plugin.ts
+// src/plugin.ts
 var plugin_exports = {};
 __export(plugin_exports, {
   default: () => plugin_default
 });
 module.exports = __toCommonJS(plugin_exports);
 
-// local-inference/src/types.ts
+// src/types.ts
 function osKind() {
   const p = String((typeof host !== "undefined" && host.platform ? host.platform() : "") || "").toLowerCase();
   if (p.indexOf("win") !== -1) return "windows";
@@ -76,7 +76,7 @@ function parseHttpUrl(raw) {
   };
 }
 
-// local-inference/src/gpu.ts
+// src/gpu.ts
 var NVIDIA_SMI_ARGS = [
   "--query-gpu=memory.used,memory.total,name",
   "--format=csv,noheader,nounits"
@@ -163,7 +163,7 @@ function* inspectVram() {
   };
 }
 
-// local-inference/src/llama.ts
+// src/llama.ts
 var DEFAULT_LLAMA_SERVER_URL = "http://127.0.0.1:18084";
 function normalizeLlamaBaseUrl(raw) {
   const parsed = parseHttpUrl(raw);
@@ -375,7 +375,7 @@ function* stopLlamaServer(config) {
   return { ok: true, message: "Stopped " + name + " (port " + String(port) + ")" };
 }
 
-// local-inference/src/ollama.ts
+// src/ollama.ts
 var DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434";
 function normalizeOllamaBaseUrl(raw) {
   const parsed = parseHttpUrl(raw || DEFAULT_OLLAMA_URL);
@@ -537,7 +537,7 @@ function* startOllamaModel(rawBaseUrl, modelName) {
   }
 }
 
-// local-inference/src/updates.ts
+// src/updates.ts
 var LLAMA_CPP_LATEST_RELEASE_URL = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest";
 function parseLlamaBuildNumber(text) {
   const s = String(text || "");
@@ -721,7 +721,7 @@ function* checkEngineUpdates(llamaBin) {
   };
 }
 
-// local-inference/src/plugin.ts
+// src/plugin.ts
 var TRAY_CACHE_TTL_MS = 5e3;
 var lastNotice = null;
 var lastUpdateCheck = null;
@@ -839,7 +839,7 @@ function buildTrayStatus(snapshot, settings) {
     activeCount === 0 ? "No models loaded" : activeCount === 1 ? "1 model loaded" : String(activeCount) + " models loaded"
   );
   if (gpuLabel) tooltipParts.push(gpuLabel);
-  const defaultSubtitle = snapshot.vram.available ? (gpuLabel ? gpuLabel + " \xB7 " : "") + snapshot.vram.summary : activeCount > 0 ? (activeCount === 1 ? "1 active model" : String(activeCount) + " active models") + " \xB7 " + snapshot.vram.summary : snapshot.vram.summary;
+  const defaultSubtitle = snapshot.vram.available ? gpuLabel || snapshot.vram.summary : activeCount > 0 ? (activeCount === 1 ? "1 active model" : String(activeCount) + " active models") + " \xB7 " + snapshot.vram.summary : snapshot.vram.summary;
   const subtitle = lastNotice || defaultSubtitle;
   const metrics = [
     { label: "VRAM", value: snapshot.vram.summary },
