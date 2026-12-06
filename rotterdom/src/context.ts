@@ -50,6 +50,7 @@ export interface ResolvedContextSettings {
   keepRecentTurns?: number;
   pinnedState?: string;
   pinInitialUserTurn: boolean;
+  compactInstructions?: string;
 }
 
 export interface AtomicTurnGroup {
@@ -179,6 +180,7 @@ export function resolveContextSettings(
     keepRecentTurns: cfg?.keepRecentTurns,
     pinnedState: cfg?.pinnedState,
     pinInitialUserTurn: cfg?.pinInitialUserTurn === true,
+    compactInstructions: cfg?.compactInstructions,
   };
 }
 
@@ -535,6 +537,15 @@ function allocateEvent(
   return event;
 }
 
+const DEFAULT_COMPACTION_SYSTEM_PROMPT =
+  "Produce one concise, factual continuation summary for this session. Preserve active goals, decisions, touched file paths and edits, command/Domios outcomes, and open items. Do not invent facts or call tools.";
+
+export function buildCompactionSystemPrompt(compactInstructions?: string): string {
+  const custom = compactInstructions?.trim();
+  if (!custom) return DEFAULT_COMPACTION_SYSTEM_PROMPT;
+  return `${DEFAULT_COMPACTION_SYSTEM_PROMPT}\n\nDomain-specific compaction instructions:\n${custom}`;
+}
+
 function* runSummarizationRequest(
   endpoint: Endpoint,
   profile: Profile,
@@ -543,13 +554,13 @@ function* runSummarizationRequest(
   groups: readonly AtomicTurnGroup[],
   maxTokens: number,
   timeoutMs: number,
+  compactInstructions?: string,
 ): HostIoSteps<{ summary: string; tokens: number; usage?: UsageTokens }> {
   const adapter = assertChatCapableEndpoint(endpoint, profile.model);
   const req = adapter.buildChatRequest!({
     endpoint,
     model: profile.model,
-    systemPrompt:
-      "Produce one concise, factual continuation summary for this session. Preserve active goals, decisions, touched file paths and edits, command/Domios outcomes, and open items. Do not invent facts or call tools.",
+    systemPrompt: buildCompactionSystemPrompt(compactInstructions),
     turns: [{ role: "user", content: formatTurnsForSummary(priorSummary, groups) }],
     tools: [],
     maxTokens: Math.max(1, Math.min(MAX_COMPACTION_OUTPUT_TOKENS, maxTokens)),
@@ -700,6 +711,7 @@ export function* prepareContextForRequest(
         plan.droppedGroups,
         Math.min(remainingTokens, resolved.reserveOutputTokens),
         remainingMs,
+        resolved.compactInstructions,
       );
 
       tokensUsed += summarized.tokens;

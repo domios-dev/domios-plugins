@@ -27,6 +27,7 @@ export interface SpecializationContext {
   keepRecentTurns?: number;
   pinnedState?: string;
   pinInitialUserTurn?: boolean;
+  compactInstructions?: string;
 }
 
 export interface SpecializationTools {
@@ -170,6 +171,7 @@ const CONTEXT_KEYS = new Set([
   "keepRecentTurns",
   "pinnedState",
   "pinInitialUserTurn",
+  "compactInstructions",
 ]);
 const TOOLS_KEYS = new Set(["policy", "allow", "deny"]);
 const IDENTITY_KEYS = new Set(["tabId", "teamId", "cwd", "role"]);
@@ -333,6 +335,12 @@ export function validateSpecializationContext(raw: unknown): SpecializationConte
   }
   if (raw.pinInitialUserTurn !== undefined && typeof raw.pinInitialUserTurn !== "boolean") {
     throw new Error("invalid context pinInitialUserTurn");
+  }
+  if (
+    raw.compactInstructions !== undefined &&
+    (typeof raw.compactInstructions !== "string" || byteLength(raw.compactInstructions) > 4096)
+  ) {
+    throw new Error("invalid context compactInstructions");
   }
   return raw as unknown as SpecializationContext;
 }

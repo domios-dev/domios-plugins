@@ -183,10 +183,45 @@ export function* open(
     throw new Error("resume profile or root changed");
   }
 
+  const restoredSpec =
+    old && old.profile.specializationId && !profile.specializationId
+      ? {
+          name: old.profile.name,
+          summary: old.profile.summary,
+          source: old.profile.source,
+          revision: old.profile.revision,
+          specializationId: old.profile.specializationId,
+          ...(old.profile.basePrompt !== undefined ? { basePrompt: old.profile.basePrompt } : {}),
+          toolPolicy: old.profile.toolPolicy,
+          allow: [...old.profile.allow],
+          deny: [...old.profile.deny],
+          ...(old.profile.pluginVerbs !== undefined ? { pluginVerbs: [...old.profile.pluginVerbs] } : {}),
+        }
+      : {};
+  const restoredContext =
+    old && old.profile.context !== undefined && !profile.specializationId
+      ? {
+          context:
+            typeof old.profile.context === "object"
+              ? { ...old.profile.context }
+              : old.profile.context,
+        }
+      : {};
+
   const effectiveProfile = withPromptSettings(
     {
       ...profile,
-      ...(old ? { customPrompt: old.profile.customPrompt, promptMode: old.profile.promptMode } : {}),
+      ...restoredSpec,
+      ...restoredContext,
+      ...(old
+        ? {
+            ...(old.profile.basePrompt !== undefined && !profile.specializationId
+              ? { basePrompt: old.profile.basePrompt }
+              : {}),
+            customPrompt: old.profile.customPrompt,
+            promptMode: old.profile.promptMode,
+          }
+        : {}),
       ownTab,
     },
     promptOverrides,

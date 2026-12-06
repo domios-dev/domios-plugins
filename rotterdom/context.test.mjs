@@ -22,12 +22,14 @@ import {
   recover,
 } from "./src/history.ts";
 import {
+  buildCompactionSystemPrompt,
   buildTurnContext,
   groupAtomicTurns,
   planLimitedWindow,
   resolveContextSettings,
   resolveContextWindow,
 } from "./src/context.ts";
+import { validateSpecializationContext } from "./src/specializations.ts";
 
 function sseReply(value) {
   const m = value.choices[0].message;
@@ -878,4 +880,175 @@ test("9. Arbitrary turns.length > 1000 brick wall is removed for long sessions",
   assert.equal(polled.done, true);
   assert.equal(polled.messages.at(-1).content, "still works");
   plugin.closeSession("long-sess");
+});
+
+test("10. compactInstructions (default vs custom, <= 4 KiB cap, strictly tool-less) and History v2 restore of specialized full_custom session", () => {
+  // 10a. Validation enforces <= 4096 bytes and default prompt omits domain section when absent.
+  assert.throws(
+    () => validateSpecializationContext({ mode: "compact", compactInstructions: "x".repeat(4097) }),
+    /compactInstructions/,
+  );
+  const defaultPrompt = buildCompactionSystemPrompt(undefined);
+  assert.equal(defaultPrompt.includes("Domain-specific compaction instructions"), false);
+  const customPromptText = buildCompactionSystemPrompt("Preserve BPM, bar ranges, clip IDs, and project handle.");
+  assert.ok(customPromptText.includes(defaultPrompt));
+  assert.ok(customPromptText.includes("Preserve BPM, bar ranges, clip IDs, and project handle."));
+
+  const config = {
+    endpoints: [
+      {
+        id: "local",
+        baseUrl: "http://127.0.0.1:1234/v1",
+        discoverModels: false,
+        models: [{ id: "m-studio", contextWindow: 4_000 }],
+      },
+    ],
+    profiles: [
+      {
+        ...baseProfile,
+        id: "coding",
+        model: "m-studio",
+        allow: ["read_file", "write_file", "shell"],
+      },
+    ],
+    defaultProfile: "coding",
+  };
+
+  // 10b. Default compaction when compactInstructions is omitted uses default compaction system prompt.
+  const defaultSummaryReqs = [];
+  installRuntime(config, {
+    fetchHandler: (req) => {
+      defaultSummaryReqs.push(JSON.parse(req.body));
+      return { status: 200, body: JSON.stringify(makeReply("DEFAULT_SUMMARY", { promptTokens: 400, completionTokens: 20 })) };
+    },
+    streamReplies: [
+      makeReply("turn1", { promptTokens: 800, completionTokens: 20 }),
+      makeReply("turn2", { promptTokens: 1_600, completionTokens: 20 }),
+      makeReply("turn3", { promptTokens: 2_850, completionTokens: 20 }),
+      makeReply("turn4", { promptTokens: 500, completionTokens: 20 }),
+    ],
+  });
+  plugin.openSession({
+    tabId: "default-compact-prompt",
+    config: { profile: "coding" },
+  });
+  plugin.sendMessage("default-compact-prompt", "first");
+  drain("default-compact-prompt");
+  plugin.sendMessage("default-compact-prompt", "second");
+  drain("default-compact-prompt");
+  plugin.sendMessage("default-compact-prompt", "third");
+  drain("default-compact-prompt");
+  plugin.sendMessage("default-compact-prompt", "fourth " + "y".repeat(120));
+  drain("default-compact-prompt");
+  assert.equal(defaultSummaryReqs.length, 1);
+  assert.equal(defaultSummaryReqs[0].tools, undefined);
+  assert.equal(defaultSummaryReqs[0].messages[0].content, defaultPrompt);
+  plugin.closeSession("default-compact-prompt");
+
+  // 10c. Specialized full_custom session with custom compactInstructions + pinnedState:
+  // compaction passes custom instructions tool-lessly AND reload preserves full_custom + specialization + compactInstructions + compaction state.
+  const studioInstructions = "Preserve BPM=124, bar ranges, clip IDs (clip_a, clip_b), section map, and project handle.";
+  const studioSummaryReqs = [];
+  const env = installRuntime(config, {
+    fetchHandler: (req) => {
+      const body = JSON.parse(req.body);
+      studioSummaryReqs.push(body);
+      return {
+        status: 200,
+        body: JSON.stringify(
+          makeReply(`STUDIO_SUMMARY_${studioSummaryReqs.length}: BPM=124 clip_a bars 1-8`, {
+            promptTokens: 450,
+            completionTokens: 25,
+          }),
+        ),
+      };
+    },
+    streamReplies: [
+      makeReply("a1", { promptTokens: 2_850, completionTokens: 20 }),
+      makeReply("a2", { promptTokens: 2_860, completionTokens: 20 }),
+      makeReply("a3-after-reload", { promptTokens: 600, completionTokens: 20 }),
+    ],
+  });
+
+  const studioSpec = {
+    id: "audio-studio",
+    harness: "rotterdom",
+    source: "team",
+    revision: 2,
+    displayName: "Audio Studio",
+    summary: "DAW arrangement specialist",
+    basePrompt: "OPAQUE_STUDIO_BASE",
+    promptMode: "full_custom",
+    context: {
+      mode: "compact",
+      windowTokens: 4_000,
+      compactThreshold: 0.8,
+      reserveOutputTokens: 500,
+      keepRecentTurns: 1,
+      pinnedState: "PROJECT_HANDLE=daw_proj_7",
+      compactInstructions: studioInstructions,
+    },
+    tools: { policy: "exclusive", allow: ["read_file"] },
+  };
+
+  plugin.openSession({
+    tabId: "studio-sess",
+    customPrompt: "FULL_CUSTOM_STUDIO_PROMPT_V1",
+    promptMode: "full_custom",
+    specialization: studioSpec,
+    identity: { tabId: "studio-sess", teamId: "team-audio", cwd: "/project", role: "worker" },
+    config: { profile: "coding" },
+  });
+
+  plugin.sendMessage("studio-sess", "set tempo to 124 bpm");
+  drain("studio-sess");
+  // Turn 2 crosses threshold (2800) -> triggers compaction #1 with custom studioInstructions!
+  plugin.sendMessage("studio-sess", "add clip_a bars 1-8 " + "q".repeat(120));
+  drain("studio-sess");
+
+  assert.equal(studioSummaryReqs.length, 1);
+  assert.equal(studioSummaryReqs[0].tools, undefined);
+  assert.ok(studioSummaryReqs[0].messages[0].content.includes(studioInstructions));
+  // Exclusive tool policy never broadened by compactInstructions.
+  assert.deepEqual(env.streamRequests[0].tools.map((t) => t.function.name), ["read_file"]);
+  assert.equal(env.streamRequests[0].messages[0].content, "FULL_CUSTOM_STUDIO_PROMPT_V1");
+
+  // Verify History v2 persists promptMode, customPrompt, basePrompt, specializationId, pinnedState, compactInstructions, and compaction state.
+  const persisted = JSON.parse(env.files.get("/instance/rotterdom/session-studio-sess.json"));
+  assert.equal(persisted.version, HISTORY_VERSION);
+  assert.equal(persisted.profile.promptMode, "full_custom");
+  assert.equal(persisted.profile.customPrompt, "FULL_CUSTOM_STUDIO_PROMPT_V1");
+  assert.equal(persisted.profile.basePrompt, "OPAQUE_STUDIO_BASE");
+  assert.equal(persisted.profile.specializationId, "audio-studio");
+  assert.equal(persisted.profile.context.compactInstructions, studioInstructions);
+  assert.equal(persisted.profile.context.pinnedState, "PROJECT_HANDLE=daw_proj_7");
+  assert.equal(persisted.compaction.epoch, 1);
+
+  // Close and reopen WITHOUT re-passing specialization, customPrompt, or promptMode:
+  // History v2 restore MUST preserve full_custom prompt, exclusive tools, pinnedState, compactInstructions, and compaction state!
+  plugin.closeSession("studio-sess");
+  plugin.openSession({
+    tabId: "studio-sess",
+    config: { profile: "coding" },
+  });
+
+  // Send another message after reload (turn 2 reported 2860 occupancy -> crosses 2800 threshold -> triggers compaction #2!).
+  plugin.sendMessage("studio-sess", "bounce stems " + "w".repeat(120));
+  const afterReload = drain("studio-sess");
+  assert.equal(afterReload.done, true);
+
+  // Compaction #2 after reload STILL received the restored custom compactInstructions and stayed tool-less!
+  assert.equal(studioSummaryReqs.length, 2);
+  assert.equal(studioSummaryReqs[1].tools, undefined);
+  assert.ok(studioSummaryReqs[1].messages[0].content.includes(studioInstructions));
+  assert.ok(studioSummaryReqs[1].messages[1].content.includes("STUDIO_SUMMARY_1"));
+
+  // Post-reload model request preserved full_custom prompt, exclusive tool allowlist, pinnedState, and updated summary!
+  const reloadedReq = env.streamRequests.at(-1);
+  assert.equal(reloadedReq.messages[0].content, "FULL_CUSTOM_STUDIO_PROMPT_V1");
+  assert.deepEqual(reloadedReq.tools.map((t) => t.function.name), ["read_file"]);
+  const reloadedWire = reloadedReq.messages.slice(1).map((m) => m.content || "");
+  assert.ok(reloadedWire.some((c) => c.includes("PROJECT_HANDLE=daw_proj_7")));
+  assert.ok(reloadedWire.some((c) => c.includes("STUDIO_SUMMARY_2")));
+  plugin.closeSession("studio-sess");
 });
