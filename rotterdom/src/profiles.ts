@@ -15,6 +15,7 @@ export function predefinedProfiles(endpoint: string, model: string, root: string
     ...(def.basePrompt !== undefined ? { basePrompt: def.basePrompt } : {}),
     systemPrompt: def.systemPrompt,
     promptMode: def.promptMode,
+    ...(def.context !== undefined ? { context: { ...def.context } } : {}),
     toolPolicy: def.tools.policy,
     allow: [...def.tools.allow],
     deny: [...(def.tools.deny ?? [])],

@@ -5,7 +5,27 @@ import { resolve, settings } from "./config";
 import type { Profile, PromptMode } from "./types";
 import { permitted, offeredTools, relativePath, inside, edited, globPattern } from "./policy";
 import { request, response } from "./adapters";
-import { callSignature, claim, complete, recover } from "./history";
+import {
+  CALL_FINGERPRINT_LIMIT,
+  HISTORY_VERSION,
+  LEDGER_RECENT_LIMIT,
+  callSignature,
+  claim,
+  complete,
+  createHistory,
+  digestCallSignature,
+  recover,
+} from "./history";
+import {
+  buildTurnContext,
+  buildWireTurns,
+  estimateRequestPromptTokens,
+  groupAtomicTurns,
+  planCompactionPartition,
+  planLimitedWindow,
+  resolveContextSettings,
+  resolveContextWindow,
+} from "./context";
 import { finishToolCalls, toolCallScope } from "./toolwire";
 import { predefinedProfiles } from "./profiles";
 import { composedPrompt } from "./prompt";
@@ -102,11 +122,20 @@ export default defineProviderIo({
       ? { id: opening.identity?.tabId ?? ctx.tabId, bindingNonce: opening.bindingNonce }
       : undefined;
 
+    const allEndpoints = settings().endpoints;
     return {
-      sessionId: yield* harness.open(ctx.tabId, selected.profile, selected.endpoint, "auto", ownTab, {
-        ...(opening.customPrompt !== undefined ? { customPrompt: opening.customPrompt } : {}),
-        ...(opening.promptMode !== undefined ? { promptMode: opening.promptMode } : {}),
-      }),
+      sessionId: yield* harness.open(
+        ctx.tabId,
+        selected.profile,
+        selected.endpoint,
+        "auto",
+        ownTab,
+        {
+          ...(opening.customPrompt !== undefined ? { customPrompt: opening.customPrompt } : {}),
+          ...(opening.promptMode !== undefined ? { promptMode: opening.promptMode } : {}),
+        },
+        allEndpoints,
+      ),
     };
   },
 
@@ -192,7 +221,20 @@ export default defineProviderIo({
       callSignature,
       claim,
       complete,
+      createHistory,
+      digestCallSignature,
       recover,
+      HISTORY_VERSION,
+      LEDGER_RECENT_LIMIT,
+      CALL_FINGERPRINT_LIMIT,
+      resolveContextWindow,
+      resolveContextSettings,
+      buildTurnContext,
+      buildWireTurns,
+      estimateRequestPromptTokens,
+      groupAtomicTurns,
+      planCompactionPartition,
+      planLimitedWindow,
       finishToolCalls,
       toolCallScope,
       composedPrompt,

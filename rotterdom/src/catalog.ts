@@ -349,3 +349,40 @@ export function assertModelChatCapable(endpoint: ProviderEndpoint, modelId: stri
     throw new Error(`decision_only model (${endpoint.id}/${modelId}) cannot be used in chat or tool sessions`);
   }
 }
+
+export function cachedDiscoveredContextWindow(
+  endpoint: ProviderEndpoint,
+  modelId: string,
+  allEndpoints?: readonly ProviderEndpoint[],
+): number | null | undefined {
+  const now = host.unixNowMs();
+  const buckets = allEndpoints
+    ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) as CatalogCacheBucket[]
+    : [...discoveryCache.values()];
+  for (const bucket of buckets) {
+    const cached = bucket.byEndpoint.get(endpoint.id);
+    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
+    const found = cached.models.find((m) => m.id === modelId);
+    if (found) return found.contextWindow;
+  }
+  return undefined;
+}
+
+export function* resolveCatalogContextWindow(
+  endpoint: ProviderEndpoint,
+  modelId: string,
+  allEndpoints?: readonly ProviderEndpoint[],
+): HostIoSteps<number | null> {
+  const declared = findDeclaredModel(endpoint, modelId);
+  if (declared && declared.contextWindow !== undefined) {
+    return declared.contextWindow;
+  }
+  const cached = cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints);
+  if (cached !== undefined) return cached;
+  if (endpoint.discoverModels === false) return null;
+
+  const endpoints = allEndpoints && allEndpoints.length ? allEndpoints : [endpoint];
+  const specs = yield* listCatalog(endpoints, { endpointId: endpoint.id, timeoutMs: 3000 });
+  const spec = specs.find((item) => item.id === modelId);
+  return spec?.contextWindow ?? null;
+}

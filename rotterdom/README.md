@@ -2,7 +2,7 @@
 
 A lightweight, open, modular harness for OpenAI-compatible `/chat/completions` endpoints (LM Studio, Ollama, OpenRouter, hosted services) and built-in decision-only endpoints (TypeSafe Jev / System One). Watcher mode remains unsupported.
 
-Version 0.2.5 requires Domios 1.24.0. Build with `node scripts/build-plugin.mjs rotterdom`; test the built QuickJS-compatible bundle with `node rotterdom/plugin.test.cjs` and source fixtures with `npx tsx --test rotterdom/stream.test.mjs rotterdom/architecture.test.mjs`.
+Version 0.2.5 requires Domios 1.24.0. Build with `node scripts/build-plugin.mjs rotterdom`; test the built QuickJS-compatible bundle with `node rotterdom/plugin.test.cjs` and source fixtures with `npx tsx --test rotterdom/stream.test.mjs rotterdom/architecture.test.mjs rotterdom/context.test.mjs`.
 
 ## Architecture
 
@@ -13,6 +13,7 @@ Version 0.2.5 requires Domios 1.24.0. Build with `node scripts/build-plugin.mjs 
 - `profiles.data.json`, `profiles.ts`, `specializations.ts`, `profileCommands.ts`: open data-driven Layer-1 base prompt and predefined profiles, strict `deny_unknown_fields` validation for host-delivered `ctx.specialization` and `ctx.identity`, exclusive tool allowlists, verified `plugin:<id>:<verb>` external tool support, and `onAgentCommand` `profile list|show|set` verbs (never exposing secrets).
 - `prompt.ts`: the single 4-layer system-prompt composer boundary.
 - `loop.ts`: shared turn/budget/claim/execute/complete/recover execution core backing both `harness.ts` (interactive `ChatBackend` with streaming and Relay tool-boundary handshake) and `agent.ts` (isolated Blueprint `runAgentTask` / `abortAgentTask`).
+- `context.ts`: context window resolution (`profile.context.windowTokens` → model catalogue `contextWindow` → `null`), Gauge-aligned `TurnContext` reporting (`sessionInfo`), atomic turn grouping, pre-request threshold compaction (`mode: "compact"`) with truthful UI markers, and zero-summarization sliding-window mode (`mode: "limited"`) with Layer-1 identity pinned.
 - `policy.ts`, `toolspec.ts`, `toolwire.ts`, `domios.ts`, `runtime.ts`, `history.ts`, `inbound.ts`, `stream.ts`, `config.ts`, `adapters.ts`, `decision.ts`, `plugin.ts`.
 
 ## Configuration & endpoints
@@ -47,9 +48,18 @@ Host-validated specializations arrive at top-level `openSession(ctx.specializati
 - When `tools.policy === "exclusive"`, `offeredTools` exposes strictly `allow` minus `deny` minus readOnly/host restrictions — zero generic coding tools and zero unlisted Domios tools.
 - Verified `plugin:<plugin-id>:<verb>` tools execute through the single authenticated Domios instance-CLI path (`domios.ts`: `--json plugin <id> <verb> ...` with `--from-pad -` stdin, never shell strings) under the owning plugin's own grants and policy. Reserved `plugin` management subcommands and smuggled body-source flags (`--from-file`, `--from-pad`, `--stdin`) are rejected.
 
-## Native tools, history & follow-up boundaries
+## Context management, History v2 & bounded call ledger
 
-Native Domios tools require a real opening `bindingNonce` and host-injected own-tab execution environment (`runAgentTask` remains isolated with no own-tab binding). History is persisted atomically under `<dataDir>/<pluginId>/session-<id>.json` (< 1 MiB); completed usage retains the most recent 1024 records. Every tool call is durably claimed before execution and completed afterward; unconfirmed effects never replay even across reloads or new call IDs. Fallback tool call IDs are scoped per `(session, run, round)` via `finishToolCalls(parts, scope)`.
+Profiles configure context handling under `context: { mode: "compact" | "limited", windowTokens?, compactThreshold?, reserveOutputTokens?, keepRecentTurns?, pinnedState?, pinInitialUserTurn? }` (default `mode: "compact"`, `compactThreshold: 0.80`; a predefined `"limited"` profile is bundled in `profiles.data.json`).
+
+- **Window resolution & chip telemetry**: effective `contextWindow` resolves `profile.context.windowTokens` → model catalogue `contextWindow` → `null` (never fabricated), separate from per-run cumulative `budgets.tokens`. `sessionInfo(sessionId)` reports Gauge's shared `TurnContext` (`{ used_tokens, window_tokens, compaction_threshold_tokens?, cost_usd: null, source: "rotterdom" }`): `compaction_threshold_tokens` is emitted only in `compact` mode with a known window, omitted in `limited` mode or when `window_tokens` is `0` (unknown), and `used_tokens` drops immediately after compaction.
+- **Compaction mode (`mode: "compact"`)**: before the next model request (never mid-tool or with unresolved tool calls), when estimated prompt tokens reach `floor((contextWindow - reserveOutputTokens) * compactThreshold)`, older completed atomic turn groups are summarized via a bounded tool-less call while preserving freshly composed 4-layer prompt layers, optional `pinnedState`/`pinInitialUserTurn`, recent atomic call/result groups, and pending tool results. Persists atomically before the next completion request and emits reload-safe `timelineMarker: { kind: "context_compaction" }` + `systemSubtype: "compact_summary"` rows.
+- **Limited-context mode (`mode: "limited"`)**: requires a known `contextWindow`, makes zero summarization calls, always keeps Layer-1 harness identity pinned (or explicit `full_custom`), preserves `pinnedState`, `pinInitialUserTurn`, and pending tool results, evicts older atomic groups with a non-summary `systemSubtype: "context_epoch_boundary"` notice, and fails closed on indivisible overflow.
+- **History v2 & bounded call ledger**: persisted sessions use `History.version: 2` (legacy v1 files are rejected cleanly without migration) under `<dataDir>/<pluginId>/session-<id>.json` (< 1 MiB); completed usage retains the most recent 1024 records. Full `CallRecord`s stay bounded to a recent window (`LEDGER_RECENT_LIMIT = 64`, byte-bounded), while older settled/uncertain calls fold into bounded compact fingerprints (`{ id, argsDigest, state }`, capped at `CALL_FINGERPRINT_LIMIT = 2048`) preserving at-most-once and altered-argument collision refusal across compaction, eviction, and reload; hitting the fingerprint cap refuses new tool admission truthfully (requiring a fresh session, never silently evicting).
+
+## Native tools & follow-up boundaries
+
+Native Domios tools require a real opening `bindingNonce` and host-injected own-tab execution environment (`runAgentTask` remains isolated with no own-tab binding). Fallback tool call IDs are scoped per `(session, run, round)` via `finishToolCalls(parts, scope)`.
 
 Optional `inboundBoundary`, `consumeInboundBoundary`, and `inboundBoundaryStatus` enforce exact session/nonce/run/round/boundary identity, pausing only after confirmed native Domios results and completed sibling tools.
 

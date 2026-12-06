@@ -4,11 +4,14 @@ import type {
   PromptMode,
   SessionIdentity,
   SpecializationContext,
+  SpecializationContextMode,
   ToolPolicy,
   VerifiedPluginVerb,
 } from "./specializations";
 
 export type { PromptMode };
+export type ContextMode = SpecializationContextMode;
+export type ContextConfig = SpecializationContext;
 export interface NativeToolCall { id: string; name: string; arguments: string; sourceId?: string }
 export interface ToolPart { index: number; id?: string; name?: string; args: string }
 export interface ChatTurn {
@@ -17,6 +20,7 @@ export interface ChatTurn {
   toolCalls?: NativeToolCall[];
   toolCallId?: string;
   sourceId?: string;
+  rowSeq?: number;
 }
 export type Endpoint = ProviderEndpoint;
 export interface Profile {

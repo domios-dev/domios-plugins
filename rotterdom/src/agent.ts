@@ -1,11 +1,16 @@
 import { ioValue, ioEncoded, ioThen, type HostIoSteps, type HostIoResult } from "@codeterm/plugin-sdk";
 import type { AgentTaskInput, AgentTaskResult, FetchResult } from "@codeterm/plugin-sdk";
-import { resolve } from "./config";
+import { resolve, settings } from "./config";
 import { response } from "./adapters";
-import { load, save, type History } from "./history";
+import { CallLedgerLimitError, createHistory, load, save, type History } from "./history";
 import { assertModelChatCapable } from "./catalog";
 import { assertChatCapableEndpoint } from "./providers";
 import { loadProfileRevisions, type StoredProfileRevision } from "./specializations";
+import {
+  assertContextConfiguration,
+  resolveContextSettings,
+  resolveEffectiveContextWindow,
+} from "./context";
 import {
   claimAndExecuteTool,
   finalizeToolOutcome,
@@ -79,6 +84,11 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
     if (!Number.isInteger(budget) || budget <= 0) throw new Error("invalid task budget");
   }
 
+  const allEndpoints = settings().endpoints;
+  const contextWindow = yield* resolveEffectiveContextWindow(profile, selected.endpoint, allEndpoints);
+  const resolved = resolveContextSettings(profile, selected.endpoint, contextWindow);
+  assertContextConfiguration(resolved);
+
   const id = `task_${input.runId}`;
   const previous = yield* load(id);
   if (previous) {
@@ -91,20 +101,19 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
     );
   }
 
-  const history: History = {
-    version: 1,
+  const history: History = createHistory(
     id,
     profile,
-    turns: [
+    [
       { role: "user", content: input.task },
       ...(input.input ? [{ role: "user" as const, content: input.input }] : []),
     ],
-    ledger: {},
-    run: 1,
-  };
+    1,
+  );
   const run: Run = {
     history,
     endpoint: selected.endpoint,
+    contextWindow,
     deadline: host.unixNowMs() + profile.budgets.deadlineMs,
     jobs: new Set(),
     tokens: 0,
@@ -126,10 +135,11 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
     const call = queue.shift();
     if (!call) return yield* next();
     try {
-      const step = yield* claimAndExecuteTool(run, call);
+      const protectedIds = new Set<string>(queue.map((queued) => queued.id));
+      const step = yield* claimAndExecuteTool(run, call, protectedIds);
       if (step.kind === "cached") {
-        history.turns.push({ role: "tool", toolCallId: call.id, content: step.raw });
-        yield* save(history);
+        run.history.turns.push({ role: "tool", toolCallId: call.id, content: step.raw });
+        yield* save(run.history);
         return yield* calls(queue);
       }
       if (step.kind === "pending") {
@@ -160,6 +170,9 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
       });
       return yield* calls(queue);
     } catch (e) {
+      if (e instanceof CallLedgerLimitError) {
+        return yield* fail(e.message);
+      }
       return yield* fail(e);
     }
   }
@@ -196,8 +209,8 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
             const completed = response(value.body || "", scope);
             yield* recordAssistantCompletion(run, completed);
             const { turn } = completed;
-            history.turns.push(turn);
-            yield* save(history);
+            run.history.turns.push(turn);
+            yield* save(run.history);
             if (turn.toolCalls?.length) return yield* calls([...turn.toolCalls]);
             let output: AgentTaskResult["output"] = turn.content;
             try {
@@ -211,6 +224,9 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
         },
       );
     } catch (e) {
+      if (e instanceof CallLedgerLimitError) {
+        return yield* fail(e.message);
+      }
       return yield* fail(e);
     }
   }

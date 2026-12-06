@@ -182,7 +182,7 @@ export const openaiChatAdapter: ProviderAdapter = {
       ...(input.params?.enable_thinking === undefined
         ? {}
         : { chat_template_kwargs: { enable_thinking: input.params.enable_thinking } }),
-      max_tokens: Math.min(4096, input.maxTokens),
+      max_tokens: Math.max(1, Math.min(65536, input.maxTokens)),
       messages: [
         { role: "system", content: input.systemPrompt },
         ...pairToolCalls(input.turns).map(openAiMessage),

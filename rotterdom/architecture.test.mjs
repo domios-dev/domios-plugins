@@ -393,7 +393,7 @@ test("open bundled data, declarative specialization validation, exclusive allowl
   const bundled = bundledProfileDefinitions();
   assert.deepEqual(
     bundled.map((p) => p.id),
-    ["coding", "reader", "domios-inspector", "domios-operator"],
+    ["coding", "reader", "domios-inspector", "domios-operator", "limited"],
   );
   assert.equal(bundled.every((p) => p.source === "bundled" && p.revision === 1), true);
 

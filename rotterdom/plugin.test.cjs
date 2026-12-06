@@ -171,7 +171,7 @@ test('chat_backend preserves session config, cursor, model and recovered history
 });
 test('predefined profiles separate read and operator capabilities',()=>{
  const t=fixture().plugin.__test, profiles=t.predefinedProfiles('local','fixture','/project');
- assert.equal(profiles.length,4);
+ assert.equal(profiles.length,5);
  for(const p of profiles.filter(p=>p.readOnly)) for(const name of ['shell','write_file','send','report']) assert.equal(t.permitted(p,name),false);
  const operator={...profiles[3],ownTab:{id:"owner",bindingNonce:"nonce"}};assert.throws(()=>t.domiosCommand(operator,'send',{tab:'outside',text:'hello'}),/refused|scope/);
  const scoped={...operator,targets:{tabs:['inside']}};

@@ -85,6 +85,7 @@ export interface BundledProfileDefinition {
   readOnly?: boolean;
   basePrompt?: string;
   systemPrompt: string;
+  context?: SpecializationContext;
   tools: SpecializationTools;
   budgets: { tokens: number; turns: number; deadlineMs: number };
   targets?: { tabs?: string[]; plans?: string[]; blueprints?: string[]; providers?: string[]; memoryAreas?: string[] };
@@ -207,24 +208,28 @@ export function bundledHarnessBase(): BundledHarnessBase {
 }
 
 export function bundledProfileDefinitions(): BundledProfileDefinition[] {
-  return bundledData.profiles.map((p) => ({
-    ...p,
-    source: "bundled" as const,
-    promptMode: p.promptMode as PromptMode,
-    tools: {
-      policy: p.tools.policy as ToolPolicy,
-      allow: [...p.tools.allow],
-      deny: [...(p.tools.deny ?? [])],
-    },
-    budgets: { ...p.budgets },
-    ...(p.targets
-      ? {
-          targets: Object.fromEntries(
-            Object.entries(p.targets).map(([k, v]) => [k, [...v]]),
-          ) as BundledProfileDefinition["targets"],
-        }
-      : {}),
-  }));
+  return bundledData.profiles.map((p): BundledProfileDefinition => {
+    const { context: rawContext, ...rest } = p as typeof p & { context?: unknown };
+    return {
+      ...rest,
+      source: "bundled",
+      promptMode: p.promptMode as PromptMode,
+      ...(rawContext ? { context: { ...(rawContext as SpecializationContext) } } : {}),
+      tools: {
+        policy: p.tools.policy as ToolPolicy,
+        allow: [...p.tools.allow],
+        deny: [...(p.tools.deny ?? [])],
+      },
+      budgets: { ...p.budgets },
+      ...(p.targets
+        ? {
+            targets: Object.fromEntries(
+              Object.entries(p.targets).map(([k, v]) => [k, [...v]]),
+            ) as BundledProfileDefinition["targets"],
+          }
+        : {}),
+    };
+  });
 }
 
 export function parseExternalToolRef(name: string): ExternalToolRef | null {
@@ -285,7 +290,12 @@ export function validateSpecializationContext(raw: unknown): SpecializationConte
   if (raw.mode !== "compact" && raw.mode !== "limited") {
     throw new Error("invalid context mode");
   }
-  if (raw.windowTokens !== undefined && (!Number.isSafeInteger(raw.windowTokens) || (raw.windowTokens as number) <= 0)) {
+  if (
+    raw.windowTokens !== undefined &&
+    (!Number.isSafeInteger(raw.windowTokens) ||
+      (raw.windowTokens as number) <= 0 ||
+      (raw.windowTokens as number) > 10_000_000)
+  ) {
     throw new Error("invalid context windowTokens");
   }
   if (
@@ -299,9 +309,18 @@ export function validateSpecializationContext(raw: unknown): SpecializationConte
   }
   if (
     raw.reserveOutputTokens !== undefined &&
-    (!Number.isSafeInteger(raw.reserveOutputTokens) || (raw.reserveOutputTokens as number) < 0)
+    (!Number.isSafeInteger(raw.reserveOutputTokens) ||
+      (raw.reserveOutputTokens as number) <= 0 ||
+      (raw.reserveOutputTokens as number) > 10_000_000)
   ) {
     throw new Error("invalid context reserveOutputTokens");
+  }
+  if (
+    raw.windowTokens !== undefined &&
+    raw.reserveOutputTokens !== undefined &&
+    (raw.reserveOutputTokens as number) >= (raw.windowTokens as number)
+  ) {
+    throw new Error("context reserveOutputTokens must be smaller than windowTokens");
   }
   if (
     raw.keepRecentTurns !== undefined &&

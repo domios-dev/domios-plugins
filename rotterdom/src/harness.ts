@@ -1,11 +1,25 @@
-import { ioValue, type HostIoSteps, type HostIoResult } from "@codeterm/plugin-sdk";
-import type { NormalizedChatMessage } from "@codeterm/plugin-sdk";
-import type { Endpoint, NativeToolCall, Profile } from "./types";
+import { ioValue, type ChatSessionInfo, type ChatTimelineMarker, type HostIoResult, type HostIoSteps, type NormalizedChatMessage } from "@codeterm/plugin-sdk";
+import type { ChatTurn, Endpoint, NativeToolCall, Profile } from "./types";
 import { CompletionStream } from "./stream";
-import { load, save, type History } from "./history";
+import {
+  CallLedgerLimitError,
+  createHistory,
+  load,
+  save,
+  type History,
+  type PersistedTimelineEvent,
+} from "./history";
 import { withPromptSettings, type PromptSettings } from "./prompt";
 import { assertModelChatCapable, isModelDeclaredOnEndpoint } from "./catalog";
 import { assertChatCapableEndpoint } from "./providers";
+import {
+  CompactionError,
+  ContextWindowError,
+  assertContextConfiguration,
+  buildTurnContext,
+  resolveContextSettings,
+  resolveEffectiveContextWindow,
+} from "./context";
 import {
   COMPLETED_USAGE_LIMIT,
   claimAndExecuteTool,
@@ -14,15 +28,17 @@ import {
   recordAssistantCompletion,
   recoverLoopHistory,
   type LoopState,
+  type ToolStepOutcome,
 } from "./loop";
 import * as inbound from "./inbound";
 
 interface Session extends LoopState, inbound.BoundarySession {
+  allEndpoints?: Endpoint[];
   rows: NormalizedChatMessage[];
   revisions: number[];
   revision: number;
   done: boolean;
-  request?: { job: string; stream: CompletionStream; row?: number };
+  request?: { job: string; stream: CompletionStream; row?: number; rowSeq?: number };
   calls: NativeToolCall[];
   execution?: { job: string; call: NativeToolCall; domios: boolean };
   candidate?: { callId: string; resultId: string };
@@ -30,17 +46,19 @@ interface Session extends LoopState, inbound.BoundarySession {
 
 const sessions = new Map<string, Session>();
 
-function row(
+function addRow(
   s: Session,
   type: string,
   content: string,
   extra: {
     id?: string;
+    seq?: number;
     toolId?: string;
     replyId?: string;
     toolName?: string;
     toolArgs?: string;
     systemSubtype?: string;
+    timelineMarker?: ChatTimelineMarker;
     toolInput?: unknown;
     toolResult?: string;
     toolError?: boolean;
@@ -48,27 +66,86 @@ function row(
     toolStatus?: string;
     toolInterrupted?: boolean;
   } = {},
-): string {
-  const id = extra.id ?? `row_${s.history.id}_${s.history.nextRow ?? 0}`;
-  if (!extra.id) s.history.nextRow = (s.history.nextRow ?? 0) + 1;
+): { id: string; seq: number } {
+  const seq = extra.seq ?? (s.history.nextRow ?? 0);
+  if (extra.seq === undefined) {
+    s.history.nextRow = Math.max(s.history.nextRow ?? 0, seq + 1);
+  }
+  const { seq: _ignoredSeq, ...rest } = extra;
+  const id = rest.id ?? `row_${s.history.id}_${seq}`;
   if (s.rows.some((entry) => entry.id === id)) throw new Error("source row identity already exists");
-  s.rows.push({ id, type, content, ...extra });
+  s.rows.push({ id, type, content, ...rest });
   s.revisions.push(++s.revision);
   if (type === "tool_call" || type === "tool_result") host.log("debug", `[rotterdom.projection] ${type}=1`);
-  return id;
+  return { id, seq };
+}
+
+function row(
+  s: Session,
+  type: string,
+  content: string,
+  extra: Parameters<typeof addRow>[3] = {},
+): string {
+  return addRow(s, type, content, extra).id;
+}
+
+function emitCommittedEvents(s: Session, events: PersistedTimelineEvent[]): void {
+  for (const event of events) {
+    if (s.rows.some((entry) => entry.id === event.id)) continue;
+    addRow(s, event.type, event.content, {
+      id: event.id,
+      seq: event.seq,
+      systemSubtype: event.systemSubtype,
+      ...(event.timelineMarker ? { timelineMarker: event.timelineMarker } : {}),
+    });
+  }
 }
 
 function restoredRows(s: Session): void {
-  for (const turn of s.history.turns) {
-    row(s, turn.role === "tool" ? "tool_result" : turn.role, turn.content, {
+  type RestoreItem =
+    | { kind: "turn"; seq: number; order: number; turn: ChatTurn }
+    | { kind: "event"; seq: number; order: number; event: PersistedTimelineEvent };
+
+  const items: RestoreItem[] = [];
+  let maxSeq = (s.history.nextRow ?? 0) - 1;
+
+  for (let i = 0; i < s.history.turns.length; i++) {
+    const turn = s.history.turns[i];
+    const seq = turn.rowSeq ?? i;
+    if (seq > maxSeq) maxSeq = seq;
+    items.push({ kind: "turn", seq, order: i, turn });
+  }
+  const events = s.history.events ?? [];
+  for (let j = 0; j < events.length; j++) {
+    const event = events[j];
+    if (event.seq > maxSeq) maxSeq = event.seq;
+    items.push({ kind: "event", seq: event.seq, order: s.history.turns.length + j, event });
+  }
+
+  items.sort((a, b) => a.seq - b.seq || a.order - b.order);
+
+  for (const item of items) {
+    if (item.kind === "event") {
+      const event = item.event;
+      addRow(s, event.type, event.content, {
+        id: event.id,
+        seq: event.seq,
+        systemSubtype: event.systemSubtype,
+        ...(event.timelineMarker ? { timelineMarker: event.timelineMarker } : {}),
+      });
+      continue;
+    }
+    const turn = item.turn;
+    const replyId = row(s, turn.role === "tool" ? "tool_result" : turn.role, turn.content, {
       id: turn.sourceId ?? `${s.history.id}-${s.rows.length}`,
+      seq: item.seq,
       toolId: turn.toolCallId,
       ...(turn.role === "tool" ? { toolResult: turn.content } : {}),
     });
-    const replyId = s.rows[s.rows.length - 1].id;
     for (const c of turn.toolCalls || []) {
       row(s, "tool_call", c.arguments, {
         id: c.sourceId ?? `${s.history.id}-${s.rows.length}`,
+        seq: item.seq,
         toolId: c.id,
         toolName: c.name,
         toolArgs: c.arguments,
@@ -77,6 +154,8 @@ function restoredRows(s: Session): void {
       });
     }
   }
+
+  s.history.nextRow = Math.max(s.history.nextRow ?? 0, maxSeq + 1);
 }
 
 function session(id: string): Session {
@@ -92,6 +171,7 @@ export function* open(
   resume: boolean | "auto" = false,
   ownTab?: Profile["ownTab"],
   promptOverrides: PromptSettings = {},
+  allEndpoints?: Endpoint[],
 ): HostIoSteps<string> {
   if (sessions.has(id)) throw new Error("session already open");
   assertChatCapableEndpoint(endpoint, profile.model);
@@ -99,11 +179,11 @@ export function* open(
 
   const old = resume ? (yield* load(id)) : null;
   if (resume === true && !old) throw new Error("persisted session not found");
-  const history: History = old || { version: 1, id, profile, turns: [], ledger: {}, run: 0 };
   if (old && (old.profile.id !== profile.id || old.profile.root !== profile.root)) {
     throw new Error("resume profile or root changed");
   }
-  history.profile = withPromptSettings(
+
+  const effectiveProfile = withPromptSettings(
     {
       ...profile,
       ...(old ? { customPrompt: old.profile.customPrompt, promptMode: old.profile.promptMode } : {}),
@@ -111,19 +191,31 @@ export function* open(
     },
     promptOverrides,
   );
+  const contextWindow = yield* resolveEffectiveContextWindow(effectiveProfile, endpoint, allEndpoints);
+  const resolved = resolveContextSettings(effectiveProfile, endpoint, contextWindow);
+  assertContextConfiguration(resolved);
+
+  const history: History = old || createHistory(id, effectiveProfile);
+  history.profile = effectiveProfile;
   if (history.usage) history.usage = history.usage.slice(-COMPLETED_USAGE_LIMIT);
 
   const s: Session = {
     history,
+    allEndpoints,
     rows: [],
     revisions: [],
     revision: 0,
     endpoint,
+    contextWindow,
     deadline: 0,
     tokens: 0,
     rounds: 0,
     done: true,
     calls: [],
+    onHistoryCommit: (next, events) => {
+      s.history = next;
+      emitCommittedEvents(s, events);
+    },
   };
   restoredRows(s);
   if (ownTab && history.inbound?.ready) {
@@ -150,13 +242,13 @@ function* cancel(s: Session): HostIoSteps<void> {
   s.calls = [];
 }
 
-function* stop(s: Session, reason: string, interrupted = false): HostIoSteps<void> {
+function* stop(s: Session, reason: string, systemRow = false): HostIoSteps<void> {
   yield* cancel(s);
   recoverLoopHistory(s.history);
   s.boundary = undefined;
   s.candidate = undefined;
   if (s.history.inbound) s.history.inbound = { ...s.history.inbound, ready: undefined, continuation: undefined };
-  row(s, interrupted ? "system" : "assistant", reason, interrupted ? { systemSubtype: "turn_stop_reason" } : {});
+  row(s, systemRow ? "system" : "assistant", reason, systemRow ? { systemSubtype: "turn_stop_reason" } : {});
   s.done = true;
   yield* save(s.history);
 }
@@ -169,8 +261,9 @@ class StreamInterrupted extends Error {
 
 function partial(s: Session, current: NonNullable<Session["request"]>): void {
   if (current.stream.content && current.row === undefined) {
-    row(s, "assistant", current.stream.content);
+    const meta = addRow(s, "assistant", current.stream.content);
     current.row = s.rows.length - 1;
+    current.rowSeq = meta.seq;
   } else if (current.row !== undefined && s.rows[current.row].content !== current.stream.content) {
     s.rows[current.row].content = current.stream.content;
     s.revisions[current.row] = ++s.revision;
@@ -188,10 +281,9 @@ export function* send(id: string, text: string): HostIoSteps<void> {
   const s = session(id);
   if (!s.done || s.boundary || s.frozen) throw new Error("session is busy");
   if (!text || text.length > 32768) throw new Error("invalid message size");
-  if (s.history.turns.length > 1000) throw new Error("history limit reached; open a new session");
   s.history.run++;
-  const sourceId = row(s, "user", text);
-  s.history.turns.push({ role: "user", content: text, sourceId });
+  const meta = addRow(s, "user", text);
+  s.history.turns.push({ role: "user", content: text, sourceId: meta.id, rowSeq: meta.seq });
   s.deadline = host.unixNowMs() + s.history.profile.budgets.deadlineMs;
   s.candidate = undefined;
   s.rounds = 0;
@@ -201,7 +293,9 @@ export function* send(id: string, text: string): HostIoSteps<void> {
   try {
     yield* startRequest(s);
   } catch (e) {
-    yield* stop(s, String(e));
+    const isSystemError =
+      e instanceof CompactionError || e instanceof ContextWindowError || e instanceof CallLedgerLimitError;
+    yield* stop(s, isSystemError ? e.message : String(e), isSystemError);
   }
 }
 
@@ -220,7 +314,7 @@ function* recordResult(
     effectUnconfirmed,
     process,
     onRow: (raw, unconfirmed) => {
-      resultRowId = row(s, "tool_result", raw, {
+      const meta = addRow(s, "tool_result", raw, {
         toolId: call.id,
         toolResult: raw,
         ...(typeof observed.code === "number" ? { toolExitCode: observed.code } : {}),
@@ -228,10 +322,24 @@ function* recordResult(
         ...(unconfirmed ? { toolInterrupted: true } : {}),
         toolStatus: unconfirmed ? "unknown" : "completed",
       });
-      return resultRowId;
+      resultRowId = meta.id;
+      return meta;
     },
   });
   if (finalized.confirmedNative) s.candidate = { callId: call.id, resultId: resultRowId };
+}
+
+function recordRefusedCalls(s: Session, calls: NativeToolCall[], reason: string): void {
+  const raw = JSON.stringify({ error: reason });
+  for (const call of calls) {
+    const meta = addRow(s, "tool_result", raw, {
+      toolId: call.id,
+      toolResult: raw,
+      toolError: true,
+      toolStatus: "failed",
+    });
+    s.history.turns.push({ role: "tool", toolCallId: call.id, content: raw, sourceId: meta.id, rowSeq: meta.seq });
+  }
 }
 
 export function* pump(id: string): HostIoSteps<void> {
@@ -280,11 +388,13 @@ export function* pump(id: string): HostIoSteps<void> {
       yield* recordAssistantCompletion(s, completed);
       const { turn } = completed;
       if (current.row === undefined) {
-        row(s, "assistant", turn.content);
+        const meta = addRow(s, "assistant", turn.content);
         current.row = s.rows.length - 1;
+        current.rowSeq = meta.seq;
       }
       const replyId = s.rows[current.row].id;
       turn.sourceId = replyId;
+      turn.rowSeq = current.rowSeq;
       s.history.turns.push(turn);
       s.calls = [...(turn.toolCalls || [])];
       for (const call of s.calls) {
@@ -315,10 +425,22 @@ export function* pump(id: string): HostIoSteps<void> {
 
     const call = s.calls.shift();
     if (call) {
-      const step = yield* claimAndExecuteTool(s, call);
+      const protectedIds = new Set<string>(s.calls.map((queued) => queued.id));
+      let step: ToolStepOutcome;
+      try {
+        step = yield* claimAndExecuteTool(s, call, protectedIds);
+      } catch (error) {
+        if (error instanceof CallLedgerLimitError) {
+          recordRefusedCalls(s, [call, ...s.calls], error.message);
+          s.calls = [];
+          yield* stop(s, error.message, true);
+          return;
+        }
+        throw error;
+      }
       if (step.kind === "cached") {
-        const sourceId = row(s, "tool_result", step.raw, { toolId: call.id, toolResult: step.raw });
-        s.history.turns.push({ role: "tool", toolCallId: call.id, content: step.raw, sourceId });
+        const meta = addRow(s, "tool_result", step.raw, { toolId: call.id, toolResult: step.raw });
+        s.history.turns.push({ role: "tool", toolCallId: call.id, content: step.raw, sourceId: meta.id, rowSeq: meta.seq });
         yield* save(s.history);
       } else if (step.kind === "pending") {
         host.log("debug", "[rotterdom.executor] process_started=1");
@@ -343,6 +465,8 @@ export function* pump(id: string): HostIoSteps<void> {
       if (e.classification === "invalid_sse") host.log("debug", "[rotterdom.response] parser=error");
       host.log("debug", `[rotterdom.stream] ${e.classification}`);
       yield* stop(s, "Response interrupted", true);
+    } else if (e instanceof CompactionError || e instanceof ContextWindowError || e instanceof CallLedgerLimitError) {
+      yield* stop(s, e.message, true);
     } else {
       yield* stop(s, String(e));
     }
@@ -363,8 +487,14 @@ export function* close(id: string): HostIoSteps<void> {
   sessions.delete(id);
 }
 
-export function info(id: string) {
-  return { model: session(id).history.profile.model };
+export function info(id: string): ChatSessionInfo {
+  const s = session(id);
+  const resolved = resolveContextSettings(s.history.profile, s.endpoint, s.contextWindow);
+  const context = buildTurnContext(s.history.occupancy, resolved);
+  return {
+    model: s.history.profile.model,
+    ...(context ? { context } : {}),
+  };
 }
 
 export function completedUsage(id: string) {
@@ -379,7 +509,21 @@ export function* setModel(id: string, model: string): HostIoSteps<void> {
     throw new Error("model is not configured on this endpoint");
   }
   assertModelChatCapable(s.endpoint, model);
-  s.history.profile = { ...s.history.profile, model };
+  const nextProfile: Profile = { ...s.history.profile, model };
+  const nextWindow = yield* resolveEffectiveContextWindow(nextProfile, s.endpoint, s.allEndpoints);
+  const nextResolved = resolveContextSettings(nextProfile, s.endpoint, nextWindow);
+  assertContextConfiguration(nextResolved);
+
+  s.history.profile = nextProfile;
+  s.contextWindow = nextWindow;
+  if (s.history.occupancy) {
+    s.history.occupancy = {
+      ...s.history.occupancy,
+      windowTokens: nextResolved.contextWindow,
+      compactionThresholdTokens: nextResolved.compactionThresholdTokens,
+      mode: nextResolved.mode,
+    };
+  }
   yield* save(s.history);
 }
 
@@ -393,7 +537,7 @@ function publishConsumed(s: Session, receipt: inbound.BoundaryReceipt): void {
     if (s.rows.some((entry) => entry.id === id)) continue;
     const turn = s.history.turns.find((t) => t.role === "user" && t.sourceId === id);
     if (!turn) throw new Error("persisted consumed source row unavailable");
-    row(s, "user", turn.content, { id });
+    row(s, "user", turn.content, { id, ...(turn.rowSeq !== undefined ? { seq: turn.rowSeq } : {}) });
   }
 }
 

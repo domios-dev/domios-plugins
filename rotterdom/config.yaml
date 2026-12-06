@@ -21,5 +21,7 @@ endpoints:
 # decision:
 #   endpoint: typesafe-jev
 #   model: jev-latest
-# Omit profiles to use bundled data-driven presets (coding, reader, domios-inspector, domios-operator).
+# Omit profiles to use bundled data-driven presets (coding, reader, domios-inspector, domios-operator, limited).
+# Bake context management on any profile via:
+#   context: { mode: compact|limited, windowTokens?: 32768, compactThreshold?: 0.8, reserveOutputTokens?: 4096, keepRecentTurns?: 4, pinnedState?: "...", pinInitialUserTurn?: true }
 # Inspect profiles and effective layers with `domios plugin rotterdom profile list|show|set`.

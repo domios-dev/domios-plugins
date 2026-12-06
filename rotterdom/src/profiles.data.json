@@ -22,6 +22,12 @@
       "revision": 1,
       "promptMode": "normal",
       "systemPrompt": "Complete the coding task using the available file and search tools. Read current content before edits. Verify your changes and report the result.",
+      "context": {
+        "mode": "compact",
+        "compactThreshold": 0.8,
+        "reserveOutputTokens": 4096,
+        "keepRecentTurns": 4
+      },
       "tools": {
         "policy": "default",
         "allow": [
@@ -70,6 +76,12 @@
       "promptMode": "normal",
       "readOnly": true,
       "systemPrompt": "Read and explain the material requested by the user. Use only the supplied read and search tools.",
+      "context": {
+        "mode": "compact",
+        "compactThreshold": 0.8,
+        "reserveOutputTokens": 4096,
+        "keepRecentTurns": 4
+      },
       "tools": {
         "policy": "default",
         "allow": [
@@ -95,6 +107,12 @@
       "promptMode": "normal",
       "readOnly": true,
       "systemPrompt": "Inspect Domios using the supplied read tools. Distinguish observations from assumptions and report your findings in your answer.",
+      "context": {
+        "mode": "compact",
+        "compactThreshold": 0.8,
+        "reserveOutputTokens": 4096,
+        "keepRecentTurns": 4
+      },
       "tools": {
         "policy": "default",
         "allow": [
@@ -126,6 +144,12 @@
       "revision": 1,
       "promptMode": "normal",
       "systemPrompt": "Operate Domios through the supplied scoped tools. Act only on the approved targets. Report each action's observable result.",
+      "context": {
+        "mode": "compact",
+        "compactThreshold": 0.8,
+        "reserveOutputTokens": 4096,
+        "keepRecentTurns": 4
+      },
       "tools": {
         "policy": "default",
         "allow": [
@@ -157,6 +181,49 @@
         "tabs": [],
         "plans": [],
         "blueprints": []
+      }
+    },
+    {
+      "id": "limited",
+      "displayName": "Limited Context",
+      "summary": "Bounded sliding-window coding profile with zero summarization calls and pinned harness identity.",
+      "harness": "rotterdom",
+      "source": "bundled",
+      "revision": 1,
+      "promptMode": "normal",
+      "systemPrompt": "Complete the task concisely within the bounded context window using the available tools.",
+      "context": {
+        "mode": "limited",
+        "reserveOutputTokens": 2048,
+        "keepRecentTurns": 6,
+        "pinInitialUserTurn": true
+      },
+      "tools": {
+        "policy": "default",
+        "allow": [
+          "read_file",
+          "glob",
+          "search",
+          "write_file",
+          "edit_file",
+          "shell",
+          "identify",
+          "tab_list",
+          "plan_list",
+          "mem_search",
+          "blueprint_list",
+          "tab_read",
+          "agent_list",
+          "agent_inspect",
+          "plan_get",
+          "mem_get"
+        ],
+        "deny": []
+      },
+      "budgets": {
+        "tokens": 64000,
+        "turns": 24,
+        "deadlineMs": 300000
       }
     }
   ]
