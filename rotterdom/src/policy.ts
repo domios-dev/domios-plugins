@@ -1,11 +1,17 @@
 import type { Profile } from "./types";
 import { TOOL_SPECS } from "./toolspec";
-const WRITERS = new Set(["shell", "write_file", "edit_file", "tab_describe", "send", "plan_report", "report", "blueprint_input", "blueprint_stop"]);
 export function permitted(profile: Profile, name: string, rootWritable = true): boolean {
-  return TOOL_SPECS.some(t => t.name === name) && profile.allow.includes(name)
-    && !profile.deny.includes(name) && !profile.deny.includes("*")
-    && !(profile.readOnly && WRITERS.has(name))
-    && (rootWritable || !["shell", "write_file", "edit_file"].includes(name));
+  const spec = TOOL_SPECS.find(tool => tool.name === name);
+  if (!spec || !profile.allow.includes(name) || profile.deny.includes(name) || profile.deny.includes("*")) return false;
+  if (spec.effect === "write" && profile.readOnly) return false;
+  if (!rootWritable && (name === "shell" || name === "write_file" || name === "edit_file")) return false;
+  if (spec.domios) {
+    if (!profile.ownTab?.bindingNonce) return false;
+    if (spec.payload && !profile.ownTab.padDir) return false;
+    if (spec.target && !profile.targets?.[spec.target]?.length) return false;
+    if (spec.effect === "write" && (!rootWritable || !profile.allow.includes("shell") || profile.deny.includes("shell"))) return false;
+  }
+  return true;
 }
 export function offeredTools(profile: Profile, rootWritable = true): string[] {
   return TOOL_SPECS.map(t => t.name).filter(name => permitted(profile, name, rootWritable));

@@ -4,6 +4,7 @@ import { resolve } from "./config";
 import { endpointKey, request, response } from "./adapters";
 import { claim, complete, load, recover, save, type History } from "./history";
 import { execute } from "./runtime";
+import { toolCallScope } from "./toolwire";
 import type { NativeToolCall } from "./types";
 
 interface Run { history: History; deadline: number; jobs: Set<string>; tokens: number; turns: number; cancelled: boolean }
@@ -58,7 +59,7 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
       if (old !== null) { history.turns.push({ role: "tool", toolCallId: call.id, content: old }); (yield* save(history)); return (yield* calls(queue)); }
       (yield* save(history));
       let value: unknown;
-      try { value = (yield* execute(profile, call.name, JSON.parse(call.arguments), run.deadline)); }
+      try { value = (yield* execute(profile, call.name, JSON.parse(call.arguments), run.deadline, call.id)); }
       catch (e) { value = { error: String(e) }; }
       if (value && typeof value === "object" && "jobId" in value) {
         const job = String(value.jobId); run.jobs.add(job);
@@ -89,7 +90,7 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
         try {
           if (host.unixNowMs() >= run.deadline) return (yield* finish(input.runId, { status: "deadline_exceeded", output: null, error: "task deadline exceeded" }));
           if (value.error || !value.status || value.status < 200 || value.status >= 300) throw new Error(value.error || `endpoint HTTP ${value.status}`);
-          const { turn, tokens } = response(value.body || ""); run.tokens += tokens;
+          const { turn, tokens } = response(value.body || "", toolCallScope(history.id, history.run, run.turns)); run.tokens += tokens;
           if (run.tokens > profile.budgets.tokens) throw new Error("task token budget exhausted");
           history.turns.push(turn); (yield* save(history));
           if (turn.toolCalls?.length) return (yield* calls([...turn.toolCalls]));
