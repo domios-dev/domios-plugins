@@ -106,7 +106,7 @@ function loadPlugin(opts = {}) {
 
 test("manifest, metadata, icon, README, and channel entry match host contract", () => {
   assert.equal(MANIFEST.id, "local-inference");
-  assert.equal(MANIFEST.displayName, "Local Inference");
+  assert.equal(MANIFEST.displayName, "Llama");
   assert.equal(MANIFEST.hostApi, 2);
   assert.equal(MANIFEST.minCodeterm, "1.24.0");
   assert.equal(MANIFEST.hostIoJobs, true);
@@ -207,7 +207,7 @@ test("trayStatus reports VRAM badge, Ollama models, and running llama-server wit
   assert.equal(tray.visible, true);
   assert.equal(tray.badge, "14.2G");
   assert.equal(tray.tone, "ok");
-  assert.equal(tray.title, "Local Inference");
+  assert.equal(tray.title, "Llama");
   assert.ok(tray.subtitle.includes("RTX 4090"));
   assert.ok(tray.subtitle.includes("14.2 / 24.0 GB"));
   assert.ok(tray.tooltip.includes("14.2 / 24.0 GB"));

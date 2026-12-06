@@ -877,7 +877,9 @@ function buildTrayStatus(snapshot, settings) {
       actions: itemActions
     });
   }
+  const askPrompt = gpuLabel ? `What local LLM models can I install and run well on this machine (${gpuLabel}, ${snapshot.vram.summary}) with llama.cpp or Ollama? Suggest concrete options and help me install one.` : "What local LLM models can I install and run well on this machine with llama.cpp or Ollama? Suggest concrete options and help me install one.";
   const actions = [
+    { id: "ask-general", label: "Ask General", tone: "default", args: { prompt: askPrompt } },
     { id: "refresh", label: "Refresh", tone: "default" },
     { id: "check-updates", label: "Check updates", tone: "default" }
   ];
@@ -889,7 +891,7 @@ function buildTrayStatus(snapshot, settings) {
     badge,
     tone,
     tooltip: tooltipParts.join(" \xB7 "),
-    title: "Local Inference",
+    title: "Llama",
     subtitle,
     metrics,
     items,

@@ -5,7 +5,7 @@
   "minCodeterm": "1.24.0",
   "hostApi": 2,
   "hostIoJobs": true,
-  "displayName": "Local Inference",
+  "displayName": "Llama",
   "description": "Monitor GPU VRAM and active Ollama or llama-server models from the titlebar tray, manage model lifecycle, and check engine updates.",
   "entry": "plugin.js",
   "readme": "README.md",
