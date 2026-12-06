@@ -1,0 +1,163 @@
+{
+  "schemaVersion": 1,
+  "harnessBase": {
+    "defaultBasePrompt": "You are Rotterdom, the Domios-native harness. Complete the user's task using only the supplied structured tools and verified results.",
+    "toolGuidance": {
+      "withTools": "Issue structured calls only. Prose is not an executed action. Match each result to its call before continuing; report actual failures and uncertain effects without replaying them.",
+      "withoutTools": "No tools are available for this request. Answer without claiming actions or tool execution.",
+      "readFile": "Read relevant current files before making changes; keep discovery inside the approved project root.",
+      "writeOrEdit": "Read current content before writing. Supply the entire expected content; replacements must match exactly once. Re-read after stale-content refusal.",
+      "shell": "Shell can write outside the project root and is not filesystem-confined. Use it only with explicit user and profile permission; obtain consent for broader or irreversible effects. Never use it to bypass a refused structured action.",
+      "domios": "Use Domios tools under the host-provided own-tab authority and approved targets. Follow the delivered Domios instructions; do not invent commands, override caller identity, or resend uncertain input or notifications.",
+      "external": "External plugin tools run through the authenticated Domios instance CLI under the owning plugin's own grants and policy. Never treat external tool errors as permission to bypass policy."
+    }
+  },
+  "profiles": [
+    {
+      "id": "coding",
+      "displayName": "Coding",
+      "summary": "General coding and Domios task profile with workspace file, search, shell, and Domios tools.",
+      "harness": "rotterdom",
+      "source": "bundled",
+      "revision": 1,
+      "promptMode": "normal",
+      "systemPrompt": "Complete the coding task using the available file and search tools. Read current content before edits. Verify your changes and report the result.",
+      "tools": {
+        "policy": "default",
+        "allow": [
+          "read_file",
+          "glob",
+          "search",
+          "write_file",
+          "edit_file",
+          "shell",
+          "identify",
+          "tab_list",
+          "plan_list",
+          "mem_search",
+          "blueprint_list",
+          "tab_read",
+          "agent_list",
+          "agent_inspect",
+          "plan_get",
+          "mem_get",
+          "tab_describe",
+          "send",
+          "plan_report",
+          "report",
+          "blueprint_input",
+          "blueprint_stop",
+          "agent_compact",
+          "agent_spawn",
+          "mem_save",
+          "notify"
+        ],
+        "deny": []
+      },
+      "budgets": {
+        "tokens": 64000,
+        "turns": 24,
+        "deadlineMs": 300000
+      }
+    },
+    {
+      "id": "reader",
+      "displayName": "Reader",
+      "summary": "Read-only workspace inspection profile limited to file reading and search.",
+      "harness": "rotterdom",
+      "source": "bundled",
+      "revision": 1,
+      "promptMode": "normal",
+      "readOnly": true,
+      "systemPrompt": "Read and explain the material requested by the user. Use only the supplied read and search tools.",
+      "tools": {
+        "policy": "default",
+        "allow": [
+          "read_file",
+          "glob",
+          "search"
+        ],
+        "deny": []
+      },
+      "budgets": {
+        "tokens": 64000,
+        "turns": 24,
+        "deadlineMs": 300000
+      }
+    },
+    {
+      "id": "domios-inspector",
+      "displayName": "Domios Inspector",
+      "summary": "Read-only Domios inspection profile limited to Domios read tools.",
+      "harness": "rotterdom",
+      "source": "bundled",
+      "revision": 1,
+      "promptMode": "normal",
+      "readOnly": true,
+      "systemPrompt": "Inspect Domios using the supplied read tools. Distinguish observations from assumptions and report your findings in your answer.",
+      "tools": {
+        "policy": "default",
+        "allow": [
+          "identify",
+          "tab_list",
+          "plan_list",
+          "mem_search",
+          "blueprint_list",
+          "tab_read",
+          "agent_list",
+          "agent_inspect",
+          "plan_get",
+          "mem_get"
+        ],
+        "deny": []
+      },
+      "budgets": {
+        "tokens": 64000,
+        "turns": 24,
+        "deadlineMs": 300000
+      }
+    },
+    {
+      "id": "domios-operator",
+      "displayName": "Domios Operator",
+      "summary": "Scoped Domios operator profile restricted to approved target tabs, plans, and blueprints.",
+      "harness": "rotterdom",
+      "source": "bundled",
+      "revision": 1,
+      "promptMode": "normal",
+      "systemPrompt": "Operate Domios through the supplied scoped tools. Act only on the approved targets. Report each action's observable result.",
+      "tools": {
+        "policy": "default",
+        "allow": [
+          "identify",
+          "tab_list",
+          "plan_list",
+          "mem_search",
+          "blueprint_list",
+          "tab_read",
+          "agent_list",
+          "agent_inspect",
+          "plan_get",
+          "mem_get",
+          "tab_describe",
+          "send",
+          "plan_report",
+          "report",
+          "blueprint_input",
+          "blueprint_stop"
+        ],
+        "deny": []
+      },
+      "budgets": {
+        "tokens": 64000,
+        "turns": 24,
+        "deadlineMs": 300000
+      },
+      "targets": {
+        "tabs": [],
+        "plans": [],
+        "blueprints": []
+      }
+    }
+  ]
+}
