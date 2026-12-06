@@ -126,7 +126,7 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
           break;
         }
         try {
-          yield* confinedPath(profile, rel);
+          relativePath(root, rel);
         } catch {
           continue;
         }

@@ -3737,7 +3737,7 @@ function* execute(profile, name, raw, deadline) {
           break;
         }
         try {
-          yield* confinedPath(profile, rel);
+          relativePath(root, rel);
         } catch {
           continue;
         }
