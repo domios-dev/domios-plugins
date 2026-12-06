@@ -54,7 +54,8 @@ function plain(value) {
 
 function loadPlugin(opts = {}) {
   const platform = opts.platform || "windows";
-  const settings = opts.settings || {};
+  let settings = opts.settings || {};
+  let clockMs = opts.startMs ?? 1796574000000;
   const extraNetworkAllow = opts.extraNetworkAllow || [];
   const execCalls = [];
   const fetchCalls = [];
@@ -67,8 +68,8 @@ function loadPlugin(opts = {}) {
     homeDir: () => (platform === "windows" ? "C:/Users/Test" : "/home/test"),
     dataDir: () => (platform === "windows" ? "C:/Data" : "/data"),
     envGet: () => null,
-    unixNow: () => 1796574000,
-    unixNowMs: () => 1796574000000,
+    unixNow: () => Math.floor(clockMs / 1000),
+    unixNowMs: () => clockMs,
     log: () => {},
     exec: (json) => {
       const req = JSON.parse(json);
@@ -94,7 +95,13 @@ function loadPlugin(opts = {}) {
   };
   const bundle = fs.readFileSync(path.join(PLUGIN_DIR, "plugin.js"), "utf8");
   vm.runInNewContext(bundle, sandbox);
-  return { plugin: sandbox.module.exports.default, execCalls, fetchCalls };
+  return {
+    plugin: sandbox.module.exports.default,
+    execCalls,
+    fetchCalls,
+    advanceMs: (delta) => { clockMs += delta; },
+    setSettings: (next) => { settings = next; },
+  };
 }
 
 test("manifest, metadata, icon, README, and channel entry match host contract", () => {
@@ -103,7 +110,8 @@ test("manifest, metadata, icon, README, and channel entry match host contract", 
   assert.equal(MANIFEST.hostApi, 2);
   assert.equal(MANIFEST.minCodeterm, "1.24.0");
   assert.equal(MANIFEST.hostIoJobs, true);
-  assert.deepEqual(MANIFEST.capabilities, { titlebarTray: true, agentCommands: true });
+  assert.deepEqual(MANIFEST.capabilities, { titlebarTray: true });
+  assert.equal(MANIFEST.permissions.agentCommands, true);
   assert.deepEqual(MANIFEST.agentVerbs, [
     "status",
     "vram",
@@ -511,4 +519,71 @@ test("onAgentCommand supports status, vram, models, and validates args / unknown
   assert.ok(plugin.onAgentCommand({ verb: "stop", args: [] }).error);
   assert.ok(plugin.onAgentCommand({ verb: "unload", args: [] }).error);
   assert.ok(plugin.onAgentCommand({ verb: "bogus", args: [] }).error);
+});
+
+test("loopback probes use tight 600ms timeouts while remote Tailnet endpoints retain normal timeouts", () => {
+  const local = loadPlugin({
+    platform: "windows",
+    onExec: () => ({ code: 0, stdout: "1024, 24576, RTX 4090\n", stderr: "" }),
+    onFetch: () => ({ error: "connection refused" }),
+  });
+  local.plugin.trayStatus();
+  const localOllama = local.fetchCalls.find((f) => f.url === "http://127.0.0.1:11434/api/ps");
+  const localLlama = local.fetchCalls.find((f) => f.url === "http://127.0.0.1:18084/v1/models");
+  assert.equal(localOllama.timeoutMs, 600);
+  assert.equal(localLlama.timeoutMs, 600);
+  assert.equal(local.execCalls[0].timeoutMs, 1500);
+
+  const remote = loadPlugin({
+    platform: "linux",
+    extraNetworkAllow: ["100.64.0.10:11434", "100.64.0.10:18084"],
+    settings: {
+      ollamaUrl: "http://100.64.0.10:11434",
+      llamaServers: [{ name: "remote-qwen4", url: "http://100.64.0.10:18084" }],
+    },
+    onExec: () => ({ error: "ENOENT" }),
+    onFetch: () => ({ error: "timeout" }),
+  });
+  remote.plugin.trayStatus();
+  const remoteOllama = remote.fetchCalls.find((f) => f.url === "http://100.64.0.10:11434/api/ps");
+  const remoteLlama = remote.fetchCalls.find((f) => f.url === "http://100.64.0.10:18084/v1/models");
+  assert.equal(remoteOllama.timeoutMs, 2500);
+  assert.equal(remoteLlama.timeoutMs, 2000);
+});
+
+test("trayStatus caches probes for 5s TTL and invalidates on refresh, settings change, or expiry", () => {
+  const { plugin, execCalls, fetchCalls, advanceMs, setSettings } = loadPlugin({
+    platform: "windows",
+    onExec: () => ({ code: 0, stdout: "2048, 24576, RTX 4090\n", stderr: "" }),
+    onFetch: () => ({ error: "connection refused" }),
+  });
+
+  // Cold call probes nvidia-smi + Ollama + llama-server
+  plugin.trayStatus();
+  assert.equal(execCalls.length, 1);
+  assert.equal(fetchCalls.length, 2);
+
+  // Within 5s TTL: served from cache without re-probing
+  advanceMs(4999);
+  plugin.trayStatus();
+  assert.equal(execCalls.length, 1);
+  assert.equal(fetchCalls.length, 2);
+
+  // Explicit refresh bypasses cache
+  plugin.trayAction("refresh");
+  assert.equal(execCalls.length, 2);
+  assert.equal(fetchCalls.length, 4);
+
+  // Settings change invalidates cache immediately
+  advanceMs(500);
+  setSettings({ showWhenIdle: false });
+  plugin.trayStatus();
+  assert.equal(execCalls.length, 3);
+  assert.equal(fetchCalls.length, 6);
+
+  // After 5s TTL expires: re-probes
+  advanceMs(5000);
+  plugin.trayStatus();
+  assert.equal(execCalls.length, 4);
+  assert.equal(fetchCalls.length, 8);
 });

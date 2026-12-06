@@ -61,6 +61,14 @@ export function parseOllamaPsBody(body: string): OllamaLoadedModel[] {
   return out;
 }
 
+export const LOCAL_PROBE_TIMEOUT_MS = 600;
+export const REMOTE_PROBE_TIMEOUT_MS = 2500;
+
+function probeTimeoutMs(baseUrl: string): number {
+  const parsed = parseHttpUrl(baseUrl);
+  return parsed && parsed.isLocal ? LOCAL_PROBE_TIMEOUT_MS : REMOTE_PROBE_TIMEOUT_MS;
+}
+
 export function* inspectOllama(rawBaseUrl?: string): HostIoSteps<OllamaStatus> {
   const baseUrl = normalizeOllamaBaseUrl(rawBaseUrl);
   let res: FetchResult;
@@ -68,7 +76,7 @@ export function* inspectOllama(rawBaseUrl?: string): HostIoSteps<OllamaStatus> {
     res = yield* host.io.fetch({
       url: baseUrl + "/api/ps",
       method: "GET",
-      timeoutMs: 2500,
+      timeoutMs: probeTimeoutMs(baseUrl),
     });
   } catch (error) {
     return { url: baseUrl, reachable: false, models: [], error: String(error) };
@@ -99,7 +107,7 @@ export function* listOllamaInstalledModels(rawBaseUrl?: string): HostIoSteps<str
     res = yield* host.io.fetch({
       url: baseUrl + "/api/tags",
       method: "GET",
-      timeoutMs: 2500,
+      timeoutMs: probeTimeoutMs(baseUrl),
     });
   } catch {
     return [];

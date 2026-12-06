@@ -1,7 +1,7 @@
 import { batteryFromStatus } from "./battery";
 import { connectionFromStatus } from "./connection";
 import { selectRecordingDevices } from "./selection";
-import type { Host, PluginModule, Tone, ViewNode } from "@codeterm/plugin-sdk";
+import { defineProviderIo, ioValue, type Host, type HostIoSteps, type PluginModule, type Tone, type ViewNode } from "@codeterm/plugin-sdk";
 
 interface LarkTrayAction {
   id: string;
@@ -38,23 +38,28 @@ declare const host: Host;
 
 let lastTrayNotice: string | null = null;
 
-function diagnostics() {
-  const hostStatus = host.localRecording.status();
+function* diagnostics(): HostIoSteps<{
+  connection: ReturnType<typeof connectionFromStatus>;
+  hostStatus: unknown;
+  receiverReport: unknown;
+  batteries: ReturnType<typeof batteryFromStatus>;
+}> {
+  const hostStatus = yield* ioValue<unknown>({ op: "localRecordingStatus" });
   const connection = connectionFromStatus(hostStatus);
-  const receiverReport = connection.state === "connected" ? host.localRecording.statusReport() : null;
+  const receiverReport = connection.state === "connected" ? yield* ioValue<unknown>({ op: "receiverStatusReport" }) : null;
   return { connection, hostStatus, receiverReport, batteries: batteryFromStatus(receiverReport) };
 }
 
-function buildLarkTray(): LarkTrayStatus {
-  const hostStatus = host.localRecording.status();
+function* buildLarkTray(): HostIoSteps<LarkTrayStatus> {
+  const hostStatus = yield* ioValue<unknown>({ op: "localRecordingStatus" });
   const connection = connectionFromStatus(hostStatus);
-  const target = host.receiverTarget.get();
+  const target = yield* ioValue<unknown>({ op: "receiverTarget" });
   const targetTabId = target && typeof target === "object" && "tabId" in target && typeof target.tabId === "string"
     ? target.tabId
     : null;
   const ready = connection.state === "connected";
   const capturing = Boolean(ready && connection.status?.captureActive);
-  const batteries = ready ? batteryFromStatus(host.localRecording.statusReport()) : [];
+  const batteries = ready ? batteryFromStatus(yield* ioValue<unknown>({ op: "receiverStatusReport" })) : [];
   const connectedBatteries = batteries.filter((battery) => battery.connected && typeof battery.percent === "number");
   const lowBattery = connectedBatteries.some((battery) => battery.percent! <= 15);
 
@@ -150,92 +155,95 @@ function buildLarkTray(): LarkTrayStatus {
   };
 }
 
-function handleLarkTrayAction(actionId: string): LarkTrayStatus {
+function* handleLarkTrayAction(actionId: string): HostIoSteps<LarkTrayStatus> {
   const action = String(actionId || "").trim();
   if (action === "refresh") {
     lastTrayNotice = null;
-    return buildLarkTray();
+    return yield* buildLarkTray();
   }
   if (action === "toggle" || action === "enable" || action === "disable") {
-    const current = connectionFromStatus(host.localRecording.status());
+    const current = connectionFromStatus(yield* ioValue<unknown>({ op: "localRecordingStatus" }));
     const desired = action === "toggle" ? !Boolean(current.status?.enabled) : action === "enable";
     try {
-      host.localRecording.setEnabled(desired);
+      yield* ioValue<unknown>({ op: "localRecordingSetEnabled", enabled: desired });
       lastTrayNotice = desired ? "LARK enabled." : "LARK disabled.";
     } catch (error) {
       lastTrayNotice = String(error);
     }
-    return buildLarkTray();
+    return yield* buildLarkTray();
   }
   if (action === "clear-target") {
     try {
-      host.receiverTarget.clear();
+      yield* ioValue<unknown>({ op: "receiverTargetClear" });
       lastTrayNotice = "Receiver target reset to General Agent.";
     } catch (error) {
       lastTrayNotice = String(error);
     }
-    return buildLarkTray();
+    return yield* buildLarkTray();
   }
   lastTrayNotice = `Unsupported action: ${action}`;
-  return buildLarkTray();
+  return yield* buildLarkTray();
 }
 
-const plugin: Pick<PluginModule, "viewCall" | "statusBubble" | "renderGlance" | "onAgentCommand"> & {
-  trayStatus(): LarkTrayStatus;
-  trayAction(actionId: string, itemId?: string): LarkTrayStatus;
-} = {
-  renderGlance() {
-    const status = host.localRecording.status();
+const plugin = {
+  *renderGlance() {
+    const status = yield* ioValue<unknown>({ op: "localRecordingStatus" });
     const connection = connectionFromStatus(status);
     const ready = connection.state === "connected";
     const nodes: ViewNode[] = [
       { kind: "keyVal", key: "Recording button", value: connection.label, style: { tone: ready ? "ok" : "muted" } },
       { kind: "text", text: connection.detail },
     ];
-    const batteries = ready ? batteryFromStatus(host.localRecording.statusReport()) : [];
+    const batteries = ready ? batteryFromStatus(yield* ioValue<unknown>({ op: "receiverStatusReport" })) : [];
     if (!batteries.length) nodes.push({ kind: "keyVal", key: "Battery", value: ready ? "No valid receiver report" : "Connect receiver first", style: { tone: "muted" } });
-    for (const battery of batteries) nodes.push({ kind: "keyVal", key: `Microphone ${battery.slot}`, value: battery.connected ? `${battery.percent}%` : "Disconnected", style: { tone: !battery.connected ? "muted" : battery.percent! <= 15 ? "warn" : "ok" } });
+    for (let i = 0; i < batteries.length; i += 1) {
+      const battery = batteries[i];
+      nodes.push({ kind: "keyVal", key: `Microphone ${battery.slot}`, value: battery.connected ? `${battery.percent}%` : "Disconnected", style: { tone: !battery.connected ? "muted" : battery.percent! <= 15 ? "warn" : "ok" } });
+    }
     return { title: "LARK M2", nodes };
   },
-  statusBubble(ctx) {
-    const target = host.receiverTarget.get();
-    const status = host.localRecording.status();
-    if (!target || !("tabId" in target) || target.tabId !== ctx.tabId || !status || "error" in status || !status.granted || !status.enabled || !status.available) return null;
-    const batteries = batteryFromStatus(host.localRecording.statusReport()).filter(battery => battery.connected);
+  *statusBubble(ctx: { tabId: string }) {
+    const target = yield* ioValue<unknown>({ op: "receiverTarget" });
+    const status = yield* ioValue<unknown>({ op: "localRecordingStatus" });
+    const connection = connectionFromStatus(status);
+    if (!target || typeof target !== "object" || !("tabId" in target) || target.tabId !== ctx.tabId || connection.state !== "connected") return null;
+    const batteries = batteryFromStatus(yield* ioValue<unknown>({ op: "receiverStatusReport" })).filter(battery => battery.connected);
     if (!batteries.length) return null;
     return {
       label: `LARK ${batteries.map(battery => `${battery.percent}%`).join(" · ")}`,
-      tone: batteries.some(battery => battery.percent! <= 15) ? "warn" : "accent",
+      tone: (batteries.some(battery => battery.percent! <= 15) ? "warn" : "accent") as Tone,
       icon: "battery",
       tooltip: batteries.map(battery => `Microphone ${battery.slot}: ${battery.percent}%`).join(", "),
       action: "openPanel:view:lark",
     };
   },
-  trayStatus() {
-    return buildLarkTray();
+  *trayStatus() {
+    return yield* buildLarkTray();
   },
-  trayAction(actionId) {
-    return handleLarkTrayAction(actionId);
+  *trayAction(actionId: string, _itemId?: string) {
+    return yield* handleLarkTrayAction(actionId);
   },
-  onAgentCommand(ctx) {
+  *onAgentCommand(ctx: { verb: string; args: string[] }) {
     if (ctx.args.length) return { error: "LARK diagnostic commands take no arguments." };
-    if (ctx.verb === "status") return { result: JSON.stringify(connectionFromStatus(host.localRecording.status())) };
-    if (ctx.verb === "diagnostics") return { result: JSON.stringify(diagnostics()) };
+    if (ctx.verb === "status") return { result: JSON.stringify(connectionFromStatus(yield* ioValue<unknown>({ op: "localRecordingStatus" }))) };
+    if (ctx.verb === "diagnostics") return { result: JSON.stringify(yield* diagnostics()) };
     if (ctx.verb === "help") return { result: "Read-only verbs: status, diagnostics. Run codeterm plugin get lark first; settings show Refresh status, Enable LARK, Disable LARK, Show diagnostics. Device selection is host-owned and may have no picker when no receiver is offered." };
     return { error: "unsupported_lark_command" };
   },
-  viewCall(method, args) {
+  *viewCall(method: string, args: unknown) {
     if (method === "selectRecordingDevices") return selectRecordingDevices(args);
-    if (method === "connection") return connectionFromStatus(host.localRecording.status());
-    if (method === "diagnostics") return diagnostics();
-    if (method === "battery") return batteryFromStatus(host.localRecording.statusReport());
-    if (method === "status") return host.localRecording.status();
-    if (method === "enable") return host.localRecording.setEnabled(true);
-    if (method === "disable") return host.localRecording.setEnabled(false);
-    if (method === "receiverTarget") return host.receiverTarget.get();
-    if (method === "resetReceiverTarget") return host.receiverTarget.clear();
+    if (method === "connection") return connectionFromStatus(yield* ioValue<unknown>({ op: "localRecordingStatus" }));
+    if (method === "diagnostics") return yield* diagnostics();
+    if (method === "battery") return batteryFromStatus(yield* ioValue<unknown>({ op: "receiverStatusReport" }));
+    if (method === "status") return yield* ioValue<unknown>({ op: "localRecordingStatus" });
+    if (method === "enable") return yield* ioValue<unknown>({ op: "localRecordingSetEnabled", enabled: true });
+    if (method === "disable") return yield* ioValue<unknown>({ op: "localRecordingSetEnabled", enabled: false });
+    if (method === "receiverTarget") return yield* ioValue<unknown>({ op: "receiverTarget" });
+    if (method === "resetReceiverTarget") return yield* ioValue<unknown>({ op: "receiverTargetClear" });
     return { error: "unsupported_lark_action" };
   },
 };
 
-export default plugin;
+const exported: PluginModule = defineProviderIo(plugin, () => host.io);
+
+export default exported;

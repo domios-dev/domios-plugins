@@ -38,12 +38,37 @@ interface InferenceSnapshot {
   llamaServers: LlamaServerStatus[];
 }
 
+interface CachedTraySnapshot {
+  atMs: number;
+  settingsRaw: string;
+  snapshot: InferenceSnapshot;
+}
+
+const TRAY_CACHE_TTL_MS = 5000;
+
 let lastNotice: string | null = null;
 let lastUpdateCheck: UpdateCheckResult | null = null;
+let cachedTraySnapshot: CachedTraySnapshot | null = null;
 
-function readSettings(): LocalInferenceSettings {
+function nowMs(): number {
+  return typeof host !== "undefined" && typeof host.unixNowMs === "function" ? host.unixNowMs() : 0;
+}
+
+function invalidateTrayCache(): void {
+  cachedTraySnapshot = null;
+}
+
+function readSettingsRaw(): string {
   try {
-    const parsed = JSON.parse(host.settingsJson()) as LocalInferenceSettings;
+    return host.settingsJson() || "";
+  } catch {
+    return "";
+  }
+}
+
+function readSettings(raw?: string): LocalInferenceSettings {
+  try {
+    const parsed = JSON.parse(raw !== undefined ? raw : readSettingsRaw()) as LocalInferenceSettings;
     return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
     return {};
@@ -334,9 +359,25 @@ function* performStopOrUnload(
   return yield* unloadOllamaModel(settings.ollamaUrl, raw);
 }
 
-function* trayStatusGen(): HostIoSteps<TrayStatus> {
-  const settings = readSettings();
+function* trayStatusGen(bypassCache = false): HostIoSteps<TrayStatus> {
+  const settingsRaw = readSettingsRaw();
+  const settings = readSettings(settingsRaw);
+  const currentMs = nowMs();
+  if (
+    !bypassCache &&
+    cachedTraySnapshot &&
+    cachedTraySnapshot.settingsRaw === settingsRaw &&
+    currentMs >= cachedTraySnapshot.atMs &&
+    currentMs - cachedTraySnapshot.atMs < TRAY_CACHE_TTL_MS
+  ) {
+    return buildTrayStatus(cachedTraySnapshot.snapshot, settings);
+  }
   const snapshot = yield* collectSnapshot(settings);
+  cachedTraySnapshot = {
+    atMs: nowMs(),
+    settingsRaw,
+    snapshot,
+  };
   return buildTrayStatus(snapshot, settings);
 }
 
@@ -346,28 +387,34 @@ function* trayActionGen(actionId: string, itemId?: string): HostIoSteps<TrayStat
 
   if (action === "refresh") {
     lastNotice = null;
+    invalidateTrayCache();
   } else if (action === "check-updates") {
     const update = yield* checkEngineUpdates(settings.llamaServerBin);
     lastUpdateCheck = update;
     lastNotice = update.summary;
+    return yield* trayStatusGen(false);
   } else if (action === "start") {
     const outcome = yield* performStart(itemId || "", settings);
     lastNotice = outcome.message;
+    invalidateTrayCache();
   } else if (action === "stop") {
     const outcome = yield* performStopOrUnload("stop", itemId || "", settings);
     lastNotice = outcome.message;
+    invalidateTrayCache();
   } else if (action === "unload") {
     const outcome = yield* performStopOrUnload("unload", itemId || "", settings);
     lastNotice = outcome.message;
+    invalidateTrayCache();
   } else if (action === "unload-all") {
     const outcome = yield* performStopOrUnload("unload", "all", settings);
     lastNotice = outcome.message;
+    invalidateTrayCache();
   } else {
     lastNotice = "Unknown action: " + action;
+    return yield* trayStatusGen(false);
   }
 
-  const snapshot = yield* collectSnapshot(settings);
-  return buildTrayStatus(snapshot, settings);
+  return yield* trayStatusGen(true);
 }
 
 function* onAgentCommandGen(ctx: AgentCommandCtx): HostIoSteps<{ result: string } | { error: string }> {
@@ -419,6 +466,7 @@ function* onAgentCommandGen(ctx: AgentCommandCtx): HostIoSteps<{ result: string 
     const target = args.join(" ").trim();
     if (!target) return { error: "Usage: start <name>" };
     const outcome = yield* performStart(target, settings);
+    invalidateTrayCache();
     return outcome.ok ? { result: JSON.stringify(outcome) } : { error: outcome.message };
   }
 
@@ -426,6 +474,7 @@ function* onAgentCommandGen(ctx: AgentCommandCtx): HostIoSteps<{ result: string 
     const target = args.join(" ").trim();
     if (!target) return { error: "Usage: stop <name>" };
     const outcome = yield* performStopOrUnload("stop", target, settings);
+    invalidateTrayCache();
     return outcome.ok ? { result: JSON.stringify(outcome) } : { error: outcome.message };
   }
 
@@ -433,6 +482,7 @@ function* onAgentCommandGen(ctx: AgentCommandCtx): HostIoSteps<{ result: string 
     const target = args.join(" ").trim();
     if (!target) return { error: "Usage: unload <name>" };
     const outcome = yield* performStopOrUnload("unload", target, settings);
+    invalidateTrayCache();
     return outcome.ok ? { result: JSON.stringify(outcome) } : { error: outcome.message };
   }
 
