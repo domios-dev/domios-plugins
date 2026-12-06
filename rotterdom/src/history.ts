@@ -2,6 +2,8 @@ import { stateDir } from "../../shared/src/host-paths";
 import { type HostIoSteps } from "@codeterm/plugin-sdk";
 import type { AgentTaskResult, UsageTokens } from "@codeterm/plugin-sdk";
 import type { ChatTurn, Profile } from "./types";
+import type { InboundState } from "./inbound";
+import { canonicalToolArgs, isEffectful } from "./toolspec";
 export interface CallRecord { signature: string; state: "claimed" | "completed"; result?: string }
 export interface CompletedUsage { response_id: string; timestamp: number; model: string; tokens: UsageTokens }
 export interface History {
@@ -12,7 +14,17 @@ export interface History {
   ledger: Record<string, CallRecord>;
   run: number;
   taskResult?: AgentTaskResult;
+  nextRow?: number;
+  inbound?: InboundState;
   usage?: CompletedUsage[];
+}
+export class EffectUnconfirmed extends Error {
+  constructor() { super("tool effect outcome unconfirmed; never replayed"); }
+}
+export function callSignature(name: string, argumentsText: string, profile?: Profile): string {
+  if (!isEffectful(name)) return `${name}:${argumentsText}`;
+  try { return `${name}:${JSON.stringify(canonicalToolArgs(name,JSON.parse(argumentsText),profile?.ownTab?.id))}`; }
+  catch { return `${name}:${argumentsText}`; }
 }
 export function claim(history: History, id: string, signature: string): string | null {
   const old = history.ledger[id];
@@ -20,11 +32,14 @@ export function claim(history: History, id: string, signature: string): string |
     if (old.signature !== signature) return JSON.stringify({ error: "call id reused with different arguments" });
     return old.state === "completed" ? old.result! : JSON.stringify({ error: "call outcome unconfirmed; never replayed" });
   }
+  if (isEffectful(signature.split(":", 1)[0]) && Object.values(history.ledger).some(record => record.signature === signature && record.state === "claimed")) {
+    return JSON.stringify({ error: "same effect remains unconfirmed; never replayed" });
+  }
   history.ledger[id] = { signature, state: "claimed" };
   return null;
 }
-export function complete(history: History, id: string, result: string): void {
-  history.ledger[id] = { ...history.ledger[id], state: "completed", result };
+export function complete(history: History, id: string, result: string, unconfirmed = false): void {
+  history.ledger[id] = { ...history.ledger[id], state: unconfirmed ? "claimed" : "completed", result };
 }
 export function recover(history: History): void {
   const answered = new Set(history.turns.filter(t => t.role === "tool").map(t => t.toolCallId));
@@ -36,21 +51,24 @@ export function recover(history: History): void {
     answered.add(call.id);
   }
 }
-function* path(id: string): HostIoSteps<string> {
+function* path(id: string, create = true): HostIoSteps<string> {
   if (!/^[A-Za-z0-9_-]{1,120}$/.test(id)) throw new Error("invalid session id");
   const manifest = host.manifestJson();
   const pluginId: unknown = manifest ? JSON.parse(manifest).id : null;
   if (typeof pluginId !== "string") throw new Error("Host plugin identity is unavailable");
   const dir = stateDir(host.dataDir(), pluginId);
-  if (!dir || !(yield* host.io.fs.makeDirs(dir))) throw new Error("history directory unavailable");
+  if (!dir || (create && !(yield* host.io.fs.makeDirs(dir)))) throw new Error("history directory unavailable");
   return `${dir}/session-${id}.json`;
 }
 export function* save(history: History): HostIoSteps<void> {
-  if (!(yield* host.io.fs.writeFileAtomic((yield* path(history.id)), JSON.stringify(history)))) throw new Error("history persistence failed; execution stopped");
+  const encoded = JSON.stringify(history);
+  if (unescape(encodeURIComponent(encoded)).length >= 1024 * 1024) throw new Error("history exceeds storage limit");
+  if (!(yield* host.io.fs.writeFileAtomic((yield* path(history.id)), encoded))) throw new Error("history persistence failed; execution stopped");
 }
 export function* load(id: string): HostIoSteps<History | null> {
-  const raw = (yield* host.io.fs.readFile((yield* path(id))));
+  const raw = (yield* host.io.fs.readFileHead((yield* path(id,false)), 1024 * 1024));
   if (raw === null) return null;
+  if (unescape(encodeURIComponent(raw)).length >= 1024 * 1024) throw new Error("history exceeds storage limit");
   const h = JSON.parse(raw) as History;
   if (h.version !== 1 || h.id !== id || !Array.isArray(h.turns) || !h.ledger || !h.profile) throw new Error("invalid persisted history");
   recover(h);

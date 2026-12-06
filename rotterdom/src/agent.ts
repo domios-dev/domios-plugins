@@ -2,8 +2,10 @@ import { ioValue, ioEncoded, ioThen, type HostIoSteps, type HostIoResult } from 
 import type { AgentTaskInput, AgentTaskResult, FetchResult } from "@codeterm/plugin-sdk";
 import { resolve } from "./config";
 import { endpointKey, request, response } from "./adapters";
-import { claim, complete, load, recover, save, type History } from "./history";
+import { EffectUnconfirmed, callSignature, claim, complete, load, recover, save, type History } from "./history";
 import { execute } from "./runtime";
+import { toolCallScope } from "./toolwire";
+import { isEffectful } from "./toolspec";
 import type { NativeToolCall } from "./types";
 
 interface Run { history: History; deadline: number; jobs: Set<string>; tokens: number; turns: number; cancelled: boolean }
@@ -43,8 +45,8 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
   (yield* save(history));
   runs.set(input.runId, run);
   const fail = function* (e: unknown): HostIoSteps<AgentTaskResult> { return (yield* finish(input.runId, { status: "failed", output: null, error: String(e) })); };
-  function* result(call: NativeToolCall, raw: string): HostIoSteps<void> {
-    complete(history, call.id, raw);
+  function* result(call: NativeToolCall, raw: string, unconfirmed = false): HostIoSteps<void> {
+    complete(history, call.id, raw,unconfirmed);
     history.turns.push({ role: "tool", toolCallId: call.id, content: raw });
     (yield* save(history));
   }
@@ -54,21 +56,21 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
     const call = queue.shift();
     if (!call) return (yield* next());
     try {
-      const old = claim(history, call.id, `${call.name}:${call.arguments}`);
+      const old = claim(history, call.id, callSignature(call.name,call.arguments,profile));
       if (old !== null) { history.turns.push({ role: "tool", toolCallId: call.id, content: old }); (yield* save(history)); return (yield* calls(queue)); }
       (yield* save(history));
-      let value: unknown;
+      let value: unknown, unconfirmed=false;
       try { value = (yield* execute(profile, call.name, JSON.parse(call.arguments), run.deadline)); }
-      catch (e) { value = { error: String(e) }; }
+      catch (e) { unconfirmed=e instanceof EffectUnconfirmed;value = { error: String(e) }; }
       if (value && typeof value === "object" && "jobId" in value) {
         const job = String(value.jobId); run.jobs.add(job);
         return yield* ioThen(ioValue<unknown>({ op: "awaitJob", job }), function* (value: unknown): HostIoSteps<AgentTaskResult> {
           run.jobs.delete(job);
           if (run.cancelled) return { status: "cancelled", output: null } as AgentTaskResult;
-          try { (yield* result(call, JSON.stringify(value).slice(0, 32768))); return (yield* calls(queue)); } catch (e) { return (yield* fail(e)); }
+          try { const outcome=value as {code?:number;error?:unknown};(yield* result(call, JSON.stringify(value).slice(0, 32768),isEffectful(call.name) && (outcome?.code !== 0 || Boolean(outcome?.error)))); return (yield* calls(queue)); } catch (e) { return (yield* fail(e)); }
         });
       }
-      (yield* result(call, JSON.stringify(value).slice(0, 32768)));
+      (yield* result(call, JSON.stringify(value).slice(0, 32768),unconfirmed));
       return (yield* calls(queue));
     } catch (e) { return (yield* fail(e)); }
   }
@@ -89,7 +91,7 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
         try {
           if (host.unixNowMs() >= run.deadline) return (yield* finish(input.runId, { status: "deadline_exceeded", output: null, error: "task deadline exceeded" }));
           if (value.error || !value.status || value.status < 200 || value.status >= 300) throw new Error(value.error || `endpoint HTTP ${value.status}`);
-          const { turn, tokens } = response(value.body || ""); run.tokens += tokens;
+          const { turn, tokens } = response(value.body || "", toolCallScope(history.id, history.run, run.turns)); run.tokens += tokens;
           if (run.tokens > profile.budgets.tokens) throw new Error("task token budget exhausted");
           history.turns.push(turn); (yield* save(history));
           if (turn.toolCalls?.length) return (yield* calls([...turn.toolCalls]));

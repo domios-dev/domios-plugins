@@ -36,3 +36,13 @@ test('completed streams preserve reported split counters and cache without estim
  pending.push(finish+event({choices:[],usage:{total_tokens:12,prompt_tokens:9,completion_tokens:3}}));
  assert.throws(()=>pending.result(),/incomplete/);
 });
+
+test('missing call identities are scoped by run and malformed argument batches are refused',()=>{
+ const tool=delta({tool_calls:[{index:0,type:'function',function:{name:'tab_list',arguments:'{}'}}]},'tool_calls');
+ const a=new CompletionStream('session_run_1_round_1'),b=new CompletionStream('session_run_2_round_1');
+ a.push(tool+usage+done);b.push(tool+usage+done);
+ assert.notEqual(a.result().turn.toolCalls[0].id,b.result().turn.toolCalls[0].id);
+ const malformed=new CompletionStream('session_run_1_round_2');
+ malformed.push(delta({tool_calls:[{index:0,id:'good',type:'function',function:{name:'tab_list',arguments:'{}'}},{index:1,id:'bad',type:'function',function:{name:'read_file',arguments:'{"path":'}}]},'tool_calls')+usage+done);
+ assert.throws(()=>malformed.result());
+});

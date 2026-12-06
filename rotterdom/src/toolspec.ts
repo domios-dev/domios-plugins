@@ -1,23 +1,37 @@
-export interface ToolSpec { name: string; description: string; required: string[]; optional?: string[] }
+export type TargetKind = "tabs" | "plans" | "blueprints" | "providers" | "memoryAreas";
+export interface ToolSpec {
+  name: string; description: string; required: string[]; optional?: string[];
+  effect: "read" | "write"; domios?: boolean; target?: TargetKind;
+  values?: Record<string, readonly string[]>;
+}
 export const TOOL_SPECS: readonly ToolSpec[] = [
-  { name: "shell", description: "Run an arbitrary shell command in the profile root. Shell can write and is not filesystem-confined.", required: ["command"] },
-  { name: "read_file", description: "Read a bounded UTF-8 file under the profile root.", required: ["path"] },
-  { name: "write_file", description: "Create or replace a file. expected must equal its entire current content (empty for a new file).", required: ["path", "content", "expected"] },
-  { name: "edit_file", description: "Replace one unique occurrence after checking the entire current content against expected.", required: ["path", "old", "new", "expected"] },
-  { name: "glob", description: "List files matching a root-relative glob (*, **, ?).", required: ["pattern"] },
-  { name: "search", description: "Find literal text in root-confined files.", required: ["text"], optional: ["pattern"] },
-  { name: "identify", description: "Identify this Domios instance.", required: [] },
-  { name: "tab_list", description: "List Domios tabs.", required: [] },
-  { name: "plan_list", description: "List Domios plans in this workspace.", required: [] },
-  { name: "mem_search", description: "Search Domios memory.", required: ["query"] },
-  { name: "blueprint_list", description: "List this caller's Blueprints.", required: [] },
-  { name: "tab_read", description: "Read a profile-approved tab.", required: ["tab"] },
-  { name: "tab_describe", description: "Describe a profile-approved tab.", required: ["tab", "description"] },
-  { name: "send", description: "Send a message to a profile-approved agent tab.", required: ["tab", "text"] },
-  { name: "plan_report", description: "Report to a profile-approved plan.", required: ["plan", "text"] },
-  { name: "report", description: "Report to this agent's assigned parent and task.", required: ["text"] },
-  { name: "blueprint_input", description: "Submit text to a profile-approved Blueprint.", required: ["blueprint", "text"] },
-  { name: "blueprint_stop", description: "Stop a profile-approved Blueprint.", required: ["blueprint"] },
+  { name: "shell", description: "Run an arbitrary shell command in the profile root. Shell can write and is not filesystem-confined.", required: ["command"], effect: "write" },
+  { name: "read_file", description: "Read a bounded UTF-8 file under the profile root.", required: ["path"], effect: "read" },
+  { name: "write_file", description: "Create or replace a file. expected must equal its entire current content (empty for a new file).", required: ["path", "content", "expected"], effect: "write" },
+  { name: "edit_file", description: "Replace one unique occurrence after checking the entire current content against expected.", required: ["path", "old", "new", "expected"], effect: "write" },
+  { name: "glob", description: "List files matching a root-relative glob (*, **, ?).", required: ["pattern"], effect: "read" },
+  { name: "search", description: "Find literal text in root-confined files.", required: ["text"], optional: ["pattern"], effect: "read" },
+  { name: "identify", description: "Identify this Domios instance.", required: [], effect: "read", domios: true },
+  { name: "tab_list", description: "List Domios tabs.", required: [], effect: "read", domios: true },
+  { name: "plan_list", description: "List Domios plans in this workspace.", required: [], effect: "read", domios: true },
+  { name: "mem_search", description: "Search Domios memory.", required: ["query"], effect: "read", domios: true },
+  { name: "blueprint_list", description: "List this caller's Blueprints.", required: [], effect: "read", domios: true },
+  { name: "tab_read", description: "Read a profile-approved tab.", required: ["tab"], effect: "read", domios: true, target: "tabs" },
+  { name: "tab_describe", description: "Describe a profile-approved tab.", required: ["tab", "description"], effect: "write", domios: true, target: "tabs" },
+  { name: "send", description: "Send a message to a profile-approved agent tab.", required: ["tab", "text"], effect: "write", domios: true, target: "tabs" },
+  { name: "plan_report", description: "Report to a profile-approved plan.", required: ["plan", "text"], effect: "write", domios: true, target: "plans" },
+  { name: "report", description: "Report to this agent's assigned parent and task.", required: ["text"], effect: "write", domios: true },
+  { name: "blueprint_input", description: "Submit text to a profile-approved Blueprint.", required: ["blueprint", "text"], effect: "write", domios: true, target: "blueprints" },
+  { name: "blueprint_stop", description: "Stop a profile-approved Blueprint.", required: ["blueprint"], effect: "write", domios: true, target: "blueprints" },
+  { name: "agent_list", description: "Read this caller's durable agent ledger.", required: [], effect: "read", domios: true },
+  { name: "agent_inspect", description: "Inspect one approved agent tab.", required: ["tab"], effect: "read", domios: true, target: "tabs" },
+  { name: "agent_compact", description: "Request compaction of an approved agent tab. Daemon authority still applies.", required: ["tab"], effect: "write", domios: true, target: "tabs" },
+  { name: "agent_spawn", description: "Spawn an approved provider in this caller's workspace with an exact task and description.", required: ["provider", "task", "description"], optional: ["model"], effect: "write", domios: true, target: "providers" },
+  { name: "plan_get", description: "Read a profile-approved Domios plan.", required: ["plan"], effect: "read", domios: true, target: "plans" },
+  { name: "mem_get", description: "Read one memory item available to this caller.", required: ["id"], effect: "read", domios: true },
+  { name: "mem_save", description: "Save an explicitly requested fact or note in an approved memory area.", required: ["kind", "area", "title", "text"], effect: "write", domios: true, target: "memoryAreas", values: { kind: ["fact", "note"] } },
+  { name: "notify", description: "Notify this caller's owner with an approved message. An uncertain outcome must never be retried.", required: ["title", "text"], optional: ["level", "severity"], effect: "write", domios: true, values: { level: ["verbose", "action_needed", "failure"], severity: ["info", "warning", "error"] } },
+
 ];
 export function checkToolArgs(name: string, raw: unknown): Record<string, string> {
   const spec = TOOL_SPECS.find(t => t.name === name);
@@ -30,12 +44,29 @@ export function checkToolArgs(name: string, raw: unknown): Record<string, string
     }
   }
   for (const key of spec.required) if (typeof args[key] !== "string") throw new Error(`missing argument: ${key}`);
+  for (const [key, value] of Object.entries(args)) {
+    const limit = ["content", "expected", "old", "new"].includes(key) ? 128 * 1024 : key === "query" ? 4096 : 32768;
+    if ((value as string).length > limit || (value as string).includes("\0")) throw new Error(`argument exceeds limit: ${key}`);
+    if (spec.values?.[key] && !spec.values[key].includes(value as string)) throw new Error(`invalid ${key}`);
+  }
   return args as Record<string, string>;
 }
 export function openAiTools(names: string[]): unknown[] {
   return TOOL_SPECS.filter(t => names.includes(t.name)).map(t => ({ type: "function", function: {
     name: t.name, description: t.description, parameters: { type: "object",
-      properties: Object.fromEntries([...t.required, ...(t.optional || [])].map(k => [k, { type: "string" }])),
+      properties: Object.fromEntries([...t.required, ...(t.optional || [])].map(k => [k, { type: "string", ...(t.values?.[k] ? { enum: t.values[k] } : {}) }])),
       required: t.required, additionalProperties: false },
   } }));
+}
+
+export const DOMIOS_READ_TOOLS = TOOL_SPECS.filter(tool => tool.domios && tool.effect === "read").map(tool => tool.name);
+export const DOMIOS_WRITE_TOOLS = TOOL_SPECS.filter(tool => tool.domios && tool.effect === "write").map(tool => tool.name);
+
+export const isEffectful = (name: string): boolean => TOOL_SPECS.some(tool => tool.name === name && tool.effect === "write");
+export function canonicalToolArgs(name: string, raw: unknown, ownTabId?: string): Record<string,string> {
+  const args={...checkToolArgs(name,raw)};
+  if (name === "notify") { args.level ||= "verbose";args.severity ||= "info"; }
+  const spec=TOOL_SPECS.find(tool=>tool.name === name);
+  if (spec?.target === "tabs" && args.tab === "self" && ownTabId) args.tab=ownTabId;
+  return Object.fromEntries(Object.keys(args).sort().map(key=>[key,args[key]]));
 }
