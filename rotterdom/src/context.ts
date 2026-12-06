@@ -107,18 +107,18 @@ export function resolveContextWindow(
 ): number | null {
   const cfg = extractContextConfig(profile);
   if (cfg?.windowTokens !== undefined && Number.isSafeInteger(cfg.windowTokens) && cfg.windowTokens > 0) {
-    return cfg.windowTokens;
+    return clampReportedTokens(cfg.windowTokens);
   }
   const declared = findDeclaredModel(endpoint, profile.model);
   if (declared && declared.contextWindow !== undefined) {
-    return declared.contextWindow;
+    return declared.contextWindow === null ? null : clampReportedTokens(declared.contextWindow);
   }
   if (
     discoveredContextWindow !== null &&
     Number.isSafeInteger(discoveredContextWindow) &&
     discoveredContextWindow > 0
   ) {
-    return discoveredContextWindow;
+    return clampReportedTokens(discoveredContextWindow);
   }
   return null;
 }
@@ -130,9 +130,10 @@ export function* resolveEffectiveContextWindow(
 ): HostIoSteps<number | null> {
   const cfg = extractContextConfig(profile);
   if (cfg?.windowTokens !== undefined && Number.isSafeInteger(cfg.windowTokens) && cfg.windowTokens > 0) {
-    return cfg.windowTokens;
+    return clampReportedTokens(cfg.windowTokens);
   }
-  return yield* resolveCatalogContextWindow(endpoint, profile.model, allEndpoints);
+  const found = yield* resolveCatalogContextWindow(endpoint, profile.model, allEndpoints);
+  return found === null ? null : clampReportedTokens(found);
 }
 
 export function resolveContextSettings(
@@ -201,14 +202,16 @@ export function buildTurnContext(
   resolved: ResolvedContextSettings,
 ): TurnContext | undefined {
   if (resolved.contextWindow !== null) {
+    const windowTokens = clampReportedTokens(resolved.contextWindow);
     const used = occupancy ? clampReportedTokens(occupancy.usedTokens) : 0;
-    const threshold =
+    const rawThreshold =
       resolved.mode === "compact" && resolved.compactionThresholdTokens !== null
-        ? Math.min(resolved.compactionThresholdTokens, resolved.contextWindow)
+        ? Math.min(clampReportedTokens(resolved.compactionThresholdTokens), windowTokens)
         : undefined;
+    const threshold = rawThreshold !== undefined && rawThreshold > 0 ? rawThreshold : undefined;
     return {
       used_tokens: used,
-      window_tokens: resolved.contextWindow,
+      window_tokens: windowTokens,
       ...(threshold !== undefined ? { compaction_threshold_tokens: threshold } : {}),
       cost_usd: null,
       source: "rotterdom",
@@ -365,18 +368,18 @@ export function estimateRequestPromptTokens(
   return { estimatedPromptTokens: full.total, systemPromptTokens: full.systemPromptTokens };
 }
 
-/** Finds the earliest group index that must stay verbatim (newest turn + pending/unresolved tool results). */
+/** Finds the earliest group index that must stay verbatim (active tail + pending/unresolved tool group). */
 function findMandatoryTailStart(groups: readonly AtomicTurnGroup[]): number {
   if (!groups.length) return 0;
   let start = groups.length - 1;
-  // Walk back across contiguous tool-call/result groups preceding the active end so pending results are never dropped.
-  let probe = start;
-  if (groups[probe].turns.length === 1 && groups[probe].turns[0].role === "user" && probe > 0) {
-    probe--;
-  }
-  while (probe >= 0 && groups[probe].hasToolCalls) {
-    start = Math.min(start, probe);
-    probe--;
+  // Pin only the single active/pending tail tool group (at end, or immediately before a trailing user follow-up).
+  if (
+    groups[start].turns.length === 1 &&
+    groups[start].turns[0].role === "user" &&
+    start > 0 &&
+    groups[start - 1].hasToolCalls
+  ) {
+    start -= 1;
   }
   for (let i = 0; i < start; i++) {
     if (groups[i].hasUnresolvedToolCalls) {
@@ -756,6 +759,16 @@ export function* prepareContextForRequest(
 
       const nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
       const postFull = estimateFullPromptTokens(prompt.text, nextWireTurns, tools);
+      if (postFull.total > resolved.usableWindow!) {
+        if (summarized.usage) {
+          const withUsage: History = { ...history, usage: boundedUsage };
+          yield* save(withUsage);
+          input.onHistoryCommit?.(withUsage, []);
+        }
+        throw new ContextWindowError(
+          `context window exceeded after compaction (~${postFull.total} > ${resolved.usableWindow})`,
+        );
+      }
       const nextHistory: History = {
         ...history,
         turns: nextTurns,

@@ -11,6 +11,11 @@ import {
 } from "./history";
 import { withPromptSettings, type PromptSettings } from "./prompt";
 import { assertModelChatCapable, isModelDeclaredOnEndpoint } from "./catalog";
+import {
+  indexPluginVerbs,
+  parseExternalToolRef,
+  validateSpecializationContext,
+} from "./specializations";
 import { assertChatCapableEndpoint } from "./providers";
 import {
   CompactionError,
@@ -108,17 +113,22 @@ function restoredRows(s: Session): void {
 
   const items: RestoreItem[] = [];
   let maxSeq = (s.history.nextRow ?? 0) - 1;
+  const events = s.history.events ?? [];
+
+  for (const turn of s.history.turns) {
+    if (turn.rowSeq !== undefined && turn.rowSeq > maxSeq) maxSeq = turn.rowSeq;
+  }
+  for (const event of events) {
+    if (event.seq > maxSeq) maxSeq = event.seq;
+  }
 
   for (let i = 0; i < s.history.turns.length; i++) {
     const turn = s.history.turns[i];
-    const seq = turn.rowSeq ?? i;
-    if (seq > maxSeq) maxSeq = seq;
+    const seq = turn.rowSeq !== undefined ? turn.rowSeq : ++maxSeq;
     items.push({ kind: "turn", seq, order: i, turn });
   }
-  const events = s.history.events ?? [];
   for (let j = 0; j < events.length; j++) {
     const event = events[j];
-    if (event.seq > maxSeq) maxSeq = event.seq;
     items.push({ kind: "event", seq: event.seq, order: s.history.turns.length + j, event });
   }
 
@@ -183,43 +193,79 @@ export function* open(
     throw new Error("resume profile or root changed");
   }
 
-  const restoredSpec =
-    old && old.profile.specializationId && !profile.specializationId
-      ? {
-          name: old.profile.name,
-          summary: old.profile.summary,
-          source: old.profile.source,
-          revision: old.profile.revision,
-          specializationId: old.profile.specializationId,
-          ...(old.profile.basePrompt !== undefined ? { basePrompt: old.profile.basePrompt } : {}),
-          toolPolicy: old.profile.toolPolicy,
-          allow: [...old.profile.allow],
-          deny: [...old.profile.deny],
-          ...(old.profile.pluginVerbs !== undefined ? { pluginVerbs: [...old.profile.pluginVerbs] } : {}),
-        }
-      : {};
-  const restoredContext =
-    old && old.profile.context !== undefined && !profile.specializationId
-      ? {
-          context:
-            typeof old.profile.context === "object"
-              ? { ...old.profile.context }
-              : old.profile.context,
-        }
-      : {};
+  const hasFreshSpec = Boolean(profile.specializationId);
+  const currentAllowSet = new Set(profile.allow);
+  const currentVerifiedVerbs = indexPluginVerbs(profile.pluginVerbs);
+
+  let validatedOldContext: Profile["context"] | undefined;
+  if (old && old.profile.context !== undefined) {
+    if (typeof old.profile.context === "string") {
+      if (old.profile.context.length > 16384) throw new Error("persisted project context exceeds limit");
+      validatedOldContext = old.profile.context;
+    } else {
+      validatedOldContext = { ...validateSpecializationContext(old.profile.context) };
+    }
+  }
+
+  let restoredSpec: Partial<Profile> = {};
+  if (old && old.profile.specializationId && !hasFreshSpec) {
+    const narrowedAllow: string[] = [];
+    const seen = new Set<string>();
+    for (const name of Array.isArray(old.profile.allow) ? old.profile.allow : []) {
+      if (seen.has(name)) continue;
+      const ext = parseExternalToolRef(name);
+      const allowed = ext
+        ? ext.kind === "plugin" && currentAllowSet.has(name) && currentVerifiedVerbs.has(name)
+        : currentAllowSet.has(name);
+      if (allowed) {
+        seen.add(name);
+        narrowedAllow.push(name);
+      }
+    }
+    const mergedDeny = [
+      ...new Set([
+        ...profile.deny,
+        ...(Array.isArray(old.profile.deny) ? old.profile.deny : []),
+      ]),
+    ];
+    const narrowedPolicy =
+      profile.toolPolicy === "exclusive" || old.profile.toolPolicy === "exclusive"
+        ? "exclusive"
+        : "default";
+    const narrowedReadOnly = Boolean(profile.readOnly || old.profile.readOnly);
+
+    restoredSpec = {
+      name: old.profile.name,
+      summary: old.profile.summary,
+      source: old.profile.source,
+      revision: old.profile.revision,
+      specializationId: old.profile.specializationId,
+      ...(old.profile.basePrompt !== undefined ? { basePrompt: old.profile.basePrompt } : {}),
+      toolPolicy: narrowedPolicy,
+      allow: narrowedAllow,
+      deny: mergedDeny,
+      ...(narrowedReadOnly ? { readOnly: true } : {}),
+      // Never trust persisted pluginVerbs from disk; only host-verified verbs supplied on open apply.
+      pluginVerbs: profile.pluginVerbs ? [...profile.pluginVerbs] : undefined,
+    };
+  }
+
+  const shouldRestoreContext =
+    old !== null &&
+    !hasFreshSpec &&
+    validatedOldContext !== undefined &&
+    (Boolean(old.profile.specializationId) || profile.context === undefined);
 
   const effectiveProfile = withPromptSettings(
     {
       ...profile,
       ...restoredSpec,
-      ...restoredContext,
-      ...(old
+      ...(shouldRestoreContext ? { context: validatedOldContext } : {}),
+      ...(old && !hasFreshSpec
         ? {
-            ...(old.profile.basePrompt !== undefined && !profile.specializationId
-              ? { basePrompt: old.profile.basePrompt }
-              : {}),
-            customPrompt: old.profile.customPrompt,
-            promptMode: old.profile.promptMode,
+            ...(old.profile.basePrompt !== undefined ? { basePrompt: old.profile.basePrompt } : {}),
+            ...(old.profile.customPrompt !== undefined ? { customPrompt: old.profile.customPrompt } : {}),
+            ...(old.profile.promptMode !== undefined ? { promptMode: old.profile.promptMode } : {}),
           }
         : {}),
       ownTab,

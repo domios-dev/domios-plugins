@@ -3,7 +3,11 @@ import type { AgentTaskResult, ChatTimelineMarker, HostIoSteps, UsageTokens } fr
 import type { ChatTurn, ContextMode, Profile } from "./types";
 import type { InboundState } from "./inbound";
 import { canonicalToolArgs, isEffectful } from "./toolspec";
-import { buildExternalPluginArgs, parseExternalToolRef } from "./specializations";
+import {
+  buildExternalPluginArgs,
+  parseExternalToolRef,
+  validateSpecializationContext,
+} from "./specializations";
 
 export const HISTORY_VERSION = 2 as const;
 export const LEDGER_RECENT_LIMIT = 64;
@@ -354,6 +358,14 @@ export function appendPersistedEvent(history: History, event: PersistedTimelineE
 export function recover(history: History): void {
   const answered = new Set(history.turns.filter((t) => t.role === "tool").map((t) => t.toolCallId));
   const fingerprints = history.callFingerprints ?? [];
+  let nextSeq = history.nextRow ?? 0;
+  for (const turn of history.turns) {
+    if (turn.rowSeq !== undefined && turn.rowSeq >= nextSeq) nextSeq = turn.rowSeq + 1;
+  }
+  for (const event of history.events ?? []) {
+    if (event.seq >= nextSeq) nextSeq = event.seq + 1;
+  }
+  let appended = false;
   for (const turn of [...history.turns]) {
     for (const call of turn.toolCalls || []) {
       if (answered.has(call.id)) continue;
@@ -363,6 +375,7 @@ export function recover(history: History): void {
           role: "tool",
           toolCallId: call.id,
           content: result.state === "completed" ? result.result! : JSON.stringify({ error: "call outcome unconfirmed; never replayed" }),
+          rowSeq: nextSeq++,
         });
       } else {
         const fp = fingerprints.find((entry) => entry.id === call.id);
@@ -372,11 +385,14 @@ export function recover(history: History): void {
           content: fp?.state === "settled"
             ? JSON.stringify({ error: "call already settled; never replayed" })
             : JSON.stringify({ error: "call outcome unconfirmed; never replayed" }),
+          rowSeq: nextSeq++,
         });
       }
       answered.add(call.id);
+      appended = true;
     }
   }
+  if (appended) history.nextRow = Math.max(history.nextRow ?? 0, nextSeq);
 }
 
 function* path(id: string, create = true): HostIoSteps<string> {
@@ -440,6 +456,13 @@ export function* load(id: string): HostIoSteps<History | null> {
     throw new Error("invalid persisted history");
   }
   validateFingerprints(h.callFingerprints);
+  if (h.profile.context !== undefined) {
+    if (typeof h.profile.context === "string") {
+      if (h.profile.context.length > 16384) throw new Error("invalid persisted history context");
+    } else {
+      validateSpecializationContext(h.profile.context);
+    }
+  }
   if (h.events !== undefined && !Array.isArray(h.events)) {
     throw new Error("invalid persisted history events");
   }

@@ -25,7 +25,6 @@
       "context": {
         "mode": "compact",
         "compactThreshold": 0.8,
-        "reserveOutputTokens": 4096,
         "keepRecentTurns": 4
       },
       "tools": {
@@ -79,7 +78,6 @@
       "context": {
         "mode": "compact",
         "compactThreshold": 0.8,
-        "reserveOutputTokens": 4096,
         "keepRecentTurns": 4
       },
       "tools": {
@@ -110,7 +108,6 @@
       "context": {
         "mode": "compact",
         "compactThreshold": 0.8,
-        "reserveOutputTokens": 4096,
         "keepRecentTurns": 4
       },
       "tools": {
@@ -147,7 +144,6 @@
       "context": {
         "mode": "compact",
         "compactThreshold": 0.8,
-        "reserveOutputTokens": 4096,
         "keepRecentTurns": 4
       },
       "tools": {
@@ -194,7 +190,6 @@
       "systemPrompt": "Complete the task concisely within the bounded context window using the available tools.",
       "context": {
         "mode": "limited",
-        "reserveOutputTokens": 2048,
         "keepRecentTurns": 6,
         "pinInitialUserTurn": true
       },

@@ -1054,3 +1054,333 @@ test("10. compactInstructions (default vs custom, <= 4 KiB cap, strictly tool-le
   assert.ok(reloadedWire.some((c) => c.includes("STUDIO_SUMMARY_2")));
   plugin.closeSession("studio-sess");
 });
+
+test("11. History v2 restore never widens authority, drops unverified pluginVerbs, validates persisted context, and respects fresh specialization", () => {
+  const baseCfg = {
+    endpoints: [
+      {
+        id: "local",
+        baseUrl: "http://127.0.0.1:1234/v1",
+        discoverModels: false,
+        models: [{ id: "m-sec", contextWindow: 16_000 }],
+      },
+    ],
+    profiles: [
+      {
+        ...baseProfile,
+        id: "coding",
+        model: "m-sec",
+        allow: ["read_file", "write_file", "shell"],
+        deny: [],
+      },
+    ],
+    defaultProfile: "coding",
+  };
+
+  // Open specialized session with exclusive allow (read_file, write_file, plugin:ext:run).
+  const env = installRuntime(baseCfg, {
+    streamReplies: [makeReply("ok1"), makeReply("ok2")],
+  });
+  const spec = {
+    id: "sec-spec",
+    harness: "rotterdom",
+    source: "plugin:ext",
+    revision: 1,
+    basePrompt: "OLD_SPEC_BASE",
+    promptMode: "full_custom",
+    context: { mode: "compact", windowTokens: 16_000, compactInstructions: "OLD_COMPACT_INSTR" },
+    tools: { policy: "exclusive", allow: ["read_file", "write_file", "plugin:ext:run"] },
+    pluginVerbs: [{ plugin: "ext", verb: "run", usage: "run", readOnly: true }],
+  };
+  plugin.openSession({
+    tabId: "sec-sess",
+    bindingNonce: "nonce-sec",
+    customPrompt: "OLD_FULL_CUSTOM",
+    promptMode: "full_custom",
+    specialization: spec,
+    config: { profile: "coding" },
+  });
+  plugin.sendMessage("sec-sess", "turn 1");
+  drain("sec-sess");
+  assert.deepEqual(
+    env.streamRequests[0].tools.map((t) => t.function.name),
+    ["read_file", "write_file", "plugin:ext:run"],
+  );
+  plugin.closeSession("sec-sess");
+
+  // Reopen with narrowed current profile: write_file removed from allow, read_file denied, readOnly=true, and pluginVerbs NOT re-supplied by host!
+  const narrowedCfg = {
+    ...baseCfg,
+    profiles: [
+      {
+        ...baseProfile,
+        id: "coding",
+        model: "m-sec",
+        allow: ["read_file", "glob"],
+        deny: ["read_file"],
+        readOnly: true,
+      },
+    ],
+  };
+  const narrowedEnv = installRuntime(narrowedCfg, {
+    files: env.files,
+    streamReplies: [makeReply("narrowed")],
+  });
+  plugin.openSession({ tabId: "sec-sess", bindingNonce: "nonce-sec", config: { profile: "coding" } });
+  plugin.sendMessage("sec-sess", "turn 2");
+  drain("sec-sess");
+
+  // Must NEVER resurrect write_file, glob (exclusive stays exclusive!), denied read_file, or unverified plugin:ext:run!
+  assert.equal(narrowedEnv.streamRequests[0].tools, undefined);
+  const persistedNarrow = JSON.parse(narrowedEnv.files.get("/instance/rotterdom/session-sec-sess.json"));
+  assert.equal(persistedNarrow.profile.toolPolicy, "exclusive");
+  assert.equal(persistedNarrow.profile.readOnly, true);
+  assert.deepEqual(persistedNarrow.profile.allow, ["read_file"]); // intersected with current allow; plugin:ext:run dropped!
+  assert.ok(persistedNarrow.profile.deny.includes("read_file"));
+  assert.equal(persistedNarrow.profile.pluginVerbs, undefined);
+  plugin.closeSession("sec-sess");
+
+  // Reopening with a fresh ctx.specialization must NOT be clobbered by old.profile's promptMode/customPrompt/context!
+  const freshEnv = installRuntime(baseCfg, {
+    files: env.files,
+    streamReplies: [makeReply("fresh-spec-reply")],
+  });
+  const freshSpec = {
+    id: "fresh-spec",
+    harness: "rotterdom",
+    source: "team",
+    revision: 2,
+    basePrompt: "FRESH_SPEC_BASE",
+    promptMode: "normal",
+    context: { mode: "limited", windowTokens: 8_000, pinnedState: "FRESH_PIN" },
+    tools: { policy: "exclusive", allow: ["read_file"] },
+  };
+  plugin.openSession({
+    tabId: "sec-sess",
+    bindingNonce: "nonce-sec",
+    specialization: freshSpec,
+    config: { profile: "coding" },
+  });
+  plugin.sendMessage("sec-sess", "turn 3");
+  drain("sec-sess");
+  const freshReq = freshEnv.streamRequests[0];
+  assert.ok(freshReq.messages[0].content.includes("FRESH_SPEC_BASE"));
+  assert.equal(freshReq.messages[0].content.includes("OLD_FULL_CUSTOM"), false);
+  assert.ok(freshReq.messages.slice(1).some((m) => (m.content || "").includes("FRESH_PIN")));
+  assert.equal(plugin.sessionInfo("sec-sess").context.window_tokens, 8_000);
+  assert.equal("compaction_threshold_tokens" in plugin.sessionInfo("sec-sess").context, false);
+  plugin.closeSession("sec-sess");
+
+  // Non-specialized session reopen respects explicit current profile.context instead of overwriting with old.profile.context.
+  const explicitCtxCfg = {
+    ...baseCfg,
+    profiles: [
+      { ...baseProfile, id: "coding", model: "m-sec", context: { mode: "compact", windowTokens: 12_000 } },
+    ],
+  };
+  const explicitEnv = installRuntime(explicitCtxCfg, { streamReplies: [makeReply("ok")] });
+  plugin.openSession({ tabId: "plain-ctx", config: { profile: "coding" } });
+  plugin.closeSession("plain-ctx");
+  const updatedCtxCfg = {
+    ...baseCfg,
+    profiles: [
+      { ...baseProfile, id: "coding", model: "m-sec", context: { mode: "compact", windowTokens: 6_000 } },
+    ],
+  };
+  installRuntime(updatedCtxCfg, { files: explicitEnv.files });
+  plugin.openSession({ tabId: "plain-ctx", config: { profile: "coding" } });
+  assert.equal(plugin.sessionInfo("plain-ctx").context.window_tokens, 6_000);
+  plugin.closeSession("plain-ctx");
+
+  // Tampered/invalid persisted old.profile.context on disk fails closed on load.
+  const tamperedPath = "/instance/rotterdom/session-plain-ctx.json";
+  const tampered = JSON.parse(explicitEnv.files.get(tamperedPath));
+  tampered.profile.context = { mode: "compact", compactInstructions: "bad\0nul" };
+  explicitEnv.files.set(tamperedPath, JSON.stringify(tampered));
+  installRuntime(baseCfg, { files: explicitEnv.files });
+  assert.throws(
+    () => plugin.openSession({ tabId: "plain-ctx", config: { profile: "coding" } }),
+    /compactInstructions/,
+  );
+});
+
+test("12. Multi-step consecutive tool runs compact in compact mode and evict in limited mode while pinning only the active tail tool group", () => {
+  const files = [
+    ["/project/f1.txt", "A".repeat(400)],
+    ["/project/f2.txt", "B".repeat(400)],
+    ["/project/f3.txt", "C".repeat(400)],
+    ["/project/f4.txt", "D".repeat(400)],
+  ];
+
+  // 12a. mode=compact during a 4-step consecutive tool chain compacts earlier completed tool groups!
+  const compactCfg = {
+    endpoints: [{ id: "local", baseUrl: "http://127.0.0.1:1234/v1", discoverModels: false, models: [{ id: "m-tool", contextWindow: 3_000 }] }],
+    profiles: [
+      {
+        ...baseProfile,
+        id: "tool-compact",
+        model: "m-tool",
+        allow: ["read_file"],
+        context: { mode: "compact", compactThreshold: 0.75, reserveOutputTokens: 500, keepRecentTurns: 1 },
+      },
+    ],
+    defaultProfile: "tool-compact",
+  };
+  // Usable = 2500, threshold = floor(2500 * 0.75) = 1875.
+  const summaryReqs = [];
+  const compactEnv = installRuntime(compactCfg, {
+    files,
+    fetchHandler: (req) => {
+      summaryReqs.push(JSON.parse(req.body));
+      return { status: 200, body: JSON.stringify(makeReply("TOOL_CHAIN_SUMMARY: read f1..f2", { promptTokens: 400, completionTokens: 25 })) };
+    },
+    streamReplies: [
+      makeReply("", { calls: [makeToolCall("t1", "read_file", { path: "f1.txt" })], promptTokens: 700, completionTokens: 20 }),
+      makeReply("", { calls: [makeToolCall("t2", "read_file", { path: "f2.txt" })], promptTokens: 1_200, completionTokens: 20 }),
+      makeReply("", { calls: [makeToolCall("t3", "read_file", { path: "f3.txt" })], promptTokens: 1_850, completionTokens: 20 }),
+      makeReply("all tool steps done", { promptTokens: 750, completionTokens: 20 }),
+    ],
+  });
+  plugin.openSession({ tabId: "tool-compact-sess", config: { profile: "tool-compact" } });
+  plugin.sendMessage("tool-compact-sess", "read files sequentially");
+  const compactPolled = drain("tool-compact-sess", 30);
+  assert.equal(compactPolled.done, true);
+  assert.equal(compactPolled.messages.at(-1).content, "all tool steps done");
+  assert.equal(summaryReqs.length, 1);
+  // Active pending tail tool result (t3) stayed verbatim in post-compaction request while earlier t1/t2 were compacted!
+  const finalCompactReq = compactEnv.streamRequests.at(-1);
+  assert.ok(finalCompactReq.messages.some((m) => m.role === "tool" && m.tool_call_id === "t3"));
+  assert.equal(finalCompactReq.messages.some((m) => m.role === "tool" && m.tool_call_id === "t1"), false);
+  plugin.closeSession("tool-compact-sess");
+
+  // 12b. mode=limited during a 4-step consecutive tool chain evicts earlier tool groups with zero summarization calls!
+  const limitedCfg = {
+    endpoints: [{ id: "local", baseUrl: "http://127.0.0.1:1234/v1", discoverModels: false, models: [{ id: "m-lim-tool", contextWindow: 1_600 }] }],
+    profiles: [
+      {
+        ...baseProfile,
+        id: "tool-limited",
+        model: "m-lim-tool",
+        allow: ["read_file"],
+        context: { mode: "limited", reserveOutputTokens: 300, keepRecentTurns: 2 },
+      },
+    ],
+    defaultProfile: "tool-limited",
+  };
+  const limEnv = installRuntime(limitedCfg, {
+    files,
+    fetchHandler: () => {
+      throw new Error("limited mode must never issue summarization calls");
+    },
+    streamReplies: [
+      makeReply("", { calls: [makeToolCall("lt1", "read_file", { path: "f1.txt" })], promptTokens: 500, completionTokens: 20 }),
+      makeReply("", { calls: [makeToolCall("lt2", "read_file", { path: "f2.txt" })], promptTokens: 750, completionTokens: 20 }),
+      makeReply("", { calls: [makeToolCall("lt3", "read_file", { path: "f3.txt" })], promptTokens: 900, completionTokens: 20 }),
+      makeReply("limited tool chain done", { promptTokens: 700, completionTokens: 20 }),
+    ],
+  });
+  plugin.openSession({ tabId: "tool-lim-sess", config: { profile: "tool-limited" } });
+  plugin.sendMessage("tool-lim-sess", "read files in limited mode");
+  const limPolled = drain("tool-lim-sess", 30);
+  assert.equal(limPolled.done, true);
+  assert.equal(limPolled.messages.at(-1).content, "limited tool chain done");
+  assert.equal(limEnv.fetchRequests.length, 0);
+  assert.ok(limPolled.messages.some((m) => m.systemSubtype === "context_epoch_boundary"));
+  const finalLimReq = limEnv.streamRequests.at(-1);
+  assert.ok(finalLimReq.messages.some((m) => m.role === "tool" && m.tool_call_id === "lt3"));
+  assert.equal(finalLimReq.messages.some((m) => m.role === "tool" && m.tool_call_id === "lt1"), false);
+  plugin.closeSession("tool-lim-sess");
+});
+
+test("13. Bundled profiles scale reserveOutputTokens on 2K/4K models, recover() preserves rowSeq order after markers, window_tokens clamps <= 10M, and post-compaction overflow fails closed", () => {
+  // 13a. Bundled coding and limited profiles open cleanly on 2048-token and 4096-token models.
+  for (const ctxWin of [2_048, 4_096]) {
+    const smallCfg = {
+      endpoints: [{ id: "local", baseUrl: "http://127.0.0.1:1234/v1", discoverModels: false, models: [{ id: "m-small", contextWindow: ctxWin }] }],
+      root: "/project",
+      model: "m-small",
+    };
+    installRuntime(smallCfg);
+    plugin.openSession({ tabId: `coding-${ctxWin}`, config: { profile: "coding" } });
+    assert.equal(plugin.sessionInfo(`coding-${ctxWin}`).context.window_tokens, ctxWin);
+    assert.ok(plugin.sessionInfo(`coding-${ctxWin}`).context.compaction_threshold_tokens > 0);
+    plugin.closeSession(`coding-${ctxWin}`);
+
+    plugin.openSession({ tabId: `limited-${ctxWin}`, config: { profile: "limited" } });
+    assert.equal(plugin.sessionInfo(`limited-${ctxWin}`).context.window_tokens, ctxWin);
+    assert.equal("compaction_threshold_tokens" in plugin.sessionInfo(`limited-${ctxWin}`).context, false);
+    plugin.closeSession(`limited-${ctxWin}`);
+  }
+
+  // 13b. recover() assigns monotonic rowSeq after compaction markers and owning assistant/tool_call rows.
+  const recCfg = {
+    endpoints: [{ id: "local", baseUrl: "http://127.0.0.1:1234/v1", discoverModels: false, models: [{ id: "m-rec", contextWindow: 16_000 }] }],
+    profiles: [{ ...baseProfile, id: "coding", model: "m-rec" }],
+    defaultProfile: "coding",
+  };
+  const recEnv = installRuntime(recCfg);
+  plugin.openSession({ tabId: "rec-order", config: { profile: "coding" } });
+  plugin.closeSession("rec-order");
+  const recPath = "/instance/rotterdom/session-rec-order.json";
+  const recHist = JSON.parse(recEnv.files.get(recPath));
+  recHist.events = [
+    { id: "row_rec-order_5", type: "system", content: "Context compacted (2 turns summarized)", systemSubtype: "contextCompaction", timelineMarker: { kind: "context_compaction" }, seq: 5 },
+  ];
+  recHist.turns = [
+    { role: "assistant", content: "calling tool", sourceId: "row_rec-order_8", rowSeq: 8, toolCalls: [{ id: "c-lost", name: "write_file", arguments: '{"path":"x"}', sourceId: "row_rec-order_9" }] },
+  ];
+  recHist.ledger = { "c-lost": { signature: 'write_file:{"path":"x"}', state: "claimed" } };
+  recHist.nextRow = 10;
+  recEnv.files.set(recPath, JSON.stringify(recHist));
+
+  plugin.openSession({ tabId: "rec-order", config: { profile: "coding" } });
+  const recRows = plugin.poll("rec-order").messages;
+  const markerIdx = recRows.findIndex((r) => r.timelineMarker?.kind === "context_compaction");
+  const callIdx = recRows.findIndex((r) => r.type === "tool_call" && r.toolId === "c-lost");
+  const resultIdx = recRows.findIndex((r) => r.type === "tool_result" && r.toolId === "c-lost");
+  assert.ok(markerIdx >= 0 && callIdx > markerIdx && resultIdx > callIdx, `expected marker < call < recovered result, got ${markerIdx}, ${callIdx}, ${resultIdx}`);
+  plugin.closeSession("rec-order");
+
+  // 13c. Oversized contextWindow (> 10_000_000) clamps to 10_000_000 for TurnContext::valid().
+  const hugeEndpoint = { id: "local", baseUrl: "http://127.0.0.1:1234/v1", models: [{ id: "m-huge", contextWindow: 25_000_000 }] };
+  assert.equal(resolveContextWindow({ ...baseProfile, model: "m-huge" }, hugeEndpoint), 10_000_000);
+  const hugeResolved = resolveContextSettings({ ...baseProfile, model: "m-huge" }, hugeEndpoint);
+  const hugeTurnCtx = buildTurnContext({ usedTokens: 500, windowTokens: 25_000_000, compactionThresholdTokens: 9_000_000, mode: "compact", updatedAt: 1, atTurnCount: 0, compactionEpoch: 0, measured: true }, hugeResolved);
+  assert.equal(hugeTurnCtx.window_tokens, 10_000_000);
+  assert.ok(hugeTurnCtx.compaction_threshold_tokens <= 10_000_000);
+
+  // 13d. Post-compaction prompt that STILL exceeds usableWindow fails closed with ContextWindowError.
+  const overflowCompactCfg = {
+    endpoints: [{ id: "local", baseUrl: "http://127.0.0.1:1234/v1", discoverModels: false, models: [{ id: "m-tiny", contextWindow: 1_500 }] }],
+    profiles: [
+      {
+        ...baseProfile,
+        id: "tiny-compact",
+        model: "m-tiny",
+        allow: ["read_file"],
+        context: { mode: "compact", compactThreshold: 0.5, reserveOutputTokens: 300, keepRecentTurns: 1 },
+      },
+    ],
+    defaultProfile: "tiny-compact",
+  };
+  // Usable = 1200, threshold = 600. Summary returns 4500 chars (~1500 tokens), exceeding usableWindow=1200!
+  const ovEnv = installRuntime(overflowCompactCfg, {
+    fetchHandler: () => ({
+      status: 200,
+      body: JSON.stringify(makeReply("S".repeat(4_500), { promptTokens: 300, completionTokens: 200 })),
+    }),
+    streamReplies: [
+      makeReply("turn1", { promptTokens: 650, completionTokens: 20 }),
+    ],
+  });
+  plugin.openSession({ tabId: "post-compact-overflow", config: { profile: "tiny-compact" } });
+  plugin.sendMessage("post-compact-overflow", "first");
+  drain("post-compact-overflow");
+  plugin.sendMessage("post-compact-overflow", "second " + "k".repeat(120));
+  const ovPolled = drain("post-compact-overflow");
+  assert.equal(ovPolled.done, true);
+  assert.equal(ovPolled.messages.at(-1).type, "system");
+  assert.match(ovPolled.messages.at(-1).content, /context window exceeded after compaction/i);
+  assert.equal(ovEnv.streamRequests.length, 1); // Did NOT send oversized post-compaction request!
+  plugin.closeSession("post-compact-overflow");
+});
