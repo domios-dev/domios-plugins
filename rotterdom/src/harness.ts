@@ -54,7 +54,13 @@ const sessions = new Map<string, Session>();
 function toolPresentation(
   name: string,
   input: unknown,
-): { toolKind?: string; toolDescription?: string } {
+): {
+  toolKind?: string;
+  toolTitle?: string;
+  toolDescription?: string;
+  toolLocations?: { path: string }[];
+  toolDiff?: { path: string; oldText?: string; newText?: string };
+} {
   const obj = input && typeof input === "object" && !Array.isArray(input)
     ? (input as Record<string, unknown>)
     : null;
@@ -64,11 +70,49 @@ function toolPresentation(
       : typeof obj?.command === "string" && obj.command.trim()
         ? obj.command.trim().slice(0, 120)
         : undefined;
-    return { toolKind: "command", ...(desc ? { toolDescription: desc } : {}) };
+    return { toolKind: "command", ...(desc ? { toolDescription: desc, toolTitle: desc } : {}) };
   }
-  if (name === "read_file") return { toolKind: "read" };
-  if (name === "write_file" || name === "edit_file") return { toolKind: "edit" };
-  if (name === "glob" || name === "search") return { toolKind: "search" };
+  const path = typeof obj?.path === "string" && obj.path.trim() ? obj.path.trim() : undefined;
+  if (name === "read_file") {
+    return {
+      toolKind: "read",
+      ...(path ? { toolTitle: `Read ${path}`, toolLocations: [{ path }] } : {}),
+    };
+  }
+  if (name === "edit_file") {
+    const oldText = typeof obj?.old === "string" ? obj.old : undefined;
+    const newText = typeof obj?.new === "string" ? obj.new : undefined;
+    return {
+      toolKind: "edit",
+      ...(path
+        ? {
+            toolTitle: `Edited ${path}`,
+            toolLocations: [{ path }],
+            toolDiff: { path, ...(oldText !== undefined ? { oldText } : {}), ...(newText !== undefined ? { newText } : {}) },
+          }
+        : {}),
+    };
+  }
+  if (name === "write_file") {
+    const oldText = typeof obj?.expected === "string" ? obj.expected : "";
+    const newText = typeof obj?.content === "string" ? obj.content : undefined;
+    return {
+      toolKind: "edit",
+      ...(path
+        ? {
+            toolTitle: `Edited ${path}`,
+            toolLocations: [{ path }],
+            toolDiff: { path, oldText, ...(newText !== undefined ? { newText } : {}) },
+          }
+        : {}),
+    };
+  }
+  if (name === "glob" || name === "search") {
+    const pattern = typeof obj?.pattern === "string" && obj.pattern.trim() ? obj.pattern.trim() : undefined;
+    const text = typeof obj?.text === "string" && obj.text.trim() ? obj.text.trim() : undefined;
+    const detail = text || pattern;
+    return { toolKind: "search", ...(detail ? { toolTitle: detail, toolDescription: detail } : {}) };
+  }
   return {};
 }
 
@@ -108,7 +152,10 @@ function addRow(
     replyId?: string;
     toolName?: string;
     toolKind?: string;
+    toolTitle?: string;
     toolDescription?: string;
+    toolLocations?: { path: string }[];
+    toolDiff?: { path: string; oldText?: string; newText?: string };
     toolArgs?: string;
     systemSubtype?: string;
     timelineMarker?: ChatTimelineMarker;

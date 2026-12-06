@@ -3991,11 +3991,45 @@ function toolPresentation(name, input) {
   const obj = input && typeof input === "object" && !Array.isArray(input) ? input : null;
   if (name === "shell") {
     const desc = typeof obj?.description === "string" && obj.description.trim() ? obj.description.trim() : typeof obj?.command === "string" && obj.command.trim() ? obj.command.trim().slice(0, 120) : void 0;
-    return { toolKind: "command", ...desc ? { toolDescription: desc } : {} };
+    return { toolKind: "command", ...desc ? { toolDescription: desc, toolTitle: desc } : {} };
   }
-  if (name === "read_file") return { toolKind: "read" };
-  if (name === "write_file" || name === "edit_file") return { toolKind: "edit" };
-  if (name === "glob" || name === "search") return { toolKind: "search" };
+  const path2 = typeof obj?.path === "string" && obj.path.trim() ? obj.path.trim() : void 0;
+  if (name === "read_file") {
+    return {
+      toolKind: "read",
+      ...path2 ? { toolTitle: `Read ${path2}`, toolLocations: [{ path: path2 }] } : {}
+    };
+  }
+  if (name === "edit_file") {
+    const oldText = typeof obj?.old === "string" ? obj.old : void 0;
+    const newText = typeof obj?.new === "string" ? obj.new : void 0;
+    return {
+      toolKind: "edit",
+      ...path2 ? {
+        toolTitle: `Edited ${path2}`,
+        toolLocations: [{ path: path2 }],
+        toolDiff: { path: path2, ...oldText !== void 0 ? { oldText } : {}, ...newText !== void 0 ? { newText } : {} }
+      } : {}
+    };
+  }
+  if (name === "write_file") {
+    const oldText = typeof obj?.expected === "string" ? obj.expected : "";
+    const newText = typeof obj?.content === "string" ? obj.content : void 0;
+    return {
+      toolKind: "edit",
+      ...path2 ? {
+        toolTitle: `Edited ${path2}`,
+        toolLocations: [{ path: path2 }],
+        toolDiff: { path: path2, oldText, ...newText !== void 0 ? { newText } : {} }
+      } : {}
+    };
+  }
+  if (name === "glob" || name === "search") {
+    const pattern = typeof obj?.pattern === "string" && obj.pattern.trim() ? obj.pattern.trim() : void 0;
+    const text = typeof obj?.text === "string" && obj.text.trim() ? obj.text.trim() : void 0;
+    const detail = text || pattern;
+    return { toolKind: "search", ...detail ? { toolTitle: detail, toolDescription: detail } : {} };
+  }
   return {};
 }
 function formatShellDisplayResult(value, raw) {
