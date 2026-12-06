@@ -2,15 +2,14 @@ require("../scripts/host-io-fixture.cjs").installTestHostIo();
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const {createHash}=require('node:crypto');
 const { test } = require('node:test');
 const profile = { id:'coding',name:'Coding',endpoint:'local',model:'fixture',systemPrompt:'  exact\n',root:'/project',allow:['read_file','write_file','edit_file','shell','glob','search'],deny:[],budgets:{tokens:10000,turns:8,deadlineMs:10000} };
 function fixture(replies = []) {
  const files = new Map(); const requests=[]; const writes=[]; let clock=100; let job=0;
  const config={endpoints:[{id:'local',baseUrl:'http://localhost:1234/v1',models:['fixture']}],profiles:[profile],defaultProfile:'coding'};
- const host={manifestJson:()=>JSON.stringify({id:'rotterdom'}),settingsJson:()=>JSON.stringify(config),unixNowMs:()=>clock,platform:()=> 'linux',secretGet:()=>null,sha256:text=>createHash('sha256').update(text).digest('hex'),log:()=>{},
+ const host={manifestJson:()=>JSON.stringify({id:'rotterdom'}),settingsJson:()=>JSON.stringify(config),unixNowMs:()=>clock,platform:()=> 'linux',secretGet:()=>null,log:()=>{},
   projectWriteAllowed:()=>true,canonicalPath:p => p==='/project'||files.has(p) ? p : null,isSymlink:()=>false,fileExists:p=>files.has(p),
-  readFile:p=>files.get(p)??null,readFileHead:(p,n)=>files.has(p)?files.get(p).slice(0,n):null,
+  readFile:p=>files.get(p)??null,readFileHead:(p,n)=>(files.get(p)??null)?.slice(0,n),
   writeFileAtomic:(p,s)=>{files.set(p,s);writes.push(p);return true},makeDirs:()=>true,lockFile:()=> 'lock',unlockFile:()=>true,
   dataDir:()=>'/instance',fs:{expandHome:()=>{throw new Error('home alias must not be used')},readDir:()=>[]},shell:{quoteFor:s=>`'${s}'`},
   fetch:{stream:opts=>{requests.push(JSON.parse(opts.body));return {jobId:String(job++)}},streamPoll:()=>({done:true,status:200,chunks:[sseReply(replies.shift())]}),streamClose:()=>{}},
@@ -26,12 +25,8 @@ function sseReply(value) {
  const delta={content:m.content, ...(m.tool_calls ? {tool_calls:m.tool_calls.map((c,index)=>({...c,index}))} : {})};
  return `data: ${JSON.stringify({choices:[{index:0,delta,finish_reason:m.tool_calls?.length?'tool_calls':'stop'}]})}\n\ndata: ${JSON.stringify({choices:[],usage:value.usage})}\n\ndata: [DONE]\n\n`;
 }
-function reply(content, calls) {return {choices:[{message:{content,tool_calls:calls},finish_reason:calls?.length?'tool_calls':'stop'}],usage:{total_tokens:10}}}
+function reply(content, calls) {return {choices:[{message:{content,tool_calls:calls}}],usage:{total_tokens:10}}}
 function call(id,name,args) {return {id,type:'function',function:{name,arguments:JSON.stringify(args)}}}
-function openBound(f,id,config={}) {return f.plugin.openSession({tabId:id,bindingNonce:`nonce-${id}`,systemPrompt:`opaque-host-${id}`,config:{profile:'coding',...config}})}
-function consume(p,id,ready,claims=[]) {const {state,sessionId,...identity}=ready;return p.consumeInboundBoundary(id,{...identity,claims})}
-function advance(p,id) {p.pump(id);const ready=p.inboundBoundary(id);if(ready?.kind==='domios_result')consume(p,id,ready)}
-
 
 test('completed usage keeps response identity and response model across reload',()=>{
  const a=reply('first'),b=reply('second');
@@ -107,7 +102,7 @@ test('native wire preserves exact prompt and policy',()=>{
  const t=fixture().plugin.__test;
  const r=t.request({baseUrl:'http://localhost:1234/v1'}, {...profile,readOnly:true,params:{enable_thinking:false}},[],null,123);
  const b=JSON.parse(r.body);
- assert.ok(b.messages[0].content.includes(profile.systemPrompt));
+ assert.equal(b.messages[0].content,profile.systemPrompt);
  assert.equal(b.max_tokens,123);
  assert.equal(b.stream,false);
  assert.deepEqual(b.chat_template_kwargs,{enable_thinking:false});
@@ -153,9 +148,9 @@ test('deadline cancels before tool execution',()=>{
 });
 test('chat_backend preserves session config, cursor, model and recovered history',()=>{
  const f=fixture([reply('answer')]);f.config.endpoints[0].models.push('other');
- const p=f.plugin;p.openSession({tabId:'chat',systemPrompt:'opaque-host',customPrompt:'opaque-custom',config:{profile:'coding'}});p.sendMessage('chat','hello');
+ const p=f.plugin;p.openSession({tabId:'chat',config:{profile:'coding',systemPrompt:''}});p.sendMessage('chat','hello');
  assert.throws(()=>p.sendMessage('chat','second'),/busy/);p.pump('chat');
- assert.ok(f.requests[0].messages[0].content.includes('opaque-host'));assert.ok(f.requests[0].messages[0].content.includes('opaque-custom'));
+ assert.equal(f.requests[0].messages[0].content,'');
  const first=p.poll('chat');assert.equal(first.done,true);assert.equal(p.poll('chat',first.cursor).messages.length,0);
  p.setModel('chat','other');assert.equal(p.sessionInfo('chat').model,'other');assert.throws(()=>p.setModel('chat','unknown'),/configured/);
  p.closeSession('chat');p.openSession({tabId:'chat',config:{profile:'coding'}});
@@ -166,17 +161,17 @@ test('predefined profiles separate read and operator capabilities',()=>{
  const t=fixture().plugin.__test, profiles=t.predefinedProfiles('local','fixture','/project');
  assert.equal(profiles.length,4);
  for(const p of profiles.filter(p=>p.readOnly)) for(const name of ['shell','write_file','send','report']) assert.equal(t.permitted(p,name),false);
- const operator={...profiles[3],ownTab:{id:"owner",bindingNonce:"nonce"}};assert.throws(()=>t.domiosCommand(operator,'send',{tab:'outside',text:'hello'}),/refused|scope/);
+ const operator=profiles[3];assert.throws(()=>t.domiosCommand(operator,'send',{tab:'outside',text:'hello'}),/scope/);
  const scoped={...operator,targets:{tabs:['inside']}};
  assert.equal(t.domiosCommand(scoped,'send',{tab:'inside',text:'$(unsafe)'}).stdin,'$(unsafe)');
  assert.equal(t.domiosCommand(scoped,'send',{tab:'inside',text:'hello'}).args.includes('sh'),false);
- assert.equal(t.domiosCommand({...profiles[2],ownTab:{id:'owner',bindingNonce:'nonce'}},'tab_list',{}).args.join(' '),'tab list --json');
+ assert.equal(t.domiosCommand(profiles[2],'tab_list',{}).args.join(' '),'tab list --json');
 });
 test('Inspector native tool runs the instance CLI without a shell',()=>{
  const f=fixture([reply('',[call('tabs','tab_list',{})]),reply('listed')]);
  delete f.config.profiles;f.config.model='fixture';f.config.root='/project';
- const p=f.plugin;openBound(f,'inspector',{profile:'domios-inspector'});p.sendMessage('inspector','list tabs');
- for(let i=0;i<6;i++)advance(p,'inspector');
+ const p=f.plugin;p.openSession({tabId:'inspector',config:{profile:'domios-inspector'}});p.sendMessage('inspector','list tabs');
+ for(let i=0;i<4;i++)p.pump('inspector');
  assert.equal(p.poll('inspector').done,true);
  assert.match(JSON.stringify(p.poll('inspector').messages),/stdout/);
 });
@@ -189,7 +184,7 @@ test('Blueprint Agent entry returns structured output, executes native tools and
  const files=f.files;
  Object.assign(context.host,{manifestJson:()=>JSON.stringify({id:'rotterdom'}),settingsJson:()=>JSON.stringify(f.config),unixNowMs:()=>100,platform:()=> 'linux',secretGet:()=>null,log:()=>{},
   projectWriteAllowed:()=>true,canonicalPath:path=>path==='/project'||files.has(path)?path:null,isSymlink:()=>false,fileExists:path=>files.has(path),
-  readFile:path=>files.get(path)??null,readFileHead:(path,n)=>files.has(path)?files.get(path).slice(0,n):null,
+  readFile:path=>files.get(path)??null,readFileHead:(path,n)=>(files.get(path)??null)?.slice(0,n),
   writeFileAtomic:(path,text)=>{files.set(path,text);return true},makeDirs:()=>true,lockFile:()=> 'lock',unlockFile:()=>true,
   dataDir:()=>'/instance',fs:{expandHome:()=>{throw new Error('home alias must not be used')}},fetchStart:()=>JSON.stringify({jobId:'fetch'}),
   awaitJob:(job,then)=>then({status:200,body:JSON.stringify(replies.shift())}),exec:{close:()=>{}}});
@@ -387,227 +382,4 @@ test('body read failure retains final partial chunks, ends quietly and permits t
  late.plugin.profileOpen('late-error','coding');late.plugin.profileSend('late-error','one');late.plugin.profilePump('late-error');
  assert.deepEqual(JSON.parse(JSON.stringify(late.plugin.completedUsage('late-error'))),[]);
  assert.equal(late.plugin.profilePoll('late-error').messages.at(-1).systemSubtype,'turn_stop_reason');
-});
-
-
-test('ordered prompt layers preserve opaque host context and replace only idle custom text',()=>{
- const f=fixture([reply('one'),reply('two'),reply('three')]);const p=f.plugin;
- f.config.profiles[0]={...profile,systemPrompt:'opaque-profile-931',context:'opaque-project-381'};
- openBound(f,'layered');p.sendMessage('layered','one');
- const first=f.requests[0].messages[0].content;
- for(const fragment of ['opaque-profile-931','opaque-project-381','opaque-host-layered','layered','/project','fixture'])assert.ok(first.includes(fragment));
- assert.ok(first.indexOf('opaque-host-layered')<first.indexOf('opaque-profile-931'));
- assert.throws(()=>p.setSessionPrompt('layered',{customPrompt:'opaque-next-729'}),/idle/);
- p.pump('layered');p.setSessionPrompt('layered',{customPrompt:'opaque-next-729'});p.sendMessage('layered','two');
- const second=f.requests[1].messages[0].content;
- assert.ok(second.includes('opaque-host-layered'));assert.ok(second.includes('opaque-next-729'));assert.equal(second.includes('opaque-profile-931'),false);
- p.pump('layered');p.setSessionPrompt('layered',{customPrompt:'opaque-full-271',promptMode:'full_custom'});p.sendMessage('layered','three');
- assert.equal(f.requests[2].messages[0].content,'opaque-full-271');assert.deepEqual(f.requests[2].tools,f.requests[1].tools);
- p.pump('layered');assert.throws(()=>p.setSessionPrompt('layered',{hostContext:'forged'}),/replaceable/);
- assert.throws(()=>p.setSessionPrompt('layered',{promptMode:'guessed'}),/mode/);
- assert.throws(()=>p.openSession({tabId:'ambiguous',config:{profile:'coding',systemPrompt:'old'}}),/customPrompt/);
- const composed=p.__test.composedPrompt({...profile,hostContext:'opaque-host-529',customPrompt:'opaque-custom-865'},['read_file']);
- assert.deepEqual(composed.layers.map(layer=>layer.name),['base','host','custom']);
- assert.equal(composed.text.includes('write_file'),false);assert.equal(composed.text.includes('shell:'),false);
- assert.throws(()=>p.__test.composedPrompt({...profile,customPrompt:'x'.repeat(262145)},[]),/limit/);
-});
-
-test('effective native catalog requires own context, per-tool permission and host grant',()=>{
- const t=fixture().plugin.__test;
- const owned={...profile,allow:['shell','tab_list','send','notify','agent_spawn','mem_save'],ownTab:{id:'actual-caller',bindingNonce:'nonce'},targets:{tabs:['inside'],providers:['codex'],memoryAreas:['project']}};
- assert.equal(t.offeredTools(owned).includes('send'),true);assert.equal(t.offeredTools({...owned,allow:['send']}).includes('send'),true);
- for(const denied of [{...owned,ownTab:undefined},{...owned,readOnly:true},{...owned,deny:['shell']}])assert.equal(t.offeredTools(denied).includes('send'),false);
- assert.equal(t.offeredTools(owned,false).includes('send'),false);
- assert.equal(t.offeredTools({...owned,targets:{}}).includes('send'),false);
- assert.equal(t.offeredTools({...owned,readOnly:true}).includes('tab_list'),true);
- assert.throws(()=>t.domiosCommand(owned,'send',{tab:'foreign',text:'opaque'}),/scope/);
- assert.throws(()=>t.domiosCommand(owned,'send',{tab:'inside',text:'opaque',env:'forged'}),/argument/);
- assert.throws(()=>t.domiosCommand(owned,'notify',{title:'x',text:'y',caller:'forged'}),/argument/);
- const read=fixture([reply('plain')]);read.config.profiles[0]={...profile,allow:['tab_list'],ownTab:owned.ownTab};
- read.plugin.profileOpen('unbound-native','coding');read.plugin.profileSend('unbound-native','inspect');
- assert.equal(read.requests[0].tools,undefined);
-});
-
-test('fallback call identity changes by run and round and malformed batches execute nothing',()=>{
- const f=fixture([reply('',[call(undefined,'write_file',{path:'fallback.txt',expected:'',content:'one'})]),reply('',[call(undefined,'edit_file',{path:'fallback.txt',expected:'one',old:'one',new:'two'})]),reply('done')]);
- const p=f.plugin;p.profileOpen('fallback','coding');p.profileSend('fallback','update');for(let i=0;i<6;i++)p.profilePump('fallback');
- assert.equal(f.files.get('/project/fallback.txt'),'two');
- const history=JSON.parse(f.files.get('/instance/rotterdom/session-fallback.json'));
- const keys=Object.keys(history.ledger);assert.equal(keys.length,2);assert.notEqual(keys[0],keys[1]);
- assert.ok(keys[0].includes('run_1_round_1'));assert.ok(keys[1].includes('run_1_round_2'));
- const bad=fixture([reply('',[call('good','write_file',{path:'bad.txt',expected:'',content:'bad'}),{id:'bad',type:'function',function:{name:'write_file',arguments:'{"path":'}}])]);
- bad.plugin.profileOpen('malformed-batch','coding');bad.plugin.profileSend('malformed-batch','x');bad.plugin.profilePump('malformed-batch');
- assert.equal(bad.files.has('/project/bad.txt'),false);assert.equal(bad.plugin.profilePoll('malformed-batch').messages.at(-1).systemSubtype,'turn_stop_reason');
- assert.throws(()=>p.__test.finishToolCalls([{index:0,name:'read_file',args:'{}'}]),/identity/);
-});
-
-test('native result boundary waits for sibling results and consumes one original follow-up',()=>{
- const f=fixture([reply('',[call('native','tab_list',{}),call('sibling','read_file',{path:'read.txt'})]),reply('finished'),reply('fresh')]);
- f.config.profiles[0]={...profile,allow:['tab_list','read_file'],readOnly:true};f.files.set('/project/read.txt','opaque-file');
- const p=f.plugin;openBound(f,'boundary');
- const initial=p.inboundBoundary('boundary');assert.equal(initial.kind,'idle');assert.equal(initial.run,1);assert.equal(initial.round,0);
- const accepted=consume(p,'boundary',initial,[{sendId:'initial-original',text:'opaque-initial'}]);assert.equal(accepted.state,'consumed');
- assert.equal(p.poll('boundary').messages.at(-1).id,'initial-original');
- p.pump('boundary');p.pump('boundary');assert.equal(p.inboundBoundary('boundary'),null);
- p.pump('boundary');assert.equal(p.inboundBoundary('boundary'),null);p.pump('boundary');const ready=p.inboundBoundary('boundary');assert.equal(ready.kind,'domios_result');assert.equal(ready.callId,'native');
- const rows=p.poll('boundary').messages;
- assert.equal(rows.find(row=>row.id===ready.resultId).toolId,'native');
- assert.equal(rows.filter(row=>row.type==='tool_result').length,2);
- const claim={sendId:'followup-original',text:'opaque-followup'};
- const consumed=consume(p,'boundary',ready,[claim]);assert.equal(consumed.state,'consumed');assert.deepEqual(JSON.parse(JSON.stringify(consumed.sendIds)),['followup-original']);
- assert.equal(p.poll('boundary').messages.at(-1).id,'followup-original');
- assert.equal(consume(p,'boundary',ready,[claim]).state,'consumed');
- assert.equal(consume(p,'boundary',ready,[{...claim,text:'changed'}]).state,'refused_before_acceptance');
- assert.equal(p.poll('boundary').messages.filter(row=>row.id==='followup-original').length,1);
- p.pump('boundary');const request=f.requests[1].messages;
- assert.deepEqual(request.slice(-3).map(turn=>turn.role),['tool','tool','user']);assert.equal(request.at(-1).content,'opaque-followup');
- p.pump('boundary');const idle=p.inboundBoundary('boundary');assert.equal(idle.run,2);assert.equal(idle.round,0);
- consume(p,'boundary',idle,[{sendId:'fresh-original',text:'opaque-fresh'}]);p.pump('boundary');p.pump('boundary');
- assert.equal(p.inboundBoundaryStatus('boundary',ready.boundaryId).state,'consumed');
- assert.equal(f.requests.length,3);assert.equal(p.poll('boundary').done,true);
-});
-
-test('uncertain context persistence freezes then reconciles without replaying payload',()=>{
- for(const persisted of [false,true]) {
-  const f=fixture([reply('answer')]);const p=f.plugin,id=persisted?'uncertain-written':'uncertain-absent';openBound(f,id);
-  const ready=p.inboundBoundary(id),write=f.host.writeFileAtomic;
-  f.host.writeFileAtomic=(path,body)=>{if(persisted)write(path,body);return false};
-  const outcome=consume(p,id,ready,[{sendId:`original-${id}`,text:'opaque'}]);assert.equal(outcome.state,'unknown');
-  assert.equal(p.inboundBoundary(id),null);assert.throws(()=>p.sendMessage(id,'retry'),/busy/);assert.equal(f.requests.length,0);
-  f.host.writeFileAtomic=write;const status=p.inboundBoundaryStatus(id,ready.boundaryId);
-  assert.equal(status.state,persisted?'consumed':'unknown');
-  if(persisted){assert.equal(p.poll(id).messages.at(-1).id,`original-${id}`);p.pump(id);p.pump(id);assert.equal(f.requests.length,1)}
- }
-});
-
-test('native stdin tools never repeat uncertain defaults or self aliases under new ids',()=>{
- const calls=[call('send-once','send',{tab:'self',text:'$(opaque)'}),call('notify-once','notify',{title:'opaque-title',text:'opaque-notice'})];
- const again=[call('send-again','send',{text:'$(opaque)',tab:'no-replay'}),call('notify-again','notify',{severity:'info',level:'verbose',text:'opaque-notice',title:'opaque-title'}),call('send-once','send',{tab:'self',text:'changed'})];
- const f=fixture([reply('',calls),reply('',again),reply('finished')]);f.config.profiles[0]={...profile,allow:['send','notify'],targets:{tabs:['self']}};
- const starts=[];f.host.exec.start=opts=>{starts.push(opts);return {jobId:`native-${starts.length}`}};
- f.host.exec.poll=job=>job==='native-1'?{done:true,code:0,stdout:JSON.stringify({result:{ok:true,bytes_written:true,delivery:'pending',send_id:'retained'}})}:{done:true,error:'outcome unconfirmed'};
- const p=f.plugin;openBound(f,'no-replay');p.sendMessage('no-replay','one');for(let i=0;i<12;i++)advance(p,'no-replay');
- assert.equal(starts.length,2);assert.equal(p.poll('no-replay').done,true);
- for(const start of starts){assert.equal(start.env,undefined);assert.ok(['$(opaque)','opaque-notice'].includes(start.stdin));assert.equal(start.bin,'/instance/bin/codeterm');assert.equal(start.args.some(arg=>arg==='$(opaque)'||arg==='opaque-notice'),false);assert.ok(start.args.includes('--from-pad'))}
- assert.equal([...f.files.keys()].some(path=>path.startsWith('/pad/')),false);
- const history=JSON.parse(f.files.get('/instance/rotterdom/session-no-replay.json'));
- assert.equal(history.ledger['send-once'].state,'claimed');
- assert.equal(history.ledger['notify-once'].state,'claimed');
-});
-
-
-test('native process start uncertainty prevents a second identical effect',()=>{
- const f=fixture([reply('',[call('first','notify',{title:'opaque',text:'notice'})]),reply('',[call('second','notify',{title:'opaque',text:'notice'})]),reply('done')]);
- f.config.profiles[0]={...profile,allow:['shell','notify']};let starts=0;
- f.host.exec.start=()=>{starts++;throw new Error('injected start failure')};
- const p=f.plugin;openBound(f,'uncertain-start');p.sendMessage('uncertain-start','one');for(let i=0;i<8;i++)advance(p,'uncertain-start');
- assert.equal(starts,1);assert.equal(p.poll('uncertain-start').done,true);
- assert.equal(JSON.parse(f.files.get('/instance/rotterdom/session-uncertain-start.json')).ledger.first.state,'claimed');
-});
-
-test('session prompt replacement survives reload and explicit opening input replaces it',()=>{
- const f=fixture([reply('one'),reply('two')]),p=f.plugin;
- openBound(f,'prompt-reload');p.setSessionPrompt('prompt-reload',{customPrompt:'opaque-persisted',promptMode:'full_custom'});p.closeSession('prompt-reload');
- openBound(f,'prompt-reload');p.sendMessage('prompt-reload','one');p.pump('prompt-reload');
- assert.equal(f.requests[0].messages[0].content,'opaque-persisted');p.closeSession('prompt-reload');
- openBound(f,'prompt-reload',{customPrompt:'opaque-explicit',promptMode:'normal'});p.sendMessage('prompt-reload','two');p.pump('prompt-reload');
- assert.ok(f.requests[1].messages[0].content.includes('opaque-host-prompt-reload'));assert.ok(f.requests[1].messages[0].content.includes('opaque-explicit'));assert.equal(f.requests[1].messages[0].content.includes('opaque-persisted'),false);
-});
-
-
-test('paused native boundary reload retains exact result identity and releases without tool replay',()=>{
- const first=fixture([reply('',[call('persisted-native','tab_list',{})])]);first.config.profiles[0]={...profile,allow:['tab_list'],readOnly:true};
- openBound(first,'boundary-reload');first.plugin.sendMessage('boundary-reload','one');first.plugin.pump('boundary-reload');first.plugin.pump('boundary-reload');
- const ready=first.plugin.inboundBoundary('boundary-reload'),snapshot=new Map(first.files);assert.equal(ready.kind,'domios_result');
- const resumed=fixture([reply('resumed')]);resumed.config.profiles[0]={...profile,allow:['tab_list'],readOnly:true};for(const [path,body] of snapshot)resumed.files.set(path,body);
- let executions=0;resumed.host.exec.start=()=>{executions++;return {jobId:'unexpected'}};openBound(resumed,'boundary-reload');
- const restored=resumed.plugin.inboundBoundary('boundary-reload');assert.equal(restored.callId,ready.callId);assert.equal(restored.resultId,ready.resultId);
- assert.equal(resumed.plugin.poll('boundary-reload').messages.find(row=>row.id===restored.resultId).toolId,'persisted-native');
- assert.equal(consume(resumed.plugin,'boundary-reload',restored).state,'released');assert.equal(consume(resumed.plugin,'boundary-reload',restored).state,'released');
- resumed.plugin.pump('boundary-reload');resumed.plugin.pump('boundary-reload');assert.equal(executions,0);assert.equal(resumed.requests.length,1);assert.equal(resumed.plugin.poll('boundary-reload').done,true);
-});
-
-test('history uses the host bounded-read ceiling and refuses oversized stored data',()=>{
- const f=fixture(),p=f.plugin;let reads=0;
- const read=f.host.readFileHead;f.host.readFileHead=(path,n)=>{assert.ok(n<=1024*1024);reads++;return read(path,n)};
- openBound(f,'storage-bound');p.closeSession('storage-bound');openBound(f,'storage-bound');assert.ok(reads>0);
- const path='/instance/rotterdom/session-storage-bound.json';p.closeSession('storage-bound');
- const oversized='x'.repeat(1024*1024);f.files.set(path,oversized);assert.throws(()=>openBound(f,'storage-bound'),/history exceeds/);assert.equal(f.files.get(path),oversized);
-});
-
-
-test('positional session binding admits 32 claims and refusal preserves requested identity',()=>{
- const f=fixture(),p=f.plugin;openBound(f,'positional');const ready=p.inboundBoundary('positional');
- const wrong={...ready,boundaryId:'requested-foreign',run:17,bindingNonce:'foreign'};const refused=consume(p,'positional',wrong,[{sendId:'refused',text:'opaque'}]);
- assert.equal(refused.state,'refused_before_acceptance');assert.equal(refused.sessionId,'positional');assert.equal(refused.boundaryId,'requested-foreign');assert.equal(refused.run,17);assert.equal(refused.bindingNonce,'foreign');
- const claims=Array.from({length:32},(_,i)=>({sendId:`batch-${i}`,text:'x'.repeat(1024)}));
- assert.equal(consume(p,'positional',ready,[...claims,{sendId:'too-many',text:'x'}]).state,'refused_before_acceptance');
- assert.equal(consume(p,'positional',ready,claims.map((claim,i)=>i?claim:{...claim,text:claim.text+'x'})).state,'refused_before_acceptance');
- assert.equal(consume(p,'positional',ready,claims).state,'consumed');assert.equal(p.poll('positional').messages.length,32);
- const busy=consume(p,'positional',{...ready,boundaryId:'busy-request'},[]);assert.equal(busy.state,'refused_before_acceptance');assert.equal(busy.sessionId,'positional');assert.equal(busy.boundaryId,'busy-request');
- const {state,...identity}=ready;assert.equal(p.consumeInboundBoundary('positional',{...identity,sessionId:'foreign',claims:[]}).state,'refused_before_acceptance');
-});
-
-test('native argv keeps option-looking labels literal and sends payloads only through stdin',()=>{
- const f=fixture(),t=f.plugin.__test,owned={...profile,allow:['send','notify','agent_spawn','mem_save'],ownTab:{id:'own',bindingNonce:'nonce'},targets:{tabs:['self'],providers:['codex'],memoryAreas:['project']}};
- const spawn=t.domiosCommand(owned,'agent_spawn',{provider:'codex',description:'--task-file',model:'--json',task:'opaque-task'});
- assert.ok(spawn.args.includes('--description=--task-file'));assert.ok(spawn.args.includes('--model=--json'));assert.equal(spawn.args[spawn.args.indexOf('--task-file')+1],'-');assert.equal(spawn.stdin,'opaque-task');
- const mem=t.domiosCommand(owned,'mem_save',{kind:'note',area:'project',title:'--body-file',text:'opaque-note'});assert.ok(mem.args.includes('--title=--body-file'));assert.equal(mem.args.at(-1),'-');assert.equal(mem.args.includes('--body-file'),false);assert.equal(mem.stdin,'opaque-note');
- const send=t.domiosCommand(owned,'send',{tab:'self',text:'opaque-send'});assert.equal(send.args[send.args.indexOf('--tab')+1],'own');assert.equal(send.args[send.args.indexOf('--from-pad')+1],'-');assert.equal(send.stdin,'opaque-send');
-});
-
-test('only a sent CLI receipt opens a native send boundary; pending continues without a pause',()=>{
- for(const delivery of ['sent','pending']){
-  const f=fixture([reply('',[call('send-call','send',{tab:'self',text:'opaque'})]),reply('done')]),p=f.plugin,id=`receipt-${delivery}`;
-  f.config.profiles[0]={...profile,allow:['send'],targets:{tabs:['self']}};
-  f.host.exec.poll=()=>({done:true,code:0,stdout:JSON.stringify({result:{ok:true,bytes_written:true,delivery}})});
-  f.host.writeFileAtomic=(path,body)=>{assert.equal(path.startsWith('/pad/'),false);f.files.set(path,body);return true};
-  openBound(f,id);p.sendMessage(id,'one');p.pump(id);p.pump(id);
-  const ready=p.inboundBoundary(id);
-  if(delivery==='sent'){assert.equal(ready.kind,'domios_result');consume(p,id,ready);p.pump(id)}else{assert.equal(ready,null);assert.equal(p.poll(id).messages.at(-1).toolInterrupted,true)}
-  p.pump(id);assert.equal(p.poll(id).done,true);assert.equal(f.requests.length,2);
-  const record=JSON.parse(f.files.get(`/instance/rotterdom/session-${id}.json`)).ledger['send-call'];assert.equal(record.state,delivery==='sent'?'completed':'claimed');
- }
- const t=fixture().plugin.__test;
- for(const receipt of [{ok:false,bytes_written:true,delivery:'sent'},{ok:true,bytes_written:false,delivery:'sent'},{bytes_written:true,delivery:'sent'}])assert.equal(t.nativeOutcome('send',{code:0,stdout:JSON.stringify({result:receipt})}),'unconfirmed');
-});
-
-test('shell and file effects retain canonical cross-id claims after uncertain execution',()=>{
- for(const tool of ['shell','write_file']){
-  const args=tool==='shell'?{command:'opaque-command'}:{path:'uncertain.txt',content:'opaque',expected:''};
-  const f=fixture([reply('',[call('original',tool,args)]),reply('',[call('new-id',tool,Object.fromEntries(Object.entries(args).reverse()))]),reply('done')]);let effects=0;
-  if(tool==='shell'){f.host.exec.start=()=>{effects++;return {jobId:'shell'}};f.host.exec.poll=()=>({done:true,code:1,stdout:'partial'})}
-  else{const write=f.host.writeFileAtomic;f.host.writeFileAtomic=(path,body)=>{if(path==='/project/uncertain.txt'){effects++;return false}return write(path,body)}}
-  const p=f.plugin,id=`uncertain-${tool.replace('_','-')}`;p.profileOpen(id,'coding');p.profileSend(id,'one');for(let i=0;i<8;i++)p.profilePump(id);
-  assert.equal(effects,1);assert.equal(p.profilePoll(id).done,true);assert.equal(JSON.parse(f.files.get(`/instance/rotterdom/session-${id}.json`)).ledger.original.state,'claimed');
- }
-});
-
-
-test('schema-invalid effectful calls produce recoverable results and keep siblings in both loops',()=>{
- for(const mode of ['chat','task']){
-  const replies=[reply('',[
-   call('missing','write_file',{path:'missing.txt',content:'must-not-write'}),
-   call('extra','write_file',{path:'extra.txt',content:'must-not-write',expected:'',surprise:'refuse'}),
-   call('sibling','write_file',{path:'sibling.txt',content:'written-once',expected:''}),
-  ]),reply('{"finished":true}')];
-  const f=fixture(replies),p=f.plugin;let historyId;
-  if(mode==='chat'){
-   historyId='invalid-effect-chat';p.profileOpen(historyId,'coding');p.profileSend(historyId,'one');
-   for(let i=0;i<8&&!p.profilePoll(historyId).done;i++)p.profilePump(historyId);
-   assert.equal(p.profilePoll(historyId).done,true);assert.equal(p.profilePoll(historyId).messages.at(-1).content,'{"finished":true}');
-  }else{
-   f.host.fetchStart=()=>JSON.stringify({jobId:'fetch'});f.host.awaitJob=(job,then)=>then({status:200,body:JSON.stringify(replies.shift())});
-   const result=p.runAgentTask({runId:'invalid-effect-task',tabId:'owner',workspaceId:'workspace',profile:'coding',task:'write',input:'',timeoutMs:10000,maxTokens:1000,maxTurns:4});
-   assert.equal(result.status,'done');assert.equal(result.output.finished,true);historyId='task_invalid-effect-task';
-  }
-  assert.equal(f.files.has('/project/missing.txt'),false);assert.equal(f.files.has('/project/extra.txt'),false);
-  assert.equal(f.files.get('/project/sibling.txt'),'written-once');assert.equal(f.writes.filter(path=>path==='/project/sibling.txt').length,1);
-  const history=JSON.parse(f.files.get(`/instance/rotterdom/session-${historyId}.json`));
-  assert.deepEqual(Object.keys(history.ledger),['missing','extra','sibling']);
-  for(const id of ['missing','extra','sibling'])assert.equal(history.ledger[id].state,'completed');
-  const results=history.turns.filter(turn=>turn.role==='tool');assert.equal(results.length,3);
-  for(const result of results.slice(0,2)){assert.ok(JSON.parse(result.content).error);assert.equal(result.content.includes('unconfirmed'),false)}
-  assert.equal(JSON.parse(results[2].content).written,true);
- }
 });

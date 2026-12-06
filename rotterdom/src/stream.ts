@@ -1,5 +1,4 @@
 import type { ChatTurn, NativeToolCall } from "./types";
-import { finishToolCalls } from "./toolwire";
 import type { UsageTokens } from "@codeterm/plugin-sdk";
 
 export function usageTokens(value: unknown): UsageTokens | undefined {
@@ -22,7 +21,6 @@ export class CompletionStream {
   private tokens: number | null = null;
   private usage?: UsageTokens;
   private calls: { id: string; name: string; args: string }[] = [];
-  constructor(private readonly scope?: string) {}
   content = "";
   summary(): { finish: string; calls: number } { return { finish: this.finish ?? "pending", calls: this.calls.length }; }
 
@@ -84,7 +82,12 @@ export class CompletionStream {
   }
   result(): { turn: ChatTurn; tokens: number; usage?: UsageTokens } {
     if (this.buffer || this.data.length || !this.ended || !this.finish || this.tokens === null) throw new Error("incomplete stream or missing usage");
-    const calls: NativeToolCall[] = finishToolCalls(this.calls.map((call,index) => ({ index, id: call.id || undefined, name: call.name, args: call.args })), this.scope);
+    const ids = new Set<string>(); const calls: NativeToolCall[] = [];
+    for (let i = 0; i < this.calls.length; i++) {
+      const c = this.calls[i];
+      if (!c || !c.id || !c.name || !c.args || ids.has(c.id)) throw new Error("invalid tool call");
+      ids.add(c.id); calls.push({ id: c.id, name: c.name, arguments: c.args });
+    }
     if ((this.finish === "tool_calls") !== (calls.length > 0)) throw new Error("tool call finish mismatch");
     if (this.finish === "length" && !this.content && !calls.length) throw new Error("response budget exhausted before visible output");
     return { turn: { role: "assistant", content: this.content, ...(calls.length ? { toolCalls: calls } : {}) }, tokens: this.tokens, ...(this.usage ? { usage: this.usage } : {}) };

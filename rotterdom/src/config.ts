@@ -1,5 +1,4 @@
-import type { Endpoint, Profile, PromptMode } from "./types";
-import { withPromptSettings } from "./prompt";
+import type { Endpoint, Profile } from "./types";
 import { predefinedProfiles } from "./profiles";
 export interface Settings { endpoints: Endpoint[]; profiles: Profile[]; defaultProfile?: string; decision?: { profile?: string }; root?: string; model?: string }
 export function settings(): Settings {
@@ -19,13 +18,12 @@ export function settings(): Settings {
   }
   return value;
 }
-export function resolve(id?: string, model?: string, customPrompt?: string, hostContext?: string, promptMode?: PromptMode): { profile: Profile; endpoint: Endpoint } {
+export function resolve(id?: string, model?: string, systemPrompt?: string): { profile: Profile; endpoint: Endpoint } {
   const s = settings();
   const p = s.profiles.find(p => p.id === (id || s.defaultProfile));
   if (!p) throw new Error("unknown profile");
-  const profile = withPromptSettings({ ...p, model: model || p.model, ownTab: undefined, hostContext: undefined }, {
-    ...(customPrompt === undefined ? {} : { customPrompt }), hostContext, ...(promptMode === undefined ? {} : { promptMode }),
-  });
+  const profile: Profile = { ...p, model: model || p.model,
+    systemPrompt: systemPrompt === undefined ? p.systemPrompt : systemPrompt };
   const endpoint = s.endpoints.find(e => e.id === p.endpoint);
   if (!endpoint || typeof endpoint.baseUrl !== "string" || !Array.isArray(endpoint.models)) throw new Error("unknown or invalid endpoint");
   if (!endpoint.models.includes(profile.model)) throw new Error("model is not configured on the selected profile endpoint");
@@ -34,10 +32,6 @@ export function resolve(id?: string, model?: string, customPrompt?: string, host
   for (const [key, ceiling] of [["tokens", 1000000], ["turns", 100], ["deadlineMs", 3600000]] as const) {
     const budget = profile.budgets?.[key];
     if (!Number.isInteger(budget) || budget <= 0 || budget > ceiling) throw new Error(`invalid ${key} budget`);
-  }
-  if (profile.context !== undefined && (typeof profile.context !== "string" || profile.context.length > 16384)) throw new Error("project context exceeds limit");
-  if (profile.targets) for (const values of Object.values(profile.targets)) {
-    if (!Array.isArray(values) || values.length > 128 || values.some(value => typeof value !== "string" || !value || value.length > 256 || value.startsWith("-") || /[\x00-\x1f]/.test(value))) throw new Error("invalid target scope");
   }
   if (profile.params) {
     for (const [key, value] of Object.entries(profile.params)) {

@@ -2,32 +2,24 @@ import { defineProviderIo, type HostIoSteps } from "@codeterm/plugin-sdk";
 import decisionModel from "./decision";
 import * as harness from "./harness";
 import { resolve, settings } from "./config";
-import type { Profile, PromptMode } from "./types";
 import type { ChatBackendOpenSessionCtx } from "@codeterm/plugin-sdk";
 import { permitted, offeredTools, relativePath, inside, edited, globPattern } from "./policy";
 import { request, response } from "./adapters";
-import { callSignature, claim, complete, recover } from "./history";
-import { finishToolCalls, mergeToolParts, toolCallScope } from "./toolwire";
+import { claim, complete, recover } from "./history";
+import { finishToolCalls, mergeToolParts } from "./toolwire";
 import { predefinedProfiles } from "./profiles";
-import { composedPrompt } from "./prompt";
-import { TOOL_SPECS } from "./toolspec";
-import { domiosCommand, nativeOutcome } from "./domios";
+import { domiosCommand } from "./domios";
 import { runAgentTask, abortAgentTask } from "./agent";
 export default defineProviderIo({
   ...decisionModel,
   runAgentTask,
   abortAgentTask,
   *openSession(ctx: ChatBackendOpenSessionCtx): HostIoSteps<{ sessionId: string; }> {
-    const config = (ctx.config || {}) as { profile?: string; preset?: string; model?: string; customPrompt?: string; promptMode?: PromptMode };
-    if ("systemPrompt" in config) throw new Error("session custom text must use customPrompt");
-    const opening=ctx as ChatBackendOpenSessionCtx & {customPrompt?:string;promptMode?:PromptMode;bindingNonce?:string};
+    const config = (ctx.config || {}) as { profile?: string; preset?: string; model?: string; systemPrompt?: string };
     if (ctx.mode === "watcher") throw new Error("watcher mode is unsupported");
     const selected = resolve(config.profile || ctx.preset || config.preset, ctx.model || config.model,
-      opening.customPrompt ?? config.customPrompt, ctx.systemPrompt, opening.promptMode ?? config.promptMode);
-    if (opening.bindingNonce !== undefined && (typeof opening.bindingNonce !== "string" || !opening.bindingNonce || opening.bindingNonce.length > 256)) throw new Error("invalid host session binding");
-    const ownTab:Profile["ownTab"]=opening.bindingNonce ? {id:ctx.tabId,bindingNonce:opening.bindingNonce} : undefined;
-    const customPrompt=opening.customPrompt ?? config.customPrompt,promptMode=opening.promptMode ?? config.promptMode;
-    return { sessionId: (yield* harness.open(ctx.tabId, selected.profile, selected.endpoint, "auto",ownTab,{...(customPrompt !== undefined ? {customPrompt}:{}),...(promptMode !== undefined ? {promptMode}:{})})) };
+      ctx.systemPrompt === undefined ? config.systemPrompt : ctx.systemPrompt);
+    return { sessionId: (yield* harness.open(ctx.tabId, selected.profile, selected.endpoint, "auto")) };
   },
   sendMessage: harness.send,
   pump: harness.pump,
@@ -35,17 +27,13 @@ export default defineProviderIo({
   closeSession: harness.close,
   sessionInfo: harness.info,
   completedUsage: harness.completedUsage,
-  inboundBoundary: harness.inboundBoundary,
-  consumeInboundBoundary: harness.consumeInboundBoundary,
-  inboundBoundaryStatus: harness.inboundBoundaryStatus,
-  setSessionPrompt: harness.setSessionPrompt,
   setModel: harness.setModel,
   listModels() {
     const s = settings();
     return [...new Set(s.endpoints.flatMap(e => e.models))].map(id => ({ id, displayName: id }));
   },
   listPresets() { return settings().profiles.map(p => ({ id: p.id, name: p.name })); },
-  __test: defineProviderIo({ permitted, offeredTools, relativePath, inside, edited, globPattern, request, response, callSignature, claim, complete, recover, finishToolCalls, mergeToolParts, toolCallScope, composedPrompt, TOOL_SPECS, predefinedProfiles, domiosCommand, nativeOutcome, historyTurns: harness.historyTurns }, () => host.io),
+  __test: defineProviderIo({ permitted, offeredTools, relativePath, inside, edited, globPattern, request, response, claim, complete, recover, finishToolCalls, mergeToolParts, predefinedProfiles, domiosCommand, historyTurns: harness.historyTurns }, () => host.io),
   *profileOpen(id: string, profile: string, resume = false): HostIoSteps<{ sessionId: string; }> {
     const selected = resolve(profile);
     return { sessionId: (yield* harness.open(id, selected.profile, selected.endpoint, resume)) };

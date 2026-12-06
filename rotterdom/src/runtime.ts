@@ -2,9 +2,8 @@ import { ioValue, type HostIoSteps, type HostIoResult } from "@codeterm/plugin-s
 import type { Profile } from "./types";
 import { checkToolArgs } from "./toolspec";
 import { edited, globPattern, inside, permitted, relativePath } from "./policy";
-import { EffectUnconfirmed } from "./history";
 import { startDomios } from "./domios";
-export type Pending = { jobId: string; domios?: true };
+export type Pending = { jobId: string };
 const MAX_FILE = 128 * 1024;
 export function* confinedPath(profile: Profile, name: string, writing = false): HostIoSteps<string> {
   const root = (yield* host.io.fs.canonicalPath(profile.root));
@@ -42,12 +41,10 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
     const windows = host.platform() === "windows";
     const cmd = windows ? `Set-Location -LiteralPath ${host.shell.quoteFor(root, "windows")}; if (!$?) { exit 1 }; ${a.command}`
       : `cd ${host.shell.quoteFor(root, host.platform())} && ${a.command}`;
-    let result:HostIoResult<"execStart">;
-    try { result = (yield* ioValue<HostIoResult<"execStart">>({ op: "execStart", options: { bin: windows ? "powershell" : "sh",
+    const result = (yield* ioValue<HostIoResult<"execStart">>({ op: "execStart", options: { bin: windows ? "powershell" : "sh",
       args: windows ? ["-NoProfile", "-NonInteractive", "-Command", cmd] : ["-c", cmd],
-      timeoutMs: Math.max(1, Math.min(120000, deadline - host.unixNowMs())) } })); }
-    catch { throw new EffectUnconfirmed(); }
-    if (!result.jobId) throw new EffectUnconfirmed();
+      timeoutMs: Math.max(1, Math.min(120000, deadline - host.unixNowMs())) } }));
+    if (!result.jobId) throw new Error(result.error || "shell start failed");
     return { jobId: result.jobId };
   }
   if (name === "read_file") return { content: (yield* read((yield* confinedPath(profile, a.path)))) };
@@ -59,15 +56,12 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
     if (unescape(encodeURIComponent(next)).length > MAX_FILE) throw new Error("write exceeds limit");
     const lock = (yield* host.io.fs.lockFile(path));
     if (!lock) throw new Error("file lock unavailable or denied by host");
-    let attempted=false;
     try {
       const content = (yield* host.io.fs.fileExists(path)) ? (yield* read(path)) : "";
       if (content !== a.expected) throw new Error("stale content");
-      attempted=true;
       if (!(yield* host.io.fs.writeFileAtomic(path, next))) throw new Error("write failed or denied by host");
       return { path: a.path, written: true };
-    } catch (error) { if (attempted) throw new EffectUnconfirmed();throw error; }
-    finally { try { yield* host.io.fs.unlockFile(lock); } catch (error) { if (attempted) throw new EffectUnconfirmed();throw error; } }
+    } finally { (yield* host.io.fs.unlockFile(lock)); }
   }
   if (name === "glob" || name === "search") {
     const pattern = globPattern(a.pattern || "**/*");

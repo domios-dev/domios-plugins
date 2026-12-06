@@ -40,24 +40,11 @@ export function mergeToolParts(into: ToolPart[], parts: ToolPart[]): void {
   }
 }
 
-export function toolCallScope(session: string, run: number, round: number): string {
-  if (!/^[A-Za-z0-9_-]{1,120}$/.test(session) || !Number.isSafeInteger(run) || run < 1 || !Number.isSafeInteger(round) || round < 1) throw new Error("invalid tool call scope");
-  return `${session}_run_${run}_round_${round}`;
-}
-export function finishToolCalls(parts: ToolPart[], scope?: string): NativeToolCall[] {
-  if (parts.length > 16) throw new Error("too many tool calls");
-  const ids = new Set<string>(), indexes = new Set<number>();
-  return [...parts].sort((a,b) => a.index-b.index).map(part => {
-    if (!part || !Number.isInteger(part.index) || part.index < 0 || part.index >= 16 || indexes.has(part.index) || !part.name || !/^[A-Za-z0-9_-]{1,128}$/.test(part.name)) throw new Error("invalid tool call");
-    indexes.add(part.index);
-    if (!part.id && (!scope || !/^[A-Za-z0-9_-]{1,220}$/.test(scope))) throw new Error("missing scoped tool identity");
-    const id = part.id || `call_${scope}_${part.index}`;
-    if (id.length > 256 || !/^[A-Za-z0-9_.:-]+$/.test(id) || ids.has(id)) throw new Error("invalid or duplicate tool identity");
-    ids.add(id);
-    const args = JSON.parse(part.args);
-    if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("invalid tool arguments");
-    return { id, name: part.name, arguments: part.args };
-  });
+export function finishToolCalls(parts: ToolPart[]): NativeToolCall[] {
+  return parts
+    .filter((x) => x.name)
+    .sort((a, b) => a.index - b.index)
+    .map((x) => ({ id: x.id || `call_${x.index}`, name: x.name as string, arguments: x.args.trim() || "{}" }));
 }
 
 export function openAiMessage(t: ChatTurn): Json {
