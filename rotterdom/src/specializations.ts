@@ -2,12 +2,15 @@ import { stateDir } from "../../shared/src/host-paths";
 import type { HostIoSteps } from "@codeterm/plugin-sdk";
 import bundledData from "./profiles.data.json";
 
-export type PromptMode = "normal" | "full_custom";
-export type ToolPolicy = "default" | "exclusive";
+export type SpecializationPromptMode = "normal" | "full_custom";
+export type PromptMode = SpecializationPromptMode;
+export type SpecializationContextMode = "compact" | "limited";
+export type SpecializationToolPolicy = "default" | "exclusive";
+export type ToolPolicy = SpecializationToolPolicy;
 export type SpecializationSource = "bundled" | "team" | `plugin:${string}`;
 export type ProfileSource = SpecializationSource | "user";
 
-/** Host-supplied identity facts for Layer 1 (mirrors @codeterm/plugin-sdk ctx.identity). */
+/** Host-supplied identity facts for Layer 1 (mirrors @codeterm/plugin-sdk SessionIdentity). */
 export interface SessionIdentity {
   tabId: string;
   teamId?: string;
@@ -17,7 +20,7 @@ export interface SessionIdentity {
 
 /** Sieve-aligned context management slot (mirrors @codeterm/plugin-sdk SpecializationContext). */
 export interface SpecializationContext {
-  mode: "compact" | "limited";
+  mode: SpecializationContextMode;
   windowTokens?: number;
   compactThreshold?: number;
   reserveOutputTokens?: number;
@@ -27,43 +30,35 @@ export interface SpecializationContext {
 }
 
 export interface SpecializationTools {
-  policy: ToolPolicy;
+  policy: SpecializationToolPolicy;
   allow: string[];
   deny?: string[];
 }
 
-export interface ExternalToolParam {
-  type: "string" | "number" | "boolean";
-  description?: string;
-  required?: boolean;
-  flag?: string;
-}
-
-export interface PluginVerbDescriptor {
-  pluginId: string;
+/** Host-verified plugin agent verb (mirrors @codeterm/plugin-sdk VerifiedPluginVerb). */
+export interface VerifiedPluginVerb {
+  plugin: string;
   verb: string;
-  description?: string;
-  readOnly?: boolean;
-  stdin?: boolean;
-  parameters?: Record<string, ExternalToolParam>;
+  usage: string;
+  readOnly: boolean;
 }
 
 /**
  * Host-validated specialization descriptor delivered via top-level `openSession(ctx.specialization)`.
- * Strict deny_unknown_fields, camelCase on the wire.
+ * Mirrors @codeterm/plugin-sdk SessionSpecialization; strict deny_unknown_fields, camelCase on the wire.
  */
 export interface SessionSpecialization {
   id: string;
   harness: string;
   source: SpecializationSource;
-  revision: number;
-  displayName: string;
-  summary: string;
+  revision?: number;
+  displayName?: string;
+  summary?: string;
   basePrompt?: string;
-  promptMode?: PromptMode;
+  promptMode?: SpecializationPromptMode;
   context?: SpecializationContext;
-  tools: SpecializationTools;
-  pluginVerbs?: readonly (string | PluginVerbDescriptor)[];
+  tools?: SpecializationTools;
+  pluginVerbs?: VerifiedPluginVerb[];
 }
 
 export interface BundledHarnessBase {
@@ -132,9 +127,26 @@ const PLUGIN_TOOL_RE = /^plugin:([a-z0-9][a-z0-9_-]{0,63}):([a-z0-9][a-z0-9_-]{0
 const BLUEPRINT_TOOL_RE = /^blueprint:([a-z0-9][a-z0-9_.:/-]{0,127})$/;
 const MCP_TOOL_RE = /^mcp:([a-z0-9][a-z0-9_.:-]{0,127})$/;
 const PLUGIN_SOURCE_RE = /^plugin:([a-z0-9][a-z0-9_-]{0,63})$/;
-const PARAM_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/;
-const FLAG_NAME_RE = /^--[a-z0-9][a-z0-9-]{0,63}$/;
 const SECRET_FIELD_RE = /(?:^|_)secret(?:$|s?$)|apikey|api_key|password|authorization|credential|(?:^|auth|access|bearer|api|refresh|secret)_?token$/i;
+const RESERVED_PLUGIN_SUBCOMMANDS = new Set([
+  "list",
+  "install",
+  "update",
+  "update-system",
+  "system-update",
+  "remove",
+  "channel",
+  "get",
+  "config",
+  "settings",
+  "validate",
+  "export",
+  "import",
+  "receiver-target",
+  "help",
+]);
+const RESERVED_BODY_FLAGS = new Set(["--from-pad", "--from-file", "--stdin", "--"]);
+const VERIFIED_PLUGIN_VERB_KEYS = new Set(["plugin", "verb", "usage", "readOnly"]);
 
 const SPECIALIZATION_KEYS = new Set([
   "id",
@@ -217,7 +229,10 @@ export function bundledProfileDefinitions(): BundledProfileDefinition[] {
 
 export function parseExternalToolRef(name: string): ExternalToolRef | null {
   const plugin = PLUGIN_TOOL_RE.exec(name);
-  if (plugin) return { kind: "plugin", pluginId: plugin[1], verb: plugin[2], toolName: name };
+  if (plugin) {
+    if (RESERVED_PLUGIN_SUBCOMMANDS.has(plugin[1])) return null;
+    return { kind: "plugin", pluginId: plugin[1], verb: plugin[2], toolName: name };
+  }
   const bp = BLUEPRINT_TOOL_RE.exec(name);
   if (bp) return { kind: "blueprint", ref: bp[1], toolName: name };
   const mcp = MCP_TOOL_RE.exec(name);
@@ -303,35 +318,27 @@ export function validateSpecializationContext(raw: unknown): SpecializationConte
   return raw as unknown as SpecializationContext;
 }
 
-export function normalizePluginVerbDescriptor(entry: unknown): PluginVerbDescriptor {
-  if (typeof entry === "string") {
-    const ref = parseExternalToolRef(entry);
-    if (!ref || ref.kind !== "plugin") throw new Error(`invalid plugin verb entry: ${entry}`);
-    return { pluginId: ref.pluginId, verb: ref.verb };
+export function validateVerifiedPluginVerb(entry: unknown): VerifiedPluginVerb {
+  if (!isPlainObject(entry)) throw new Error("invalid verified plugin verb");
+  assertAllowedKeys(entry, VERIFIED_PLUGIN_VERB_KEYS, "pluginVerb");
+  if (typeof entry.plugin !== "string" || !ID_RE.test(entry.plugin) || RESERVED_PLUGIN_SUBCOMMANDS.has(entry.plugin)) {
+    throw new Error("invalid plugin verb plugin id");
   }
-  if (!isPlainObject(entry)) throw new Error("invalid plugin verb descriptor");
-  if (typeof entry.pluginId !== "string" || !ID_RE.test(entry.pluginId)) throw new Error("invalid plugin verb pluginId");
-  if (typeof entry.verb !== "string" || !ID_RE.test(entry.verb)) throw new Error("invalid plugin verb name");
-  if (entry.description !== undefined && (typeof entry.description !== "string" || entry.description.length > 512)) {
-    throw new Error("invalid plugin verb description");
+  if (typeof entry.verb !== "string" || !ID_RE.test(entry.verb)) {
+    throw new Error("invalid plugin verb name");
   }
-  if (entry.readOnly !== undefined && typeof entry.readOnly !== "boolean") throw new Error("invalid plugin verb readOnly");
-  if (entry.stdin !== undefined && typeof entry.stdin !== "boolean") throw new Error("invalid plugin verb stdin");
-  if (entry.parameters !== undefined) {
-    if (!isPlainObject(entry.parameters)) throw new Error("invalid plugin verb parameters");
-    for (const [paramName, paramSpec] of Object.entries(entry.parameters)) {
-      if (!PARAM_NAME_RE.test(paramName) || !isPlainObject(paramSpec)) {
-        throw new Error(`invalid plugin verb parameter: ${paramName}`);
-      }
-      if (!["string", "number", "boolean"].includes(String(paramSpec.type))) {
-        throw new Error(`invalid parameter type for ${paramName}`);
-      }
-      if (paramSpec.flag !== undefined && (typeof paramSpec.flag !== "string" || !FLAG_NAME_RE.test(paramSpec.flag))) {
-        throw new Error(`invalid parameter flag for ${paramName}`);
-      }
-    }
+  if (typeof entry.usage !== "string" || entry.usage.length > 512) {
+    throw new Error("invalid plugin verb usage");
   }
-  return entry as unknown as PluginVerbDescriptor;
+  if (typeof entry.readOnly !== "boolean") {
+    throw new Error("invalid plugin verb readOnly");
+  }
+  return {
+    plugin: entry.plugin,
+    verb: entry.verb,
+    usage: entry.usage,
+    readOnly: entry.readOnly,
+  };
 }
 
 export function validateSpecialization(raw: unknown): SessionSpecialization {
@@ -340,13 +347,13 @@ export function validateSpecialization(raw: unknown): SessionSpecialization {
   if (typeof raw.id !== "string" || !ID_RE.test(raw.id)) throw new Error("invalid specialization id");
   if (raw.harness !== "rotterdom") throw new Error(`unsupported specialization harness: ${String(raw.harness)}`);
   if (!isValidSpecializationSource(raw.source)) throw new Error(`invalid specialization source: ${String(raw.source)}`);
-  if (!Number.isSafeInteger(raw.revision) || (raw.revision as number) <= 0) {
+  if (raw.revision !== undefined && (!Number.isSafeInteger(raw.revision) || (raw.revision as number) <= 0)) {
     throw new Error("invalid specialization revision");
   }
-  if (typeof raw.displayName !== "string" || !raw.displayName || raw.displayName.length > 128) {
+  if (raw.displayName !== undefined && (typeof raw.displayName !== "string" || !raw.displayName || raw.displayName.length > 128)) {
     throw new Error("invalid specialization displayName");
   }
-  if (typeof raw.summary !== "string" || raw.summary.length > 1024) {
+  if (raw.summary !== undefined && (typeof raw.summary !== "string" || raw.summary.length > 1024)) {
     throw new Error("invalid specialization summary");
   }
   if (raw.basePrompt !== undefined && (typeof raw.basePrompt !== "string" || byteLength(raw.basePrompt) > 128 * 1024)) {
@@ -357,16 +364,20 @@ export function validateSpecialization(raw: unknown): SessionSpecialization {
   }
   if (raw.context !== undefined) validateSpecializationContext(raw.context);
 
-  if (!isPlainObject(raw.tools)) throw new Error("invalid specialization tools");
-  assertAllowedKeys(raw.tools, TOOLS_KEYS, "specialization.tools");
-  if (raw.tools.policy !== "default" && raw.tools.policy !== "exclusive") {
-    throw new Error("invalid specialization tools.policy");
-  }
-  if (!Array.isArray(raw.tools.allow) || raw.tools.allow.some((t) => !isValidToolEntry(t, false))) {
-    throw new Error("invalid specialization tools.allow");
-  }
-  if (raw.tools.deny !== undefined && (!Array.isArray(raw.tools.deny) || raw.tools.deny.some((t) => !isValidToolEntry(t, true)))) {
-    throw new Error("invalid specialization tools.deny");
+  let allowTools: string[] = [];
+  if (raw.tools !== undefined) {
+    if (!isPlainObject(raw.tools)) throw new Error("invalid specialization tools");
+    assertAllowedKeys(raw.tools, TOOLS_KEYS, "specialization.tools");
+    if (raw.tools.policy !== "default" && raw.tools.policy !== "exclusive") {
+      throw new Error("invalid specialization tools.policy");
+    }
+    if (!Array.isArray(raw.tools.allow) || raw.tools.allow.some((t) => !isValidToolEntry(t, false))) {
+      throw new Error("invalid specialization tools.allow");
+    }
+    if (raw.tools.deny !== undefined && (!Array.isArray(raw.tools.deny) || raw.tools.deny.some((t) => !isValidToolEntry(t, true)))) {
+      throw new Error("invalid specialization tools.deny");
+    }
+    allowTools = raw.tools.allow as string[];
   }
 
   let verifiedPluginVerbs: Set<string> | null = null;
@@ -374,13 +385,13 @@ export function validateSpecialization(raw: unknown): SessionSpecialization {
     if (!Array.isArray(raw.pluginVerbs)) throw new Error("invalid specialization pluginVerbs");
     verifiedPluginVerbs = new Set();
     for (const item of raw.pluginVerbs) {
-      const normalized = normalizePluginVerbDescriptor(item);
-      verifiedPluginVerbs.add(`plugin:${normalized.pluginId}:${normalized.verb}`);
+      const normalized = validateVerifiedPluginVerb(item);
+      verifiedPluginVerbs.add(`plugin:${normalized.plugin}:${normalized.verb}`);
     }
   }
 
   // Every plugin:<id>:<verb> allowed by a specialization must be host-verified in pluginVerbs.
-  for (const name of raw.tools.allow as string[]) {
+  for (const name of allowTools) {
     const ref = parseExternalToolRef(name);
     if (ref?.kind === "plugin" && (!verifiedPluginVerbs || !verifiedPluginVerbs.has(name))) {
       throw new Error(`unverified plugin tool in specialization: ${name}`);
@@ -411,7 +422,7 @@ export interface EffectiveToolPolicyInput {
   knownBuiltIns: ReadonlySet<string>;
   builtInWriters: ReadonlySet<string>;
   filesystemWriters?: ReadonlySet<string>;
-  pluginVerbs?: ReadonlyMap<string, PluginVerbDescriptor>;
+  pluginVerbs?: ReadonlyMap<string, VerifiedPluginVerb>;
 }
 
 const DEFAULT_FS_WRITERS = new Set(["shell", "write_file", "edit_file"]);
@@ -461,129 +472,98 @@ export function resolveEffectiveTools(input: EffectiveToolPolicyInput): string[]
 }
 
 export function indexPluginVerbs(
-  entries?: readonly (string | PluginVerbDescriptor)[],
-): Map<string, PluginVerbDescriptor> {
-  const map = new Map<string, PluginVerbDescriptor>();
+  entries?: readonly VerifiedPluginVerb[],
+): Map<string, VerifiedPluginVerb> {
+  const map = new Map<string, VerifiedPluginVerb>();
   if (!entries) return map;
   for (const raw of entries) {
-    const desc = normalizePluginVerbDescriptor(raw);
-    map.set(`plugin:${desc.pluginId}:${desc.verb}`, desc);
+    const desc = validateVerifiedPluginVerb(raw);
+    map.set(`plugin:${desc.plugin}:${desc.verb}`, desc);
   }
   return map;
 }
 
-export function externalToolOpenAiSpec(name: string, verbDecl?: PluginVerbDescriptor): Record<string, unknown> {
+export function externalToolOpenAiSpec(name: string, verbDecl?: VerifiedPluginVerb): Record<string, unknown> {
   const ref = parseExternalToolRef(name);
   if (!ref || ref.kind !== "plugin") throw new Error(`unsupported external tool schema: ${name}`);
 
-  const properties: Record<string, unknown> = {};
-  const required: string[] = [];
-
-  if (verbDecl?.parameters && Object.keys(verbDecl.parameters).length) {
-    for (const [paramName, spec] of Object.entries(verbDecl.parameters)) {
-      properties[paramName] = {
-        type: spec.type,
-        ...(spec.description ? { description: spec.description } : {}),
-      };
-      if (spec.required) required.push(paramName);
-    }
-    if (verbDecl.stdin) {
-      properties.body = { type: "string", description: "Payload sent on stdin via --stdin." };
-    }
-  } else {
-    properties.args = {
-      type: "array",
-      items: { type: "string" },
-      description: "Positional or flag arguments passed directly as argv to the owning plugin.",
-    };
-    properties.body = {
-      type: "string",
-      description: "Optional payload delivered via --stdin.",
-    };
-  }
+  const description = verbDecl?.usage
+    ? `Invoke installed Domios plugin '${ref.pluginId}' verb '${ref.verb}' (${verbDecl.usage}) under the owning plugin's grants and policy.`
+    : `Invoke installed Domios plugin '${ref.pluginId}' verb '${ref.verb}' under the owning plugin's grants and policy.`;
 
   return {
     type: "function",
     function: {
       name,
-      description:
-        verbDecl?.description ||
-        `Invoke installed Domios plugin '${ref.pluginId}' verb '${ref.verb}' under the owning plugin's grants and policy.`,
+      description,
       parameters: {
         type: "object",
-        properties,
-        required,
+        properties: {
+          args: {
+            type: "array",
+            items: { type: "string" },
+            description: "Positional or flag arguments passed directly as argv to the owning plugin.",
+          },
+          body: {
+            type: "string",
+            description: "Optional payload delivered on stdin via --from-pad -.",
+          },
+        },
+        required: [],
         additionalProperties: false,
       },
     },
   };
 }
 
+function assertSafePluginArg(value: string, label: string): string {
+  if (value.includes("\0") || value.length > 32768) {
+    throw new Error(`invalid external tool argument: ${label}`);
+  }
+  if (
+    RESERVED_BODY_FLAGS.has(value) ||
+    value.startsWith("--from-pad=") ||
+    value.startsWith("--from-file=") ||
+    value.startsWith("--stdin=")
+  ) {
+    throw new Error(`forbidden body-source flag in external tool argument: ${label}`);
+  }
+  return value;
+}
+
 /**
- * Builds an argv+stdin command for `codeterm plugin <plugin-id> <verb> ...` (NEVER a shell string).
- * Runs strictly through the authenticated instance CLI under the owning plugin's own grants and policy.
+ * Builds the argv + stdin payload for the single Domios instance-CLI executor (`domios.ts`):
+ * `["--json", "plugin", <plugin-id>, <verb>, ...args, ("--from-pad", "-")]` with `stdin`.
+ * Never names or spawns a binary itself and never builds a shell string.
  */
-export function buildExternalPluginCommand(
+export function buildExternalPluginArgs(
   toolName: string,
   rawArgs: unknown,
-  verbDecl?: PluginVerbDescriptor,
 ): { args: string[]; stdin?: string } {
   const ref = parseExternalToolRef(toolName);
   if (!ref || ref.kind !== "plugin") throw new Error(`unsupported external tool: ${toolName}`);
   if (!isPlainObject(rawArgs)) throw new Error("arguments must be an object");
 
-  const args = ["plugin", ref.pluginId, ref.verb];
+  for (const key of Object.keys(rawArgs)) {
+    if (key !== "args" && key !== "body") throw new Error(`unknown external tool argument: ${key}`);
+  }
+
+  const args = ["--json", "plugin", ref.pluginId, ref.verb];
   let stdin: string | undefined;
 
-  const checkText = (value: string, label: string): string => {
-    if (value.includes("\0") || value.length > 32768) throw new Error(`invalid external tool argument: ${label}`);
-    return value;
-  };
-
-  if (verbDecl?.parameters && Object.keys(verbDecl.parameters).length) {
-    const allowedKeys = new Set(Object.keys(verbDecl.parameters));
-    if (verbDecl.stdin) allowedKeys.add("body");
-    for (const key of Object.keys(rawArgs)) {
-      if (!allowedKeys.has(key)) throw new Error(`unknown external tool argument: ${key}`);
+  if (rawArgs.args !== undefined) {
+    if (!Array.isArray(rawArgs.args) || rawArgs.args.length > 64) throw new Error("invalid args array");
+    for (const item of rawArgs.args) {
+      if (typeof item !== "string") throw new Error("external tool args must be strings");
+      args.push(assertSafePluginArg(item, "args"));
     }
-    for (const [paramName, spec] of Object.entries(verbDecl.parameters)) {
-      const value = rawArgs[paramName];
-      if (value === undefined) {
-        if (spec.required) throw new Error(`missing external tool argument: ${paramName}`);
-        continue;
-      }
-      if (typeof value !== spec.type) throw new Error(`invalid argument type for ${paramName}`);
-      if (spec.type === "number" && !Number.isFinite(value as number)) {
-        throw new Error(`non-finite argument for ${paramName}`);
-      }
-      const flag = spec.flag ?? `--${paramName}`;
-      if (spec.type === "boolean") {
-        if (value === true) args.push(flag);
-      } else {
-        args.push(flag, checkText(String(value), paramName));
-      }
+  }
+  if (rawArgs.body !== undefined) {
+    if (typeof rawArgs.body !== "string" || rawArgs.body.includes("\0") || rawArgs.body.length > 32768) {
+      throw new Error("invalid body argument");
     }
-    if (rawArgs.body !== undefined) {
-      if (typeof rawArgs.body !== "string") throw new Error("invalid body argument");
-      args.push("--stdin");
-      stdin = checkText(rawArgs.body, "body");
-    }
-  } else {
-    for (const key of Object.keys(rawArgs)) {
-      if (key !== "args" && key !== "body") throw new Error(`unknown external tool argument: ${key}`);
-    }
-    if (rawArgs.args !== undefined) {
-      if (!Array.isArray(rawArgs.args) || rawArgs.args.length > 64) throw new Error("invalid args array");
-      for (const item of rawArgs.args) {
-        if (typeof item !== "string") throw new Error("external tool args must be strings");
-        args.push(checkText(item, "args"));
-      }
-    }
-    if (rawArgs.body !== undefined) {
-      if (typeof rawArgs.body !== "string") throw new Error("invalid body argument");
-      args.push("--stdin");
-      stdin = checkText(rawArgs.body, "body");
-    }
+    args.push("--from-pad", "-");
+    stdin = rawArgs.body;
   }
 
   return stdin === undefined ? { args } : { args, stdin };

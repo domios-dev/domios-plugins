@@ -13,13 +13,13 @@ import {
   saveProfileRevision,
   validateProfileRevisionPatch,
   type EditableProfilePatch,
-  type PluginVerbDescriptor,
   type ProfileSource,
   type PromptMode,
   type SessionIdentity,
   type SpecializationContext,
   type StoredProfileRevision,
   type ToolPolicy,
+  type VerifiedPluginVerb,
 } from "./specializations";
 
 export interface InspectableProfile {
@@ -40,7 +40,7 @@ export interface InspectableProfile {
   deny: string[];
   readOnly?: boolean;
   context?: SpecializationContext;
-  pluginVerbs?: readonly (string | PluginVerbDescriptor)[];
+  pluginVerbs?: readonly VerifiedPluginVerb[];
   params?: { temperature?: number; top_p?: number; seed?: number; enable_thinking?: boolean };
   budgets: { tokens: number; turns: number; deadlineMs: number };
   targets?: { tabs?: string[]; plans?: string[]; blueprints?: string[]; providers?: string[]; memoryAreas?: string[] };
@@ -177,7 +177,7 @@ function* loadMergedProfiles(deps: ProfileCommandDeps): HostIoSteps<InspectableP
 function buildToolSchemas(
   offered: readonly string[],
   deps: ProfileCommandDeps,
-  pluginVerbs: ReadonlyMap<string, PluginVerbDescriptor>,
+  pluginVerbs: ReadonlyMap<string, VerifiedPluginVerb>,
 ): unknown[] {
   const builtInNames = offered.filter((n) => deps.knownBuiltIns.has(n));
   const schemas = [...deps.builtInToolSpecs(builtInNames)];

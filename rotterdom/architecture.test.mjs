@@ -33,9 +33,10 @@ import {
 } from "./src/catalog.ts";
 import decisionModel, { resetSelectedDecisionModel } from "./src/decision.ts";
 import {
-  buildExternalPluginCommand,
+  buildExternalPluginArgs,
   bundledHarnessBase,
   bundledProfileDefinitions,
+  parseExternalToolRef,
   resolveEffectiveTools,
   resolvePromptMode,
   validateSessionIdentity,
@@ -420,15 +421,22 @@ test("open bundled data, declarative specialization validation, exclusive allowl
     },
     pluginVerbs: [
       {
-        pluginId: "elevenlabs",
+        plugin: "elevenlabs",
         verb: "voices",
-        description: "List voices",
+        usage: "voices (free read only, first20)",
         readOnly: true,
-        parameters: { limit: { type: "number", flag: "--limit" } },
       },
     ],
   });
   assert.equal(spec.id, "media-scout");
+
+  // Minimal host specialization with optional fields omitted validates cleanly.
+  const minimalSpec = validateSpecialization({
+    id: "minimal-spec",
+    harness: "rotterdom",
+    source: "team",
+  });
+  assert.equal(minimalSpec.id, "minimal-spec");
 
   // Unknown fields and legacy Sieve field names fail closed.
   assert.throws(
@@ -474,7 +482,9 @@ test("open bundled data, declarative specialization validation, exclusive allowl
     decisionOnly: false,
     knownBuiltIns,
     builtInWriters,
-    pluginVerbs: new Map([["plugin:elevenlabs:voices", { pluginId: "elevenlabs", verb: "voices", readOnly: true }]]),
+    pluginVerbs: new Map([
+      ["plugin:elevenlabs:voices", { plugin: "elevenlabs", verb: "voices", usage: "voices", readOnly: true }],
+    ]),
   });
   assert.deepEqual(exclusiveOffered, ["plugin:elevenlabs:voices"]);
 
@@ -493,24 +503,28 @@ test("open bundled data, declarative specialization validation, exclusive allowl
     [],
   );
 
-  // External plugin command builds argv + stdin without shell interpolation.
-  const cmd = buildExternalPluginCommand(
-    "plugin:elevenlabs:voices",
-    { limit: 10, body: "$(rm -rf /)" },
-    {
-      pluginId: "elevenlabs",
-      verb: "voices",
-      readOnly: true,
-      stdin: true,
-      parameters: { limit: { type: "number", flag: "--limit" } },
-    },
-  );
+  // External plugin command builds argv + stdin for the single Domios instance-CLI executor (--from-pad -).
+  const cmd = buildExternalPluginArgs("plugin:elevenlabs:voices", {
+    args: ["--limit", "10"],
+    body: "$(rm -rf /)",
+  });
   assert.deepEqual(cmd, {
-    args: ["plugin", "elevenlabs", "voices", "--limit", "10", "--stdin"],
+    args: ["--json", "plugin", "elevenlabs", "voices", "--limit", "10", "--from-pad", "-"],
     stdin: "$(rm -rf /)",
   });
+  // Reserved PluginAction subcommand names and smuggled body-source flags fail closed.
+  assert.equal(parseExternalToolRef("plugin:install:evil"), null);
+  assert.equal(parseExternalToolRef("plugin:config:evil"), null);
   assert.throws(
-    () => buildExternalPluginCommand("plugin:elevenlabs:voices", { unknown: "x" }, { pluginId: "elevenlabs", verb: "voices", parameters: { limit: { type: "number" } } }),
+    () => buildExternalPluginArgs("plugin:elevenlabs:voices", { args: ["--from-file", "/etc/passwd"] }),
+    /forbidden body-source flag/,
+  );
+  assert.throws(
+    () => buildExternalPluginArgs("plugin:elevenlabs:voices", { args: ["--from-pad", "secret.txt"] }),
+    /forbidden body-source flag/,
+  );
+  assert.throws(
+    () => buildExternalPluginArgs("plugin:elevenlabs:voices", { unknown: "x" }),
     /unknown external tool argument/,
   );
 
