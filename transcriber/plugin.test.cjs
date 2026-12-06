@@ -953,16 +953,18 @@ test("titlebarTray: quick toggle switches between installed Parakeet models and 
   execHandler = () => JSON.stringify({ code: 0, stdout: "", stderr: "" });
 
   const readyTray = plugin.trayStatus();
-  assert(readyTray.badge === "Parakeet" && readyTray.tone === "ok", "when Parakeet is installed and auto-selected, badge shows Parakeet/ok: " + JSON.stringify(readyTray));
+  assert(readyTray.badge === "487M" && readyTray.tone === "ok", "when Parakeet v3 is ready, badge shows compact size 487M/ok: " + JSON.stringify(readyTray));
   assert(readyTray.items[0].title === "Parakeet TDT 0.6B v3", "starts on v3");
   assert(readyTray.actions.some(a => a.id === "toggle-model"), "offers quick switch when second Parakeet model is installed");
   assert(!readyTray.actions.some(a => a.id === "install-whisper"), "never pushes install-whisper when Parakeet is ready");
 
   const switched = plugin.trayAction("toggle-model");
+  assert(switched.badge === "482M" && switched.tone === "ok", "after switching to Parakeet v2, badge shows 482M/ok: " + JSON.stringify(switched));
   assert(switched.items[0].title === "Parakeet TDT 0.6B v2", "switched to v2");
   assert(switched.subtitle.includes("Parakeet TDT 0.6B v2"), "action notice reflects switch");
 
   const refreshed = plugin.trayAction("refresh");
+  assert(refreshed.badge === "482M", "compact badge reflects persisted v2 selection");
   assert(refreshed.items[0].title === "Parakeet TDT 0.6B v2", "selection persisted after refresh");
   assert(!refreshed.subtitle.startsWith("Switched"), "refresh clears transient notice");
 });
@@ -971,7 +973,7 @@ test("titlebarTray: install-whisper action bootstraps local Whisper and updates 
   reset({}, "macos");
   execHandler = withSandbox(installHandler());
   const installed = plugin.trayAction("install-whisper");
-  assert(installed.badge === "small" && installed.tone === "ok", "after Whisper install badge shows model id: " + JSON.stringify(installed));
+  assert(installed.badge === "466M" && installed.tone === "ok", "after Whisper small install badge shows compact size 466M/ok: " + JSON.stringify(installed));
   assert(installed.subtitle.includes("ggml-small ready"), "install notice shown");
 });
 
@@ -1083,8 +1085,10 @@ test("titlebarTray & glance: Parakeet ready shows Live + Voice active with zero 
   // Simulate whisper-cli and ffmpeg not installed; trayStatus must not need them or nag to install Whisper.
   execHandler = () => JSON.stringify({ error: "not found" });
 
-  const tray = plugin.trayStatus();
-  assert(tray.badge === "Parakeet" && tray.tone === "ok", "badge is Parakeet/ok: " + JSON.stringify(tray));
+  const tray = plugin.trayAction("refresh");
+  assert(tray.badge === "487M" && tray.tone === "ok", "badge is compact size 487M/ok: " + JSON.stringify(tray));
+  assert(tray.subtitle.includes("Parakeet TDT 0.6B v3") && tray.tooltip.includes("Parakeet TDT 0.6B v3"),
+    "model name stays in subtitle and tooltip: " + JSON.stringify(tray));
   assert(
     tray.metrics.some(m => m.label === "Live + Voice" && m.value === "Ready (Parakeet TDT 0.6B v3)"),
     "shows unified Live + Voice metric: " + JSON.stringify(tray.metrics),
@@ -1113,10 +1117,10 @@ test("titlebarTray & glance: Parakeet ready shows Live + Voice active with zero 
   assert(switchedToWhisper.actions.some(a => a.id === "install-whisper"),
     "only offers installing the selected engine (Whisper): " + JSON.stringify(switchedToWhisper.actions));
 
-  // Switching back to Parakeet restores Parakeet Ready with zero Install Whisper CTA.
+  // Switching back to Parakeet restores Parakeet Ready with compact size badge and zero Install Whisper CTA.
   const backToParakeet = plugin.trayAction("use-parakeet");
-  assert(backToParakeet.badge === "Parakeet" && backToParakeet.tone === "ok",
-    "switching back restores Parakeet/ok: " + JSON.stringify(backToParakeet));
+  assert(backToParakeet.badge === "487M" && backToParakeet.tone === "ok",
+    "switching back restores 487M/ok: " + JSON.stringify(backToParakeet));
   assert(backToParakeet.actions.every(a => a.id !== "install-whisper"),
     "zero Install Whisper CTA after switching back to Parakeet");
 

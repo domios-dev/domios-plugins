@@ -1091,9 +1091,24 @@ function* glanceAction(action) {
 }
 var lastTrayNotice = null;
 function formatMbLabel(bytes, fallbackMb) {
-  const mb = bytes !== null && bytes > 0 ? Math.round(bytes / (1024 * 1024)) : fallbackMb;
+  const computed = bytes !== null && bytes > 0 ? Math.round(bytes / (1024 * 1024)) : 0;
+  const mb = computed >= 1 ? computed : fallbackMb;
   if (mb >= 1024) return (mb / 1024).toFixed(1) + " GB";
   return String(mb) + " MB";
+}
+function formatCompactSizeBadge(bytes, fallbackMb) {
+  const computed = bytes !== null && bytes > 0 ? Math.round(bytes / (1024 * 1024)) : 0;
+  const mb = computed >= 1 ? computed : fallbackMb;
+  if (mb >= 1024) return (mb / 1024).toFixed(1) + "G";
+  return String(mb) + "M";
+}
+function formatParakeetBadge(model) {
+  const match = model.size.match(/^(\d+(?:\.\d+)?)\s*(MB|GB)$/i);
+  if (match) {
+    const unit = match[2].toUpperCase() === "GB" ? "G" : "M";
+    return match[1] + unit;
+  }
+  return formatCompactSizeBadge(model.bytes, Math.round(model.bytes / 1e6));
 }
 function* installedDictationModels() {
   const out = [];
@@ -1169,7 +1184,7 @@ function* buildTrayStatus() {
   }
   const resolved = yield* resolveLocalEngine(parakeetReady, whisperReady);
   if (resolved.engine === "parakeet") {
-    const badge2 = runningJob ? runningJob.mode === "install" ? "Installing" : "Testing" : parakeetReady ? "Parakeet" : "Setup";
+    const badge2 = runningJob ? runningJob.mode === "install" ? "Installing" : "Testing" : parakeetReady ? formatParakeetBadge(selected) : "Setup";
     const tone2 = runningJob ? "accent" : parakeetReady ? "ok" : "warn";
     const deviceLabel2 = "CPU \xB7 " + selected.size;
     const items2 = [
@@ -1219,7 +1234,7 @@ function* buildTrayStatus() {
     };
   }
   if (resolved.engine === "whisper") {
-    const badge2 = runningJob ? runningJob.mode === "install" ? "Installing" : "Testing" : whisperReady ? whisperModel : "Setup";
+    const badge2 = runningJob ? runningJob.mode === "install" ? "Installing" : "Testing" : whisperReady ? formatCompactSizeBadge(whisperBytes, modelSizeMb(whisperModel)) : "Setup";
     const tone2 = runningJob ? "accent" : whisperReady ? "ok" : "warn";
     const deviceLabel2 = "CPU \xB7 " + whisperFootprint;
     const whisperItemActions = [];

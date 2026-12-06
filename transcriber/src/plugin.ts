@@ -1047,9 +1047,26 @@ interface TranscriberTrayStatus {
 let lastTrayNotice: string | null = null;
 
 function formatMbLabel(bytes: number | null, fallbackMb: number): string {
-  const mb = bytes !== null && bytes > 0 ? Math.round(bytes / (1024 * 1024)) : fallbackMb;
+  const computed = bytes !== null && bytes > 0 ? Math.round(bytes / (1024 * 1024)) : 0;
+  const mb = computed >= 1 ? computed : fallbackMb;
   if (mb >= 1024) return (mb / 1024).toFixed(1) + " GB";
   return String(mb) + " MB";
+}
+
+function formatCompactSizeBadge(bytes: number | null, fallbackMb: number): string {
+  const computed = bytes !== null && bytes > 0 ? Math.round(bytes / (1024 * 1024)) : 0;
+  const mb = computed >= 1 ? computed : fallbackMb;
+  if (mb >= 1024) return (mb / 1024).toFixed(1) + "G";
+  return String(mb) + "M";
+}
+
+function formatParakeetBadge(model: Model): string {
+  const match = model.size.match(/^(\d+(?:\.\d+)?)\s*(MB|GB)$/i);
+  if (match) {
+    const unit = match[2].toUpperCase() === "GB" ? "G" : "M";
+    return match[1] + unit;
+  }
+  return formatCompactSizeBadge(model.bytes, Math.round(model.bytes / 1_000_000));
 }
 
 function* installedDictationModels(): HostIoSteps<Model[]> {
@@ -1153,7 +1170,7 @@ function* buildTrayStatus(): HostIoSteps<TranscriberTrayStatus> {
         ? "Installing"
         : "Testing"
       : parakeetReady
-        ? "Parakeet"
+        ? formatParakeetBadge(selected)
         : "Setup";
     const tone: Tone = runningJob ? "accent" : parakeetReady ? "ok" : "warn";
     const deviceLabel = "CPU · " + selected.size;
@@ -1223,7 +1240,7 @@ function* buildTrayStatus(): HostIoSteps<TranscriberTrayStatus> {
         ? "Installing"
         : "Testing"
       : whisperReady
-        ? whisperModel
+        ? formatCompactSizeBadge(whisperBytes, modelSizeMb(whisperModel))
         : "Setup";
     const tone: Tone = runningJob ? "accent" : whisperReady ? "ok" : "warn";
     const deviceLabel = "CPU · " + whisperFootprint;
