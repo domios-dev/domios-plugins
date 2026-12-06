@@ -198,10 +198,13 @@ export function resolve(
     working.promptMode ?? "normal",
   );
 
+  const rawModel = opts.model || working.model;
+  const normalizedModel = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
+
   const profile = withPromptSettings(
     {
       ...working,
-      model: opts.model || working.model,
+      model: normalizedModel,
       root: validatedIdentity?.cwd ?? working.root,
       ownTab: undefined,
       hostContext: undefined,

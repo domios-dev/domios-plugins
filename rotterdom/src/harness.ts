@@ -699,19 +699,32 @@ export function completedUsage(id: string) {
   return (session(id).history.usage ?? []).slice(-COMPLETED_USAGE_LIMIT);
 }
 
-export function* setModel(id: string, model: string): HostIoSteps<void> {
+export function* setModel(id: string, rawModel: string): HostIoSteps<void> {
   const s = session(id);
   if (!s.done || s.boundary || s.frozen) throw new Error("session is busy");
-  assertChatCapableEndpoint(s.endpoint, model);
-  if (!isModelDeclaredOnEndpoint(s.endpoint, model)) {
+  const model = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
+  let targetEndpoint = s.endpoint;
+  if (!isModelDeclaredOnEndpoint(targetEndpoint, model)) {
+    const owner = s.allEndpoints.find(
+      (e) =>
+        typeof e.baseUrl === "string" &&
+        Array.isArray(e.models) &&
+        e.kind !== "decision_only" &&
+        isModelDeclaredOnEndpoint(e, model),
+    );
+    if (owner) targetEndpoint = owner;
+  }
+  assertChatCapableEndpoint(targetEndpoint, model);
+  if (!isModelDeclaredOnEndpoint(targetEndpoint, model)) {
     throw new Error("model is not configured on this endpoint");
   }
-  assertModelChatCapable(s.endpoint, model);
-  const nextProfile: Profile = { ...s.history.profile, model };
-  const nextWindow = yield* resolveEffectiveContextWindow(nextProfile, s.endpoint, s.allEndpoints);
-  const nextResolved = resolveContextSettings(nextProfile, s.endpoint, nextWindow);
+  assertModelChatCapable(targetEndpoint, model);
+  const nextProfile: Profile = { ...s.history.profile, model, endpoint: targetEndpoint.id };
+  const nextWindow = yield* resolveEffectiveContextWindow(nextProfile, targetEndpoint, s.allEndpoints);
+  const nextResolved = resolveContextSettings(nextProfile, targetEndpoint, nextWindow);
   assertContextConfiguration(nextResolved);
 
+  s.endpoint = targetEndpoint;
   s.history.profile = nextProfile;
   s.contextWindow = nextWindow;
   if (s.history.occupancy) {
