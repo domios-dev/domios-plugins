@@ -328,7 +328,7 @@ test("trayAction start/stop/unload/unload-all/refresh manage llama-server and Ol
       if (req.bin === "nvidia-smi") {
         return { code: 0, stdout: "4096, 24576, RTX 4090\n", stderr: "" };
       }
-      if (req.bin === "powershell" && req.args.includes("-File")) {
+      if (req.bin === "powershell" && req.args.some((a) => a.includes("Win32_Process"))) {
         llamaRunning = true;
         return { code: 0, stdout: "", stderr: "" };
       }
@@ -367,10 +367,10 @@ test("trayAction start/stop/unload/unload-all/refresh manage llama-server and Ol
 
   // Start llama-server
   const afterStart = plugin.trayAction("start", "llama:qwen4");
-  const startExec = execCalls.find((c) => c.bin === "powershell" && c.args.includes("-File"));
+  const startExec = execCalls.find((c) => c.bin === "powershell" && c.args.some((a) => a.includes("Win32_Process")));
   assert.ok(startExec);
   assert.equal(startExec.detach, true);
-  assert.ok(startExec.args.includes("C:/Developer/local-ai/Start-Qwen4.ps1"));
+  assert.ok(startExec.args.some((a) => a.includes("C:/Developer/local-ai/Start-Qwen4.ps1")));
   assert.ok(afterStart.subtitle.includes("Started qwen4"));
   assert.equal(afterStart.items.find((i) => i.id === "llama:qwen4").tone, "ok");
 

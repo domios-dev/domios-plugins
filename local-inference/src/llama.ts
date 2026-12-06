@@ -162,8 +162,14 @@ export function* startLlamaServer(config: LlamaServerConfig, globalBin?: string)
     const platform = osKind();
     const isPs1 = /\.ps1$/i.test(launcher) || (platform === "windows" && !/\.sh$/i.test(launcher));
     const bin = isPs1 ? "powershell" : "sh";
+    const escapedLauncher = launcher.replace(/'/g, "''");
     const args = isPs1
-      ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", launcher]
+      ? [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "${escapedLauncher}"' } | Out-Null`,
+        ]
       : [launcher];
     let res: ExecResult;
     try {
