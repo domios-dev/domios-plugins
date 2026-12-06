@@ -5,6 +5,7 @@ import { response } from "./adapters";
 import { load, save, type History } from "./history";
 import { assertModelChatCapable } from "./catalog";
 import { assertChatCapableEndpoint } from "./providers";
+import { loadProfileRevisions, type StoredProfileRevision } from "./specializations";
 import {
   claimAndExecuteTool,
   finalizeToolOutcome,
@@ -53,7 +54,13 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
   ) {
     throw new Error("invalid agent task");
   }
-  const selected = resolve(input.profile);
+  let revisions: Record<string, StoredProfileRevision> = {};
+  try {
+    revisions = yield* loadProfileRevisions();
+  } catch {
+    revisions = {};
+  }
+  const selected = resolve({ id: input.profile, revisions });
   assertChatCapableEndpoint(selected.endpoint, selected.profile.model);
   assertModelChatCapable(selected.endpoint, selected.profile.model);
 

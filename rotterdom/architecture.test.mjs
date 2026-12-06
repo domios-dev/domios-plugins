@@ -671,6 +671,178 @@ test("onAgentCommand profile list/show/set exposes open layers without secrets a
   assert.equal(afterData.profile.summary, "Narrowed reader");
   assert.deepEqual(afterData.offeredToolNames, ["read_file"]);
   assert.ok(env.files.has("/instance/rotterdom/profile-revisions.json"));
+
+  // Consecutive profile set (revision 3) merges cumulatively and retains revision 2 narrowing!
+  const updatedStep3 = runCmd({
+    sessionId: "tab-9",
+    verb: "profile",
+    args: ["set", "custom-reader"],
+    body: JSON.stringify({
+      summary: "Step 3 summary",
+      budgets: { turns: 4 },
+      params: { seed: 7 },
+    }),
+  });
+  assert.ok("result" in updatedStep3);
+  assert.equal(JSON.parse(updatedStep3.result).revision, 3);
+  const shownStep3 = JSON.parse(runCmd({ sessionId: "tab-9", verb: "profile", args: ["show", "custom-reader"] }).result);
+  assert.equal(shownStep3.provenance.revision, 3);
+  assert.equal(shownStep3.profile.summary, "Step 3 summary");
+  assert.deepEqual(shownStep3.offeredToolNames, ["read_file"]);
+  assert.equal(shownStep3.profile.budgets.tokens, 5000);
+  assert.equal(shownStep3.profile.budgets.turns, 4);
+  assert.equal(shownStep3.profile.params.seed, 7);
+  // Attempting to re-add 'search' (removed in rev 2) or inject undefined targets fails closed.
+  for (const badStep4 of [
+    { allow: ["read_file", "search"] },
+    { targets: { tabs: ["injected-tab"] } },
+  ]) {
+    const refused = runCmd({
+      sessionId: "tab-9",
+      verb: "profile",
+      args: ["set", "custom-reader"],
+      body: JSON.stringify(badStep4),
+    });
+    assert.ok("error" in refused, `expected refusal for ${JSON.stringify(badStep4)}`);
+  }
+  // Usage message references --from-pad - (not --stdin).
+  const badUsage = runCmd({ sessionId: "tab-9", verb: "profile", args: ["set"] });
+  assert.ok("error" in badUsage);
+  assert.match(badUsage.error, /--from-pad -/);
+});
+
+test("review regressions: specialization policy default/exclusive no-broadening, profile show parity, and runAgentTask revisions", () => {
+  clearCatalogCache();
+  resetSelectedDecisionModel();
+  const readerProfile = {
+    id: "user-reader",
+    name: "User Reader",
+    endpoint: "local",
+    model: "fixture",
+    systemPrompt: "READ_ONLY",
+    root: "/project",
+    allow: ["read_file", "search", "tab_list", "send", "report", "plugin:unverified:run", "blueprint:bp1", "mcp:srv"],
+    deny: ["shell"],
+    readOnly: false,
+    budgets: { tokens: 10000, turns: 8, deadlineMs: 10000 },
+  };
+  const config = {
+    endpoints: [{ id: "local", baseUrl: "http://localhost:1234/v1", models: ["fixture"] }],
+    profiles: [readerProfile],
+    defaultProfile: "user-reader",
+  };
+  const requests = [];
+  const sseReply = (text) =>
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: text }, finish_reason: "stop" }] })}\n\ndata: ${JSON.stringify({ choices: [], usage: { total_tokens: 10 } })}\n\ndata: [DONE]\n\n`;
+  const env = installHost(config, {
+    sha256: (text) => createHash("sha256").update(text).digest("hex"),
+    canonicalPath: (p) => (p === "/project" || env.files.has(p) ? p : null),
+    isSymlink: () => false,
+    readFileHead: (p, n) => (env.files.has(p) ? env.files.get(p).slice(0, n) : null),
+    fetch: {
+      stream: (opts) => {
+        requests.push(JSON.parse(opts.body));
+        return { jobId: `s-${requests.length}` };
+      },
+      streamPoll: () => ({ done: true, status: 200, chunks: [sseReply("ok")] }),
+      streamClose: () => {},
+    },
+    fetchStart: (opts) => {
+      requests.push(JSON.parse(JSON.parse(opts).body));
+      return JSON.stringify({ jobId: "bp-1" });
+    },
+    awaitJob: (_job, then) =>
+      then({
+        status: 200,
+        body: JSON.stringify({
+          choices: [{ message: { content: '{"ok":true}' }, finish_reason: "stop" }],
+          usage: { total_tokens: 10 },
+        }),
+      }),
+  });
+
+  // 1. profile show aligns with policy.ts: excludes targetless 'send', shell-denied Domios write 'report',
+  //    unverified plugin:<id>:<verb> when pluginVerbs is absent, and unsupported blueprint:/mcp:.
+  const shown = JSON.parse(plugin.onAgentCommand({ sessionId: "t1", verb: "profile", args: ["show", "user-reader"] }).result);
+  assert.deepEqual(shown.offeredToolNames, ["read_file", "search", "tab_list"]);
+
+  // 2. tools.policy: "default" keeps base.allow intact (does not wipe it on allow:[] or verb addition)
+  //    and NEVER broadens built-ins (cannot grant write_file/shell absent from base.allow).
+  plugin.openSession({
+    tabId: "spec-default",
+    bindingNonce: "nonce-default",
+    specialization: {
+      id: "add-verb",
+      harness: "rotterdom",
+      source: "plugin:elevenlabs",
+      revision: 1,
+      tools: { policy: "default", allow: ["write_file", "plugin:elevenlabs:voices"], deny: ["search"] },
+      pluginVerbs: [{ plugin: "elevenlabs", verb: "voices", usage: "voices", readOnly: true }],
+    },
+    config: { profile: "user-reader" },
+  });
+  plugin.sendMessage("spec-default", "hi");
+  plugin.pump("spec-default");
+  const defaultOffered = requests.at(-1).tools.map((t) => t.function.name);
+  assert.equal(defaultOffered.includes("read_file"), true);
+  assert.equal(defaultOffered.includes("plugin:elevenlabs:voices"), true);
+  assert.equal(defaultOffered.includes("write_file"), false);
+  assert.equal(defaultOffered.includes("search"), false);
+  plugin.closeSession("spec-default");
+
+  // 3. tools.policy: "exclusive" narrows strictly and NEVER broadens built-ins absent from base.allow.
+  plugin.openSession({
+    tabId: "spec-excl",
+    bindingNonce: "nonce-excl",
+    specialization: {
+      id: "excl-narrow",
+      harness: "rotterdom",
+      source: "team",
+      revision: 1,
+      tools: { policy: "exclusive", allow: ["write_file", "read_file", "plugin:elevenlabs:voices"] },
+      pluginVerbs: [{ plugin: "elevenlabs", verb: "voices", usage: "voices", readOnly: true }],
+    },
+    config: { profile: "user-reader" },
+  });
+  plugin.sendMessage("spec-excl", "hi");
+  plugin.pump("spec-excl");
+  assert.deepEqual(
+    requests.at(-1).tools.map((t) => t.function.name),
+    ["read_file", "plugin:elevenlabs:voices"],
+  );
+  plugin.closeSession("spec-excl");
+
+  // 4. profile set narrowing persists cumulatively AND is honored by runAgentTask!
+  const set1 = plugin.onAgentCommand({
+    sessionId: "t1",
+    verb: "profile",
+    args: ["set", "user-reader"],
+    body: JSON.stringify({ allow: ["read_file"], budgets: { tokens: 2048 } }),
+  });
+  assert.ok("result" in set1);
+  const set2 = plugin.onAgentCommand({
+    sessionId: "t1",
+    verb: "profile",
+    args: ["set", "user-reader"],
+    body: JSON.stringify({ summary: "Narrowed task reader" }),
+  });
+  assert.ok("result" in set2);
+  assert.equal(JSON.parse(set2.result).revision, 3);
+  const taskRes = plugin.runAgentTask({
+    runId: "rev-applied-task",
+    tabId: "owner",
+    workspaceId: "ws",
+    profile: "user-reader",
+    task: "check",
+    input: "",
+    timeoutMs: 5000,
+    maxTokens: 9000,
+    maxTurns: 4,
+  });
+  assert.equal(taskRes.status, "done");
+  const taskReq = requests.at(-1);
+  assert.deepEqual(taskReq.tools.map((t) => t.function.name), ["read_file"]);
+  assert.equal(taskReq.max_tokens, 2048);
 });
 
 test("end-to-end plugin source: 4-layer prompt boundary, specialization exclusive/external CLI, decision_only refusal, and unified loop invariants", () => {

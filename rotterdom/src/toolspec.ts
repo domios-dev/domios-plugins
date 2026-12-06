@@ -96,9 +96,6 @@ export function openAiTools(names: readonly string[], profile?: Pick<Profile, "p
   return out;
 }
 
-export const DOMIOS_READ_TOOLS = TOOL_SPECS.filter((tool) => tool.domios && tool.effect === "read").map((tool) => tool.name);
-export const DOMIOS_WRITE_TOOLS = TOOL_SPECS.filter((tool) => tool.domios && tool.effect === "write").map((tool) => tool.name);
-
 export function isEffectful(name: string, profile?: Pick<Profile, "pluginVerbs">): boolean {
   const builtIn = TOOL_SPECS.find((tool) => tool.name === name);
   if (builtIn) return builtIn.effect === "write";

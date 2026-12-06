@@ -12,6 +12,7 @@ import {
   resolvePromptMode,
   saveProfileRevision,
   validateProfileRevisionPatch,
+  type DomiosToolPolicyMeta,
   type EditableProfilePatch,
   type ProfileSource,
   type PromptMode,
@@ -64,6 +65,7 @@ export interface ProfileCommandDeps {
   configuredProfiles(): InspectableProfile[];
   knownBuiltIns: ReadonlySet<string>;
   builtInWriters: ReadonlySet<string>;
+  domiosMeta?: ReadonlyMap<string, DomiosToolPolicyMeta>;
   builtInToolSpecs(names: readonly string[]): unknown[];
   composePreview(
     profile: InspectableProfile,
@@ -245,7 +247,9 @@ export function* handleProfileCommand(
         decisionOnly,
         knownBuiltIns: deps.knownBuiltIns,
         builtInWriters: deps.builtInWriters,
-        pluginVerbs: profile.pluginVerbs ? verbMap : undefined,
+        domiosMeta: deps.domiosMeta,
+        targets: profile.targets,
+        pluginVerbs: verbMap,
       });
 
       const preview = deps.composePreview(profile, offered, {
@@ -275,7 +279,7 @@ export function* handleProfileCommand(
 
     if (sub === "set") {
       const id = ctx.args[1];
-      if (!id || ctx.args.length > 3) return { error: "usage: profile set <id> --stdin" };
+      if (!id || ctx.args.length > 3) return { error: "usage: profile set <id> --from-pad -" };
       const rawBody = ctx.body ?? ctx.args[2];
       if (typeof rawBody !== "string" || !rawBody.trim() || byteLength(rawBody) > 32768) {
         return { error: "profile set requires a JSON update body (<= 32 KiB)" };

@@ -693,7 +693,17 @@ test('specialization exclusive allowlist, external plugin CLI dispatch, mandator
  assert.ok('result' in shown);
  assert.equal(shown.result.includes('super-secret-value'),false);
  assert.equal(shown.result.includes('ep-secret'),false);
- const updated=p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['set','coding'],body:JSON.stringify({summary:'Tightened',allow:['read_file']})});
+ const updated=p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['set','coding'],body:JSON.stringify({summary:'Tightened',allow:['read_file'],budgets:{tokens:4096}})});
  assert.ok('result' in updated);
  assert.equal(JSON.parse(updated.result).revision,2);
+ // Consecutive profile set merges cumulatively and preserves revision 2 narrowing.
+ const updated2=p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['set','coding'],body:JSON.stringify({summary:'Step 3'})});
+ assert.ok('result' in updated2);
+ assert.equal(JSON.parse(updated2.result).revision,3);
+ const shown3=JSON.parse(p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['show','coding']}).result);
+ assert.deepEqual(shown3.offeredToolNames,['read_file']);
+ assert.equal(shown3.profile.budgets.tokens,4096);
+ // Adding targets when undefined fails closed as privilege broadening.
+ const badTargets=p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['set','coding'],body:JSON.stringify({targets:{tabs:['injected']}})});
+ assert.ok('error' in badTargets);
 });

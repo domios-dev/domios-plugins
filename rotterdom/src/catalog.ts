@@ -74,18 +74,6 @@ export function normalizeModelDeclaration(
   return entry;
 }
 
-export function declaredModelIds(endpoint: ProviderEndpoint): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const entry of endpoint.models || []) {
-    const id = declarationId(entry);
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    out.push(id);
-  }
-  return out;
-}
-
 export function isModelDeclaredOnEndpoint(endpoint: ProviderEndpoint, modelId: string): boolean {
   return (endpoint.models || []).some((entry) => declarationId(entry) === modelId);
 }
@@ -360,12 +348,4 @@ export function assertModelChatCapable(endpoint: ProviderEndpoint, modelId: stri
   if (isDecisionOnlyModel(endpoint, modelId)) {
     throw new Error(`decision_only model (${endpoint.id}/${modelId}) cannot be used in chat or tool sessions`);
   }
-}
-
-export function buildStaticModelSpecs(endpoints: readonly ProviderEndpoint[]): ModelSpec[] {
-  const specs: ModelSpec[] = [];
-  for (const endpoint of endpoints) {
-    specs.push(...buildEndpointSpecs(endpoint, null, true));
-  }
-  return specs;
 }

@@ -5,7 +5,5 @@ export { jevDecisionAdapter, buildSystemOneRequestBody, parseSystemOneResponse }
 export {
   resolveEndpointKind,
   resolveProviderAdapter,
-  isDecisionOnlyEndpoint,
   assertChatCapableEndpoint,
-  registeredProviders,
 } from "./registry";

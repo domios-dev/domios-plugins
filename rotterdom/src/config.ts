@@ -8,10 +8,11 @@ import {
 } from "./catalog";
 import {
   assertChatCapableEndpoint,
-  declarationId,
   resolveProviderAdapter,
 } from "./providers";
 import {
+  indexPluginVerbs,
+  parseExternalToolRef,
   resolvePromptMode,
   validateSessionIdentity,
   validateSpecialization,
@@ -39,7 +40,6 @@ export interface ResolveOptions {
   specialization?: SessionSpecialization;
   identity?: SessionIdentity;
   revisions?: Record<string, StoredProfileRevision>;
-  allowDecisionOnly?: boolean;
 }
 
 export function settings(): Settings {
@@ -109,7 +109,43 @@ function applyHostSpecialization(
   sessionPromptMode?: PromptMode,
 ): Profile {
   const validated = validateSpecialization(spec);
-  const nextAllow = validated.tools ? [...validated.tools.allow] : [...base.allow];
+  const baseAllowSet = new Set(base.allow);
+  const verifiedVerbs = indexPluginVerbs(validated.pluginVerbs);
+
+  let nextAllow: string[];
+  if (!validated.tools) {
+    nextAllow = [...base.allow];
+  } else if (validated.tools.policy === "exclusive") {
+    // Exclusive narrows strictly to validated.tools.allow: built-ins must already be in base.allow;
+    // host-verified plugin:<id>:<verb> entries remain permitted.
+    const seen = new Set<string>();
+    nextAllow = [];
+    for (const name of validated.tools.allow) {
+      if (seen.has(name)) continue;
+      const ext = parseExternalToolRef(name);
+      const allowed = ext
+        ? ext.kind === "plugin" && verifiedVerbs.has(name)
+        : baseAllowSet.has(name);
+      if (allowed) {
+        seen.add(name);
+        nextAllow.push(name);
+      }
+    }
+  } else {
+    // Default keeps base.allow intact and appends only host-verified plugin:<id>:<verb> entries
+    // (never broadening built-in privileges beyond base.allow).
+    const seen = new Set(base.allow);
+    nextAllow = [...base.allow];
+    for (const name of validated.tools.allow) {
+      if (seen.has(name)) continue;
+      const ext = parseExternalToolRef(name);
+      if (ext?.kind === "plugin" && verifiedVerbs.has(name)) {
+        seen.add(name);
+        nextAllow.push(name);
+      }
+    }
+  }
+
   const nextDeny = validated.tools?.deny
     ? [...new Set([...base.deny, ...validated.tools.deny])]
     : [...base.deny];
@@ -183,10 +219,8 @@ export function resolve(
   if (!endpoint || typeof endpoint.baseUrl !== "string" || !Array.isArray(endpoint.models)) {
     throw new Error("unknown or invalid endpoint");
   }
-  if (!opts.allowDecisionOnly) {
-    assertChatCapableEndpoint(endpoint, profile.model);
-    assertModelChatCapable(endpoint, profile.model);
-  }
+  assertChatCapableEndpoint(endpoint, profile.model);
+  assertModelChatCapable(endpoint, profile.model);
   if (!isModelDeclaredOnEndpoint(endpoint, profile.model)) {
     throw new Error("model is not configured on the selected profile endpoint");
   }
@@ -252,9 +286,4 @@ export function resolve(
     }
   }
   return { profile, endpoint };
-}
-
-export function firstEndpointModelId(endpoint?: Endpoint): string {
-  const first = endpoint?.models?.[0];
-  return first ? declarationId(first) : "";
 }

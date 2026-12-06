@@ -28,10 +28,6 @@ export function resolveProviderAdapter(endpoint: ProviderEndpoint): ProviderAdap
   return byKind;
 }
 
-export function isDecisionOnlyEndpoint(endpoint: ProviderEndpoint): boolean {
-  return resolveEndpointKind(endpoint) === "decision_only";
-}
-
 export function assertChatCapableEndpoint(endpoint: ProviderEndpoint, modelId?: string): ProviderAdapter {
   const adapter = resolveProviderAdapter(endpoint);
   if (adapter.kind === "decision_only" || !adapter.buildChatRequest) {
@@ -39,8 +35,4 @@ export function assertChatCapableEndpoint(endpoint: ProviderEndpoint, modelId?: 
     throw new Error(`decision_only provider/model (${label}) does not support chat or tool execution`);
   }
   return adapter;
-}
-
-export function registeredProviders(): readonly { kind: ProviderKind; ids: readonly string[] }[] {
-  return BUILTIN_ADAPTERS.map((a) => ({ kind: a.kind, ids: a.ids }));
 }

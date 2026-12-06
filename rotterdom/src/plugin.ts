@@ -30,6 +30,9 @@ interface OpenSessionExtended extends ChatBackendOpenSessionCtx {
 }
 
 const FORBIDDEN_CONFIG_KEYS = new Set(["systemPrompt", "customPrompt", "promptMode", "specialization", "identity"]);
+const DOMIOS_TOOL_META = new Map(
+  TOOL_SPECS.filter((t) => t.domios).map((t) => [t.name, { effect: t.effect, ...(t.target ? { target: t.target } : {}) }]),
+);
 
 function toInspectable(p: Profile): InspectableProfile {
   return {
@@ -138,6 +141,7 @@ export default defineProviderIo({
       configuredProfiles: () => settings().profiles.map(toInspectable),
       knownBuiltIns: BUILTIN_TOOL_NAMES,
       builtInWriters: BUILTIN_WRITER_NAMES,
+      domiosMeta: DOMIOS_TOOL_META,
       builtInToolSpecs: (names) => openAiTools(names),
       composePreview: (inspectable, offered, identity) => {
         const previewProfile: Profile = {

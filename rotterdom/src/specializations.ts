@@ -412,6 +412,11 @@ export function resolvePromptMode(
   return mode;
 }
 
+export interface DomiosToolPolicyMeta {
+  effect: "read" | "write";
+  target?: string;
+}
+
 export interface EffectiveToolPolicyInput {
   allow: readonly string[];
   deny: readonly string[];
@@ -422,18 +427,22 @@ export interface EffectiveToolPolicyInput {
   knownBuiltIns: ReadonlySet<string>;
   builtInWriters: ReadonlySet<string>;
   filesystemWriters?: ReadonlySet<string>;
+  domiosMeta?: ReadonlyMap<string, DomiosToolPolicyMeta>;
+  targets?: Record<string, readonly string[] | undefined>;
   pluginVerbs?: ReadonlyMap<string, VerifiedPluginVerb>;
 }
 
 const DEFAULT_FS_WRITERS = new Set(["shell", "write_file", "edit_file"]);
 
 /**
- * Computes offered tools strictly enforcing:
+ * Computes offered tools aligned with runtime `policy.ts:offeredTools`:
  * - decision_only => []
  * - deny (including "*") always wins
  * - toolPolicy: "exclusive" => strictly allow minus deny/restrictions (zero unlisted coding or Domios tools)
  * - readOnly => excludes writers and non-readOnly external plugin tools
- * - !rootWritable => excludes filesystem writers
+ * - !rootWritable => excludes filesystem writers and Domios write tools
+ * - Domios tools enforce target scopes (`spec.target`) and `deny.includes("shell")` for writes
+ * - External tools require a host-verified `pluginVerbs` entry; unsupported blueprint:/mcp: entries are excluded
  */
 export function resolveEffectiveTools(input: EffectiveToolPolicyInput): string[] {
   if (input.decisionOnly) return [];
@@ -450,20 +459,21 @@ export function resolveEffectiveTools(input: EffectiveToolPolicyInput): string[]
     if (input.knownBuiltIns.has(name)) {
       if (input.readOnly && input.builtInWriters.has(name)) continue;
       if (input.rootWritable === false && fsWriters.has(name)) continue;
+      const domios = input.domiosMeta?.get(name);
+      if (domios) {
+        if (domios.target && !(input.targets?.[domios.target]?.length)) continue;
+        if (domios.effect === "write" && (input.rootWritable === false || denySet.has("shell"))) continue;
+      }
       seen.add(name);
       out.push(name);
       continue;
     }
 
     const ref = parseExternalToolRef(name);
-    if (!ref) continue;
-    if (ref.kind === "plugin") {
-      const verbDecl = input.pluginVerbs?.get(name);
-      if (input.pluginVerbs && !verbDecl) continue;
-      if (input.readOnly && verbDecl?.readOnly !== true) continue;
-    } else if (input.readOnly) {
-      continue;
-    }
+    if (!ref || ref.kind !== "plugin") continue;
+    const verbDecl = input.pluginVerbs?.get(name);
+    if (!verbDecl) continue;
+    if (input.readOnly && !verbDecl.readOnly) continue;
     seen.add(name);
     out.push(name);
   }
@@ -702,13 +712,11 @@ export function validateProfileRevisionPatch(
       if (!Array.isArray(values) || values.length > 128 || values.some((v) => typeof v !== "string" || !v || v.startsWith("-") || /[\x00-\x1f]/.test(v))) {
         throw new Error(`invalid target list: ${kind}`);
       }
-      const existingTargets = current.targets?.[kind];
-      if (existingTargets !== undefined) {
-        const existingSet = new Set(existingTargets);
-        for (const v of values) {
-          if (!existingSet.has(v)) {
-            throw new Error(`privilege broadening refused: cannot add target '${v}' to ${kind}`);
-          }
+      const existingTargets = current.targets?.[kind] ?? [];
+      const existingSet = new Set(existingTargets);
+      for (const v of values) {
+        if (!existingSet.has(v)) {
+          throw new Error(`privilege broadening refused: cannot add target '${v}' to ${kind}`);
         }
       }
     }
@@ -740,6 +748,20 @@ export function* loadProfileRevisions(): HostIoSteps<Record<string, StoredProfil
   return parsed as Record<string, StoredProfileRevision>;
 }
 
+export function mergeEditableProfilePatch(
+  prev: EditableProfilePatch | undefined,
+  next: EditableProfilePatch,
+): EditableProfilePatch {
+  if (!prev) return { ...next };
+  return {
+    ...prev,
+    ...next,
+    ...(prev.params || next.params ? { params: { ...(prev.params ?? {}), ...(next.params ?? {}) } } : {}),
+    ...(prev.budgets || next.budgets ? { budgets: { ...(prev.budgets ?? {}), ...(next.budgets ?? {}) } } : {}),
+    ...(prev.targets || next.targets ? { targets: { ...(prev.targets ?? {}), ...(next.targets ?? {}) } } : {}),
+  };
+}
+
 export function* saveProfileRevision(record: StoredProfileRevision): HostIoSteps<void> {
   const file = yield* revisionsFilePath();
   const lock = yield* host.io.fs.lockFile(file);
@@ -747,7 +769,11 @@ export function* saveProfileRevision(record: StoredProfileRevision): HostIoSteps
   try {
     const raw = yield* host.io.fs.readFile(file);
     const all = raw === null ? {} : (JSON.parse(raw) as Record<string, StoredProfileRevision>);
-    all[record.id] = record;
+    const prior = all[record.id];
+    all[record.id] = {
+      ...record,
+      patch: mergeEditableProfilePatch(prior?.patch, record.patch),
+    };
     if (!(yield* host.io.fs.writeFileAtomic(file, JSON.stringify(all)))) {
       throw new Error("profile revision persistence failed");
     }
