@@ -344,5 +344,68 @@ class ParakeetStreamingTests(unittest.TestCase):
             )
 
 
+class ParakeetTranscribeFileTests(unittest.TestCase):
+    def test_transcribe_file_decodes_16khz_mono_wav_and_applies_dictionary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "model"
+            model_dir.mkdir()
+            wav_path = root / "note.wav"
+            write_wav(wav_path, rate=16000, channels=1, sampwidth=2, frames=16000)
+
+            recognizer = FakeRecognizer("Привет в доме все")
+            orig_worker = parakeet.worker
+            parakeet.worker = lambda _model: recognizer
+            stdout = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(stdout):
+                    parakeet.transcribe_file(model_dir, wav_path, (("в доме все", "в Domios"),))
+            finally:
+                parakeet.worker = orig_worker
+
+            self.assertEqual(json.loads(stdout.getvalue()), {"text": "Привет в Domios"})
+            self.assertEqual(len(recognizer.streams), 1)
+            self.assertEqual(recognizer.streams[0].received_rate, 16000)
+
+    def test_transcribe_file_returns_empty_for_silence_without_loading_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "model"
+            model_dir.mkdir()
+            wav_path = root / "silence.wav"
+            with wave.open(str(wav_path), "wb") as clip:
+                clip.setnchannels(1)
+                clip.setsampwidth(2)
+                clip.setframerate(16000)
+                clip.writeframes(struct.pack("<h", 0) * 16000)
+
+            orig_worker = parakeet.worker
+            parakeet.worker = lambda _model: self.fail("worker should not load for pure silence")
+            stdout = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(stdout):
+                    parakeet.transcribe_file(model_dir, wav_path)
+            finally:
+                parakeet.worker = orig_worker
+
+            self.assertEqual(json.loads(stdout.getvalue()), {"text": ""})
+
+    def test_transcribe_file_requests_conversion_for_non_16k_or_stereo_wav(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "model"
+            model_dir.mkdir()
+            for name, kwargs in [
+                ("rate24k.wav", dict(rate=24000, channels=1, sampwidth=2)),
+                ("stereo.wav", dict(rate=16000, channels=2, sampwidth=2)),
+                ("pcm8.wav", dict(rate=16000, channels=1, sampwidth=1)),
+            ]:
+                wav_path = root / name
+                write_wav(wav_path, **kwargs)
+                with self.subTest(name=name):
+                    with self.assertRaises(parakeet.NeedsConvert):
+                        parakeet.transcribe_file(model_dir, wav_path)
+
+
 if __name__ == "__main__":
     unittest.main()

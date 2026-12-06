@@ -5,7 +5,7 @@
   "minCodeterm": "1.21.1",
   "hostApi": 2,
   "displayName": "Transcriber",
-  "description": "Local live composer dictation with Parakeet, plus voice-note transcription.",
+  "description": "Local speech-to-text with Parakeet (live dictation + voice notes) or Whisper.",
   "readme": "README.md",
   "icon": "icon.svg",
   "entry": "plugin.js",
@@ -32,6 +32,6 @@
     }
   },
   "settingsSchema": "settings.schema.json",
-  "configHelp": "For live composer dictation, open the Transcriber glance panel in Extensions and explicitly install Parakeet TDT 0.6B v3, the Russian-capable default. It uses a separate pinned CPU runtime and needs a supported 64-bit Python 3.12 installation. Describe the download and current setup status before asking the user to install it. Use Refresh status to see progress or Cancel installation to discard a pending download. The voice-note Whisper model, language hint and remote endpoint are separate settings.",
+  "configHelp": "Choose one local transcription backend: Parakeet (recommended — handles both live composer dictation and voice notes locally on CPU) or Whisper (whisper.cpp for voice notes). Open the Transcriber glance panel in Extensions to install Parakeet TDT 0.6B v3 (needs 64-bit Python 3.12). A remote endpoint, when configured, always takes precedence for voice notes.",
   "hostIoJobs": true
 }

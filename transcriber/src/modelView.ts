@@ -52,7 +52,7 @@ export function* modelGlance(clip: HostIoSteps<GlanceView>, bundle?: string): Ho
   yield* collectJob();
   const selected = yield* selectedModel();
   const runtime = yield* hasRuntime();
-  const nodes: ViewNode[] = [{ kind: "text", text: "Live dictation" }];
+  const nodes: ViewNode[] = [{ kind: "text", text: "Parakeet (Live dictation + Voice notes)" }];
   if (!bundle) nodes.push({ kind: "note", level: "warn", body: "This host cannot open the dictation runtime." });
   if (!runtime) nodes.push({ kind: "note", body: "Setup uses local CPU inference and needs a supported 64-bit Python 3.12 installation." });
   const running = job;
