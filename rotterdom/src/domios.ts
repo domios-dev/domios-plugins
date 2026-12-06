@@ -4,6 +4,7 @@ import { instanceBinDir } from "./instanceCli";
 import { permitted } from "./policy";
 import { TOOL_SPECS, canonicalToolArgs, type TargetKind } from "./toolspec";
 import { EffectUnconfirmed } from "./history";
+import { isEffectful } from "./toolspec";
 import { buildExternalPluginArgs, parseExternalToolRef } from "./specializations";
 
 export interface DomiosCommand { args: string[]; stdin?: string }
@@ -77,7 +78,12 @@ export function* startDomios(profile: Profile, name: string, rawArgs: unknown, d
         timeoutMs: Math.max(1, Math.min(30000, deadline - host.unixNowMs())),
       },
     });
-  } catch {
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const preStartRefusal = /not allowed|permission|denied|grant|blocked|disabled/i.test(msg);
+    if (!isEffectful(name, profile) || preStartRefusal) {
+      throw err instanceof Error ? err : new Error(msg);
+    }
     throw new EffectUnconfirmed();
   }
   if (!result.jobId) throw new EffectUnconfirmed();

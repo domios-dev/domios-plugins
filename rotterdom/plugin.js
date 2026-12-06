@@ -3588,7 +3588,12 @@ function* startDomios(profile, name, rawArgs, deadline) {
         timeoutMs: Math.max(1, Math.min(3e4, deadline - host.unixNowMs()))
       }
     });
-  } catch {
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const preStartRefusal = /not allowed|permission|denied|grant|blocked|disabled/i.test(msg);
+    if (!isEffectful(name, profile) || preStartRefusal) {
+      throw err instanceof Error ? err : new Error(msg);
+    }
     throw new EffectUnconfirmed();
   }
   if (!result.jobId) throw new EffectUnconfirmed();
