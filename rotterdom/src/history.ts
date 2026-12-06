@@ -1,8 +1,9 @@
 import { stateDir } from "../../shared/src/host-paths";
 import { type HostIoSteps } from "@codeterm/plugin-sdk";
-import type { AgentTaskResult } from "@codeterm/plugin-sdk";
+import type { AgentTaskResult, UsageTokens } from "@codeterm/plugin-sdk";
 import type { ChatTurn, Profile } from "./types";
 export interface CallRecord { signature: string; state: "claimed" | "completed"; result?: string }
+export interface CompletedUsage { response_id: string; timestamp: number; model: string; tokens: UsageTokens }
 export interface History {
   version: 1;
   id: string;
@@ -11,6 +12,7 @@ export interface History {
   ledger: Record<string, CallRecord>;
   run: number;
   taskResult?: AgentTaskResult;
+  usage?: CompletedUsage[];
 }
 export function claim(history: History, id: string, signature: string): string | null {
   const old = history.ledger[id];

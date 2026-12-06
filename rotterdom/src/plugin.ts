@@ -26,6 +26,7 @@ export default defineProviderIo({
   poll: harness.poll,
   closeSession: harness.close,
   sessionInfo: harness.info,
+  completedUsage: harness.completedUsage,
   setModel: harness.setModel,
   listModels() {
     const s = settings();

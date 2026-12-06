@@ -21,9 +21,10 @@ interface Session {
   execution?: { job: string; call: NativeToolCall };
 }
 const sessions = new Map<string, Session>();
-function row(s: Session, type: string, content: string, extra: { callId?: string; replyId?: string; toolName?: string; toolArgs?: string } = {}): void {
+function row(s: Session, type: string, content: string, extra: { callId?: string; replyId?: string; toolName?: string; toolArgs?: string; systemSubtype?: string } = {}): void {
   s.rows.push({ id: `${s.history.id}-${s.rows.length}`, type, content, ...extra });
   s.revisions.push(++s.revision);
+  if (type === "tool_call" || type === "tool_result") host.log("debug", `[rotterdom.projection] ${type}=1`);
 }
 function restoredRows(s: Session): void {
   for (const turn of s.history.turns) {
@@ -57,12 +58,23 @@ function* cancel(s: Session): HostIoSteps<void> {
   s.execution = undefined;
   s.calls = [];
 }
-function* stop(s: Session, reason: string): HostIoSteps<void> {
+function* stop(s: Session, reason: string, interrupted = false): HostIoSteps<void> {
   (yield* cancel(s));
   recover(s.history);
-  row(s, "assistant", reason);
+  row(s, interrupted ? "system" : "assistant", reason, interrupted ? { systemSubtype: "turn_stop_reason" } : {});
   s.done = true;
   (yield* save(s.history));
+}
+class StreamInterrupted extends Error {
+  constructor(readonly classification: string) { super("Response interrupted"); }
+}
+function partial(s: Session, current: NonNullable<Session["request"]>): void {
+  if (current.stream.content && current.row === undefined) {
+    row(s, "assistant", current.stream.content); current.row = s.rows.length - 1;
+  } else if (current.row !== undefined && s.rows[current.row].content !== current.stream.content) {
+    s.rows[current.row].content = current.stream.content;
+    s.revisions[current.row] = ++s.revision;
+  }
 }
 function* startRequest(s: Session): HostIoSteps<void> {
   if (host.unixNowMs() >= s.deadline) throw new Error("deadline budget exhausted");
@@ -92,6 +104,8 @@ export function* send(id: string, text: string): HostIoSteps<void> {
   try { (yield* startRequest(s)); } catch (e) { (yield* stop(s, String(e))); }
 }
 function* result(s: Session, call: NativeToolCall, value: unknown): HostIoSteps<void> {
+  const outcome = value && typeof value === "object" ? value as { error?: unknown; code?: number } : {};
+  host.log("debug", `[rotterdom.executor] result=${outcome.error || (typeof outcome.code === "number" && outcome.code !== 0) ? "failed" : "returned"}`);
   const raw = JSON.stringify(value).slice(0, 32768);
   complete(s.history, call.id, raw);
   s.history.turns.push({ role: "tool", toolCallId: call.id, content: raw });
@@ -106,21 +120,37 @@ export function* pump(id: string): HostIoSteps<void> {
     if (s.request) {
       const current = s.request;
       const poll = (yield* ioValue<HostIoResult<"fetchStreamPoll">>({ op: "fetchStreamPoll", job: current.job }));
-      if (poll.error || (poll.status && (poll.status < 200 || poll.status >= 300))) throw new Error(poll.error || `endpoint HTTP ${poll.status}`);
-      for (const chunk of poll.chunks || []) current.stream.push(chunk);
-      if (current.stream.content && current.row === undefined) {
-        row(s, "assistant", current.stream.content); current.row = s.rows.length - 1;
-      } else if (current.row !== undefined && s.rows[current.row].content !== current.stream.content) {
-        s.rows[current.row].content = current.stream.content;
-        s.revisions[current.row] = ++s.revision;
+      if (poll.status && (poll.status < 200 || poll.status >= 300)) throw new StreamInterrupted(`http_${poll.status}`);
+      try {
+        for (const chunk of poll.chunks || []) current.stream.push(chunk);
+      } catch {
+        throw new StreamInterrupted("invalid_sse");
+      } finally {
+        partial(s, current);
       }
+      if (poll.error) throw new StreamInterrupted(poll.error.startsWith("stream failed") ? "body_read_failed" : "transport_failed");
       if (!poll.done) return;
+      if (!poll.status) throw new StreamInterrupted("http_status_unavailable");
+      let completed: ReturnType<CompletionStream["result"]>;
+      try { completed = current.stream.result(); }
+      catch {
+        const summary = current.stream.summary();
+        host.log("debug", `[rotterdom.response] parser=refused finish=${summary.finish} calls=${summary.calls}`);
+        throw new StreamInterrupted("incomplete_response");
+      }
+      const summary = current.stream.summary();
+      host.log("debug", `[rotterdom.response] parser=accepted finish=${summary.finish} calls=${summary.calls}`);
       (yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job }));
       s.request = undefined;
-      if (!poll.status) throw new Error("endpoint HTTP unknown");
-      const { turn, tokens } = current.stream.result();
+      const { turn, tokens, usage } = completed;
       s.tokens += tokens;
-      if (s.tokens > s.history.profile.budgets.tokens) throw new Error("token budget exhausted");
+      if (usage) {
+        (s.history.usage ??= []).push({ response_id: `${s.history.run}:${s.rounds}`, timestamp: Math.floor(host.unixNowMs() / 1000), model: s.history.profile.model, tokens: usage });
+      }
+      if (s.tokens > s.history.profile.budgets.tokens) {
+        if (usage) yield* save(s.history);
+        throw new Error("token budget exhausted");
+      }
       s.history.turns.push(turn);
       if (current.row === undefined) { row(s, "assistant", turn.content); current.row = s.rows.length - 1; }
       const replyId = s.rows[current.row].id;
@@ -149,13 +179,22 @@ export function* pump(id: string): HostIoSteps<void> {
         let value: unknown;
         try { value = (yield* execute(s.history.profile, call.name, JSON.parse(call.arguments), s.deadline)); }
         catch (e) { value = { error: String(e) }; }
-        if (value && typeof value === "object" && "jobId" in value) s.execution = { job: String(value.jobId), call };
+        if (value && typeof value === "object" && "jobId" in value) {
+          host.log("debug", "[rotterdom.executor] process_started=1");
+          s.execution = { job: String(value.jobId), call };
+        }
         else (yield* result(s, call, value));
       }
       return;
     }
     if (!s.execution) (yield* startRequest(s));
-  } catch (e) { (yield* stop(s, String(e))); }
+  } catch (e) {
+    if (e instanceof StreamInterrupted) {
+      if (e.classification === "invalid_sse") host.log("debug", "[rotterdom.response] parser=error");
+      host.log("debug", `[rotterdom.stream] ${e.classification}`);
+      yield* stop(s, "Response interrupted", true);
+    } else yield* stop(s, String(e));
+  }
 }
 export function poll(id: string, cursor?: string | null) {
   const s = session(id);
@@ -169,6 +208,7 @@ export function* close(id: string): HostIoSteps<void> {
   sessions.delete(id);
 }
 export function info(id: string) { return { model: session(id).history.profile.model }; }
+export function completedUsage(id: string) { return session(id).history.usage ?? []; }
 export function* setModel(id: string, model: string): HostIoSteps<void> {
   const s = session(id);
   if (!s.done) throw new Error("session is busy");

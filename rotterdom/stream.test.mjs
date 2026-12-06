@@ -16,3 +16,23 @@ test('errors, incomplete streams, missing usage and oversized streams fail close
  }
  assert.throws(()=>new CompletionStream().push('x'.repeat(2*1024*1024+1)),/limit/);
 });
+
+test('completed streams preserve reported split counters and cache without estimating a split',()=>{
+ const finish=delta({content:'complete'},'stop');
+ for(const [reported,expected] of [
+  [{total_tokens:12,prompt_tokens:9,completion_tokens:3,prompt_tokens_details:{cached_tokens:4}},{input:9,uncached_input:5,output:3}],
+  [{total_tokens:12},undefined],
+  [{total_tokens:12,prompt_tokens:9},undefined],
+  [{total_tokens:12,prompt_tokens:-1,completion_tokens:13},undefined],
+  [{total_tokens:12,prompt_tokens:9,completion_tokens:3,prompt_tokens_details:{cached_tokens:10}},undefined],
+ ]) {
+  const s=new CompletionStream();
+  s.push(finish+event({choices:[],usage:reported})+done);
+  assert.deepEqual(s.result().usage,expected);
+  assert.equal(s.result().tokens,12);
+  assert.deepEqual(s.summary(),{finish:'stop',calls:0});
+ }
+ const pending=new CompletionStream();
+ pending.push(finish+event({choices:[],usage:{total_tokens:12,prompt_tokens:9,completion_tokens:3}}));
+ assert.throws(()=>pending.result(),/incomplete/);
+});

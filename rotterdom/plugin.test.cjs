@@ -7,7 +7,7 @@ const profile = { id:'coding',name:'Coding',endpoint:'local',model:'fixture',sys
 function fixture(replies = []) {
  const files = new Map(); const requests=[]; const writes=[]; let clock=100; let job=0;
  const config={endpoints:[{id:'local',baseUrl:'http://localhost:1234/v1',models:['fixture']}],profiles:[profile],defaultProfile:'coding'};
- const host={manifestJson:()=>JSON.stringify({id:'rotterdom'}),settingsJson:()=>JSON.stringify(config),unixNowMs:()=>clock,platform:()=> 'linux',secretGet:()=>null,
+ const host={manifestJson:()=>JSON.stringify({id:'rotterdom'}),settingsJson:()=>JSON.stringify(config),unixNowMs:()=>clock,platform:()=> 'linux',secretGet:()=>null,log:()=>{},
   projectWriteAllowed:()=>true,canonicalPath:p => p==='/project'||files.has(p) ? p : null,isSymlink:()=>false,fileExists:p=>files.has(p),
   readFile:p=>files.get(p)??null,readFileHead:(p,n)=>(files.get(p)??null)?.slice(0,n),
   writeFileAtomic:(p,s)=>{files.set(p,s);writes.push(p);return true},makeDirs:()=>true,lockFile:()=> 'lock',unlockFile:()=>true,
@@ -27,6 +27,31 @@ function sseReply(value) {
 }
 function reply(content, calls) {return {choices:[{message:{content,tool_calls:calls}}],usage:{total_tokens:10}}}
 function call(id,name,args) {return {id,type:'function',function:{name,arguments:JSON.stringify(args)}}}
+
+test('completed usage keeps response identity and response model across reload',()=>{
+ const a=reply('first'),b=reply('second');
+ a.usage={total_tokens:10,prompt_tokens:7,completion_tokens:3,prompt_tokens_details:{cached_tokens:2}};
+ b.usage={total_tokens:10,prompt_tokens:8,completion_tokens:2};
+ const f=fixture([a,b,reply('total only')]);
+ f.config.endpoints[0].models.push('changed');
+ const p=f.plugin;
+ p.profileOpen('usage','coding');
+ assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage('usage'))),[]);
+ p.profileSend('usage','one');
+ assert.equal(p.completedUsage('usage').length,0);
+ p.profilePump('usage');
+ p.setModel('usage','changed');
+ p.profileSend('usage','two');p.profilePump('usage');
+ p.profileSend('usage','three');p.profilePump('usage');
+ const expected=[
+  {response_id:'1:1',timestamp:0,model:'fixture',tokens:{input:7,uncached_input:5,output:3}},
+  {response_id:'2:1',timestamp:0,model:'changed',tokens:{input:8,uncached_input:8,output:2}},
+ ];
+ assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage('usage'))),expected);
+ p.profileClose('usage');p.profileOpen('usage','coding',true);
+ assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage('usage'))),expected);
+ assert.throws(()=>p.completedUsage('foreign'),/not open/);
+});
 
 test('history follows validated host plugin identity without crossing namespaces',()=>{
  const f=fixture();
@@ -141,7 +166,7 @@ test('Blueprint Agent entry returns structured output, executes native tools and
  // The fixture drives the same continuation bridge that QuickJS resumes on job completion.
  const context={host:{},module:{exports:{}},exports:{}};
  const files=f.files;
- Object.assign(context.host,{manifestJson:()=>JSON.stringify({id:'rotterdom'}),settingsJson:()=>JSON.stringify(f.config),unixNowMs:()=>100,platform:()=> 'linux',secretGet:()=>null,
+ Object.assign(context.host,{manifestJson:()=>JSON.stringify({id:'rotterdom'}),settingsJson:()=>JSON.stringify(f.config),unixNowMs:()=>100,platform:()=> 'linux',secretGet:()=>null,log:()=>{},
   projectWriteAllowed:()=>true,canonicalPath:path=>path==='/project'||files.has(path)?path:null,isSymlink:()=>false,fileExists:path=>files.has(path),
   readFile:path=>files.get(path)??null,readFileHead:(path,n)=>(files.get(path)??null)?.slice(0,n),
   writeFileAtomic:(path,text)=>{files.set(path,text);return true},makeDirs:()=>true,lockFile:()=> 'lock',unlockFile:()=>true,
@@ -301,9 +326,44 @@ test('stream failure and cancellation close the job without executing partial to
   f.host.fetch.streamPoll=()=>({done:false,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"late","type":"function","function":{"name":"write_file","arguments":"{}"}}]},"finish_reason":null}]}\n\n']});
   const p=f.plugin;p.profileOpen('interrupted','coding');p.profileSend('interrupted','test');p.profilePump('interrupted');
   if(cancel) p.profileClose('interrupted');
-  else { f.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[],error:'connection lost'});p.profilePump('interrupted');assert.match(JSON.stringify(p.profilePoll('interrupted').messages),/connection lost/); }
+  else { f.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[],error:'connection lost'});p.profilePump('interrupted');assert.equal(p.profilePoll('interrupted').messages.at(-1).systemSubtype,'turn_stop_reason'); }
   assert.equal(closed,1);assert.equal(f.files.has('/project/a.txt'),false);
   const h=JSON.parse(f.files.get('/instance/rotterdom/session-interrupted.json'));
   assert.equal(h.turns.filter(t=>t.role==='assistant').length,0);
  }
+});
+
+test('body read failure retains final partial chunks, ends quietly and permits the next prompt',()=>{
+ const f=fixture();let closed=0;const diagnostics=[];
+ f.host.log=(level,message)=>diagnostics.push({level,message});
+ f.host.fetch.streamClose=()=>{closed++};
+ const delta=text=>`data: ${JSON.stringify({choices:[{index:0,delta:{content:text},finish_reason:null}]})}\n\n`;
+ const polls=[
+  {done:false,status:200,chunks:[delta('partial ')]},
+  {done:true,status:200,chunks:[delta('tail')],error:'stream failed: error decoding response body http://private.invalid/path'},
+ ];
+ f.host.fetch.streamPoll=()=>polls.shift();
+ const p=f.plugin;p.profileOpen('truncated','coding');p.profileSend('truncated','first');p.profilePump('truncated');
+ const first=p.profilePoll('truncated');const partial=first.messages.at(-1);
+ p.profilePump('truncated');const stopped=p.profilePoll('truncated',first.cursor);
+ assert.equal(stopped.done,true);
+ assert.deepEqual(JSON.parse(JSON.stringify(stopped.messages.map(m=>({id:m.id,type:m.type,content:m.content,systemSubtype:m.systemSubtype})))),[
+  {id:partial.id,type:'assistant',content:'partial tail'},
+  {id:stopped.messages[1].id,type:'system',content:'Response interrupted',systemSubtype:'turn_stop_reason'},
+ ]);
+ assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage('truncated'))),[]);
+ p.profilePump('truncated');assert.equal(p.profilePoll('truncated',stopped.cursor).messages.length,0);
+ assert.equal(f.requests.length,1);assert.equal(closed,1);
+ assert.deepEqual(diagnostics.filter(entry=>entry.message.startsWith('[rotterdom.stream]')),[{level:'debug',message:'[rotterdom.stream] body_read_failed'}]);
+ assert.equal(diagnostics.some(entry=>entry.message.includes('private.invalid')),false);
+ f.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[sseReply({...reply('recovered'),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}})]});
+ p.profileSend('truncated','second');p.profilePump('truncated');
+ assert.equal(p.profilePoll('truncated').messages.at(-1).content,'recovered');
+ assert.equal(p.completedUsage('truncated').length,1);assert.equal(p.completedUsage('truncated')[0].response_id,'2:1');
+ assert.equal(f.requests.length,2);
+ const late=fixture();
+ late.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[sseReply({...reply('complete text'),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}})],error:'stream failed: error decoding response body'});
+ late.plugin.profileOpen('late-error','coding');late.plugin.profileSend('late-error','one');late.plugin.profilePump('late-error');
+ assert.deepEqual(JSON.parse(JSON.stringify(late.plugin.completedUsage('late-error'))),[]);
+ assert.equal(late.plugin.profilePoll('late-error').messages.at(-1).systemSubtype,'turn_stop_reason');
 });

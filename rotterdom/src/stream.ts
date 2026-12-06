@@ -1,4 +1,15 @@
 import type { ChatTurn, NativeToolCall } from "./types";
+import type { UsageTokens } from "@codeterm/plugin-sdk";
+
+export function usageTokens(value: unknown): UsageTokens | undefined {
+  if (!value || typeof value !== "object") return;
+  const usage = value as { prompt_tokens?: unknown; completion_tokens?: unknown; prompt_tokens_details?: { cached_tokens?: unknown } };
+  const valid = (count: unknown): count is number => typeof count === "number" && Number.isSafeInteger(count) && count >= 0;
+  if (!valid(usage.prompt_tokens) || !valid(usage.completion_tokens)) return;
+  const cached = usage.prompt_tokens_details?.cached_tokens;
+  if (cached !== undefined && (!valid(cached) || cached > usage.prompt_tokens)) return;
+  return { input: usage.prompt_tokens, uncached_input: usage.prompt_tokens - (cached ?? 0), output: usage.completion_tokens };
+}
 
 // Host fetch streaming supplies UTF-8 decoded strings and carries partial codepoints.
 export class CompletionStream {
@@ -8,8 +19,10 @@ export class CompletionStream {
   private ended = false;
   private finish: string | null = null;
   private tokens: number | null = null;
+  private usage?: UsageTokens;
   private calls: { id: string; name: string; args: string }[] = [];
   content = "";
+  summary(): { finish: string; calls: number } { return { finish: this.finish ?? "pending", calls: this.calls.length }; }
 
   push(chunk: string): void {
     this.size += chunk.length;
@@ -39,6 +52,7 @@ export class CompletionStream {
       const n = value.usage.total_tokens;
       if (!Number.isInteger(n) || n < 0) throw new Error("invalid token usage");
       this.tokens = n;
+      this.usage = usageTokens(value.usage);
     }
     if (!Array.isArray(value.choices)) throw new Error("invalid stream choices");
     for (const choice of value.choices) {
@@ -66,7 +80,7 @@ export class CompletionStream {
       }
     }
   }
-  result(): { turn: ChatTurn; tokens: number } {
+  result(): { turn: ChatTurn; tokens: number; usage?: UsageTokens } {
     if (this.buffer || this.data.length || !this.ended || !this.finish || this.tokens === null) throw new Error("incomplete stream or missing usage");
     const ids = new Set<string>(); const calls: NativeToolCall[] = [];
     for (let i = 0; i < this.calls.length; i++) {
@@ -76,6 +90,6 @@ export class CompletionStream {
     }
     if ((this.finish === "tool_calls") !== (calls.length > 0)) throw new Error("tool call finish mismatch");
     if (this.finish === "length" && !this.content && !calls.length) throw new Error("response budget exhausted before visible output");
-    return { turn: { role: "assistant", content: this.content, ...(calls.length ? { toolCalls: calls } : {}) }, tokens: this.tokens };
+    return { turn: { role: "assistant", content: this.content, ...(calls.length ? { toolCalls: calls } : {}) }, tokens: this.tokens, ...(this.usage ? { usage: this.usage } : {}) };
   }
 }

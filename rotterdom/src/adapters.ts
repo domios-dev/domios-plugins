@@ -1,8 +1,9 @@
-import { ioValue, type HostIoSteps } from "@codeterm/plugin-sdk";
+import { ioValue, type HostIoSteps, type UsageTokens } from "@codeterm/plugin-sdk";
 import { openAiMessage, pairToolCalls } from "./toolwire";
 import type { ChatTurn, Endpoint, Profile } from "./types";
 import { offeredTools } from "./policy";
 import { openAiTools } from "./toolspec";
+import { usageTokens } from "./stream";
 export function endpointRequest(endpoint: Endpoint, path: string, key: string | null) {
   if (!/^https?:\/\/[^\s?#]+$/.test(endpoint.baseUrl) || /\/\/[^/]*@/.test(endpoint.baseUrl)) throw new Error("invalid endpoint URL");
   return { url: `${endpoint.baseUrl.replace(/\/+$/, "")}${path}`,
@@ -14,7 +15,9 @@ export function* endpointKey(endpoint: Endpoint): HostIoSteps<string | null> {
   return key;
 }
 export function* request(endpoint: Endpoint, profile: Profile, turns: ChatTurn[], key: string | null, remainingTokens: number, enableTools = true, stream = false): HostIoSteps<{ method: string; body: string; timeoutMs: number; url: string; headers: { authorization?: string | undefined; "content-type": string; }; }> {
-  const tools = enableTools ? openAiTools(offeredTools(profile, (yield* ioValue<boolean>({ op: "projectWriteAllowed", root: profile.root })))) : [];
+  const names = enableTools ? offeredTools(profile, (yield* ioValue<boolean>({ op: "projectWriteAllowed", root: profile.root }))) : [];
+  const tools = openAiTools(names);
+  host.log("debug", `[rotterdom.request] tools=${tools.length} tab_list=${Number(names.includes("tab_list"))}`);
   return { ...endpointRequest(endpoint, "/chat/completions", key), method: "POST",
     body: JSON.stringify({ temperature: profile.params?.temperature, top_p: profile.params?.top_p, seed: profile.params?.seed, model: profile.model, stream, ...(stream ? { stream_options: { include_usage: true } } : {}),
       ...(profile.params?.enable_thinking === undefined ? {} : { chat_template_kwargs: { enable_thinking: profile.params.enable_thinking } }),
@@ -22,7 +25,7 @@ export function* request(endpoint: Endpoint, profile: Profile, turns: ChatTurn[]
       messages: [{ role: "system", content: profile.systemPrompt }, ...pairToolCalls(turns).map(openAiMessage)],
       ...(tools.length ? { tools, tool_choice: "auto" } : {}) }), timeoutMs: profile.budgets.deadlineMs };
 }
-export function response(raw: string): { turn: ChatTurn; tokens: number } {
+export function response(raw: string): { turn: ChatTurn; tokens: number; usage?: UsageTokens } {
   const data = JSON.parse(raw) as { error?: { message?: string }; choices?: { message?: { content?: unknown; tool_calls?: unknown } }[]; usage?: { total_tokens?: number } };
   if (data.error) throw new Error(String(data.error.message || "endpoint error"));
   const message = data.choices?.[0]?.message;
@@ -40,5 +43,5 @@ export function response(raw: string): { turn: ChatTurn; tokens: number } {
   });
   const tokens = data.usage?.total_tokens;
   if (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 0) throw new Error("endpoint must report token usage for the token budget");
-  return { turn: { role: "assistant", content: message.content || "", ...(toolCalls.length ? { toolCalls } : {}) }, tokens };
+  return { turn: { role: "assistant", content: message.content || "", ...(toolCalls.length ? { toolCalls } : {}) }, tokens, usage: usageTokens(data.usage) };
 }
