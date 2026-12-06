@@ -17,14 +17,14 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// lark/src/plugin.ts
+// src/plugin.ts
 var plugin_exports = {};
 __export(plugin_exports, {
   default: () => plugin_default
 });
 module.exports = __toCommonJS(plugin_exports);
 
-// lark/src/battery.ts
+// src/battery.ts
 function batteryFromStatus(report) {
   if (!Array.isArray(report) || report.length !== 64 || report.some((byte) => !Number.isInteger(byte) || byte < 0 || byte > 255)) return [];
   if ([85, 187, 221, 16, 128].some((byte, i) => report[i] !== byte)) return [];
@@ -33,7 +33,7 @@ function batteryFromStatus(report) {
   return [0, 1].map((i) => ({ slot: i + 1, connected: report[7 + i] === 1, percent: report[7 + i] === 1 ? report[9 + i] : null }));
 }
 
-// lark/src/connection.ts
+// src/connection.ts
 function connectionFromStatus(value) {
   const result = (state, label, detail, status2 = null) => ({ state, label, detail, status: status2 });
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -59,7 +59,7 @@ function connectionFromStatus(value) {
   return result("connected", "Connected", status.captureActive ? "Voice capture active." : "Double-press the transmitter button to start recording.", status);
 }
 
-// lark/src/selection.ts
+// src/selection.ts
 function record(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
@@ -77,24 +77,24 @@ function selectRecordingDevices(value) {
   };
 }
 
-// ../codeterm/codeterm-worktrees/pl-7lsisa-task-s5iucl-163f927f/packages/plugin-sdk/src/ioPrograms.ts
+// ../../codeterm/codeterm-worktrees/pl-7lsisa-task-s5iucl-163f927f/packages/plugin-sdk/src/ioPrograms.ts
 function* ioValue(request) {
   return yield request;
 }
 function defineProviderIo(source, io) {
-  const exports = { ...source };
+  const exports2 = { ...source };
   for (const key of Object.keys(source)) {
     const value = source[key];
     if (typeof value !== "function") continue;
-    exports[key] = function(...args) {
+    exports2[key] = function(...args) {
       const result = value.apply(source, args);
       return result && typeof result.next === "function" ? io().run(result) : result;
     };
   }
-  return exports;
+  return exports2;
 }
 
-// lark/src/plugin.ts
+// src/plugin.ts
 var lastTrayNotice = null;
 function* diagnostics() {
   const hostStatus = yield* ioValue({ op: "localRecordingStatus" });
@@ -159,23 +159,10 @@ function* buildLarkTray() {
         actions: []
       });
     }
-  } else {
-    items.push({
-      id: "receiver",
-      title: connection.label,
-      detail: connection.detail,
-      tone,
-      actions: []
-    });
   }
   const actions = [];
-  if (connection.status?.granted) {
-    actions.push(
-      connection.status.enabled ? { id: "toggle", label: "Disable LARK", tone: "warn" } : { id: "toggle", label: "Enable LARK", tone: "accent" }
-    );
-  }
-  if (targetTabId) {
-    actions.push({ id: "clear-target", label: "Reset target", tone: "default" });
+  if (connection.status?.granted && !connection.status.enabled) {
+    actions.push({ id: "toggle", label: "Enable LARK", tone: "accent" });
   }
   return {
     visible: true,
@@ -183,7 +170,8 @@ function* buildLarkTray() {
     tone,
     tooltip: tooltipParts.join(" \xB7 "),
     title: "LARK M2",
-    subtitle: lastTrayNotice || (capturing ? "Voice capture active." : `${connection.label} \u2014 ${connection.detail}`),
+    // Show, don't tell: the state is in the Status fact; the subtitle only explains what to do when something is off.
+    subtitle: lastTrayNotice || (capturing || ready ? "" : connection.detail),
     metrics,
     items,
     actions

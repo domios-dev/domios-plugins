@@ -154,7 +154,7 @@ assert.ok(trayConnected.metrics.some(m => m.label === "Audio" && m.value === "St
 assert.equal(trayConnected.items.length, 2);
 assert.equal(trayConnected.items[1].title, "Microphone 2");
 assert.ok(trayConnected.items[1].detail.includes("97%"));
-assert.ok(trayConnected.actions.some(a => a.id === "toggle" && a.label === "Disable LARK"));
+assert.ok(!trayConnected.actions.some(a => a.label === "Disable LARK" || a.id === "clear-target"));
 assert.equal(trayConnected.actions.some(a => a.id === "refresh"), false);
 
 // Active capture state
@@ -175,8 +175,10 @@ status = { ...completeStatus, available: false };
 const trayNotConnected = plugin.trayStatus();
 assert.equal(trayNotConnected.badge, "");
 assert.equal(trayNotConnected.tone, "muted");
-assert.equal(trayNotConnected.items[0].title, "Not connected");
-assert.equal(trayNotConnected.items[0].tone, "muted");
+// The state is said once (the Status fact); no duplicate receiver row, and the subtitle only explains.
+assert.equal(trayNotConnected.items.length, 0);
+assert.equal(trayNotConnected.metrics.find(m => m.label === "Status").value, "Not connected");
+assert.ok(!trayNotConnected.subtitle.startsWith("Not connected"));
 status = { ...completeStatus, captureActive: false };
 
 // Quick toggle disables then enables LARK cleanly
@@ -197,6 +199,6 @@ const afterClearTarget = plugin.trayAction("clear-target");
 assert.equal(calls.at(-1).clear, true);
 assert.ok(afterClearTarget.subtitle.includes("General Agent"));
 const afterRefresh = plugin.trayAction("refresh");
-assert.ok(afterRefresh.subtitle.includes("Connected"));
+assert.equal(afterRefresh.metrics.find(m => m.label === "Status").value, "Connected");
 
 console.log("lark plugin: 10 connection-state fixtures, titlebarTray, diagnostic commands/report gating, release metadata and UI mount passed");

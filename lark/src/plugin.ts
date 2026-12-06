@@ -122,26 +122,14 @@ function* buildLarkTray(): HostIoSteps<LarkTrayStatus> {
         actions: [],
       });
     }
-  } else {
-    items.push({
-      id: "receiver",
-      title: connection.label,
-      detail: connection.detail,
-      tone,
-      actions: [],
-    });
   }
+  // No receiver row: the status is already the Status fact, and its explanation is the subtitle (said once).
 
+  // No Disable / Reset target buttons: LARK sets itself up and the header Refresh re-checks it. Only a turned-off
+  // LARK offers the one way back on.
   const actions: LarkTrayAction[] = [];
-  if (connection.status?.granted) {
-    actions.push(
-      connection.status.enabled
-        ? { id: "toggle", label: "Disable LARK", tone: "warn" }
-        : { id: "toggle", label: "Enable LARK", tone: "accent" },
-    );
-  }
-  if (targetTabId) {
-    actions.push({ id: "clear-target", label: "Reset target", tone: "default" });
+  if (connection.status?.granted && !connection.status.enabled) {
+    actions.push({ id: "toggle", label: "Enable LARK", tone: "accent" });
   }
 
   return {
@@ -150,7 +138,8 @@ function* buildLarkTray(): HostIoSteps<LarkTrayStatus> {
     tone,
     tooltip: tooltipParts.join(" · "),
     title: "LARK M2",
-    subtitle: lastTrayNotice || (capturing ? "Voice capture active." : `${connection.label} — ${connection.detail}`),
+    // Show, don't tell: the state is in the Status fact; the subtitle only explains what to do when something is off.
+    subtitle: lastTrayNotice || (capturing || ready ? "" : connection.detail),
     metrics,
     items,
     actions,
