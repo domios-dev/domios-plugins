@@ -129,7 +129,7 @@ function* inspectVram() {
     res = yield* host.io.exec({
       bin: "nvidia-smi",
       args: NVIDIA_SMI_ARGS,
-      timeoutMs: 3e3
+      timeoutMs: 1500
     });
   } catch (error) {
     return unavailableVram(platform, "nvidia-smi unavailable: " + String(error));
@@ -205,6 +205,10 @@ function parseLlamaPropsContext(body) {
     return null;
   }
 }
+var LOCAL_LLAMA_PROBE_TIMEOUT_MS = 600;
+var REMOTE_LLAMA_PROBE_TIMEOUT_MS = 2e3;
+var LOCAL_LLAMA_PROPS_TIMEOUT_MS = 500;
+var REMOTE_LLAMA_PROPS_TIMEOUT_MS = 1200;
 function* inspectLlamaServer(config) {
   const baseUrl = normalizeLlamaBaseUrl(config.url || DEFAULT_LLAMA_SERVER_URL);
   const parsed = parseHttpUrl(baseUrl);
@@ -222,12 +226,13 @@ function* inspectLlamaServer(config) {
     models: [],
     contextLength: configuredCtx
   };
+  const isLocal = parsed?.isLocal ?? false;
   let res;
   try {
     res = yield* host.io.fetch({
       url: baseUrl + "/v1/models",
       method: "GET",
-      timeoutMs: 2e3
+      timeoutMs: isLocal ? LOCAL_LLAMA_PROBE_TIMEOUT_MS : REMOTE_LLAMA_PROBE_TIMEOUT_MS
     });
   } catch (error) {
     return { ...base, error: String(error) };
@@ -244,7 +249,7 @@ function* inspectLlamaServer(config) {
     const propsRes = yield* host.io.fetch({
       url: baseUrl + "/props",
       method: "GET",
-      timeoutMs: 1200
+      timeoutMs: isLocal ? LOCAL_LLAMA_PROPS_TIMEOUT_MS : REMOTE_LLAMA_PROPS_TIMEOUT_MS
     });
     if (!propsRes.error && propsRes.status === 200 && propsRes.body) {
       liveCtx = parseLlamaPropsContext(propsRes.body);
@@ -403,6 +408,12 @@ function parseOllamaPsBody(body) {
   }
   return out;
 }
+var LOCAL_PROBE_TIMEOUT_MS = 600;
+var REMOTE_PROBE_TIMEOUT_MS = 2500;
+function probeTimeoutMs(baseUrl) {
+  const parsed = parseHttpUrl(baseUrl);
+  return parsed && parsed.isLocal ? LOCAL_PROBE_TIMEOUT_MS : REMOTE_PROBE_TIMEOUT_MS;
+}
 function* inspectOllama(rawBaseUrl) {
   const baseUrl = normalizeOllamaBaseUrl(rawBaseUrl);
   let res;
@@ -410,7 +421,7 @@ function* inspectOllama(rawBaseUrl) {
     res = yield* host.io.fetch({
       url: baseUrl + "/api/ps",
       method: "GET",
-      timeoutMs: 2500
+      timeoutMs: probeTimeoutMs(baseUrl)
     });
   } catch (error) {
     return { url: baseUrl, reachable: false, models: [], error: String(error) };
@@ -439,7 +450,7 @@ function* listOllamaInstalledModels(rawBaseUrl) {
     res = yield* host.io.fetch({
       url: baseUrl + "/api/tags",
       method: "GET",
-      timeoutMs: 2500
+      timeoutMs: probeTimeoutMs(baseUrl)
     });
   } catch {
     return [];
@@ -705,11 +716,26 @@ function* checkEngineUpdates(llamaBin) {
 }
 
 // local-inference/src/plugin.ts
+var TRAY_CACHE_TTL_MS = 5e3;
 var lastNotice = null;
 var lastUpdateCheck = null;
-function readSettings() {
+var cachedTraySnapshot = null;
+function nowMs() {
+  return typeof host !== "undefined" && typeof host.unixNowMs === "function" ? host.unixNowMs() : 0;
+}
+function invalidateTrayCache() {
+  cachedTraySnapshot = null;
+}
+function readSettingsRaw() {
   try {
-    const parsed = JSON.parse(host.settingsJson());
+    return host.settingsJson() || "";
+  } catch {
+    return "";
+  }
+}
+function readSettings(raw) {
+  try {
+    const parsed = JSON.parse(raw !== void 0 ? raw : readSettingsRaw());
     return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
     return {};
@@ -946,9 +972,19 @@ function* performStopOrUnload(mode, targetName, settings) {
   }
   return yield* unloadOllamaModel(settings.ollamaUrl, raw);
 }
-function* trayStatusGen() {
-  const settings = readSettings();
+function* trayStatusGen(bypassCache = false) {
+  const settingsRaw = readSettingsRaw();
+  const settings = readSettings(settingsRaw);
+  const currentMs = nowMs();
+  if (!bypassCache && cachedTraySnapshot && cachedTraySnapshot.settingsRaw === settingsRaw && currentMs >= cachedTraySnapshot.atMs && currentMs - cachedTraySnapshot.atMs < TRAY_CACHE_TTL_MS) {
+    return buildTrayStatus(cachedTraySnapshot.snapshot, settings);
+  }
   const snapshot = yield* collectSnapshot(settings);
+  cachedTraySnapshot = {
+    atMs: nowMs(),
+    settingsRaw,
+    snapshot
+  };
   return buildTrayStatus(snapshot, settings);
 }
 function* trayActionGen(actionId, itemId) {
@@ -956,27 +992,33 @@ function* trayActionGen(actionId, itemId) {
   const action = String(actionId || "").trim();
   if (action === "refresh") {
     lastNotice = null;
+    invalidateTrayCache();
   } else if (action === "check-updates") {
     const update = yield* checkEngineUpdates(settings.llamaServerBin);
     lastUpdateCheck = update;
     lastNotice = update.summary;
+    return yield* trayStatusGen(false);
   } else if (action === "start") {
     const outcome = yield* performStart(itemId || "", settings);
     lastNotice = outcome.message;
+    invalidateTrayCache();
   } else if (action === "stop") {
     const outcome = yield* performStopOrUnload("stop", itemId || "", settings);
     lastNotice = outcome.message;
+    invalidateTrayCache();
   } else if (action === "unload") {
     const outcome = yield* performStopOrUnload("unload", itemId || "", settings);
     lastNotice = outcome.message;
+    invalidateTrayCache();
   } else if (action === "unload-all") {
     const outcome = yield* performStopOrUnload("unload", "all", settings);
     lastNotice = outcome.message;
+    invalidateTrayCache();
   } else {
     lastNotice = "Unknown action: " + action;
+    return yield* trayStatusGen(false);
   }
-  const snapshot = yield* collectSnapshot(settings);
-  return buildTrayStatus(snapshot, settings);
+  return yield* trayStatusGen(true);
 }
 function* onAgentCommandGen(ctx) {
   const settings = readSettings();
@@ -1023,18 +1065,21 @@ function* onAgentCommandGen(ctx) {
     const target = args.join(" ").trim();
     if (!target) return { error: "Usage: start <name>" };
     const outcome = yield* performStart(target, settings);
+    invalidateTrayCache();
     return outcome.ok ? { result: JSON.stringify(outcome) } : { error: outcome.message };
   }
   if (verb === "stop") {
     const target = args.join(" ").trim();
     if (!target) return { error: "Usage: stop <name>" };
     const outcome = yield* performStopOrUnload("stop", target, settings);
+    invalidateTrayCache();
     return outcome.ok ? { result: JSON.stringify(outcome) } : { error: outcome.message };
   }
   if (verb === "unload") {
     const target = args.join(" ").trim();
     if (!target) return { error: "Usage: unload <name>" };
     const outcome = yield* performStopOrUnload("unload", target, settings);
+    invalidateTrayCache();
     return outcome.ok ? { result: JSON.stringify(outcome) } : { error: outcome.message };
   }
   if (verb === "check-updates") {

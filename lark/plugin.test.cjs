@@ -2,29 +2,34 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { attachHostIo } = require("../scripts/host-io-fixture.cjs");
 
 const calls = [];
 let granted = false;
 const batteryReport = [0x55, 0xbb, 0xdd, 0x10, 0x80, 0, 9, 0, 1, 0, 97, 0, 0, 0, 4, 0, ...Array(48).fill(0)];
 let status = { granted: false, enabled: false, devicesSelected: false, available: false, captureActive: false };
-const sandbox = {
-  module: { exports: {} },
-  host: {
-    localRecording: {
-      status: () => status,
-      statusReport: () => batteryReport,
-      setEnabled(enabled) {
-        calls.push({ enabled });
-        if (!granted) throw new Error("local_recording_not_granted");
-        status.enabled = enabled;
-        return status;
-      },
-    },
-    receiverTarget: {
-      get: () => ({ tabId: "selected-tab" }),
-      clear: () => { calls.push({ clear: true }); return null; },
+const ioBackend = {
+  localRecording: {
+    status: () => status,
+    statusReport: () => batteryReport,
+    setEnabled(enabled) {
+      calls.push({ enabled });
+      if (!granted) throw new Error("local_recording_not_granted");
+      status.enabled = enabled;
+      return status;
     },
   },
+  receiverTarget: {
+    get: () => ({ tabId: "selected-tab" }),
+    clear: () => { calls.push({ clear: true }); return null; },
+  },
+};
+const attachedHost = attachHostIo(ioBackend);
+// Expose ONLY host.io to the VM (no legacy sync host.localRecording / host.receiverTarget)
+// so tests prove lark works cleanly under hostApi 2 hostIoJobs=true confinement.
+const sandbox = {
+  module: { exports: {} },
+  host: { io: attachedHost.io },
 };
 vm.runInNewContext(fs.readFileSync(path.join(__dirname, "plugin.js"), "utf8"), sandbox);
 const plugin = sandbox.module.exports.default;
@@ -62,6 +67,8 @@ assert.deepEqual(trigger,
   { vendorId: 0x3547, productId: 8, usagePage: 12, usage: 1 });
 assert.deepEqual(Object.keys(plugin), ["renderGlance", "statusBubble", "trayStatus", "trayAction", "onAgentCommand", "viewCall"]);
 assert.equal(manifest.capabilities.titlebarTray, true);
+assert.equal(manifest.hostIoJobs, true);
+assert.equal(manifest.version, "0.1.4");
 status.granted = true; status.enabled = true; status.devicesSelected = true; status.available = true;
 assert.equal(plugin.statusBubble({tabId:"selected-tab"}).label, "LARK 97%");
 assert.equal(plugin.statusBubble({tabId:"foreign-tab"}), null);
@@ -109,12 +116,12 @@ assert.equal(plugin.onAgentCommand({ verb: "enable", args: [] }).error, "unsuppo
 assert.ok(plugin.onAgentCommand({ verb: "status", args: ["foreign-device"] }).error);
 assert.equal(plugin.onAgentCommand({ verb: "help", args: [] }).result.length > 0, true);
 status = completeStatus;
-const originalReport = sandbox.host.localRecording.statusReport;
-sandbox.host.localRecording.statusReport = () => ({ error: "receiver_status_unavailable" });
+const originalReport = ioBackend.localRecording.statusReport;
+ioBackend.localRecording.statusReport = () => ({ error: "receiver_status_unavailable" });
 assert.equal(plugin.viewCall("diagnostics").receiverReport.error, "receiver_status_unavailable");
 assert.equal(plugin.viewCall("diagnostics").batteries.length, 0);
 assert.equal(plugin.viewCall("connection").state, "connected");
-sandbox.host.localRecording.statusReport = originalReport;
+ioBackend.localRecording.statusReport = originalReport;
 const packageJson = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
 const channel = JSON.parse(fs.readFileSync(path.join(__dirname, "../channel.json"), "utf8"));
 assert.equal(manifest.version, packageJson.version);

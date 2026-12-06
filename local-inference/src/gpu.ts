@@ -66,7 +66,7 @@ export function* inspectVram(): HostIoSteps<VramStatus> {
     res = yield* host.io.exec({
       bin: "nvidia-smi",
       args: NVIDIA_SMI_ARGS,
-      timeoutMs: 3000,
+      timeoutMs: 1500,
     });
   } catch (error) {
     return unavailableVram(platform, "nvidia-smi unavailable: " + String(error));

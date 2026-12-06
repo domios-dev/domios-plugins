@@ -80,6 +80,11 @@ export function parseLlamaPropsContext(body: string): number | null {
   }
 }
 
+export const LOCAL_LLAMA_PROBE_TIMEOUT_MS = 600;
+export const REMOTE_LLAMA_PROBE_TIMEOUT_MS = 2000;
+export const LOCAL_LLAMA_PROPS_TIMEOUT_MS = 500;
+export const REMOTE_LLAMA_PROPS_TIMEOUT_MS = 1200;
+
 export function* inspectLlamaServer(config: LlamaServerConfig): HostIoSteps<LlamaServerStatus> {
   const baseUrl = normalizeLlamaBaseUrl(config.url || DEFAULT_LLAMA_SERVER_URL);
   const parsed = parseHttpUrl(baseUrl);
@@ -98,12 +103,13 @@ export function* inspectLlamaServer(config: LlamaServerConfig): HostIoSteps<Llam
     contextLength: configuredCtx,
   };
 
+  const isLocal = parsed?.isLocal ?? false;
   let res: FetchResult;
   try {
     res = yield* host.io.fetch({
       url: baseUrl + "/v1/models",
       method: "GET",
-      timeoutMs: 2000,
+      timeoutMs: isLocal ? LOCAL_LLAMA_PROBE_TIMEOUT_MS : REMOTE_LLAMA_PROBE_TIMEOUT_MS,
     });
   } catch (error) {
     return { ...base, error: String(error) };
@@ -123,7 +129,7 @@ export function* inspectLlamaServer(config: LlamaServerConfig): HostIoSteps<Llam
     const propsRes = yield* host.io.fetch({
       url: baseUrl + "/props",
       method: "GET",
-      timeoutMs: 1200,
+      timeoutMs: isLocal ? LOCAL_LLAMA_PROPS_TIMEOUT_MS : REMOTE_LLAMA_PROPS_TIMEOUT_MS,
     });
     if (!propsRes.error && propsRes.status === 200 && propsRes.body) {
       liveCtx = parseLlamaPropsContext(propsRes.body);

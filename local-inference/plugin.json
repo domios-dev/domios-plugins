@@ -12,8 +12,7 @@
   "icon": "icon.svg",
   "settingsSchema": "settings.schema.json",
   "capabilities": {
-    "titlebarTray": true,
-    "agentCommands": true
+    "titlebarTray": true
   },
   "agentVerbs": [
     "status",
