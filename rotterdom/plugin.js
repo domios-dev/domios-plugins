@@ -3719,6 +3719,7 @@ function* execute(profile, name, raw, deadline) {
     const pattern = globPattern(rawPattern);
     const root = yield* host.io.fs.canonicalPath(profile.root);
     if (!root) throw new Error("root unavailable or denied by host");
+    const normRoot = root.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").replace(/\/+$/, "");
     const SKIP_DIRS = /* @__PURE__ */ new Set(["node_modules", ".git", "target", "dist", ".next", ".turbo", ".venv", "__pycache__"]);
     const maxDepth = rawPattern.includes("**") ? 8 : Math.min(8, rawPattern.split("/").length - 1);
     const files = [];
@@ -3728,9 +3729,11 @@ function* execute(profile, name, raw, deadline) {
     while (queue.length && !budgetExceeded) {
       const dir = queue.shift();
       const entries = yield* host.io.fs.readDir(dir.path);
+      if (!Array.isArray(entries)) continue;
       for (const entry of entries.sort((x, y) => x.path.localeCompare(y.path))) {
-        const rel = entry.path.replace(/\\/g, "/").slice(root.replace(/\\/g, "/").length + 1);
-        const seg = rel.split("/").pop() || "";
+        const normEntry = entry.path.replace(/^\\\\\?\\/, "").replace(/\\/g, "/");
+        const rel = normEntry.startsWith(`${normRoot}/`) ? normEntry.slice(normRoot.length + 1) : normEntry.slice(normRoot.length + 1);
+        const seg = entry.name || rel.split("/").pop() || "";
         if (entry.isDir && SKIP_DIRS.has(seg) && !rawPattern.includes(seg)) continue;
         if (++visited > 2e3) {
           budgetExceeded = true;
@@ -4455,7 +4458,20 @@ function* pump(id) {
         throw error;
       }
       if (step.kind === "cached") {
-        const meta = addRow(s, "tool_result", step.raw, { toolId: call.id, toolResult: step.raw });
+        let isError = false;
+        try {
+          const parsed = JSON.parse(step.raw);
+          isError = Boolean(parsed && typeof parsed === "object" && (parsed.error || typeof parsed.code === "number" && parsed.code !== 0));
+        } catch {
+        }
+        const finalStatus = isError ? "failed" : "completed";
+        resolveToolCallStatus(s, call.id, finalStatus);
+        const meta = addRow(s, "tool_result", step.raw, {
+          toolId: call.id,
+          toolResult: step.raw,
+          toolError: isError,
+          toolStatus: finalStatus
+        });
         s.history.turns.push({ role: "tool", toolCallId: call.id, content: step.raw, sourceId: meta.id, rowSeq: meta.seq });
         yield* save(s.history);
       } else if (step.kind === "pending") {

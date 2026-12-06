@@ -625,7 +625,19 @@ export function* pump(id: string): HostIoSteps<void> {
         throw error;
       }
       if (step.kind === "cached") {
-        const meta = addRow(s, "tool_result", step.raw, { toolId: call.id, toolResult: step.raw });
+        let isError = false;
+        try {
+          const parsed = JSON.parse(step.raw);
+          isError = Boolean(parsed && typeof parsed === "object" && (parsed.error || (typeof parsed.code === "number" && parsed.code !== 0)));
+        } catch { /* raw string */ }
+        const finalStatus = isError ? "failed" : "completed";
+        resolveToolCallStatus(s, call.id, finalStatus);
+        const meta = addRow(s, "tool_result", step.raw, {
+          toolId: call.id,
+          toolResult: step.raw,
+          toolError: isError,
+          toolStatus: finalStatus,
+        });
         s.history.turns.push({ role: "tool", toolCallId: call.id, content: step.raw, sourceId: meta.id, rowSeq: meta.seq });
         yield* save(s.history);
       } else if (step.kind === "pending") {

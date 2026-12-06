@@ -108,6 +108,7 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
     const pattern = globPattern(rawPattern);
     const root = yield* host.io.fs.canonicalPath(profile.root);
     if (!root) throw new Error("root unavailable or denied by host");
+    const normRoot = root.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").replace(/\/+$/, "");
     const SKIP_DIRS = new Set(["node_modules", ".git", "target", "dist", ".next", ".turbo", ".venv", "__pycache__"]);
     const maxDepth = rawPattern.includes("**") ? 8 : Math.min(8, rawPattern.split("/").length - 1);
     const files: string[] = [];
@@ -117,9 +118,11 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
     while (queue.length && !budgetExceeded) {
       const dir = queue.shift()!;
       const entries = yield* host.io.fs.readDir(dir.path);
+      if (!Array.isArray(entries)) continue;
       for (const entry of entries.sort((x, y) => x.path.localeCompare(y.path))) {
-        const rel = entry.path.replace(/\\/g, "/").slice(root.replace(/\\/g, "/").length + 1);
-        const seg = rel.split("/").pop() || "";
+        const normEntry = entry.path.replace(/^\\\\\?\\/, "").replace(/\\/g, "/");
+        const rel = normEntry.startsWith(`${normRoot}/`) ? normEntry.slice(normRoot.length + 1) : normEntry.slice(normRoot.length + 1);
+        const seg = entry.name || rel.split("/").pop() || "";
         if (entry.isDir && SKIP_DIRS.has(seg) && !rawPattern.includes(seg)) continue;
         if (++visited > 2000) {
           budgetExceeded = true;
