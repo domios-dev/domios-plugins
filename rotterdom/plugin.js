@@ -3695,7 +3695,9 @@ function* execute(profile, name, raw, deadline) {
     if (before !== expected) throw new Error("stale content");
     const next = name === "edit_file" ? edited(before, expected, a.old, a.new) : a.content;
     if (unescape(encodeURIComponent(next)).length > MAX_FILE) throw new Error("write exceeds limit");
-    const lock = yield* host.io.fs.lockFile(path2);
+    const windows = host.platform() === "windows";
+    const lockPath = windows ? `${path2}.rotterdom.lock` : path2;
+    const lock = yield* host.io.fs.lockFile(lockPath);
     if (!lock) throw new Error("file lock unavailable or denied by host");
     let attempted = false;
     try {
@@ -3710,6 +3712,7 @@ function* execute(profile, name, raw, deadline) {
     } finally {
       try {
         yield* host.io.fs.unlockFile(lock);
+        if (windows) yield* host.io.fs.removeFile(lockPath);
       } catch (error) {
         if (attempted) throw new EffectUnconfirmed();
         throw error;
