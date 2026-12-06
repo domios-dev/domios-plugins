@@ -916,6 +916,64 @@ test("custom dictionary: malformed array items fail open and dictationLaunch sta
   ]), "structured array rules must dedupe, normalize, and sort longest-first: " + JSON.stringify(saved));
 });
 
+test("titlebarTray: manifest declares titlebarTray and trayStatus reports Parakeet/Whisper/device state", () => {
+  assert(MANIFEST.capabilities.titlebarTray === true, "transcriber manifest must declare capabilities.titlebarTray");
+  reset({}, "windows");
+  execHandler = () => JSON.stringify({ error: "not found" });
+  const setupTray = plugin.trayStatus();
+  assert(setupTray.visible === true, "tray is visible");
+  assert(setupTray.badge === "Setup" && setupTray.tone === "warn", "uninstalled state shows Setup/warn: " + JSON.stringify(setupTray));
+  assert(setupTray.title === "Transcriber", "tray title");
+  assert(setupTray.metrics.some(m => m.label === "Device" && m.value.includes("CPU")), "CPU device metric");
+  assert(setupTray.actions.some(a => a.id === "install-whisper"), "offers Whisper install when uninstalled");
+  assert(setupTray.actions.some(a => a.id === "refresh"), "offers refresh");
+
+  // Remote GPU endpoint mode
+  reset({ endpoint: "http://gpu-box:7891/transcribe", language: "ru" }, "windows");
+  const remoteTray = plugin.trayStatus();
+  assert(remoteTray.badge === "Remote" && remoteTray.tone === "ok", "remote mode shows Remote/ok");
+  assert(remoteTray.metrics.some(m => m.label === "Device" && m.value === "Remote GPU"), "Remote GPU device metric");
+  assert(!remoteTray.actions.some(a => a.id === "install-whisper"), "remote mode hides local Whisper install");
+});
+
+test("titlebarTray: quick toggle switches between installed Parakeet models and refresh clears notice", () => {
+  reset({}, "windows");
+  const root = DATA_DIR + "/transcriber/live-dictation";
+  const v3 = root + "/parakeet-tdt-0.6b-v3-int8-1495e91b59d7";
+  const v2 = root + "/parakeet-tdt-0.6b-v2-int8-6fc4426b54aa";
+  files[root + "/runtime-py312-sherpa-2.0.2/Scripts/python.exe"] = "";
+  files[v3 + "/.verified"] = "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9";
+  files[v2 + "/.verified"] = "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714";
+  for (const asset of ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]) {
+    files[v3 + "/" + asset] = "";
+    files[v2 + "/" + asset] = "";
+  }
+  files[MODEL] = "whisper-model";
+  files[MODEL + ".done"] = "";
+  execHandler = () => JSON.stringify({ code: 0, stdout: "", stderr: "" });
+
+  const readyTray = plugin.trayStatus();
+  assert(readyTray.badge === "STT" && readyTray.tone === "ok", "both Parakeet and Whisper ready shows STT/ok");
+  assert(readyTray.items[0].title === "Parakeet TDT 0.6B v3", "starts on v3");
+  assert(readyTray.actions.some(a => a.id === "toggle-model"), "offers quick switch when second Parakeet model is installed");
+
+  const switched = plugin.trayAction("toggle-model");
+  assert(switched.items[0].title === "Parakeet TDT 0.6B v2", "switched to v2");
+  assert(switched.subtitle.includes("Parakeet TDT 0.6B v2"), "action notice reflects switch");
+
+  const refreshed = plugin.trayAction("refresh");
+  assert(refreshed.items[0].title === "Parakeet TDT 0.6B v2", "selection persisted after refresh");
+  assert(!refreshed.subtitle.startsWith("Switched"), "refresh clears transient notice");
+});
+
+test("titlebarTray: install-whisper action bootstraps local Whisper and updates tray status", () => {
+  reset({}, "macos");
+  execHandler = withSandbox(installHandler());
+  const installed = plugin.trayAction("install-whisper");
+  assert(installed.badge === "small" && installed.tone === "ok", "after Whisper install badge shows model id: " + JSON.stringify(installed));
+  assert(installed.subtitle.includes("ggml-small ready"), "install notice shown");
+});
+
 for (const [name, fn] of tests) {
   try { fn(); console.log(`✓ ${name}`); }
   catch (err) { failed += 1; console.error(`✗ ${name}`); console.error(err); }

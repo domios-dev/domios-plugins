@@ -17,14 +17,14 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// ../../codeterm-plugins/transcriber/src/plugin.ts
+// transcriber/src/plugin.ts
 var plugin_exports = {};
 __export(plugin_exports, {
   default: () => plugin_default
 });
 module.exports = __toCommonJS(plugin_exports);
 
-// ../../codeterm-plugins/transcriber/src/dictionary.ts
+// transcriber/src/dictionary.ts
 var MAX_DICTIONARY_RULES = 200;
 var MAX_RULE_CHARS = 128;
 function isWordChar(ch) {
@@ -119,7 +119,7 @@ function configuredDictionaryRules() {
   }
 }
 
-// ../../codeterm-plugins/transcriber/src/models.ts
+// transcriber/src/models.ts
 var RELEASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/";
 var WORKER = "runtime/parakeet.py";
 var RUNTIME = "runtime-py312-sherpa-2.0.2";
@@ -167,7 +167,7 @@ function* hasModel(model) {
   return true;
 }
 
-// ../../codeterm-plugins/transcriber/src/dictation.ts
+// transcriber/src/dictation.ts
 function* dictationLaunch() {
   const model = yield* selectedModel();
   if (!(yield* hasRuntime()) || !(yield* hasModel(model))) {
@@ -183,7 +183,7 @@ function* dictationLaunch() {
   return { state: "ready", bin: runtimePython(), script: WORKER, args };
 }
 
-// ../../codeterm-plugins/transcriber/src/modelView.ts
+// transcriber/src/modelView.ts
 var fs = () => host.io.fs;
 var job = null;
 var starting = false;
@@ -208,6 +208,22 @@ function* collectJob() {
     yield* fs().removeFile(root() + "/.cancel-" + current.nonce);
     yield* fs().removeFile(root() + "/.progress-" + current.nonce);
   }
+}
+function* collectDictationJob() {
+  yield* collectJob();
+}
+function activeDictationJob() {
+  return job ? { mode: job.mode, model: job.model, cancelled: job.cancelled } : null;
+}
+function* cancelActiveDictationJob() {
+  yield* collectJob();
+  if (!job || job.mode !== "install" || job.cancelled) return false;
+  const expected = job;
+  if ((yield* fs().writeFileAtomic(root() + "/.cancel-" + expected.nonce, "")) && job === expected) {
+    job.cancelled = true;
+    return true;
+  }
+  return false;
 }
 function* modelGlance(clip, bundle) {
   yield* collectJob();
@@ -298,7 +314,7 @@ function* modelGlanceAction(action, clip, bundle) {
   return yield* modelGlance(clip, bundle);
 }
 
-// ../../codeterm-plugins/transcriber/src/plugin.ts
+// transcriber/src/plugin.ts
 var WHISPER_RELEASE = "v1.9.1";
 var WHISPER_BASE = "https://github.com/ggml-org/whisper.cpp/releases/download/" + WHISPER_RELEASE;
 var FFMPEG_WIN_ZIP = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
@@ -815,10 +831,159 @@ function* glanceAction(action) {
   }
   return yield* renderGlance();
 }
+var lastTrayNotice = null;
+function formatMbLabel(bytes, fallbackMb) {
+  const mb = bytes !== null && bytes > 0 ? Math.round(bytes / (1024 * 1024)) : fallbackMb;
+  if (mb >= 1024) return (mb / 1024).toFixed(1) + " GB";
+  return String(mb) + " MB";
+}
+function* installedDictationModels() {
+  const out = [];
+  for (let i = 0; i < MODELS.length; i += 1) {
+    if (yield* hasModel(MODELS[i])) out.push(MODELS[i]);
+  }
+  return out;
+}
+function* buildTrayStatus() {
+  yield* collectDictationJob();
+  const runningJob = activeDictationJob();
+  const selected = yield* selectedModel();
+  const runtimeReady = yield* hasRuntime();
+  const installedParakeet = yield* installedDictationModels();
+  const dictationReady = runtimeReady && installedParakeet.some((m) => m.id === selected.id);
+  const altParakeet = runtimeReady ? installedParakeet.find((m) => m.id !== selected.id) || null : null;
+  const ep = endpoint();
+  const whisperModel = modelId();
+  const lang = language();
+  const whisperStatus = yield* transcribeStatus();
+  const whisperReady = whisperStatus.state === "ready";
+  const whisperBytes = ep.length ? null : yield* modelFileBytes(modelPath2());
+  const whisperFootprint = formatMbLabel(whisperBytes, modelSizeMb(whisperModel));
+  let badge = "Setup";
+  let tone = "warn";
+  if (runningJob) {
+    badge = runningJob.mode === "install" ? "Installing" : "Testing";
+    tone = "accent";
+  } else if (ep.length) {
+    badge = "Remote";
+    tone = "ok";
+  } else if (dictationReady && whisperReady) {
+    badge = "STT";
+    tone = "ok";
+  } else if (dictationReady) {
+    badge = "Parakeet";
+    tone = "ok";
+  } else if (whisperReady) {
+    badge = whisperModel;
+    tone = "ok";
+  }
+  const deviceLabel = ep.length ? "Remote GPU" : dictationReady ? "CPU \xB7 " + selected.size + " / " + whisperFootprint : "CPU \xB7 " + whisperFootprint;
+  const liveStatusLabel = runningJob ? runningJob.cancelled ? "Cancelling setup" : runningJob.mode === "install" ? "Installing " + runningJob.model.label : "Testing " + runningJob.model.label : dictationReady ? "Ready (" + selected.label + ")" : "Setup required";
+  const whisperDetail = ep.length ? "Remote GPU \xB7 " + ep + " \xB7 lang: " + lang : "ggml-" + whisperModel + " \xB7 " + whisperFootprint + " \xB7 lang: " + lang + " \xB7 " + (whisperReady ? "Ready" : "Not installed");
+  const dictationItemActions = [];
+  if (runningJob && runningJob.mode === "install" && !runningJob.cancelled) {
+    dictationItemActions.push({ id: "cancel-install", label: "Cancel", tone: "warn" });
+  } else if (altParakeet) {
+    dictationItemActions.push({ id: "toggle-model", label: "Use " + altParakeet.label, tone: "default" });
+  }
+  const whisperItemActions = [];
+  if (!ep.length && !whisperReady) {
+    whisperItemActions.push({ id: "install-whisper", label: "Install", tone: "accent" });
+  }
+  const items = [
+    {
+      id: "dictation:" + selected.id,
+      title: selected.label,
+      detail: "Live dictation \xB7 CPU \xB7 " + selected.size + " \xB7 " + (runningJob ? liveStatusLabel : dictationReady ? "Ready" : "Not installed"),
+      tone: runningJob ? "accent" : dictationReady ? "ok" : "muted",
+      actions: dictationItemActions
+    },
+    {
+      id: "whisper:" + (ep.length ? "remote" : whisperModel),
+      title: ep.length ? "Whisper (Remote GPU)" : "Whisper ggml-" + whisperModel,
+      detail: whisperDetail,
+      tone: whisperReady ? "ok" : "muted",
+      actions: whisperItemActions
+    }
+  ];
+  const metrics = [
+    { label: "Live STT", value: liveStatusLabel },
+    { label: "Voice notes", value: ep.length ? "Remote GPU" : "ggml-" + whisperModel + " (" + (whisperReady ? "Ready" : "Not installed") + ")" },
+    { label: "Device", value: deviceLabel }
+  ];
+  const actions = [];
+  if (runningJob && runningJob.mode === "install" && !runningJob.cancelled) {
+    actions.push({ id: "cancel-install", label: "Cancel install", tone: "warn" });
+  } else if (altParakeet) {
+    actions.push({ id: "toggle-model", label: "Switch to " + altParakeet.label, tone: "default" });
+  } else if (!ep.length && !whisperReady) {
+    actions.push({ id: "install-whisper", label: "Install Whisper", tone: "accent" });
+  }
+  actions.push({ id: "refresh", label: "Refresh", tone: "default" });
+  const defaultSubtitle = ep.length ? "Remote GPU offload \xB7 " + selected.label : dictationReady || whisperReady ? selected.label + " \xB7 ggml-" + whisperModel + " (" + deviceLabel + ")" : "Install Parakeet or Whisper to enable local transcription";
+  return {
+    visible: true,
+    badge,
+    tone,
+    tooltip: "Transcriber \xB7 " + liveStatusLabel + " \xB7 " + (ep.length ? "Remote GPU" : "ggml-" + whisperModel) + " \xB7 " + deviceLabel,
+    title: "Transcriber",
+    subtitle: lastTrayNotice || defaultSubtitle,
+    metrics,
+    items,
+    actions
+  };
+}
+function* handleTrayAction(actionId, itemId) {
+  const action = String(actionId || "").trim();
+  if (action === "refresh") {
+    lastTrayNotice = null;
+  } else if (action === "cancel-install") {
+    const cancelled = yield* cancelActiveDictationJob();
+    lastTrayNotice = cancelled ? "Cancelling dictation installation\u2026" : "No active installation to cancel.";
+  } else if (action === "toggle-model" || action === "select-model") {
+    const runtimeReady = yield* hasRuntime();
+    if (!runtimeReady) {
+      lastTrayNotice = "Dictation runtime is not installed yet.";
+    } else {
+      const selected = yield* selectedModel();
+      const installed = yield* installedDictationModels();
+      const requestedId = itemId && itemId.startsWith("dictation:") ? itemId.slice("dictation:".length) : itemId;
+      const target = action === "select-model" && requestedId ? installed.find((m) => m.id === requestedId) || null : installed.find((m) => m.id !== selected.id) || null;
+      if (!target) {
+        lastTrayNotice = "No alternate installed Parakeet model available.";
+      } else {
+        const saved = yield* host.io.fs.writeFileAtomic(selectionPath(), target.id);
+        lastTrayNotice = saved ? "Switched live dictation to " + target.label + "." : "Could not save selected model.";
+      }
+    }
+  } else if (action === "install-whisper") {
+    if (endpoint().length) {
+      lastTrayNotice = "Remote endpoint configured \u2014 local Whisper install skipped.";
+    } else {
+      const ffmpeg = yield* ensureFfmpeg();
+      if ("error" in ffmpeg) {
+        lastTrayNotice = ffmpeg.error;
+      } else {
+        const engine = yield* ensureEngine();
+        if ("error" in engine) {
+          lastTrayNotice = engine.error;
+        } else {
+          const model = yield* ensureModel(false);
+          lastTrayNotice = "error" in model ? model.error : "Whisper ggml-" + modelId() + " ready.";
+        }
+      }
+    }
+  } else {
+    lastTrayNotice = "Unsupported action: " + action;
+  }
+  return yield* buildTrayStatus();
+}
 var plugin = {
   transcribe: (path, lang) => host.io.run(transcribe(path, lang)),
   transcribeStatus: () => host.io.run(transcribeStatus()),
   dictationLaunch: () => host.io.run(dictationLaunch()),
+  trayStatus: () => host.io.run(buildTrayStatus()),
+  trayAction: (actionId, itemId) => host.io.run(handleTrayAction(actionId, itemId)),
   renderGlance: (_ctx, bundle) => host.io.run(modelGlance(renderGlance(), bundle)),
   glanceAction: (action, _ctx, bundle) => host.io.run(
     action.startsWith("dictation:") ? modelGlanceAction(action, renderGlance(), bundle) : modelGlance(glanceAction(action), bundle)

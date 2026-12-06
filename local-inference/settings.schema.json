@@ -1,0 +1,73 @@
+[
+  {
+    "kind": "section",
+    "title": "Engines",
+    "description": "Configure local or Tailnet inference endpoints inspected by the titlebar tray and agent commands.",
+    "fields": [
+      {
+        "kind": "text",
+        "key": "ollamaUrl",
+        "label": "Ollama base URL",
+        "placeholder": "http://127.0.0.1:11434",
+        "description": "Base URL for Ollama (/api/ps, /api/tags, /api/generate). For a Tailnet peer, grant its exact host in plugin network permissions."
+      },
+      {
+        "kind": "text",
+        "key": "llamaServerBin",
+        "label": "llama-server binary",
+        "placeholder": "llama-server",
+        "description": "Optional explicit path to llama-server(.exe) used by check-updates (defaults to llama-server on PATH)."
+      },
+      {
+        "kind": "toggle",
+        "key": "showWhenIdle",
+        "label": "Show tray when idle",
+        "description": "Keep the Local Inference badge visible in the titlebar even when no models are currently loaded.",
+        "default": true
+      }
+    ]
+  },
+  {
+    "kind": "section",
+    "title": "llama-server endpoints",
+    "description": "Named OpenAI-compatible llama.cpp servers with optional launcher scripts.",
+    "fields": [
+      {
+        "kind": "array",
+        "key": "llamaServers",
+        "label": "Servers",
+        "item_label": "Server",
+        "default": [],
+        "item": {
+          "kind": "object",
+          "fields": [
+            {
+              "kind": "text",
+              "key": "name",
+              "label": "Name",
+              "placeholder": "qwen4"
+            },
+            {
+              "kind": "text",
+              "key": "url",
+              "label": "Base URL",
+              "placeholder": "http://127.0.0.1:18084"
+            },
+            {
+              "kind": "text",
+              "key": "launcher",
+              "label": "Launcher script",
+              "placeholder": "C:/Developer/local-ai/Start-Qwen4.ps1"
+            },
+            {
+              "kind": "text",
+              "key": "contextSize",
+              "label": "Context size hint",
+              "placeholder": "262144"
+            }
+          ]
+        }
+      }
+    ]
+  }
+]

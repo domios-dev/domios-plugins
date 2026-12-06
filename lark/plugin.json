@@ -117,7 +117,8 @@
         0
       ]
     },
-    "glanceView": true
+    "glanceView": true,
+    "titlebarTray": true
   },
   "permissions": {
     "local_recording": true,
