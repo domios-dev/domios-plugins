@@ -177,7 +177,6 @@ function* buildLarkTray() {
   if (targetTabId) {
     actions.push({ id: "clear-target", label: "Reset target", tone: "default" });
   }
-  actions.push({ id: "refresh", label: "Refresh", tone: "default" });
   return {
     visible: true,
     badge,

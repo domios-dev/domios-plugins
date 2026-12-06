@@ -1169,7 +1169,6 @@ function* buildTrayStatus() {
     } else if (altParakeet) {
       actions2.push({ id: "toggle-model", label: "Switch to " + altParakeet.label, tone: "default" });
     }
-    actions2.push({ id: "refresh", label: "Refresh", tone: "default" });
     return {
       visible: true,
       badge: badge2,
@@ -1191,23 +1190,23 @@ function* buildTrayStatus() {
       {
         id: "dictation:" + selected.id,
         title: selected.label,
-        detail: "Live + Voice \xB7 CPU \xB7 " + selected.size + " \xB7 " + (runningJob ? liveStatusLabel : parakeetReady ? "Ready" : "Not installed"),
+        detail: "Recommended \xB7 Real-time transcription & voice notes \xB7 CPU \xB7 " + selected.size + " \xB7 " + (runningJob ? liveStatusLabel : parakeetReady ? "Ready" : "Not installed"),
         tone: runningJob ? "accent" : parakeetReady ? "ok" : "warn",
         actions: dictationItemActions
       }
     ];
-    if (whisperReady) {
+    if (!resolved.lockedBySetting && !(runningJob && runningJob.mode === "install" && !runningJob.cancelled)) {
       items2.push({
         id: "whisper:" + whisperModel,
-        title: "Whisper ggml-" + whisperModel,
-        detail: "Voice notes (inactive) \xB7 " + whisperFootprint + " \xB7 lang: " + lang,
+        title: "Whisper (" + whisperModel + ")",
+        detail: "Alternative \xB7 Voice notes only (no real-time), wider language support \xB7 " + (whisperReady ? "Ready" : "Not installed"),
         tone: "muted",
-        actions: resolved.lockedBySetting ? [] : [{ id: "use-whisper", label: "Use Whisper", tone: "default" }]
+        actions: [{ id: "use-whisper", label: "Use", tone: "default" }]
       });
     }
     const metrics2 = [
-      { label: "Live + Voice", value: liveStatusLabel },
-      { label: "Backend", value: "Parakeet" },
+      { label: "Mode", value: runningJob ? liveStatusLabel : parakeetReady ? "Real-time + Voice" : "Setup needed" },
+      { label: "Engine", value: "Parakeet (Recommended)" },
       { label: "Device", value: deviceLabel2 }
     ];
     const actions2 = [];
@@ -1216,16 +1215,12 @@ function* buildTrayStatus() {
     } else if (altParakeet) {
       actions2.push({ id: "toggle-model", label: "Switch to " + altParakeet.label, tone: "default" });
     }
-    if (!resolved.lockedBySetting && !(runningJob && runningJob.mode === "install" && !runningJob.cancelled)) {
-      actions2.push({ id: "use-whisper", label: "Switch to Whisper", tone: "default" });
-    }
-    actions2.push({ id: "refresh", label: "Refresh", tone: "default" });
-    const defaultSubtitle = parakeetReady ? selected.label + " \xB7 Live + Voice (" + deviceLabel2 + ")" : "Open Transcriber glance to install " + selected.label;
+    const defaultSubtitle = parakeetReady ? "Real-time transcription & voice notes \xB7 " + selected.label + " (Recommended)" : "Install " + selected.label + " for real-time transcription & voice notes";
     return {
       visible: true,
       badge: badge2,
       tone: tone2,
-      tooltip: "Transcriber \xB7 Live + Voice: " + liveStatusLabel + " \xB7 " + deviceLabel2,
+      tooltip: "Transcriber \xB7 Real-time transcription (" + liveStatusLabel + ") \xB7 " + deviceLabel2,
       title: "Transcriber",
       subtitle: lastTrayNotice || defaultSubtitle,
       metrics: metrics2,
@@ -1244,28 +1239,28 @@ function* buildTrayStatus() {
     const items2 = [
       {
         id: "whisper:" + whisperModel,
-        title: "Whisper ggml-" + whisperModel,
-        detail: "Voice notes \xB7 " + whisperFootprint + " \xB7 lang: " + lang + " \xB7 " + (whisperReady ? "Ready" : "Not installed"),
+        title: "Whisper (" + whisperModel + ")",
+        detail: "Voice notes only (no real-time) \xB7 wider language support \xB7 " + whisperFootprint + " \xB7 " + (whisperReady ? "Ready" : "Not installed"),
         tone: whisperReady ? "ok" : "warn",
         actions: whisperItemActions
       }
     ];
-    if (parakeetReady || runningJob) {
+    if (parakeetReady || runningJob || !resolved.lockedBySetting) {
       const parakeetActions = dictationItemActions.slice();
       if (parakeetReady && !resolved.lockedBySetting) {
-        parakeetActions.push({ id: "use-parakeet", label: "Use Parakeet", tone: "default" });
+        parakeetActions.push({ id: "use-parakeet", label: "Use", tone: "accent" });
       }
       items2.push({
         id: "dictation:" + selected.id,
         title: selected.label,
-        detail: "Live dictation \xB7 CPU \xB7 " + selected.size + " \xB7 " + (runningJob ? liveStatusLabel : "Ready"),
-        tone: runningJob ? "accent" : "ok",
+        detail: "Recommended \xB7 Real-time transcription & voice notes \xB7 CPU \xB7 " + selected.size + " \xB7 " + (runningJob ? liveStatusLabel : parakeetReady ? "Ready" : "Not installed"),
+        tone: runningJob ? "accent" : parakeetReady ? "ok" : "muted",
         actions: parakeetActions
       });
     }
     const metrics2 = [
-      { label: "Voice notes", value: "ggml-" + whisperModel + " (" + (whisperReady ? "Ready" : "Not installed") + ")" },
-      { label: "Backend", value: "Whisper" },
+      { label: "Mode", value: whisperReady ? "Voice notes only" : "Setup needed" },
+      { label: "Engine", value: "Whisper" },
       { label: "Device", value: deviceLabel2 }
     ];
     const actions2 = [];
@@ -1274,15 +1269,14 @@ function* buildTrayStatus() {
     } else if (!whisperReady) {
       actions2.push({ id: "install-whisper", label: "Install Whisper", tone: "accent" });
     } else if (!resolved.lockedBySetting) {
-      actions2.push({ id: "use-parakeet", label: "Switch to Parakeet", tone: "default" });
+      actions2.push({ id: "use-parakeet", label: "Use Parakeet (Recommended)", tone: "accent" });
     }
-    actions2.push({ id: "refresh", label: "Refresh", tone: "default" });
-    const defaultSubtitle = whisperReady ? "Whisper ggml-" + whisperModel + " \xB7 Voice notes (" + deviceLabel2 + ")" : "Install Whisper ggml-" + whisperModel + " to enable voice-note transcription";
+    const defaultSubtitle = whisperReady ? "Whisper (" + whisperModel + ") \xB7 Voice notes only (no real-time)" : "Install Whisper (" + whisperModel + ") for voice-note transcription";
     return {
       visible: true,
       badge: badge2,
       tone: tone2,
-      tooltip: "Transcriber \xB7 Whisper ggml-" + whisperModel + " (" + (whisperReady ? "Ready" : "Not installed") + ") \xB7 " + deviceLabel2,
+      tooltip: "Transcriber \xB7 Whisper (" + whisperModel + ") \xB7 " + (whisperReady ? "Ready" : "Not installed") + " \xB7 " + deviceLabel2,
       title: "Transcriber",
       subtitle: lastTrayNotice || defaultSubtitle,
       metrics: metrics2,
@@ -1297,37 +1291,34 @@ function* buildTrayStatus() {
     {
       id: "dictation:" + selected.id,
       title: selected.label,
-      detail: "Live + Voice (recommended) \xB7 CPU \xB7 " + selected.size + " \xB7 " + (runningJob ? liveStatusLabel : "Not installed"),
+      detail: "Recommended \xB7 Real-time transcription & voice notes \xB7 CPU \xB7 " + selected.size + " \xB7 " + (runningJob ? liveStatusLabel : "Not installed"),
       tone: runningJob ? "accent" : "muted",
       actions: dictationItemActions
     },
     {
       id: "whisper:" + whisperModel,
-      title: "Whisper ggml-" + whisperModel,
-      detail: "Voice notes \xB7 " + whisperFootprint + " \xB7 lang: " + lang + " \xB7 Not installed",
+      title: "Whisper (" + whisperModel + ")",
+      detail: "Alternative \xB7 Voice notes only (no real-time), wider language support \xB7 " + whisperFootprint + " \xB7 Not installed",
       tone: "muted",
       actions: [{ id: "install-whisper", label: "Install", tone: "accent" }]
     }
   ];
   const metrics = [
-    { label: "Live + Voice", value: runningJob ? liveStatusLabel : "Setup required" },
-    { label: "Backend", value: "Choose Parakeet or Whisper" },
+    { label: "Mode", value: runningJob ? liveStatusLabel : "Setup needed" },
+    { label: "Engine", value: "Parakeet (Recommended)" },
     { label: "Device", value: deviceLabel }
   ];
   const actions = [];
   if (runningJob && runningJob.mode === "install" && !runningJob.cancelled) {
     actions.push({ id: "cancel-install", label: "Cancel install", tone: "warn" });
-  } else {
-    actions.push({ id: "install-whisper", label: "Install Whisper", tone: "accent" });
   }
-  actions.push({ id: "refresh", label: "Refresh", tone: "default" });
   return {
     visible: true,
     badge,
     tone,
-    tooltip: "Transcriber \xB7 Setup required \xB7 Choose Parakeet or Whisper",
+    tooltip: "Transcriber \xB7 Setup needed \xB7 Parakeet (Recommended) or Whisper",
     title: "Transcriber",
-    subtitle: lastTrayNotice || "Install Parakeet (Live + Voice) in Glance or install Whisper for voice notes",
+    subtitle: lastTrayNotice || "Recommended: Parakeet for fast real-time transcription & voice notes",
     metrics,
     items,
     actions

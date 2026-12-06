@@ -925,8 +925,11 @@ test("titlebarTray: manifest declares titlebarTray and trayStatus reports Parake
   assert(setupTray.badge === "Setup" && setupTray.tone === "warn", "uninstalled state shows Setup/warn: " + JSON.stringify(setupTray));
   assert(setupTray.title === "Transcriber", "tray title");
   assert(setupTray.metrics.some(m => m.label === "Device" && m.value.includes("CPU")), "CPU device metric");
-  assert(setupTray.actions.some(a => a.id === "install-whisper"), "offers Whisper install when uninstalled");
-  assert(setupTray.actions.some(a => a.id === "refresh"), "offers refresh");
+  assert(
+    setupTray.items.some(i => i.id.startsWith("whisper:") && (i.actions || []).some(a => a.id === "install-whisper")),
+    "offers Whisper install on the alternative Whisper item when uninstalled",
+  );
+  assert(!setupTray.actions.some(a => a.id === "refresh"), "omits duplicate footer refresh button");
 
   // Remote GPU endpoint mode
   reset({ endpoint: "http://gpu-box:7891/transcribe", language: "ru" }, "windows");
@@ -1087,19 +1090,30 @@ test("titlebarTray & glance: Parakeet ready shows Live + Voice active with zero 
 
   const tray = plugin.trayAction("refresh");
   assert(tray.badge === "487M" && tray.tone === "ok", "badge is compact size 487M/ok: " + JSON.stringify(tray));
-  assert(tray.subtitle.includes("Parakeet TDT 0.6B v3") && tray.tooltip.includes("Parakeet TDT 0.6B v3"),
-    "model name stays in subtitle and tooltip: " + JSON.stringify(tray));
+  assert(tray.subtitle.includes("Parakeet TDT 0.6B v3") && tray.subtitle.includes("Real-time transcription"),
+    "model name and real-time label stay in subtitle: " + JSON.stringify(tray));
+  assert(tray.tooltip.includes("Parakeet TDT 0.6B v3") && tray.tooltip.includes("Real-time"),
+    "model name and real-time label stay in tooltip: " + JSON.stringify(tray));
   assert(
-    tray.metrics.some(m => m.label === "Live + Voice" && m.value === "Ready (Parakeet TDT 0.6B v3)"),
-    "shows unified Live + Voice metric: " + JSON.stringify(tray.metrics),
+    tray.metrics.some(m => m.label === "Mode" && m.value === "Real-time + Voice"),
+    "shows unified Mode metric: " + JSON.stringify(tray.metrics),
   );
   assert(
-    tray.actions.every(a => a.id !== "install-whisper" && !/install whisper/i.test(a.label)),
-    "tray footer has zero Install Whisper CTA: " + JSON.stringify(tray.actions),
+    tray.metrics.some(m => m.label === "Engine" && m.value === "Parakeet (Recommended)"),
+    "marks Parakeet as Recommended: " + JSON.stringify(tray.metrics),
   );
   assert(
-    tray.items.every(item => !item.id.startsWith("whisper:") && (item.actions || []).every(a => a.id !== "install-whisper")),
-    "tray items hide missing Whisper and never show Install Whisper: " + JSON.stringify(tray.items),
+    tray.actions.every(a => a.id !== "install-whisper" && a.id !== "refresh" && a.id !== "use-whisper"),
+    "tray footer has no Install Whisper, bare Switch to Whisper, or duplicate Refresh CTA: " + JSON.stringify(tray.actions),
+  );
+  assert(
+    tray.items[0].detail.includes("Recommended") && tray.items[0].detail.includes("Real-time transcription"),
+    "Parakeet item explains Recommended real-time transcription: " + JSON.stringify(tray.items[0]),
+  );
+  const whisperAlt = tray.items.find(item => item.id.startsWith("whisper:"));
+  assert(
+    whisperAlt && whisperAlt.tone === "muted" && whisperAlt.detail.includes("no real-time") && (whisperAlt.actions || []).every(a => a.id !== "install-whisper"),
+    "optional Whisper alternative is muted, explains trade-off, and never pushes install-whisper: " + JSON.stringify(tray.items),
   );
   assert(execCalls.length === 0, "trayStatus skips whisper/ffmpeg probes when Parakeet is active and no Whisper model exists");
 

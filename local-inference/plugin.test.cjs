@@ -232,8 +232,9 @@ test("trayStatus reports VRAM badge, Ollama models, and running llama-server wit
   assert.ok(llamaItem.detail.includes("Running"));
   assert.deepEqual(plain(llamaItem.actions), [{ id: "stop", label: "Stop", tone: "danger" }]);
 
-  assert.ok(tray.actions.some((a) => a.id === "refresh"));
-  assert.ok(tray.actions.some((a) => a.id === "check-updates"));
+  assert.equal(tray.actions.some((a) => a.id === "refresh"), false);
+  assert.equal(tray.actions.some((a) => a.id === "check-updates"), false);
+  assert.ok(tray.actions.some((a) => a.id === "ask-general" && a.label === "Help pick a model"));
   assert.ok(tray.actions.some((a) => a.id === "unload-all"));
 });
 
@@ -281,12 +282,14 @@ test("graceful fallback on macOS (skips nvidia-smi) and Linux without GPU", () =
   assert.ok(linuxTray.metrics.find((m) => m.label === "VRAM").value.includes("No NVIDIA GPU"));
 });
 
-test("opportunistic default llama-server probe hides when offline and shows when running", () => {
+test("opportunistic default llama-server probe shows friendly idle guidance when offline and model when running", () => {
   const offline = loadPlugin({
     platform: "macos",
     onFetch: () => ({ error: "connection refused" }),
   }).plugin.trayStatus();
-  assert.equal(offline.items.length, 0);
+  assert.equal(offline.items.length, 1);
+  assert.equal(offline.items[0].id, "empty");
+  assert.equal(offline.items[0].tone, "muted");
 
   const online = loadPlugin({
     platform: "macos",
@@ -387,9 +390,10 @@ test("trayAction start/stop/unload/unload-all/refresh manage llama-server and Ol
   assert.ok(afterStop.subtitle.includes("Stopped qwen4"));
   assert.equal(afterStop.items.find((i) => i.id === "llama:qwen4").tone, "muted");
 
-  // Refresh clears transient notice
+  // Refresh refreshes state and checks engine updates simultaneously
   const afterRefresh = plugin.trayAction("refresh");
-  assert.ok(afterRefresh.subtitle.includes("RTX 4090"));
+  assert.ok(afterRefresh.subtitle.includes("llama.cpp"));
+  assert.equal(afterRefresh.metrics.find((m) => m.label === "VRAM").value, "4.0 / 24.0 GB (17%)");
 });
 
 test("unload falls back to `ollama stop` on localhost when HTTP unload fails", () => {
@@ -561,32 +565,38 @@ test("trayStatus caches probes for 5s TTL and invalidates on refresh, settings c
     onFetch: () => ({ error: "connection refused" }),
   });
 
+  const vramExecs = () => execCalls.filter((c) => c.bin === "nvidia-smi").length;
+  const localFetches = () => fetchCalls.filter((f) => f.url.startsWith("http://127.0.0.1")).length;
+
   // Cold call probes nvidia-smi + Ollama + llama-server
   plugin.trayStatus();
-  assert.equal(execCalls.length, 1);
-  assert.equal(fetchCalls.length, 2);
+  assert.equal(vramExecs(), 1);
+  assert.equal(localFetches(), 2);
 
   // Within 5s TTL: served from cache without re-probing
   advanceMs(4999);
   plugin.trayStatus();
-  assert.equal(execCalls.length, 1);
-  assert.equal(fetchCalls.length, 2);
+  assert.equal(vramExecs(), 1);
+  assert.equal(localFetches(), 2);
 
-  // Explicit refresh bypasses cache
+  // Explicit refresh bypasses cache AND checks engine updates simultaneously
   plugin.trayAction("refresh");
-  assert.equal(execCalls.length, 2);
-  assert.equal(fetchCalls.length, 4);
+  assert.equal(vramExecs(), 2);
+  assert.equal(localFetches(), 4);
+  assert.ok(execCalls.some((c) => c.bin === "llama-server" && c.args.includes("--version")));
+  assert.ok(execCalls.some((c) => c.bin === "ollama" && c.args.includes("--version")));
+  assert.ok(fetchCalls.some((f) => f.url.includes("api.github.com/repos/ggml-org/llama.cpp")));
 
   // Settings change invalidates cache immediately
   advanceMs(500);
   setSettings({ showWhenIdle: false });
   plugin.trayStatus();
-  assert.equal(execCalls.length, 3);
-  assert.equal(fetchCalls.length, 6);
+  assert.equal(vramExecs(), 3);
+  assert.equal(localFetches(), 6);
 
   // After 5s TTL expires: re-probes
   advanceMs(5000);
   plugin.trayStatus();
-  assert.equal(execCalls.length, 4);
-  assert.equal(fetchCalls.length, 8);
+  assert.equal(vramExecs(), 4);
+  assert.equal(localFetches(), 8);
 });

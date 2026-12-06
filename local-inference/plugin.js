@@ -873,11 +873,23 @@ function buildTrayStatus(snapshot, settings) {
       actions: itemActions
     });
   }
+  if (items.length === 0) {
+    items.push({
+      id: "empty",
+      title: "No local models running",
+      detail: "Run private AI models on your own GPU. Ask Domios to recommend and install one for your machine.",
+      tone: "muted",
+      actions: []
+    });
+  }
   const askPrompt = gpuLabel ? `What local LLM models can I install and run well on this machine (${gpuLabel}, ${snapshot.vram.summary}) with llama.cpp or Ollama? Suggest concrete options and help me install one.` : "What local LLM models can I install and run well on this machine with llama.cpp or Ollama? Suggest concrete options and help me install one.";
   const actions = [
-    { id: "ask-general", label: "Ask General", tone: "default", args: { prompt: askPrompt } },
-    { id: "refresh", label: "Refresh", tone: "default" },
-    { id: "check-updates", label: "Check updates", tone: "default" }
+    {
+      id: "ask-general",
+      label: "Help pick a model",
+      tone: activeCount === 0 ? "accent" : "default",
+      args: { prompt: askPrompt }
+    }
   ];
   if (snapshot.ollama.models.length > 0) {
     actions.push({ id: "unload-all", label: "Unload all", tone: "warn" });
@@ -989,8 +1001,10 @@ function* trayActionGen(actionId, itemId) {
   const settings = readSettings();
   const action = String(actionId || "").trim();
   if (action === "refresh") {
-    lastNotice = null;
     invalidateTrayCache();
+    const update = yield* checkEngineUpdates(settings.llamaServerBin);
+    lastUpdateCheck = update;
+    lastNotice = update.summary;
   } else if (action === "check-updates") {
     const update = yield* checkEngineUpdates(settings.llamaServerBin);
     lastUpdateCheck = update;

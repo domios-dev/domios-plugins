@@ -155,7 +155,7 @@ assert.equal(trayConnected.items.length, 2);
 assert.equal(trayConnected.items[1].title, "Microphone 2");
 assert.ok(trayConnected.items[1].detail.includes("97%"));
 assert.ok(trayConnected.actions.some(a => a.id === "toggle" && a.label === "Disable LARK"));
-assert.ok(trayConnected.actions.some(a => a.id === "refresh"));
+assert.equal(trayConnected.actions.some(a => a.id === "refresh"), false);
 
 // Active capture state
 status = { ...completeStatus, captureActive: true };
