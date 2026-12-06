@@ -707,3 +707,56 @@ test('specialization exclusive allowlist, external plugin CLI dispatch, mandator
  const badTargets=p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['set','coding'],body:JSON.stringify({targets:{tabs:['injected']}})});
  assert.ok('error' in badTargets);
 });
+
+test('Claude-grade tools: line-range read_file, multi-edit/replace_all edit_file, regex/context search, and shell cwd/timeout',()=>{
+ const execCalls=[];
+ const f=fixture([
+  reply('',[
+   call('r1','read_file',{path:'src/app.ts',offset:2,limit:2}),
+   call('e1','edit_file',{path:'src/app.ts',edits:[{old:'alpha',new:'ALPHA',replace_all:true},{old:'beta',new:'BETA'}]}),
+   call('s1','search',{text:'AL.HA',pattern:'src/**',regex:true,case_insensitive:false,context:1}),
+   call('sh1','shell',{command:'echo hi',description:'run in src',cwd:'src',timeout_ms:15000}),
+  ]),
+  reply('all tools verified'),
+ ]);
+ f.files.set('/project/src','');
+ f.files.set('/project/src/app.ts','line1 alpha\nline2 beta\nline3 alpha\nline4 end');
+ f.host.fs.readDir=p=>{
+  if(p==='/project')return [{name:'src',path:'/project/src',isDir:true,isFile:false}];
+  if(p==='/project/src')return [{name:'app.ts',path:'/project/src/app.ts',isDir:false,isFile:true}];
+  return [];
+ };
+ f.host.exec.start=opts=>{execCalls.push(opts);return {jobId:'sh-job-1'}};
+ f.host.exec.poll=()=>({done:true,code:0,stdout:'hi\n',stderr:''});
+ const p=f.plugin;
+ const {sessionId:sid}=p.openSession({config:{profile:'coding'}});
+ p.sendMessage(sid,'verify new tools');
+ for(let i=0;i<16;i++)advance(p,sid);
+ const polled=p.poll(sid);
+ assert.equal(polled.done,true);
+ const rCall=polled.messages.find(m=>m.type==='tool_call'&&m.toolId==='r1');
+ const rRes=JSON.parse(polled.messages.find(m=>m.type==='tool_result'&&m.toolId==='r1').toolResult);
+ assert.equal(rCall.toolTitle,'Read src/app.ts:2-3');
+ assert.equal(rCall.toolStatus,'completed');
+ assert.equal(rRes.content,'2: line2 beta\n3: line3 alpha');
+ assert.equal(rRes.startLine,2);
+ assert.equal(rRes.endLine,3);
+ assert.equal(rRes.totalLines,4);
+ assert.equal(rRes.truncated,true);
+ const eCall=polled.messages.find(m=>m.type==='tool_call'&&m.toolId==='e1');
+ const eRes=JSON.parse(polled.messages.find(m=>m.type==='tool_result'&&m.toolId==='e1').toolResult);
+ assert.equal(eRes.written,true);
+ assert.equal(eRes.replacements,3);
+ assert.equal(f.files.get('/project/src/app.ts'),'line1 ALPHA\nline2 BETA\nline3 ALPHA\nline4 end');
+ assert.ok(eCall.toolDiff&&eCall.toolDiff.oldText.includes('alpha')&&eCall.toolDiff.newText.includes('BETA'));
+ const sRes=JSON.parse(polled.messages.find(m=>m.type==='tool_result'&&m.toolId==='s1').toolResult);
+ assert.equal(sRes.matches.length,2);
+ assert.equal(sRes.matches[0].line,1);
+ assert.deepEqual(sRes.matches[0].after,['line2 BETA']);
+ assert.equal(sRes.matches[1].line,3);
+ assert.deepEqual(sRes.matches[1].before,['line2 BETA']);
+ assert.deepEqual(sRes.matches[1].after,['line4 end']);
+ assert.equal(execCalls.length,1);
+ assert.ok(execCalls[0].args.join(' ').includes('/project/src'));
+ assert.ok(execCalls[0].timeoutMs<=15000);
+});
