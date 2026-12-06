@@ -53,6 +53,22 @@ test('completed usage keeps response identity and response model across reload',
  assert.throws(()=>p.completedUsage('foreign'),/not open/);
 });
 
+test('completed usage bounds restored history and new responses to the most recent 1024',()=>{
+ const f=fixture([{...reply('next'),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}}]);
+ const p=f.plugin;p.profileOpen('bounded-usage','coding');p.profileClose('bounded-usage');
+ const path='/instance/rotterdom/session-bounded-usage.json';
+ const history=JSON.parse(f.files.get(path));
+ history.usage=Array.from({length:1100},(_,i)=>({response_id:`old-${i}`,timestamp:0,model:'fixture',tokens:{input:7,uncached_input:7,output:3}}));
+ f.files.set(path,JSON.stringify(history));p.profileOpen('bounded-usage','coding',true);
+ assert.equal(p.completedUsage('bounded-usage').length,1024);
+ assert.equal(p.completedUsage('bounded-usage')[0].response_id,'old-76');
+ p.profileSend('bounded-usage','new');p.profilePump('bounded-usage');
+ assert.equal(p.completedUsage('bounded-usage').length,1024);
+ assert.equal(p.completedUsage('bounded-usage')[0].response_id,'old-77');
+ assert.equal(p.completedUsage('bounded-usage').at(-1).response_id,'1:1');
+ assert.equal(JSON.parse(f.files.get(path)).usage.length,1024);
+});
+
 test('history follows validated host plugin identity without crossing namespaces',()=>{
  const f=fixture();
  f.host.manifestJson=()=>JSON.stringify({id:'rotterdom-qa'});

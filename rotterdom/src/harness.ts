@@ -21,6 +21,7 @@ interface Session {
   execution?: { job: string; call: NativeToolCall };
 }
 const sessions = new Map<string, Session>();
+const COMPLETED_USAGE_LIMIT = 1024;
 function row(s: Session, type: string, content: string, extra: { callId?: string; replyId?: string; toolName?: string; toolArgs?: string; systemSubtype?: string } = {}): void {
   s.rows.push({ id: `${s.history.id}-${s.rows.length}`, type, content, ...extra });
   s.revisions.push(++s.revision);
@@ -45,6 +46,7 @@ export function* open(id: string, profile: Profile, endpoint: Endpoint, resume: 
   const history: History = old || { version: 1, id, profile, turns: [], ledger: {}, run: 0 };
   if (old && (old.profile.id !== profile.id || old.profile.root !== profile.root)) throw new Error("resume profile or root changed");
   history.profile = profile;
+  if (history.usage) history.usage = history.usage.slice(-COMPLETED_USAGE_LIMIT);
   const s: Session = { history, rows: [], revisions: [], revision: 0, endpoint, deadline: 0, tokens: 0, rounds: 0, done: true, calls: [] };
   restoredRows(s);
   (yield* save(history));
@@ -146,6 +148,7 @@ export function* pump(id: string): HostIoSteps<void> {
       s.tokens += tokens;
       if (usage) {
         (s.history.usage ??= []).push({ response_id: `${s.history.run}:${s.rounds}`, timestamp: Math.floor(host.unixNowMs() / 1000), model: s.history.profile.model, tokens: usage });
+        s.history.usage = s.history.usage.slice(-COMPLETED_USAGE_LIMIT);
       }
       if (s.tokens > s.history.profile.budgets.tokens) {
         if (usage) yield* save(s.history);
@@ -208,7 +211,7 @@ export function* close(id: string): HostIoSteps<void> {
   sessions.delete(id);
 }
 export function info(id: string) { return { model: session(id).history.profile.model }; }
-export function completedUsage(id: string) { return session(id).history.usage ?? []; }
+export function completedUsage(id: string) { return (session(id).history.usage ?? []).slice(-COMPLETED_USAGE_LIMIT); }
 export function* setModel(id: string, model: string): HostIoSteps<void> {
   const s = session(id);
   if (!s.done) throw new Error("session is busy");
