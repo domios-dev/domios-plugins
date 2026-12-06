@@ -51,6 +51,49 @@ interface Session extends LoopState, inbound.BoundarySession {
 
 const sessions = new Map<string, Session>();
 
+interface ChatFileDiffHunk {
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: string[];
+}
+interface ChatFileDiff {
+  path: string;
+  kind: "add" | "modify";
+  additions: number;
+  deletions: number;
+  hunks: ChatFileDiffHunk[];
+}
+
+function makeEditFileDiff(path: string, pairs: { oldText: string; newText: string }[], isAdd = false): ChatFileDiff | undefined {
+  const hunks: ChatFileDiffHunk[] = [];
+  let additions = 0;
+  let deletions = 0;
+  let cursor = 1;
+  for (const { oldText, newText } of pairs) {
+    const oldLinesArr = oldText ? oldText.split(/\r?\n/) : [];
+    const newLinesArr = newText ? newText.split(/\r?\n/) : [];
+    if (!oldLinesArr.length && !newLinesArr.length) continue;
+    const lines = [
+      ...oldLinesArr.map((l) => `-${l}`),
+      ...newLinesArr.map((l) => `+${l}`),
+    ];
+    deletions += oldLinesArr.length;
+    additions += newLinesArr.length;
+    hunks.push({
+      oldStart: oldLinesArr.length ? cursor : 0,
+      oldLines: oldLinesArr.length,
+      newStart: newLinesArr.length ? cursor : 0,
+      newLines: newLinesArr.length,
+      lines,
+    });
+    cursor += Math.max(oldLinesArr.length, newLinesArr.length) + 1;
+  }
+  if (!hunks.length) return undefined;
+  return { path, kind: isAdd ? "add" : "modify", additions, deletions, hunks };
+}
+
 function toolPresentation(
   name: string,
   input: unknown,
@@ -59,7 +102,7 @@ function toolPresentation(
   toolTitle?: string;
   toolDescription?: string;
   toolLocations?: { path: string }[];
-  toolDiff?: { path: string; oldText?: string; newText?: string };
+  fileDiffs?: ChatFileDiff[];
 } {
   const obj = input && typeof input === "object" && !Array.isArray(input)
     ? (input as Record<string, unknown>)
@@ -83,39 +126,39 @@ function toolPresentation(
     };
   }
   if (name === "edit_file") {
-    let oldText = typeof obj?.old === "string" ? obj.old : undefined;
-    let newText = typeof obj?.new === "string" ? obj.new : undefined;
+    const pairs: { oldText: string; newText: string }[] = [];
     if (Array.isArray(obj?.edits) && obj.edits.length > 0) {
-      const olds: string[] = [];
-      const news: string[] = [];
       for (const item of obj.edits as Record<string, unknown>[]) {
-        if (typeof item?.old === "string") olds.push(item.old);
-        if (typeof item?.new === "string") news.push(item.new);
+        if (typeof item?.old === "string" && typeof item?.new === "string") {
+          pairs.push({ oldText: item.old, newText: item.new });
+        }
       }
-      oldText = olds.join("\n...\n");
-      newText = news.join("\n...\n");
+    } else if (typeof obj?.old === "string" && typeof obj?.new === "string") {
+      pairs.push({ oldText: obj.old, newText: obj.new });
     }
+    const diff = path ? makeEditFileDiff(path, pairs, false) : undefined;
     return {
       toolKind: "edit",
       ...(path
         ? {
             toolTitle: `Edited ${path}`,
             toolLocations: [{ path }],
-            toolDiff: { path, ...(oldText !== undefined ? { oldText } : {}), ...(newText !== undefined ? { newText } : {}) },
+            ...(diff ? { fileDiffs: [diff] } : {}),
           }
         : {}),
     };
   }
   if (name === "write_file") {
     const oldText = typeof obj?.expected === "string" ? obj.expected : "";
-    const newText = typeof obj?.content === "string" ? obj.content : undefined;
+    const newText = typeof obj?.content === "string" ? obj.content : "";
+    const diff = path ? makeEditFileDiff(path, [{ oldText, newText }], !oldText) : undefined;
     return {
       toolKind: "edit",
       ...(path
         ? {
             toolTitle: `Edited ${path}`,
             toolLocations: [{ path }],
-            toolDiff: { path, oldText, ...(newText !== undefined ? { newText } : {}) },
+            ...(diff ? { fileDiffs: [diff] } : {}),
           }
         : {}),
     };
@@ -168,7 +211,7 @@ function addRow(
     toolTitle?: string;
     toolDescription?: string;
     toolLocations?: { path: string }[];
-    toolDiff?: { path: string; oldText?: string; newText?: string };
+    fileDiffs?: ChatFileDiff[];
     toolArgs?: string;
     systemSubtype?: string;
     timelineMarker?: ChatTimelineMarker;

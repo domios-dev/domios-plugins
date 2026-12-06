@@ -122,7 +122,16 @@ export function globPattern(pattern: string): RegExp {
       if (pattern[i + 1] === "/") { i++; out += "(?:.*/)?"; } else out += ".*";
     } else if (pattern[i] === "*") out += "[^/]*";
     else if (pattern[i] === "?") out += "[^/]";
-    else out += pattern[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    else if (pattern[i] === "{") {
+      const close = pattern.indexOf("}", i + 1);
+      if (close > i + 1 && !pattern.slice(i + 1, close).includes("{")) {
+        const alts = pattern.slice(i + 1, close).split(",").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+        out += `(?:${alts.join("|")})`;
+        i = close;
+        continue;
+      }
+      out += "\\{";
+    } else out += pattern[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
   return new RegExp(out + "$");
 }

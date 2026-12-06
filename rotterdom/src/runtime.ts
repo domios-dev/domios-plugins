@@ -49,7 +49,17 @@ export function* confinedPath(profile: Profile, name: string, writing = false): 
     current += `/${parts[i]}`;
     const canonical = yield* host.io.fs.canonicalPath(current);
     if (!canonical) {
-      if (writing && i === parts.length - 1 && !(yield* host.io.fs.fileExists(current))) return current;
+      if (writing && !(yield* host.io.fs.fileExists(current))) {
+        if (i < parts.length - 1) {
+          yield* host.io.fs.makeDirs(current);
+          const created = yield* host.io.fs.canonicalPath(current);
+          if (!created || !inside(root, created, windows) || (yield* host.io.fs.isSymlink(current)) !== false) {
+            throw new Error("symlink or root escape refused");
+          }
+          continue;
+        }
+        return current;
+      }
       throw new Error("path unavailable or denied by host");
     }
     if (!inside(root, canonical, windows) || (yield* host.io.fs.isSymlink(current)) !== false) {

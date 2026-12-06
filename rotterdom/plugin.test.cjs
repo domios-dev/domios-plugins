@@ -748,7 +748,10 @@ test('Claude-grade tools: line-range read_file, multi-edit/replace_all edit_file
  assert.equal(eRes.written,true);
  assert.equal(eRes.replacements,3);
  assert.equal(f.files.get('/project/src/app.ts'),'line1 ALPHA\nline2 BETA\nline3 ALPHA\nline4 end');
- assert.ok(eCall.toolDiff&&eCall.toolDiff.oldText.includes('alpha')&&eCall.toolDiff.newText.includes('BETA'));
+ assert.ok(Array.isArray(eCall.fileDiffs)&&eCall.fileDiffs.length===1&&eCall.fileDiffs[0].additions===2&&eCall.fileDiffs[0].deletions===2);
+ assert.equal(f.plugin.__test.globPattern('src/**/*.{ts,css}').test('src/a/b.ts'),true);
+ assert.equal(f.plugin.__test.globPattern('src/**/*.{ts,css}').test('src/a/b.css'),true);
+ assert.equal(f.plugin.__test.globPattern('src/**/*.{ts,css}').test('src/a/b.md'),false);
  const sRes=JSON.parse(polled.messages.find(m=>m.type==='tool_result'&&m.toolId==='s1').toolResult);
  assert.equal(sRes.matches.length,2);
  assert.equal(sRes.matches[0].line,1);

@@ -2933,7 +2933,16 @@ function globPattern(pattern) {
       } else out += ".*";
     } else if (pattern[i] === "*") out += "[^/]*";
     else if (pattern[i] === "?") out += "[^/]";
-    else out += pattern[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    else if (pattern[i] === "{") {
+      const close2 = pattern.indexOf("}", i + 1);
+      if (close2 > i + 1 && !pattern.slice(i + 1, close2).includes("{")) {
+        const alts = pattern.slice(i + 1, close2).split(",").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+        out += `(?:${alts.join("|")})`;
+        i = close2;
+        continue;
+      }
+      out += "\\{";
+    } else out += pattern[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
   return new RegExp(out + "$");
 }
@@ -3766,7 +3775,17 @@ function* confinedPath(profile, name, writing = false) {
     current += `/${parts[i]}`;
     const canonical = yield* host.io.fs.canonicalPath(current);
     if (!canonical) {
-      if (writing && i === parts.length - 1 && !(yield* host.io.fs.fileExists(current))) return current;
+      if (writing && !(yield* host.io.fs.fileExists(current))) {
+        if (i < parts.length - 1) {
+          yield* host.io.fs.makeDirs(current);
+          const created = yield* host.io.fs.canonicalPath(current);
+          if (!created || !inside(root, created, windows) || (yield* host.io.fs.isSymlink(current)) !== false) {
+            throw new Error("symlink or root escape refused");
+          }
+          continue;
+        }
+        return current;
+      }
       throw new Error("path unavailable or denied by host");
     }
     if (!inside(root, canonical, windows) || (yield* host.io.fs.isSymlink(current)) !== false) {
@@ -4183,6 +4202,33 @@ function* inboundBoundaryStatus(s, boundaryId) {
 
 // rotterdom/src/harness.ts
 var sessions = /* @__PURE__ */ new Map();
+function makeEditFileDiff(path2, pairs, isAdd = false) {
+  const hunks = [];
+  let additions = 0;
+  let deletions = 0;
+  let cursor = 1;
+  for (const { oldText, newText } of pairs) {
+    const oldLinesArr = oldText ? oldText.split(/\r?\n/) : [];
+    const newLinesArr = newText ? newText.split(/\r?\n/) : [];
+    if (!oldLinesArr.length && !newLinesArr.length) continue;
+    const lines = [
+      ...oldLinesArr.map((l) => `-${l}`),
+      ...newLinesArr.map((l) => `+${l}`)
+    ];
+    deletions += oldLinesArr.length;
+    additions += newLinesArr.length;
+    hunks.push({
+      oldStart: oldLinesArr.length ? cursor : 0,
+      oldLines: oldLinesArr.length,
+      newStart: newLinesArr.length ? cursor : 0,
+      newLines: newLinesArr.length,
+      lines
+    });
+    cursor += Math.max(oldLinesArr.length, newLinesArr.length) + 1;
+  }
+  if (!hunks.length) return void 0;
+  return { path: path2, kind: isAdd ? "add" : "modify", additions, deletions, hunks };
+}
 function toolPresentation(name, input) {
   const obj = input && typeof input === "object" && !Array.isArray(input) ? input : null;
   if (name === "shell") {
@@ -4200,36 +4246,36 @@ function toolPresentation(name, input) {
     };
   }
   if (name === "edit_file") {
-    let oldText = typeof obj?.old === "string" ? obj.old : void 0;
-    let newText = typeof obj?.new === "string" ? obj.new : void 0;
+    const pairs = [];
     if (Array.isArray(obj?.edits) && obj.edits.length > 0) {
-      const olds = [];
-      const news = [];
       for (const item of obj.edits) {
-        if (typeof item?.old === "string") olds.push(item.old);
-        if (typeof item?.new === "string") news.push(item.new);
+        if (typeof item?.old === "string" && typeof item?.new === "string") {
+          pairs.push({ oldText: item.old, newText: item.new });
+        }
       }
-      oldText = olds.join("\n...\n");
-      newText = news.join("\n...\n");
+    } else if (typeof obj?.old === "string" && typeof obj?.new === "string") {
+      pairs.push({ oldText: obj.old, newText: obj.new });
     }
+    const diff = path2 ? makeEditFileDiff(path2, pairs, false) : void 0;
     return {
       toolKind: "edit",
       ...path2 ? {
         toolTitle: `Edited ${path2}`,
         toolLocations: [{ path: path2 }],
-        toolDiff: { path: path2, ...oldText !== void 0 ? { oldText } : {}, ...newText !== void 0 ? { newText } : {} }
+        ...diff ? { fileDiffs: [diff] } : {}
       } : {}
     };
   }
   if (name === "write_file") {
     const oldText = typeof obj?.expected === "string" ? obj.expected : "";
-    const newText = typeof obj?.content === "string" ? obj.content : void 0;
+    const newText = typeof obj?.content === "string" ? obj.content : "";
+    const diff = path2 ? makeEditFileDiff(path2, [{ oldText, newText }], !oldText) : void 0;
     return {
       toolKind: "edit",
       ...path2 ? {
         toolTitle: `Edited ${path2}`,
         toolLocations: [{ path: path2 }],
-        toolDiff: { path: path2, oldText, ...newText !== void 0 ? { newText } : {} }
+        ...diff ? { fileDiffs: [diff] } : {}
       } : {}
     };
   }
