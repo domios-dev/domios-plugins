@@ -4,7 +4,22 @@ model: ''
 defaultProfile: coding
 endpoints:
   - id: local
+    kind: openai_chat
     baseUrl: http://127.0.0.1:1234/v1
+    # Entries may be shorthand model ids or structured declarations:
+    # - { id: my-model, displayName: My Model, contextWindow: 32768, capabilities: { toolCalls: true, streaming: true, reasoning: false } }
     models: []
-# Omit profiles to use Coding, Reader, Domios Inspector and Domios Operator.
-# Custom profiles replace the presets, including their exact systemPrompt.
+  # Optional built-in decision-only endpoint (TypeSafe Jev / System One wire protocol; never offers tools or chat):
+  # - id: typesafe-jev
+  #   kind: decision_only
+  #   adapter: jev
+  #   baseUrl: https://api.typesafe.ai/v1/systemone
+  #   secret: jev-api-key
+  #   models:
+  #     - jev-latest
+# Optional decision target (defaults to defaultProfile):
+# decision:
+#   endpoint: typesafe-jev
+#   model: jev-latest
+# Omit profiles to use bundled data-driven presets (coding, reader, domios-inspector, domios-operator).
+# Inspect profiles and effective layers with `domios plugin rotterdom profile list|show|set`.

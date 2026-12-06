@@ -44,6 +44,8 @@ import {
 } from "./src/specializations.ts";
 import { handleProfileCommand } from "./src/profileCommands.ts";
 import { TOOL_SPECS, openAiTools } from "./src/toolspec.ts";
+import plugin from "./src/plugin.ts";
+import { createHash } from "node:crypto";
 
 function installHost(config, overrides = {}) {
   const files = new Map();
@@ -669,4 +671,259 @@ test("onAgentCommand profile list/show/set exposes open layers without secrets a
   assert.equal(afterData.profile.summary, "Narrowed reader");
   assert.deepEqual(afterData.offeredToolNames, ["read_file"]);
   assert.ok(env.files.has("/instance/rotterdom/profile-revisions.json"));
+});
+
+test("end-to-end plugin source: 4-layer prompt boundary, specialization exclusive/external CLI, decision_only refusal, and unified loop invariants", () => {
+  clearCatalogCache();
+  resetSelectedDecisionModel();
+  const baseProfile = {
+    id: "coding",
+    name: "Coding",
+    endpoint: "local",
+    model: "fixture",
+    systemPrompt: "OPAQUE_PROFILE_CUSTOM_101",
+    root: "/project",
+    allow: ["read_file", "write_file", "edit_file", "shell", "glob", "search", "tab_list"],
+    deny: [],
+    budgets: { tokens: 10000, turns: 8, deadlineMs: 10000 },
+  };
+  const config = {
+    endpoints: [
+      {
+        id: "local",
+        baseUrl: "http://localhost:1234/v1",
+        secret: "ep-secret",
+        models: [
+          { id: "fixture", displayName: "Fixture Chat", contextWindow: 32768 },
+          { id: "dec-only-model", capabilities: { decisionOnly: true } },
+        ],
+      },
+      {
+        id: "typesafe",
+        kind: "decision_only",
+        adapter: "jev",
+        baseUrl: "https://api.typesafe.ai/v1/systemone",
+        secret: "jev-secret",
+        models: ["jev-latest"],
+      },
+    ],
+    profiles: [
+      baseProfile,
+      { ...baseProfile, id: "jev-prof", endpoint: "typesafe", model: "jev-latest" },
+    ],
+    defaultProfile: "coding",
+    decision: { endpoint: "typesafe", model: "jev-latest", deadlineMs: 10000, tokens: 4096 },
+  };
+
+  const sseReply = (value) => {
+    const m = value.choices[0].message;
+    const delta = {
+      content: m.content,
+      ...(m.tool_calls ? { tool_calls: m.tool_calls.map((c, index) => ({ ...c, index })) } : {}),
+    };
+    return `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: m.tool_calls?.length ? "tool_calls" : "stop" }] })}\n\ndata: ${JSON.stringify({ choices: [], usage: value.usage })}\n\ndata: [DONE]\n\n`;
+  };
+  const reply = (content, calls) => ({
+    choices: [{ message: { content, tool_calls: calls }, finish_reason: calls?.length ? "tool_calls" : "stop" }],
+    usage: { total_tokens: 10, prompt_tokens: 7, completion_tokens: 3 },
+  });
+  const call = (id, name, args) => ({ id, type: "function", function: { name, arguments: JSON.stringify(args) } });
+
+  const requests = [];
+  const starts = [];
+  const diagnostics = [];
+  const replies = [
+    reply("", [call(undefined, "plugin:elevenlabs:voices", { args: ["--limit", "5"], body: "opaque-stdin" })]),
+    reply("voice-list-done"),
+    reply("after-custom-replace"),
+    reply("after-full-custom"),
+  ];
+  let jobId = 0;
+
+  const env = installHost(config, {
+    secretGet: (name) => (name === "ep-secret" ? "TOP_SECRET_EP" : name === "jev-secret" ? "TOP_SECRET_JEV" : null),
+    sha256: (text) => createHash("sha256").update(text).digest("hex"),
+    log: (level, message) => diagnostics.push({ level, message }),
+    canonicalPath: (p) => (p === "/project" || env.files.has(p) ? p : null),
+    isSymlink: () => false,
+    readFileHead: (p, n) => (env.files.has(p) ? env.files.get(p).slice(0, n) : null),
+    shell: { quoteFor: (s) => `'${s}'` },
+    fetch: {
+      async: (opts, then) => {
+        env.fetches.push(opts);
+        return then({ status: 200, body: JSON.stringify({ data: [{ id: "live-m", max_context_length: 65536 }] }) });
+      },
+      stream: (opts) => {
+        requests.push(JSON.parse(opts.body));
+        return { jobId: `s-${jobId++}` };
+      },
+      streamPoll: () => ({ done: true, status: 200, chunks: [sseReply(replies.shift())] }),
+      streamClose: () => {},
+    },
+    exec: {
+      start: (opts) => {
+        starts.push(opts);
+        return { jobId: `e-${starts.length}` };
+      },
+      poll: () => ({ done: true, code: 0, stdout: JSON.stringify({ result: "ok" }) }),
+      close: () => {},
+    },
+    fetchStart: () => JSON.stringify({ jobId: "bp-fetch" }),
+    awaitJob: (job, then) => then({ status: 200, body: JSON.stringify(reply('{"ok":true}')) }),
+  });
+
+  // 1. Legacy profile* aliases are removed; canonical ChatBackend exports + onAgentCommand exist.
+  assert.equal("profileOpen" in plugin, false);
+  assert.equal(typeof plugin.openSession, "function");
+  assert.equal(typeof plugin.onAgentCommand, "function");
+
+  // 2. Hard no-tools enforcement for decision_only across openSession, setModel, runAgentTask, offeredTools.
+  assert.throws(() => plugin.openSession({ tabId: "refused-jev", config: { profile: "jev-prof" } }), /decision_only/);
+  assert.throws(
+    () =>
+      plugin.runAgentTask({
+        runId: "refused-jev-task",
+        tabId: "owner",
+        workspaceId: "ws",
+        profile: "jev-prof",
+        task: "hello",
+        input: "",
+        timeoutMs: 5000,
+        maxTokens: 1000,
+        maxTurns: 2,
+      }),
+    /decision_only/,
+  );
+
+  // 3. Rejects forbidden top-level fields smuggled under ctx.config.
+  for (const key of ["systemPrompt", "customPrompt", "promptMode", "specialization", "identity"]) {
+    assert.throws(
+      () => plugin.openSession({ tabId: `bad-${key}`, config: { profile: "coding", [key]: "x" } }),
+      /top level|customPrompt/,
+    );
+  }
+
+  // 4. Open session with host-validated specialization (exclusive allowlist + verified external plugin verb + host identity).
+  const spec = {
+    id: "media-agent",
+    harness: "rotterdom",
+    source: "team",
+    revision: 4,
+    displayName: "Media Agent",
+    summary: "Exclusive plugin verb agent",
+    basePrompt: "OPAQUE_SPEC_BASE_404",
+    promptMode: "normal",
+    context: { mode: "compact", windowTokens: 32768, compactThreshold: 0.8 },
+    tools: { policy: "exclusive", allow: ["plugin:elevenlabs:voices"] },
+    pluginVerbs: [{ plugin: "elevenlabs", verb: "voices", usage: "voices", readOnly: true }],
+  };
+  plugin.openSession({
+    tabId: "spec-e2e",
+    bindingNonce: "nonce-e2e",
+    systemPrompt: "OPAQUE_HOST_LAYER2_202",
+    customPrompt: "OPAQUE_CUSTOM_LAYER3_303",
+    specialization: spec,
+    identity: { tabId: "spec-e2e", teamId: "team-omega", cwd: "/project", role: "worker" },
+    config: { profile: "coding" },
+  });
+
+  // setModel refuses decision_only model on open session.
+  assert.throws(() => plugin.setModel("spec-e2e", "dec-only-model"), /decision_only/);
+
+  // Send message, run tool loop + Relay inbound boundary handshake.
+  plugin.sendMessage("spec-e2e", "check voices");
+  // First pump finishes stream + schedules fallback-scoped tool call; second pump starts external plugin CLI.
+  plugin.pump("spec-e2e");
+  plugin.pump("spec-e2e");
+  plugin.pump("spec-e2e");
+  const boundary = plugin.inboundBoundary("spec-e2e");
+  assert.equal(boundary.kind, "domios_result");
+  const { state: _st, sessionId: _sid, ...bId } = boundary;
+  assert.equal(plugin.consumeInboundBoundary("spec-e2e", { ...bId, claims: [] }).state, "released");
+  plugin.pump("spec-e2e");
+  plugin.pump("spec-e2e");
+  assert.equal(plugin.poll("spec-e2e").done, true);
+  assert.equal(plugin.poll("spec-e2e").messages.at(-1).content, "voice-list-done");
+
+  // Verify exclusive allowlist exposed ONLY plugin:elevenlabs:voices (ZERO coding or unlisted Domios tools).
+  assert.deepEqual(requests[0].tools.map((t) => t.function.name), ["plugin:elevenlabs:voices"]);
+
+  // Verify single Domios instance-CLI executor ran with --json + --from-pad - stdin (no shell).
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].bin, "/instance/bin/codeterm");
+  assert.deepEqual(starts[0].args, ["--json", "plugin", "elevenlabs", "voices", "--limit", "5", "--from-pad", "-"]);
+  assert.equal(starts[0].stdin, "opaque-stdin");
+
+  // Verify fallback call id was scoped per run+round on the unified loop!
+  const persisted = JSON.parse(env.files.get("/instance/rotterdom/session-spec-e2e.json"));
+  assert.ok(Object.keys(persisted.ledger)[0].includes("spec-e2e_run_1_round_1"));
+
+  // Verify ordered 4-layer prompt composition: Layer 1 (basePrompt + mandatory host identity) -> Layer 2 (opaque host) -> Layer 3 (custom).
+  const firstSys = requests[0].messages[0].content;
+  for (const frag of [
+    "OPAQUE_SPEC_BASE_404",
+    "Harness: Rotterdom.",
+    "Domios tab: spec-e2e.",
+    "Team: team-omega.",
+    "Role: worker.",
+    "Project root: /project.",
+    "Model: fixture.",
+    "OPAQUE_HOST_LAYER2_202",
+    "OPAQUE_CUSTOM_LAYER3_303",
+  ]) {
+    assert.ok(firstSys.includes(frag), `missing fragment: ${frag}`);
+  }
+  assert.ok(firstSys.indexOf("OPAQUE_SPEC_BASE_404") < firstSys.indexOf("OPAQUE_HOST_LAYER2_202"));
+  assert.ok(firstSys.indexOf("OPAQUE_HOST_LAYER2_202") < firstSys.indexOf("OPAQUE_CUSTOM_LAYER3_303"));
+
+  // Verify debug logs emit ONLY layer names and lengths, NEVER prompt content.
+  const promptLogs = diagnostics.filter((d) => d.message.startsWith("[rotterdom.prompt]"));
+  assert.ok(promptLogs.length > 0);
+  for (const log of promptLogs) {
+    assert.match(log.message, /layers=base:\d+B\/\d+c,host:\d+B\/\d+c,custom:\d+B\/\d+c/);
+    for (const secret of ["OPAQUE_SPEC_BASE_404", "OPAQUE_HOST_LAYER2_202", "OPAQUE_CUSTOM_LAYER3_303"]) {
+      assert.equal(log.message.includes(secret), false);
+    }
+  }
+
+  // Between-turn replacement of customPrompt and explicit typed full_custom without broadening tools.
+  plugin.setSessionPrompt("spec-e2e", { customPrompt: "OPAQUE_REPLACED_505" });
+  plugin.sendMessage("spec-e2e", "next turn");
+  plugin.pump("spec-e2e");
+  const nextSys = requests.at(-1).messages[0].content;
+  assert.ok(nextSys.includes("OPAQUE_HOST_LAYER2_202"));
+  assert.ok(nextSys.includes("OPAQUE_REPLACED_505"));
+  assert.equal(nextSys.includes("OPAQUE_CUSTOM_LAYER3_303"), false);
+
+  plugin.setSessionPrompt("spec-e2e", { customPrompt: "OPAQUE_FULL_606", promptMode: "full_custom" });
+  plugin.sendMessage("spec-e2e", "full custom turn");
+  plugin.pump("spec-e2e");
+  assert.equal(requests.at(-1).messages[0].content, "OPAQUE_FULL_606");
+  assert.deepEqual(requests.at(-1).tools.map((t) => t.function.name), ["plugin:elevenlabs:voices"]);
+
+  // 5. plugin.listModels() + plugin.onAgentCommand profile show (zero secrets) + Blueprint runAgentTask on unified loop.
+  const listedModels = plugin.listModels();
+  assert.equal(listedModels.some((m) => m.id === "fixture" && /32768 ctx/.test(m.description)), true);
+  assert.equal(listedModels.some((m) => m.id === "jev-latest" && /decision-only, no tools/.test(m.description)), true);
+
+  const cmdShow = plugin.onAgentCommand({ sessionId: "spec-e2e", verb: "profile", args: ["show", "coding"] });
+  assert.ok("result" in cmdShow);
+  assert.equal(cmdShow.result.includes("TOP_SECRET_EP"), false);
+  assert.equal(cmdShow.result.includes("TOP_SECRET_JEV"), false);
+
+  const taskRes = plugin.runAgentTask({
+    runId: "unified-loop-task",
+    tabId: "owner",
+    workspaceId: "ws",
+    profile: "coding",
+    task: "summarize",
+    input: "",
+    timeoutMs: 5000,
+    maxTokens: 1000,
+    maxTurns: 3,
+  });
+  assert.equal(taskRes.status, "done");
+  assert.deepEqual(taskRes.output, { ok: true });
+
+  plugin.closeSession("spec-e2e");
 });

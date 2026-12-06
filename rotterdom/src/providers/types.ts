@@ -119,7 +119,7 @@ export interface ProviderAdapter {
     timeoutMs: number,
   ): HostIoSteps<DiscoveredModel[] | null>;
   buildChatRequest?(input: ChatRequestInput): ProviderHttpRequest;
-  parseChatResponse?(raw: string): { turn: ChatTurn; tokens: number; usage?: UsageTokens };
+  parseChatResponse?(raw: string, scope?: string): { turn: ChatTurn; tokens: number; usage?: UsageTokens };
   decide(input: DecisionExecutionInput): HostIoSteps<DecisionAnswer | DecisionFailure>;
   decideQuestions(input: DecisionExecutionInput): HostIoSteps<DecisionResponse | DecisionFailure>;
 }

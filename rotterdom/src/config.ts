@@ -1,43 +1,237 @@
 import type { Endpoint, Profile, PromptMode } from "./types";
 import { withPromptSettings } from "./prompt";
 import { predefinedProfiles } from "./profiles";
-export interface Settings { endpoints: Endpoint[]; profiles: Profile[]; defaultProfile?: string; decision?: { profile?: string }; root?: string; model?: string }
+import {
+  assertModelChatCapable,
+  isModelDeclaredOnEndpoint,
+  normalizeModelDeclaration,
+} from "./catalog";
+import {
+  assertChatCapableEndpoint,
+  declarationId,
+  resolveProviderAdapter,
+} from "./providers";
+import {
+  resolvePromptMode,
+  validateSessionIdentity,
+  validateSpecialization,
+  validateSpecializationContext,
+  type SessionIdentity,
+  type SessionSpecialization,
+  type StoredProfileRevision,
+} from "./specializations";
+
+export interface Settings {
+  endpoints: Endpoint[];
+  profiles: Profile[];
+  defaultProfile?: string;
+  decision?: { profile?: string; endpoint?: string; model?: string; deadlineMs?: number; tokens?: number };
+  root?: string;
+  model?: string;
+}
+
+export interface ResolveOptions {
+  id?: string;
+  model?: string;
+  customPrompt?: string;
+  hostContext?: string;
+  promptMode?: PromptMode;
+  specialization?: SessionSpecialization;
+  identity?: SessionIdentity;
+  revisions?: Record<string, StoredProfileRevision>;
+  allowDecisionOnly?: boolean;
+}
+
 export function settings(): Settings {
   const value = JSON.parse(host.settingsJson() || "{}");
   if (!Array.isArray(value.endpoints)) throw new Error("configure endpoints first");
+  const defaultEndpoint = value.endpoints[0];
+  const firstModel = defaultEndpoint?.models?.[0];
+  const defaultModelId =
+    value.model || (typeof firstModel === "string" ? firstModel : (firstModel?.id || ""));
   if (value.profiles === undefined) {
-    value.profiles = predefinedProfiles(value.endpoints[0]?.id || "", value.model || value.endpoints[0]?.models?.[0] || "", value.root || "");
+    value.profiles = predefinedProfiles(defaultEndpoint?.id || "", defaultModelId, value.root || "");
     value.defaultProfile ||= "coding";
+  } else if (Array.isArray(value.profiles)) {
+    value.profiles = value.profiles.map((item: Profile) => ({
+      ...item,
+      source: item?.source ?? "user",
+      revision: item?.revision ?? 1,
+    }));
   }
   if (!Array.isArray(value.profiles)) throw new Error("invalid profiles");
   for (const group of [value.endpoints, value.profiles]) {
     const ids = new Set();
     for (const item of group) {
-      if (!item || typeof item.id !== "string" || !/^[a-z0-9_-]+$/.test(item.id) || ids.has(item.id)) throw new Error("invalid or duplicate config id");
+      if (!item || typeof item.id !== "string" || !/^[a-z0-9_-]+$/.test(item.id) || ids.has(item.id)) {
+        throw new Error("invalid or duplicate config id");
+      }
       ids.add(item.id);
     }
   }
+  for (const endpoint of value.endpoints as Endpoint[]) {
+    if (typeof endpoint.baseUrl !== "string" || !Array.isArray(endpoint.models)) {
+      throw new Error("unknown or invalid endpoint");
+    }
+    resolveProviderAdapter(endpoint);
+    for (const entry of endpoint.models) normalizeModelDeclaration(entry, endpoint);
+  }
   return value;
 }
-export function resolve(id?: string, model?: string, customPrompt?: string, hostContext?: string, promptMode?: PromptMode): { profile: Profile; endpoint: Endpoint } {
+
+function applyRevisionToProfile(profile: Profile, stored?: StoredProfileRevision): Profile {
+  if (!stored || profile.source !== "user") return profile;
+  const p = stored.patch;
+  return {
+    ...profile,
+    revision: stored.revision,
+    ...(p.displayName !== undefined ? { name: p.displayName } : {}),
+    ...(p.summary !== undefined ? { summary: p.summary } : {}),
+    ...(p.basePrompt !== undefined ? { basePrompt: p.basePrompt } : {}),
+    ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
+    ...(p.customPrompt !== undefined ? { customPrompt: p.customPrompt } : {}),
+    ...(p.promptMode !== undefined ? { promptMode: p.promptMode } : {}),
+    ...(p.readOnly !== undefined ? { readOnly: p.readOnly } : {}),
+    ...(p.toolPolicy !== undefined ? { toolPolicy: p.toolPolicy } : {}),
+    ...(p.allow !== undefined ? { allow: [...p.allow] } : {}),
+    ...(p.deny !== undefined ? { deny: [...p.deny] } : {}),
+    ...(p.model !== undefined ? { model: p.model } : {}),
+    ...(p.context !== undefined ? { context: { ...p.context } } : {}),
+    ...(p.params !== undefined ? { params: { ...(profile.params ?? {}), ...p.params } } : {}),
+    ...(p.budgets !== undefined ? { budgets: { ...profile.budgets, ...p.budgets } } : {}),
+    ...(p.targets !== undefined ? { targets: { ...(profile.targets ?? {}), ...p.targets } } : {}),
+  };
+}
+
+function applyHostSpecialization(
+  base: Profile,
+  spec: SessionSpecialization,
+  sessionPromptMode?: PromptMode,
+): Profile {
+  const validated = validateSpecialization(spec);
+  const nextAllow = validated.tools ? [...validated.tools.allow] : [...base.allow];
+  const nextDeny = validated.tools?.deny
+    ? [...new Set([...base.deny, ...validated.tools.deny])]
+    : [...base.deny];
+  const nextPolicy = validated.tools?.policy ?? base.toolPolicy ?? "default";
+  const nextPromptMode = resolvePromptMode(sessionPromptMode, validated.promptMode, base.promptMode ?? "normal");
+
+  return {
+    ...base,
+    name: validated.displayName ?? base.name,
+    summary: validated.summary ?? base.summary,
+    source: validated.source,
+    revision: validated.revision ?? base.revision ?? 1,
+    specializationId: validated.id,
+    ...(validated.basePrompt !== undefined ? { basePrompt: validated.basePrompt } : {}),
+    promptMode: nextPromptMode,
+    toolPolicy: nextPolicy,
+    allow: nextAllow,
+    deny: nextDeny,
+    ...(validated.context !== undefined ? { context: validated.context } : {}),
+    ...(validated.pluginVerbs !== undefined ? { pluginVerbs: [...validated.pluginVerbs] } : {}),
+  };
+}
+
+export function resolve(
+  idOrOptions?: string | ResolveOptions,
+  model?: string,
+  customPrompt?: string,
+  hostContext?: string,
+  promptMode?: PromptMode,
+): { profile: Profile; endpoint: Endpoint } {
+  const opts: ResolveOptions =
+    typeof idOrOptions === "object" && idOrOptions !== null
+      ? idOrOptions
+      : { id: idOrOptions, model, customPrompt, hostContext, promptMode };
+
   const s = settings();
-  const p = s.profiles.find(p => p.id === (id || s.defaultProfile));
-  if (!p) throw new Error("unknown profile");
-  const profile = withPromptSettings({ ...p, model: model || p.model, ownTab: undefined, hostContext: undefined }, {
-    ...(customPrompt === undefined ? {} : { customPrompt }), hostContext, ...(promptMode === undefined ? {} : { promptMode }),
-  });
-  const endpoint = s.endpoints.find(e => e.id === p.endpoint);
-  if (!endpoint || typeof endpoint.baseUrl !== "string" || !Array.isArray(endpoint.models)) throw new Error("unknown or invalid endpoint");
-  if (!endpoint.models.includes(profile.model)) throw new Error("model is not configured on the selected profile endpoint");
-  if (!profile.model || typeof profile.systemPrompt !== "string" || typeof profile.root !== "string"
-    || !/^(\/|[A-Za-z]:[\\/])/.test(profile.root) || !Array.isArray(profile.allow) || !Array.isArray(profile.deny)) throw new Error("invalid profile");
-  for (const [key, ceiling] of [["tokens", 1000000], ["turns", 100], ["deadlineMs", 3600000]] as const) {
+  const rawProfile = s.profiles.find((p) => p.id === (opts.id || s.defaultProfile));
+  if (!rawProfile) throw new Error("unknown profile");
+
+  let working: Profile = applyRevisionToProfile(rawProfile, opts.revisions?.[rawProfile.id]);
+  const validatedIdentity = opts.identity !== undefined ? validateSessionIdentity(opts.identity) : undefined;
+
+  if (opts.specialization !== undefined) {
+    working = applyHostSpecialization(working, opts.specialization, opts.promptMode);
+  }
+
+  const effectivePromptMode = resolvePromptMode(
+    opts.promptMode,
+    opts.specialization?.promptMode,
+    working.promptMode ?? "normal",
+  );
+
+  const profile = withPromptSettings(
+    {
+      ...working,
+      model: opts.model || working.model,
+      root: validatedIdentity?.cwd ?? working.root,
+      ownTab: undefined,
+      hostContext: undefined,
+      identity: validatedIdentity,
+      decisionOnly: undefined,
+    },
+    {
+      ...(opts.customPrompt === undefined ? {} : { customPrompt: opts.customPrompt }),
+      hostContext: opts.hostContext,
+      promptMode: effectivePromptMode,
+    },
+  );
+
+  const endpoint = s.endpoints.find((e) => e.id === working.endpoint);
+  if (!endpoint || typeof endpoint.baseUrl !== "string" || !Array.isArray(endpoint.models)) {
+    throw new Error("unknown or invalid endpoint");
+  }
+  if (!opts.allowDecisionOnly) {
+    assertChatCapableEndpoint(endpoint, profile.model);
+    assertModelChatCapable(endpoint, profile.model);
+  }
+  if (!isModelDeclaredOnEndpoint(endpoint, profile.model)) {
+    throw new Error("model is not configured on the selected profile endpoint");
+  }
+  if (
+    !profile.model ||
+    typeof profile.systemPrompt !== "string" ||
+    typeof profile.root !== "string" ||
+    !/^(\/|[A-Za-z]:[\\/])/.test(profile.root) ||
+    !Array.isArray(profile.allow) ||
+    !Array.isArray(profile.deny)
+  ) {
+    throw new Error("invalid profile");
+  }
+  for (const [key, ceiling] of [
+    ["tokens", 1000000],
+    ["turns", 100],
+    ["deadlineMs", 3600000],
+  ] as const) {
     const budget = profile.budgets?.[key];
     if (!Number.isInteger(budget) || budget <= 0 || budget > ceiling) throw new Error(`invalid ${key} budget`);
   }
-  if (profile.context !== undefined && (typeof profile.context !== "string" || profile.context.length > 16384)) throw new Error("project context exceeds limit");
-  if (profile.targets) for (const values of Object.values(profile.targets)) {
-    if (!Array.isArray(values) || values.length > 128 || values.some(value => typeof value !== "string" || !value || value.length > 256 || value.startsWith("-") || /[\x00-\x1f]/.test(value))) throw new Error("invalid target scope");
+  if (profile.context !== undefined) {
+    if (typeof profile.context === "string") {
+      if (profile.context.length > 16384) throw new Error("project context exceeds limit");
+    } else {
+      validateSpecializationContext(profile.context);
+    }
+  }
+  if (profile.targets) {
+    for (const values of Object.values(profile.targets)) {
+      if (
+        !Array.isArray(values) ||
+        values.length > 128 ||
+        values.some(
+          (value) =>
+            typeof value !== "string" ||
+            !value ||
+            value.length > 256 ||
+            value.startsWith("-") ||
+            /[\x00-\x1f]/.test(value),
+        )
+      ) {
+        throw new Error("invalid target scope");
+      }
+    }
   }
   if (profile.params) {
     for (const [key, value] of Object.entries(profile.params)) {
@@ -45,10 +239,22 @@ export function resolve(id?: string, model?: string, customPrompt?: string, host
         if (typeof value !== "boolean") throw new Error("invalid thinking parameter");
         continue;
       }
-      if (!["temperature", "top_p", "seed"].includes(key) || typeof value !== "number" || !Number.isFinite(value)
-        || (key === "temperature" && (value < 0 || value > 2)) || (key === "top_p" && (value < 0 || value > 1))
-        || (key === "seed" && !Number.isInteger(value))) throw new Error("invalid sampling parameter");
+      if (
+        !["temperature", "top_p", "seed"].includes(key) ||
+        typeof value !== "number" ||
+        !Number.isFinite(value) ||
+        (key === "temperature" && (value < 0 || value > 2)) ||
+        (key === "top_p" && (value < 0 || value > 1)) ||
+        (key === "seed" && !Number.isInteger(value))
+      ) {
+        throw new Error("invalid sampling parameter");
+      }
     }
   }
   return { profile, endpoint };
+}
+
+export function firstEndpointModelId(endpoint?: Endpoint): string {
+  const first = endpoint?.models?.[0];
+  return first ? declarationId(first) : "";
 }

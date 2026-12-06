@@ -8,7 +8,7 @@ import type {
   NamedDecisionQuestion,
 } from "@codeterm/plugin-sdk";
 import type { ChatTurn } from "../types";
-import { openAiMessage, pairToolCalls } from "../toolwire";
+import { finishToolCalls, openAiMessage, pairToolCalls } from "../toolwire";
 import { usageTokens } from "../stream";
 import {
   buildEndpointRequest,
@@ -197,10 +197,10 @@ export const openaiChatAdapter: ProviderAdapter = {
     };
   },
 
-  parseChatResponse(raw: string): { turn: ChatTurn; tokens: number; usage?: UsageTokens } {
+  parseChatResponse(raw: string, scope?: string): { turn: ChatTurn; tokens: number; usage?: UsageTokens } {
     const data = JSON.parse(raw) as {
       error?: { message?: string };
-      choices?: { message?: { content?: unknown; tool_calls?: unknown } }[];
+      choices?: { finish_reason?: unknown; message?: { content?: unknown; tool_calls?: unknown } }[];
       usage?: { total_tokens?: number };
     };
     if (data.error) throw new Error(String(data.error.message || "endpoint error"));
@@ -212,26 +212,27 @@ export const openaiChatAdapter: ProviderAdapter = {
     if (calls !== undefined && (!Array.isArray(calls) || calls.length > 16)) {
       throw new Error("invalid tool calls");
     }
-    const ids = new Set<string>();
-    const toolCalls = (calls || []).map((item: unknown) => {
+    const parts = (calls || []).map((item: unknown, index: number) => {
       if (!item || typeof item !== "object") throw new Error("invalid tool call");
       const c = item as { id?: unknown; type?: unknown; function?: { name?: unknown; arguments?: unknown } };
       if (
-        typeof c.id !== "string" ||
-        !c.id ||
-        ids.has(c.id) ||
         c.type !== "function" ||
+        (c.id !== undefined && typeof c.id !== "string") ||
         typeof c.function?.name !== "string" ||
-        typeof c.function?.arguments !== "string"
+        typeof c.function.arguments !== "string"
       ) {
         throw new Error("invalid tool call");
       }
-      ids.add(c.id);
-      return { id: c.id, name: c.function.name, arguments: c.function.arguments };
+      return { index, id: c.id as string | undefined, name: c.function.name, args: c.function.arguments };
     });
+    const toolCalls = finishToolCalls(parts, scope);
     const tokens = data.usage?.total_tokens;
     if (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 0) {
       throw new Error("endpoint must report token usage for the token budget");
+    }
+    const finish = data.choices?.[0]?.finish_reason;
+    if (!["stop", "tool_calls", "length"].includes(String(finish)) || (finish === "tool_calls") !== (toolCalls.length > 0)) {
+      throw new Error("incomplete tool response");
     }
     return {
       turn: { role: "assistant", content: message.content || "", ...(toolCalls.length ? { toolCalls } : {}) },

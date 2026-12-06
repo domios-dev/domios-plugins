@@ -1,20 +1,68 @@
 import type { Profile } from "./types";
 import { TOOL_SPECS } from "./toolspec";
+import { indexPluginVerbs, parseExternalToolRef } from "./specializations";
+
 export function permitted(profile: Profile, name: string, rootWritable = true): boolean {
-  const spec = TOOL_SPECS.find(tool => tool.name === name);
-  if (!spec || !profile.allow.includes(name) || profile.deny.includes(name) || profile.deny.includes("*")) return false;
-  if (spec.effect === "write" && profile.readOnly) return false;
-  if (!rootWritable && (name === "shell" || name === "write_file" || name === "edit_file")) return false;
-  if (spec.domios) {
-    if (!profile.ownTab?.bindingNonce) return false;
-    if (spec.target && !profile.targets?.[spec.target]?.length) return false;
-    if (spec.effect === "write" && (!rootWritable || profile.deny.includes("shell"))) return false;
+  if (profile.decisionOnly) return false;
+  if (!profile.allow.includes(name) || profile.deny.includes(name) || profile.deny.includes("*")) return false;
+
+  const spec = TOOL_SPECS.find((tool) => tool.name === name);
+  if (spec) {
+    if (spec.effect === "write" && profile.readOnly) return false;
+    if (!rootWritable && (name === "shell" || name === "write_file" || name === "edit_file")) return false;
+    if (spec.domios) {
+      if (!profile.ownTab?.bindingNonce) return false;
+      if (spec.target && !profile.targets?.[spec.target]?.length) return false;
+      if (spec.effect === "write" && (!rootWritable || profile.deny.includes("shell"))) return false;
+    }
+    return true;
   }
-  return true;
+
+  const ref = parseExternalToolRef(name);
+  if (ref?.kind === "plugin") {
+    if (!profile.ownTab?.bindingNonce) return false;
+    const verb = indexPluginVerbs(profile.pluginVerbs).get(name);
+    if (!verb) return false;
+    if (profile.readOnly && !verb.readOnly) return false;
+    return true;
+  }
+
+  return false;
 }
+
 export function offeredTools(profile: Profile, rootWritable = true): string[] {
-  return TOOL_SPECS.map(t => t.name).filter(name => permitted(profile, name, rootWritable));
+  if (profile.decisionOnly) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+
+  if (profile.toolPolicy === "exclusive") {
+    // Exclusive mode offers strictly the declared allowlist minus deny/host/readOnly restrictions.
+    for (const name of profile.allow) {
+      if (seen.has(name)) continue;
+      if (permitted(profile, name, rootWritable)) {
+        seen.add(name);
+        out.push(name);
+      }
+    }
+    return out;
+  }
+
+  for (const spec of TOOL_SPECS) {
+    if (permitted(profile, spec.name, rootWritable)) {
+      seen.add(spec.name);
+      out.push(spec.name);
+    }
+  }
+  for (const name of profile.allow) {
+    if (seen.has(name)) continue;
+    if (parseExternalToolRef(name)?.kind === "plugin" && permitted(profile, name, rootWritable)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
 }
+
 export function inside(root: string, path: string, windows = false): boolean {
   const norm = (s: string) => {
     const value = s.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -23,18 +71,21 @@ export function inside(root: string, path: string, windows = false): boolean {
   const r = norm(root), p = norm(path);
   return p === r || p.startsWith(`${r}/`);
 }
+
 export function relativePath(root: string, path: string): string {
   if (!path || /[\x00-\x1f]/.test(path) || /^[\\/]|^[A-Za-z]:/.test(path)) throw new Error("path must be root-relative");
   const parts = path.replace(/\\/g, "/").split("/");
-  if (parts.some(p => !p || p === "." || p === ".." || /[:]/.test(p)
+  if (parts.some((p) => !p || p === "." || p === ".." || /[:]/.test(p)
     || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p) || /[. ]$/.test(p))) throw new Error("unsafe path");
   return `${root.replace(/[\\/]+$/, "")}/${parts.join("/")}`;
 }
+
 export function edited(content: string, expected: string, old: string, replacement: string): string {
   if (content !== expected) throw new Error("stale content");
   if (!old || content.indexOf(old) < 0 || content.indexOf(old) !== content.lastIndexOf(old)) throw new Error("edit requires one unique match");
   return content.replace(old, () => replacement);
 }
+
 export function globPattern(pattern: string): RegExp {
   if (pattern.length > 256) throw new Error("glob too long");
   let out = "^";

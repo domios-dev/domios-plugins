@@ -1,8 +1,9 @@
 import type { ChatTurn, NativeToolCall, ToolPart } from "./types";
 
 type Json = Record<string, unknown>;
+const TOOL_NAME_RE = /^(?:[A-Za-z0-9_-]{1,128}|plugin:[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63})$/;
 
-/** Drops calls without a result and results without a call; both wire formats 400 on either. */
+/** Drops calls without a result and results without a call; OpenAI wire format 400s on either. */
 export function pairToolCalls(turns: ChatTurn[]): ChatTurn[] {
   const answered = new Set<string>();
   for (const t of turns) if (t.role === "tool" && t.toolCallId) answered.add(t.toolCallId);
@@ -27,28 +28,20 @@ export function pairToolCalls(turns: ChatTurn[]): ChatTurn[] {
   return out;
 }
 
-export function mergeToolParts(into: ToolPart[], parts: ToolPart[]): void {
-  for (const part of parts) {
-    const slot = into.find((x) => x.index === part.index);
-    if (!slot) {
-      into.push({ ...part });
-      continue;
-    }
-    if (part.id) slot.id = part.id;
-    if (part.name) slot.name = part.name;
-    slot.args += part.args;
-  }
-}
-
 export function toolCallScope(session: string, run: number, round: number): string {
-  if (!/^[A-Za-z0-9_-]{1,120}$/.test(session) || !Number.isSafeInteger(run) || run < 1 || !Number.isSafeInteger(round) || round < 1) throw new Error("invalid tool call scope");
+  if (!/^[A-Za-z0-9_-]{1,120}$/.test(session) || !Number.isSafeInteger(run) || run < 1 || !Number.isSafeInteger(round) || round < 1) {
+    throw new Error("invalid tool call scope");
+  }
   return `${session}_run_${run}_round_${round}`;
 }
+
 export function finishToolCalls(parts: ToolPart[], scope?: string): NativeToolCall[] {
   if (parts.length > 16) throw new Error("too many tool calls");
   const ids = new Set<string>(), indexes = new Set<number>();
-  return [...parts].sort((a,b) => a.index-b.index).map(part => {
-    if (!part || !Number.isInteger(part.index) || part.index < 0 || part.index >= 16 || indexes.has(part.index) || !part.name || !/^[A-Za-z0-9_-]{1,128}$/.test(part.name)) throw new Error("invalid tool call");
+  return [...parts].sort((a, b) => a.index - b.index).map((part) => {
+    if (!part || !Number.isInteger(part.index) || part.index < 0 || part.index >= 16 || indexes.has(part.index) || !part.name || !TOOL_NAME_RE.test(part.name)) {
+      throw new Error("invalid tool call");
+    }
     indexes.add(part.index);
     if (!part.id && (!scope || !/^[A-Za-z0-9_-]{1,220}$/.test(scope))) throw new Error("missing scoped tool identity");
     const id = part.id || `call_${scope}_${part.index}`;
@@ -70,35 +63,4 @@ export function openAiMessage(t: ChatTurn): Json {
     };
   }
   return { role: t.role, content: t.content };
-}
-
-function parsedInput(raw: string): Json {
-  try {
-    const value = JSON.parse(raw) as unknown;
-    return value && typeof value === "object" && !Array.isArray(value) ? (value as Json) : {};
-  } catch {
-    return {};
-  }
-}
-
-export interface AnthropicWireMessage {
-  role: "user" | "assistant";
-  content: Json[];
-}
-
-/** Tool results ride as user tool_result blocks, placed before any text in that user message. */
-export function anthropicMessages(turns: ChatTurn[]): AnthropicWireMessage[] {
-  const out: AnthropicWireMessage[] = [];
-  for (const t of turns) {
-    const role = t.role === "assistant" ? "assistant" : "user";
-    const blocks: Json[] = [];
-    if (t.role === "tool") blocks.push({ type: "tool_result", tool_use_id: t.toolCallId, content: t.content });
-    else if (t.content) blocks.push({ type: "text", text: t.content });
-    for (const c of t.toolCalls || []) blocks.push({ type: "tool_use", id: c.id, name: c.name, input: parsedInput(c.arguments) });
-    if (!blocks.length) continue;
-    const last = out[out.length - 1];
-    if (last && last.role === role) last.content.push(...blocks);
-    else out.push({ role, content: blocks });
-  }
-  return out;
 }
