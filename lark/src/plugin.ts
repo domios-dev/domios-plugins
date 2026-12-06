@@ -93,13 +93,13 @@ function* buildLarkTray(): HostIoSteps<LarkTrayStatus> {
   const tooltipParts = [
     `LARK M2: ${capturing ? "Recording" : connection.label}`,
     connectedBatteries.length ? batterySummary : connection.detail,
-    targetTabId ? `Target: ${targetTabId}` : "Target: General Agent",
+    targetTabId ? `Connected to: ${targetTabId}` : "Connected to: General Agent",
   ];
 
   const metrics: LarkTrayMetric[] = [
     { label: "Status", value: capturing ? "Recording" : connection.label },
     { label: "Audio", value: capturing ? "Capture active" : ready ? "Standby" : "Inactive" },
-    { label: "Target", value: targetTabId ? `Tab ${targetTabId}` : "General Agent" },
+    { label: "Connected to", value: targetTabId ? `Tab ${targetTabId}` : "General Agent" },
   ];
   if (ready) {
     metrics.push({ label: "Battery", value: batterySummary });
