@@ -86,6 +86,33 @@ export function edited(content: string, expected: string, old: string, replaceme
   return content.replace(old, () => replacement);
 }
 
+export function applyEdits(
+  content: string,
+  expected: string,
+  ops: readonly { old: string; new: string; replace_all?: boolean }[],
+): { next: string; replacements: number } {
+  if (content !== expected) throw new Error("stale content");
+  let current = content;
+  let replacements = 0;
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (!op.old) throw new Error(`edit[${i}] requires non-empty old text`);
+    if (op.replace_all) {
+      const parts = current.split(op.old);
+      if (parts.length < 2) throw new Error(`edit[${i}] target not found`);
+      replacements += parts.length - 1;
+      current = parts.join(op.new);
+    } else {
+      const first = current.indexOf(op.old);
+      if (first < 0) throw new Error(`edit[${i}] target not found`);
+      if (first !== current.lastIndexOf(op.old)) throw new Error(`edit[${i}] requires one unique match (or set replace_all: true)`);
+      current = current.slice(0, first) + op.new + current.slice(first + op.old.length);
+      replacements += 1;
+    }
+  }
+  return { next: current, replacements };
+}
+
 export function globPattern(pattern: string): RegExp {
   if (pattern.length > 256) throw new Error("glob too long");
   let out = "^";

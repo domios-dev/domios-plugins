@@ -74,14 +74,27 @@ function toolPresentation(
   }
   const path = typeof obj?.path === "string" && obj.path.trim() ? obj.path.trim() : undefined;
   if (name === "read_file") {
+    const start = typeof obj?.offset === "number" ? obj.offset : undefined;
+    const limit = typeof obj?.limit === "number" ? obj.limit : undefined;
+    const range = start !== undefined ? `:${start}${limit !== undefined ? `-${start + limit - 1}` : ""}` : "";
     return {
       toolKind: "read",
-      ...(path ? { toolTitle: `Read ${path}`, toolLocations: [{ path }] } : {}),
+      ...(path ? { toolTitle: `Read ${path}${range}`, toolLocations: [{ path }] } : {}),
     };
   }
   if (name === "edit_file") {
-    const oldText = typeof obj?.old === "string" ? obj.old : undefined;
-    const newText = typeof obj?.new === "string" ? obj.new : undefined;
+    let oldText = typeof obj?.old === "string" ? obj.old : undefined;
+    let newText = typeof obj?.new === "string" ? obj.new : undefined;
+    if (Array.isArray(obj?.edits) && obj.edits.length > 0) {
+      const olds: string[] = [];
+      const news: string[] = [];
+      for (const item of obj.edits as Record<string, unknown>[]) {
+        if (typeof item?.old === "string") olds.push(item.old);
+        if (typeof item?.new === "string") news.push(item.new);
+      }
+      oldText = olds.join("\n...\n");
+      newText = news.join("\n...\n");
+    }
     return {
       toolKind: "edit",
       ...(path

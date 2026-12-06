@@ -817,12 +817,46 @@ function* saveProfileRevision(record) {
 
 // rotterdom/src/toolspec.ts
 var TOOL_SPECS = [
-  { name: "shell", description: "Run a shell command in the profile root (builds, tests, git, domios CLI). Always pass a short description of what and why. Do not use shell for file reads/writes/edits inside the project root; use read_file, write_file, edit_file, glob, or search instead.", required: ["command"], optional: ["description"], effect: "write" },
-  { name: "read_file", description: "Read a bounded UTF-8 file under the profile root.", required: ["path"], effect: "read" },
-  { name: "write_file", description: "Create or replace a file under the profile root. Prefer this over shell for creating or rewriting files. Optional expected checks current content before writing.", required: ["path", "content"], optional: ["expected"], effect: "write" },
-  { name: "edit_file", description: "Replace one unique occurrence in a file under the profile root. Prefer this over shell for editing files. Optional expected checks current content before editing.", required: ["path", "old", "new"], optional: ["expected"], effect: "write" },
+  {
+    name: "shell",
+    description: "Run a shell command in the profile root (or root-relative cwd). Always pass a short description of what and why. Do not use shell for file reads/writes/edits inside the project root; use read_file, write_file, edit_file, glob, or search instead.",
+    required: ["command"],
+    optional: ["description", "cwd", "timeout_ms"],
+    types: { timeout_ms: "integer" },
+    effect: "write"
+  },
+  {
+    name: "read_file",
+    description: "Read a bounded UTF-8 file under the profile root. Use optional 1-indexed offset and limit to read a specific line range with line numbers.",
+    required: ["path"],
+    optional: ["offset", "limit", "numbered"],
+    types: { offset: "integer", limit: "integer", numbered: "boolean" },
+    effect: "read"
+  },
+  {
+    name: "write_file",
+    description: "Create or replace a file under the profile root. Prefer this over shell for creating or rewriting files. Optional expected checks current content before writing.",
+    required: ["path", "content"],
+    optional: ["expected"],
+    effect: "write"
+  },
+  {
+    name: "edit_file",
+    description: "Edit a file under the profile root atomically. Pass either {old, new, replace_all?} for a single replacement or {edits: [{old, new, replace_all?}]} for multiple replacements in one call. Prefer this over shell.",
+    required: ["path"],
+    optional: ["old", "new", "replace_all", "edits", "expected"],
+    types: { replace_all: "boolean", edits: "edits" },
+    effect: "write"
+  },
   { name: "glob", description: "List files matching a root-relative glob (*, **, ?).", required: ["pattern"], effect: "read" },
-  { name: "search", description: "Find literal text in root-confined files.", required: ["text"], optional: ["pattern"], effect: "read" },
+  {
+    name: "search",
+    description: "Search root-confined files for literal text or a regular expression (regex: true), with optional glob pattern, case_insensitive, and context lines (0-5).",
+    required: ["text"],
+    optional: ["pattern", "regex", "case_insensitive", "context"],
+    types: { regex: "boolean", case_insensitive: "boolean", context: "integer" },
+    effect: "read"
+  },
   { name: "identify", description: "Identify this Domios instance.", required: [], effect: "read", domios: true },
   { name: "tab_list", description: "List Domios tabs.", required: [], effect: "read", domios: true },
   { name: "plan_list", description: "List Domios plans in this workspace.", required: [], effect: "read", domios: true },
@@ -851,18 +885,67 @@ function checkToolArgs(name, raw) {
   if (!spec) throw new Error(`unknown tool: ${name}`);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("arguments must be an object");
   const args = raw;
+  const allowedKeys = [...spec.required, ...spec.optional || []];
   for (const key of Object.keys(args)) {
-    if (![...spec.required, ...spec.optional || []].includes(key) || typeof args[key] !== "string") {
-      throw new Error(`invalid argument: ${key}`);
+    if (!allowedKeys.includes(key)) throw new Error(`invalid argument: ${key}`);
+    const kind = spec.types?.[key] ?? "string";
+    const val = args[key];
+    if (kind === "string") {
+      if (typeof val !== "string") throw new Error(`invalid argument: ${key}`);
+      const limit = ["content", "expected", "old", "new"].includes(key) ? 128 * 1024 : key === "query" ? 4096 : 32768;
+      if (val.length > limit || val.includes("\0")) throw new Error(`argument exceeds limit: ${key}`);
+      if (spec.values?.[key] && !spec.values[key].includes(val)) throw new Error(`invalid ${key}`);
+    } else if (kind === "integer") {
+      if (typeof val !== "number" || !Number.isInteger(val)) throw new Error(`invalid argument: ${key}`);
+    } else if (kind === "boolean") {
+      if (typeof val !== "boolean") throw new Error(`invalid argument: ${key}`);
+    } else if (kind === "edits") {
+      if (!Array.isArray(val) || val.length === 0 || val.length > 64) throw new Error(`invalid argument: ${key}`);
+      for (const item of val) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`invalid argument: ${key}`);
+        const op = item;
+        for (const k of Object.keys(op)) {
+          if (!["old", "new", "replace_all"].includes(k)) throw new Error(`invalid argument: ${key}.${k}`);
+        }
+        if (typeof op.old !== "string" || typeof op.new !== "string") throw new Error(`invalid argument: ${key}`);
+        if (op.replace_all !== void 0 && typeof op.replace_all !== "boolean") throw new Error(`invalid argument: ${key}.replace_all`);
+        if (op.old.length > 128 * 1024 || op.new.length > 128 * 1024 || op.old.includes("\0") || op.new.includes("\0")) {
+          throw new Error(`argument exceeds limit: ${key}`);
+        }
+      }
     }
   }
-  for (const key of spec.required) if (typeof args[key] !== "string") throw new Error(`missing argument: ${key}`);
-  for (const [key, value] of Object.entries(args)) {
-    const limit = ["content", "expected", "old", "new"].includes(key) ? 128 * 1024 : key === "query" ? 4096 : 32768;
-    if (value.length > limit || value.includes("\0")) throw new Error(`argument exceeds limit: ${key}`);
-    if (spec.values?.[key] && !spec.values[key].includes(value)) throw new Error(`invalid ${key}`);
+  for (const key of spec.required) {
+    if (args[key] === void 0) throw new Error(`missing argument: ${key}`);
+  }
+  if (name === "edit_file") {
+    const hasSingle = typeof args.old === "string" && typeof args.new === "string";
+    const hasBatch = Array.isArray(args.edits) && args.edits.length > 0;
+    if (!hasSingle && !hasBatch) throw new Error("missing argument: old/new or edits");
+    if (hasSingle && hasBatch) throw new Error("invalid argument: pass either old/new or edits, not both");
   }
   return args;
+}
+function paramSchema(spec, key) {
+  const kind = spec.types?.[key] ?? "string";
+  if (kind === "integer") return { type: "integer" };
+  if (kind === "boolean") return { type: "boolean" };
+  if (kind === "edits") {
+    return {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          old: { type: "string" },
+          new: { type: "string" },
+          replace_all: { type: "boolean" }
+        },
+        required: ["old", "new"],
+        additionalProperties: false
+      }
+    };
+  }
+  return { type: "string", ...spec.values?.[key] ? { enum: spec.values[key] } : {} };
 }
 function openAiTools(names, profile) {
   const verbMap = indexPluginVerbs(profile?.pluginVerbs);
@@ -877,10 +960,7 @@ function openAiTools(names, profile) {
         parameters: {
           type: "object",
           properties: Object.fromEntries(
-            [...spec.required, ...spec.optional || []].map((k) => [
-              k,
-              { type: "string", ...spec.values?.[k] ? { enum: spec.values[k] } : {} }
-            ])
+            [...spec.required, ...spec.optional || []].map((k) => [k, paramSchema(spec, k)])
           ),
           required: spec.required,
           additionalProperties: false
@@ -2819,6 +2899,28 @@ function edited(content, expected, old, replacement) {
   if (!old || content.indexOf(old) < 0 || content.indexOf(old) !== content.lastIndexOf(old)) throw new Error("edit requires one unique match");
   return content.replace(old, () => replacement);
 }
+function applyEdits(content, expected, ops) {
+  if (content !== expected) throw new Error("stale content");
+  let current = content;
+  let replacements = 0;
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (!op.old) throw new Error(`edit[${i}] requires non-empty old text`);
+    if (op.replace_all) {
+      const parts = current.split(op.old);
+      if (parts.length < 2) throw new Error(`edit[${i}] target not found`);
+      replacements += parts.length - 1;
+      current = parts.join(op.new);
+    } else {
+      const first = current.indexOf(op.old);
+      if (first < 0) throw new Error(`edit[${i}] target not found`);
+      if (first !== current.lastIndexOf(op.old)) throw new Error(`edit[${i}] requires one unique match (or set replace_all: true)`);
+      current = current.slice(0, first) + op.new + current.slice(first + op.old.length);
+      replacements += 1;
+    }
+  }
+  return { next: current, replacements };
+}
 function globPattern(pattern) {
   if (pattern.length > 256) throw new Error("glob too long");
   let out = "^";
@@ -3667,10 +3769,11 @@ function* execute(profile, name, raw, deadline) {
   if (domios) return domios;
   if (name === "shell") {
     if (!a.command || a.command.length > 32768) throw new Error("invalid shell command");
-    const root = yield* host.io.fs.canonicalPath(profile.root);
-    if (!root) throw new Error("root unavailable or denied by host");
+    const workdir = a.cwd ? yield* confinedPath(profile, a.cwd) : yield* host.io.fs.canonicalPath(profile.root);
+    if (!workdir) throw new Error("root unavailable or denied by host");
     const windows = host.platform() === "windows";
-    const cmd = windows ? `Set-Location -LiteralPath ${host.shell.quoteFor(root, "windows")}; if (!$?) { exit 1 }; ${a.command}` : `cd ${host.shell.quoteFor(root, host.platform())} && ${a.command}`;
+    const cmd = windows ? `Set-Location -LiteralPath ${host.shell.quoteFor(workdir, "windows")}; if (!$?) { exit 1 }; ${a.command}` : `cd ${host.shell.quoteFor(workdir, host.platform())} && ${a.command}`;
+    const reqTimeout = typeof a.timeout_ms === "number" ? Math.max(1e3, Math.min(3e5, a.timeout_ms)) : 12e4;
     let result;
     try {
       result = yield* ioValue({
@@ -3678,7 +3781,7 @@ function* execute(profile, name, raw, deadline) {
         options: {
           bin: windows ? "powershell" : "sh",
           args: windows ? ["-NoProfile", "-NonInteractive", "-Command", cmd] : ["-c", cmd],
-          timeoutMs: Math.max(1, Math.min(12e4, deadline - host.unixNowMs()))
+          timeoutMs: Math.max(1, Math.min(reqTimeout, deadline - host.unixNowMs()))
         }
       });
     } catch {
@@ -3687,13 +3790,35 @@ function* execute(profile, name, raw, deadline) {
     if (!result.jobId) throw new EffectUnconfirmed();
     return { jobId: result.jobId };
   }
-  if (name === "read_file") return { content: yield* read(yield* confinedPath(profile, a.path)) };
+  if (name === "read_file") {
+    const rawContent = yield* read(yield* confinedPath(profile, a.path));
+    const lines = rawContent.split(/\r?\n/);
+    const totalLines = lines.length;
+    const hasRange = a.offset !== void 0 || a.limit !== void 0 || a.numbered !== void 0;
+    if (!hasRange) return { content: rawContent, totalLines };
+    const startLine = Math.max(1, Math.min(totalLines, typeof a.offset === "number" ? a.offset : 1));
+    const maxLines = Math.max(1, Math.min(2e3, typeof a.limit === "number" ? a.limit : 400));
+    const endLine = Math.min(totalLines, startLine + maxLines - 1);
+    const slice = lines.slice(startLine - 1, endLine);
+    const numbered = a.numbered !== false;
+    const content = numbered ? slice.map((line, idx) => `${startLine + idx}: ${line}`).join("\n") : slice.join("\n");
+    return { content, startLine, endLine, totalLines, truncated: endLine < totalLines };
+  }
   if (name === "write_file" || name === "edit_file") {
     const path2 = yield* confinedPath(profile, a.path, name === "write_file");
     const before = (yield* host.io.fs.fileExists(path2)) ? yield* read(path2) : "";
     const expected = a.expected !== void 0 ? a.expected : before;
     if (before !== expected) throw new Error("stale content");
-    const next = name === "edit_file" ? edited(before, expected, a.old, a.new) : a.content;
+    let next;
+    let replacements = 0;
+    if (name === "edit_file") {
+      const ops = Array.isArray(a.edits) ? a.edits : [{ old: a.old, new: a.new, ...a.replace_all ? { replace_all: true } : {} }];
+      const applied = applyEdits(before, expected, ops);
+      next = applied.next;
+      replacements = applied.replacements;
+    } else {
+      next = a.content;
+    }
     if (unescape(encodeURIComponent(next)).length > MAX_FILE) throw new Error("write exceeds limit");
     const windows = host.platform() === "windows";
     const lockPath = windows ? `${path2}.rotterdom.lock` : path2;
@@ -3705,7 +3830,7 @@ function* execute(profile, name, raw, deadline) {
       if (content !== expected) throw new Error("stale content");
       attempted = true;
       if (!(yield* host.io.fs.writeFileAtomic(path2, next))) throw new Error("write failed or denied by host");
-      return { path: a.path, written: true };
+      return name === "edit_file" ? { path: a.path, written: true, replacements } : { path: a.path, written: true };
     } catch (error) {
       if (attempted) throw new EffectUnconfirmed();
       throw error;
@@ -3755,6 +3880,24 @@ function* execute(profile, name, raw, deadline) {
     }
     if (name === "glob") return { files: files.sort().slice(0, 200), truncated: budgetExceeded || files.length > 200 };
     if (!a.text || a.text.length > 4096) throw new Error("invalid search text");
+    const useRegex = a.regex === true;
+    const ci = a.case_insensitive === true;
+    const ctxLines = typeof a.context === "number" ? Math.max(0, Math.min(5, a.context)) : 0;
+    let matcher;
+    if (useRegex) {
+      let re;
+      try {
+        re = new RegExp(a.text, ci ? "i" : "");
+      } catch (err) {
+        throw new Error(`invalid regex: ${String(err)}`);
+      }
+      matcher = (line) => re.test(line);
+    } else if (ci) {
+      const needle = a.text.toLowerCase();
+      matcher = (line) => line.toLowerCase().includes(needle);
+    } else {
+      matcher = (line) => line.includes(a.text);
+    }
     const matches = [];
     for (const file of files.sort()) {
       let content;
@@ -3763,10 +3906,19 @@ function* execute(profile, name, raw, deadline) {
       } catch {
         continue;
       }
-      const lines = content.split("\n");
+      const lines = content.split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
-        if (lines[i].includes(a.text)) {
-          matches.push({ path: file, line: i + 1, text: lines[i].slice(0, 500) });
+        if (matcher(lines[i])) {
+          const hit = {
+            path: file,
+            line: i + 1,
+            text: lines[i].slice(0, 500)
+          };
+          if (ctxLines > 0) {
+            hit.before = lines.slice(Math.max(0, i - ctxLines), i).map((l) => l.slice(0, 500));
+            hit.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + ctxLines)).map((l) => l.slice(0, 500));
+          }
+          matches.push(hit);
           if (matches.length >= 200) return { matches, truncated: true };
         }
       }
@@ -4012,14 +4164,27 @@ function toolPresentation(name, input) {
   }
   const path2 = typeof obj?.path === "string" && obj.path.trim() ? obj.path.trim() : void 0;
   if (name === "read_file") {
+    const start = typeof obj?.offset === "number" ? obj.offset : void 0;
+    const limit = typeof obj?.limit === "number" ? obj.limit : void 0;
+    const range = start !== void 0 ? `:${start}${limit !== void 0 ? `-${start + limit - 1}` : ""}` : "";
     return {
       toolKind: "read",
-      ...path2 ? { toolTitle: `Read ${path2}`, toolLocations: [{ path: path2 }] } : {}
+      ...path2 ? { toolTitle: `Read ${path2}${range}`, toolLocations: [{ path: path2 }] } : {}
     };
   }
   if (name === "edit_file") {
-    const oldText = typeof obj?.old === "string" ? obj.old : void 0;
-    const newText = typeof obj?.new === "string" ? obj.new : void 0;
+    let oldText = typeof obj?.old === "string" ? obj.old : void 0;
+    let newText = typeof obj?.new === "string" ? obj.new : void 0;
+    if (Array.isArray(obj?.edits) && obj.edits.length > 0) {
+      const olds = [];
+      const news = [];
+      for (const item of obj.edits) {
+        if (typeof item?.old === "string") olds.push(item.old);
+        if (typeof item?.new === "string") news.push(item.new);
+      }
+      oldText = olds.join("\n...\n");
+      newText = news.join("\n...\n");
+    }
     return {
       toolKind: "edit",
       ...path2 ? {

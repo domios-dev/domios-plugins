@@ -1,7 +1,7 @@
 import { ioValue, type HostIoSteps, type HostIoResult } from "@codeterm/plugin-sdk";
 import type { Profile } from "./types";
-import { checkToolArgs } from "./toolspec";
-import { edited, globPattern, inside, permitted, relativePath } from "./policy";
+import { checkToolArgs, type EditOp } from "./toolspec";
+import { applyEdits, globPattern, inside, permitted, relativePath } from "./policy";
 import { EffectUnconfirmed } from "./history";
 import { startDomios } from "./domios";
 import { parseExternalToolRef } from "./specializations";
@@ -52,12 +52,15 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
   if (domios) return domios;
   if (name === "shell") {
     if (!a.command || a.command.length > 32768) throw new Error("invalid shell command");
-    const root = yield* host.io.fs.canonicalPath(profile.root);
-    if (!root) throw new Error("root unavailable or denied by host");
+    const workdir = a.cwd
+      ? yield* confinedPath(profile, a.cwd)
+      : yield* host.io.fs.canonicalPath(profile.root);
+    if (!workdir) throw new Error("root unavailable or denied by host");
     const windows = host.platform() === "windows";
     const cmd = windows
-      ? `Set-Location -LiteralPath ${host.shell.quoteFor(root, "windows")}; if (!$?) { exit 1 }; ${a.command}`
-      : `cd ${host.shell.quoteFor(root, host.platform())} && ${a.command}`;
+      ? `Set-Location -LiteralPath ${host.shell.quoteFor(workdir, "windows")}; if (!$?) { exit 1 }; ${a.command}`
+      : `cd ${host.shell.quoteFor(workdir, host.platform())} && ${a.command}`;
+    const reqTimeout = typeof a.timeout_ms === "number" ? Math.max(1000, Math.min(300000, a.timeout_ms)) : 120000;
     let result: HostIoResult<"execStart">;
     try {
       result = yield* ioValue<HostIoResult<"execStart">>({
@@ -65,7 +68,7 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
         options: {
           bin: windows ? "powershell" : "sh",
           args: windows ? ["-NoProfile", "-NonInteractive", "-Command", cmd] : ["-c", cmd],
-          timeoutMs: Math.max(1, Math.min(120000, deadline - host.unixNowMs())),
+          timeoutMs: Math.max(1, Math.min(reqTimeout, deadline - host.unixNowMs())),
         },
       });
     } catch {
@@ -74,13 +77,37 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
     if (!result.jobId) throw new EffectUnconfirmed();
     return { jobId: result.jobId };
   }
-  if (name === "read_file") return { content: yield* read(yield* confinedPath(profile, a.path)) };
+  if (name === "read_file") {
+    const rawContent = yield* read(yield* confinedPath(profile, a.path));
+    const lines = rawContent.split(/\r?\n/);
+    const totalLines = lines.length;
+    const hasRange = a.offset !== undefined || a.limit !== undefined || a.numbered !== undefined;
+    if (!hasRange) return { content: rawContent, totalLines };
+    const startLine = Math.max(1, Math.min(totalLines, typeof a.offset === "number" ? a.offset : 1));
+    const maxLines = Math.max(1, Math.min(2000, typeof a.limit === "number" ? a.limit : 400));
+    const endLine = Math.min(totalLines, startLine + maxLines - 1);
+    const slice = lines.slice(startLine - 1, endLine);
+    const numbered = a.numbered !== false;
+    const content = numbered ? slice.map((line, idx) => `${startLine + idx}: ${line}`).join("\n") : slice.join("\n");
+    return { content, startLine, endLine, totalLines, truncated: endLine < totalLines };
+  }
   if (name === "write_file" || name === "edit_file") {
     const path = yield* confinedPath(profile, a.path, name === "write_file");
     const before = (yield* host.io.fs.fileExists(path)) ? (yield* read(path)) : "";
     const expected = a.expected !== undefined ? a.expected : before;
     if (before !== expected) throw new Error("stale content");
-    const next = name === "edit_file" ? edited(before, expected, a.old, a.new) : a.content;
+    let next: string;
+    let replacements = 0;
+    if (name === "edit_file") {
+      const ops: EditOp[] = Array.isArray(a.edits)
+        ? a.edits
+        : [{ old: a.old, new: a.new, ...(a.replace_all ? { replace_all: true } : {}) }];
+      const applied = applyEdits(before, expected, ops);
+      next = applied.next;
+      replacements = applied.replacements;
+    } else {
+      next = a.content;
+    }
     if (unescape(encodeURIComponent(next)).length > MAX_FILE) throw new Error("write exceeds limit");
     const windows = host.platform() === "windows";
     const lockPath = windows ? `${path}.rotterdom.lock` : path;
@@ -92,7 +119,7 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
       if (content !== expected) throw new Error("stale content");
       attempted = true;
       if (!(yield* host.io.fs.writeFileAtomic(path, next))) throw new Error("write failed or denied by host");
-      return { path: a.path, written: true };
+      return name === "edit_file" ? { path: a.path, written: true, replacements } : { path: a.path, written: true };
     } catch (error) {
       if (attempted) throw new EffectUnconfirmed();
       throw error;
@@ -142,7 +169,25 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
     }
     if (name === "glob") return { files: files.sort().slice(0, 200), truncated: budgetExceeded || files.length > 200 };
     if (!a.text || a.text.length > 4096) throw new Error("invalid search text");
-    const matches: { path: string; line: number; text: string }[] = [];
+    const useRegex = a.regex === true;
+    const ci = a.case_insensitive === true;
+    const ctxLines = typeof a.context === "number" ? Math.max(0, Math.min(5, a.context)) : 0;
+    let matcher: (line: string) => boolean;
+    if (useRegex) {
+      let re: RegExp;
+      try {
+        re = new RegExp(a.text, ci ? "i" : "");
+      } catch (err) {
+        throw new Error(`invalid regex: ${String(err)}`);
+      }
+      matcher = (line) => re.test(line);
+    } else if (ci) {
+      const needle = a.text.toLowerCase();
+      matcher = (line) => line.toLowerCase().includes(needle);
+    } else {
+      matcher = (line) => line.includes(a.text);
+    }
+    const matches: { path: string; line: number; text: string; before?: string[]; after?: string[] }[] = [];
     for (const file of files.sort()) {
       let content: string;
       try {
@@ -150,10 +195,19 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
       } catch {
         continue;
       }
-      const lines = content.split("\n");
+      const lines = content.split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
-        if (lines[i].includes(a.text)) {
-          matches.push({ path: file, line: i + 1, text: lines[i].slice(0, 500) });
+        if (matcher(lines[i])) {
+          const hit: { path: string; line: number; text: string; before?: string[]; after?: string[] } = {
+            path: file,
+            line: i + 1,
+            text: lines[i].slice(0, 500),
+          };
+          if (ctxLines > 0) {
+            hit.before = lines.slice(Math.max(0, i - ctxLines), i).map((l) => l.slice(0, 500));
+            hit.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + ctxLines)).map((l) => l.slice(0, 500));
+          }
+          matches.push(hit);
           if (matches.length >= 200) return { matches, truncated: true };
         }
       }

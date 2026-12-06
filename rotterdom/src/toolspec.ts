@@ -6,18 +6,59 @@ import {
 } from "./specializations";
 
 export type TargetKind = "tabs" | "plans" | "blueprints" | "providers" | "memoryAreas";
+export type ParamKind = "string" | "integer" | "boolean" | "edits";
+export interface EditOp {
+  old: string;
+  new: string;
+  replace_all?: boolean;
+}
 export interface ToolSpec {
   name: string; description: string; required: string[]; optional?: string[];
   effect: "read" | "write"; domios?: boolean; target?: TargetKind;
   values?: Record<string, readonly string[]>;
+  types?: Record<string, ParamKind>;
 }
 export const TOOL_SPECS: readonly ToolSpec[] = [
-  { name: "shell", description: "Run a shell command in the profile root (builds, tests, git, domios CLI). Always pass a short description of what and why. Do not use shell for file reads/writes/edits inside the project root; use read_file, write_file, edit_file, glob, or search instead.", required: ["command"], optional: ["description"], effect: "write" },
-  { name: "read_file", description: "Read a bounded UTF-8 file under the profile root.", required: ["path"], effect: "read" },
-  { name: "write_file", description: "Create or replace a file under the profile root. Prefer this over shell for creating or rewriting files. Optional expected checks current content before writing.", required: ["path", "content"], optional: ["expected"], effect: "write" },
-  { name: "edit_file", description: "Replace one unique occurrence in a file under the profile root. Prefer this over shell for editing files. Optional expected checks current content before editing.", required: ["path", "old", "new"], optional: ["expected"], effect: "write" },
+  {
+    name: "shell",
+    description: "Run a shell command in the profile root (or root-relative cwd). Always pass a short description of what and why. Do not use shell for file reads/writes/edits inside the project root; use read_file, write_file, edit_file, glob, or search instead.",
+    required: ["command"],
+    optional: ["description", "cwd", "timeout_ms"],
+    types: { timeout_ms: "integer" },
+    effect: "write",
+  },
+  {
+    name: "read_file",
+    description: "Read a bounded UTF-8 file under the profile root. Use optional 1-indexed offset and limit to read a specific line range with line numbers.",
+    required: ["path"],
+    optional: ["offset", "limit", "numbered"],
+    types: { offset: "integer", limit: "integer", numbered: "boolean" },
+    effect: "read",
+  },
+  {
+    name: "write_file",
+    description: "Create or replace a file under the profile root. Prefer this over shell for creating or rewriting files. Optional expected checks current content before writing.",
+    required: ["path", "content"],
+    optional: ["expected"],
+    effect: "write",
+  },
+  {
+    name: "edit_file",
+    description: "Edit a file under the profile root atomically. Pass either {old, new, replace_all?} for a single replacement or {edits: [{old, new, replace_all?}]} for multiple replacements in one call. Prefer this over shell.",
+    required: ["path"],
+    optional: ["old", "new", "replace_all", "edits", "expected"],
+    types: { replace_all: "boolean", edits: "edits" },
+    effect: "write",
+  },
   { name: "glob", description: "List files matching a root-relative glob (*, **, ?).", required: ["pattern"], effect: "read" },
-  { name: "search", description: "Find literal text in root-confined files.", required: ["text"], optional: ["pattern"], effect: "read" },
+  {
+    name: "search",
+    description: "Search root-confined files for literal text or a regular expression (regex: true), with optional glob pattern, case_insensitive, and context lines (0-5).",
+    required: ["text"],
+    optional: ["pattern", "regex", "case_insensitive", "context"],
+    types: { regex: "boolean", case_insensitive: "boolean", context: "integer" },
+    effect: "read",
+  },
   { name: "identify", description: "Identify this Domios instance.", required: [], effect: "read", domios: true },
   { name: "tab_list", description: "List Domios tabs.", required: [], effect: "read", domios: true },
   { name: "plan_list", description: "List Domios plans in this workspace.", required: [], effect: "read", domios: true },
@@ -43,23 +84,73 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 export const BUILTIN_TOOL_NAMES = new Set(TOOL_SPECS.map((t) => t.name));
 export const BUILTIN_WRITER_NAMES = new Set(TOOL_SPECS.filter((t) => t.effect === "write").map((t) => t.name));
 
-export function checkToolArgs(name: string, raw: unknown): Record<string, string> {
+export function checkToolArgs(name: string, raw: unknown): Record<string, any> {
   const spec = TOOL_SPECS.find((t) => t.name === name);
   if (!spec) throw new Error(`unknown tool: ${name}`);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("arguments must be an object");
   const args = raw as Record<string, unknown>;
+  const allowedKeys = [...spec.required, ...(spec.optional || [])];
   for (const key of Object.keys(args)) {
-    if (![...spec.required, ...(spec.optional || [])].includes(key) || typeof args[key] !== "string") {
-      throw new Error(`invalid argument: ${key}`);
+    if (!allowedKeys.includes(key)) throw new Error(`invalid argument: ${key}`);
+    const kind = spec.types?.[key] ?? "string";
+    const val = args[key];
+    if (kind === "string") {
+      if (typeof val !== "string") throw new Error(`invalid argument: ${key}`);
+      const limit = ["content", "expected", "old", "new"].includes(key) ? 128 * 1024 : key === "query" ? 4096 : 32768;
+      if (val.length > limit || val.includes("\0")) throw new Error(`argument exceeds limit: ${key}`);
+      if (spec.values?.[key] && !spec.values[key].includes(val)) throw new Error(`invalid ${key}`);
+    } else if (kind === "integer") {
+      if (typeof val !== "number" || !Number.isInteger(val)) throw new Error(`invalid argument: ${key}`);
+    } else if (kind === "boolean") {
+      if (typeof val !== "boolean") throw new Error(`invalid argument: ${key}`);
+    } else if (kind === "edits") {
+      if (!Array.isArray(val) || val.length === 0 || val.length > 64) throw new Error(`invalid argument: ${key}`);
+      for (const item of val) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`invalid argument: ${key}`);
+        const op = item as Record<string, unknown>;
+        for (const k of Object.keys(op)) {
+          if (!["old", "new", "replace_all"].includes(k)) throw new Error(`invalid argument: ${key}.${k}`);
+        }
+        if (typeof op.old !== "string" || typeof op.new !== "string") throw new Error(`invalid argument: ${key}`);
+        if (op.replace_all !== undefined && typeof op.replace_all !== "boolean") throw new Error(`invalid argument: ${key}.replace_all`);
+        if (op.old.length > 128 * 1024 || op.new.length > 128 * 1024 || op.old.includes("\0") || op.new.includes("\0")) {
+          throw new Error(`argument exceeds limit: ${key}`);
+        }
+      }
     }
   }
-  for (const key of spec.required) if (typeof args[key] !== "string") throw new Error(`missing argument: ${key}`);
-  for (const [key, value] of Object.entries(args)) {
-    const limit = ["content", "expected", "old", "new"].includes(key) ? 128 * 1024 : key === "query" ? 4096 : 32768;
-    if ((value as string).length > limit || (value as string).includes("\0")) throw new Error(`argument exceeds limit: ${key}`);
-    if (spec.values?.[key] && !spec.values[key].includes(value as string)) throw new Error(`invalid ${key}`);
+  for (const key of spec.required) {
+    if (args[key] === undefined) throw new Error(`missing argument: ${key}`);
   }
-  return args as Record<string, string>;
+  if (name === "edit_file") {
+    const hasSingle = typeof args.old === "string" && typeof args.new === "string";
+    const hasBatch = Array.isArray(args.edits) && args.edits.length > 0;
+    if (!hasSingle && !hasBatch) throw new Error("missing argument: old/new or edits");
+    if (hasSingle && hasBatch) throw new Error("invalid argument: pass either old/new or edits, not both");
+  }
+  return args;
+}
+
+function paramSchema(spec: ToolSpec, key: string): Record<string, unknown> {
+  const kind = spec.types?.[key] ?? "string";
+  if (kind === "integer") return { type: "integer" };
+  if (kind === "boolean") return { type: "boolean" };
+  if (kind === "edits") {
+    return {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          old: { type: "string" },
+          new: { type: "string" },
+          replace_all: { type: "boolean" },
+        },
+        required: ["old", "new"],
+        additionalProperties: false,
+      },
+    };
+  }
+  return { type: "string", ...(spec.values?.[key] ? { enum: spec.values[key] } : {}) };
 }
 
 export function openAiTools(names: readonly string[], profile?: Pick<Profile, "pluginVerbs">): unknown[] {
@@ -75,10 +166,7 @@ export function openAiTools(names: readonly string[], profile?: Pick<Profile, "p
         parameters: {
           type: "object",
           properties: Object.fromEntries(
-            [...spec.required, ...(spec.optional || [])].map((k) => [
-              k,
-              { type: "string", ...(spec.values?.[k] ? { enum: spec.values[k] } : {}) },
-            ]),
+            [...spec.required, ...(spec.optional || [])].map((k) => [k, paramSchema(spec, k)]),
           ),
           required: spec.required,
           additionalProperties: false,
@@ -107,7 +195,7 @@ export function isEffectful(name: string, profile?: Pick<Profile, "pluginVerbs">
   return false;
 }
 
-export function canonicalToolArgs(name: string, raw: unknown, ownTabId?: string): Record<string, string> {
+export function canonicalToolArgs(name: string, raw: unknown, ownTabId?: string): Record<string, any> {
   const args = { ...checkToolArgs(name, raw) };
   if (name === "notify") {
     args.level ||= "verbose";
