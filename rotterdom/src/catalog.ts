@@ -1,0 +1,388 @@
+import type { DecisionModelInfo, HostIoSteps, Model } from "@codeterm/plugin-sdk";
+import {
+  declarationId,
+  resolveEndpointKind,
+  resolveProviderAdapter,
+  type DiscoveredModel,
+  type ModelCapabilities,
+  type ModelDeclaration,
+  type ModelSpec,
+  type ProviderEndpoint,
+  type StructuredModelDeclaration,
+} from "./providers";
+
+const CACHE_TTL_MS = 60_000;
+const CACHE_MAX_ENTRIES = 16;
+
+interface EndpointDiscoveryEntry {
+  discoveredAtMs: number;
+  models: DiscoveredModel[];
+}
+
+interface CatalogCacheBucket {
+  fingerprint: string;
+  byEndpoint: Map<string, EndpointDiscoveryEntry>;
+}
+
+const discoveryCache = new Map<string, CatalogCacheBucket>();
+
+export function clearCatalogCache(): void {
+  discoveryCache.clear();
+}
+
+export function normalizeModelDeclaration(
+  entry: ModelDeclaration,
+  endpoint: ProviderEndpoint,
+): StructuredModelDeclaration {
+  const kind = resolveEndpointKind(endpoint);
+  if (typeof entry === "string") {
+    if (!entry) throw new Error("empty model id");
+    return { id: entry };
+  }
+  if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.id !== "string" || !entry.id) {
+    throw new Error("invalid model declaration");
+  }
+  if (
+    entry.contextWindow !== undefined &&
+    entry.contextWindow !== null &&
+    (typeof entry.contextWindow !== "number" ||
+      !Number.isSafeInteger(entry.contextWindow) ||
+      entry.contextWindow <= 0)
+  ) {
+    throw new Error(`invalid contextWindow for model ${entry.id}`);
+  }
+  if (entry.capabilities !== undefined) {
+    if (!entry.capabilities || typeof entry.capabilities !== "object" || Array.isArray(entry.capabilities)) {
+      throw new Error(`invalid capabilities for model ${entry.id}`);
+    }
+    for (const key of ["toolCalls", "streaming", "reasoning", "decisionOnly"] as const) {
+      const value = entry.capabilities[key];
+      if (value !== undefined && typeof value !== "boolean") {
+        throw new Error(`invalid capability ${key} for model ${entry.id}`);
+      }
+    }
+    if (
+      kind === "decision_only" &&
+      (entry.capabilities.toolCalls === true ||
+        entry.capabilities.streaming === true ||
+        entry.capabilities.reasoning === true ||
+        entry.capabilities.decisionOnly === false)
+    ) {
+      throw new Error(`decision_only model ${entry.id} cannot enable chat or tool capabilities`);
+    }
+  }
+  return entry;
+}
+
+export function isModelDeclaredOnEndpoint(endpoint: ProviderEndpoint, modelId: string): boolean {
+  return (endpoint.models || []).some((entry) => declarationId(entry) === modelId);
+}
+
+export function findDeclaredModel(
+  endpoint: ProviderEndpoint,
+  modelId: string,
+): StructuredModelDeclaration | null {
+  for (const entry of endpoint.models || []) {
+    if (declarationId(entry) === modelId) {
+      return normalizeModelDeclaration(entry, endpoint);
+    }
+  }
+  return null;
+}
+
+/** Fingerprint covers config metadata only (never secret values). */
+export function catalogFingerprint(
+  endpoints: readonly ProviderEndpoint[],
+  extraFingerprint?: string | null,
+): string {
+  const shape = endpoints.map((e) => ({
+    id: e.id,
+    baseUrl: e.baseUrl,
+    kind: e.kind ?? "openai_chat",
+    adapter: e.adapter ?? null,
+    secret: e.secret ?? null,
+    group: e.group ?? null,
+    discoverModels: e.discoverModels ?? null,
+    models: (e.models || []).map((m) =>
+      typeof m === "string"
+        ? m
+        : {
+            id: m.id,
+            displayName: m.displayName ?? null,
+            contextWindow: m.contextWindow ?? null,
+            capabilities: m.capabilities ?? null,
+            group: m.group ?? null,
+            description: m.description ?? null,
+            available: m.available ?? null,
+          },
+    ),
+  }));
+  return JSON.stringify({ extra: extraFingerprint ?? null, endpoints: shape });
+}
+
+function getOrCreateCacheBucket(fingerprint: string): CatalogCacheBucket {
+  const existing = discoveryCache.get(fingerprint);
+  if (existing) {
+    // Refresh insertion order for bounded LRU eviction.
+    discoveryCache.delete(fingerprint);
+    discoveryCache.set(fingerprint, existing);
+    return existing;
+  }
+  if (discoveryCache.size >= CACHE_MAX_ENTRIES) {
+    const oldest = discoveryCache.keys().next().value;
+    if (oldest !== undefined) discoveryCache.delete(oldest);
+  }
+  const created: CatalogCacheBucket = { fingerprint, byEndpoint: new Map() };
+  discoveryCache.set(fingerprint, created);
+  return created;
+}
+
+function mergeCapabilities(
+  defaults: ModelCapabilities,
+  providerKind: "openai_chat" | "decision_only",
+  discovered?: Partial<ModelCapabilities>,
+  declared?: Partial<ModelCapabilities>,
+): ModelCapabilities {
+  if (providerKind === "decision_only") {
+    return { toolCalls: false, streaming: false, reasoning: false, decisionOnly: true };
+  }
+  const merged: ModelCapabilities = {
+    toolCalls: declared?.toolCalls ?? discovered?.toolCalls ?? defaults.toolCalls,
+    streaming: declared?.streaming ?? discovered?.streaming ?? defaults.streaming,
+    reasoning: declared?.reasoning ?? discovered?.reasoning ?? defaults.reasoning,
+  };
+  const decisionOnly = declared?.decisionOnly ?? discovered?.decisionOnly ?? defaults.decisionOnly;
+  if (decisionOnly !== undefined) merged.decisionOnly = decisionOnly;
+  return merged;
+}
+
+function buildEndpointSpecs(
+  endpoint: ProviderEndpoint,
+  discovered: readonly DiscoveredModel[] | null,
+  secretAvailable: boolean,
+): ModelSpec[] {
+  const adapter = resolveProviderAdapter(endpoint);
+  const providerKind = adapter.kind;
+  const defaults = adapter.defaultCapabilities();
+
+  const discoveredById = new Map<string, DiscoveredModel>();
+  if (discovered) {
+    for (const item of discovered) discoveredById.set(item.id, item);
+  }
+
+  const specs: ModelSpec[] = [];
+  const seen = new Set<string>();
+
+  for (const rawDecl of endpoint.models || []) {
+    const decl = normalizeModelDeclaration(rawDecl, endpoint);
+    if (seen.has(decl.id)) continue;
+    seen.add(decl.id);
+    const live = discoveredById.get(decl.id);
+    const contextWindow =
+      decl.contextWindow !== undefined ? decl.contextWindow : (live?.contextWindow ?? null);
+    const capabilities = mergeCapabilities(defaults, providerKind, live?.capabilities, decl.capabilities);
+    const group = decl.group ?? live?.group ?? endpoint.group ?? endpoint.id;
+    const description = decl.description ?? live?.description;
+    specs.push({
+      id: decl.id,
+      displayName: decl.displayName ?? live?.displayName ?? decl.id,
+      endpointId: endpoint.id,
+      providerKind,
+      contextWindow,
+      capabilities,
+      available: secretAvailable && (decl.available ?? true),
+      ...(group ? { group } : {}),
+      ...(description ? { description } : {}),
+    });
+  }
+
+  if (discovered) {
+    for (const live of discovered) {
+      if (seen.has(live.id)) continue;
+      seen.add(live.id);
+      const capabilities = mergeCapabilities(defaults, providerKind, live.capabilities, undefined);
+      const group = live.group ?? endpoint.group ?? endpoint.id;
+      specs.push({
+        id: live.id,
+        displayName: live.displayName ?? live.id,
+        endpointId: endpoint.id,
+        providerKind,
+        contextWindow: live.contextWindow ?? null,
+        capabilities,
+        available: secretAvailable,
+        ...(group ? { group } : {}),
+        ...(live.description ? { description: live.description } : {}),
+      });
+    }
+  }
+
+  return specs;
+}
+
+export interface CatalogQueryOptions {
+  endpointId?: string;
+  timeoutMs?: number;
+  binaryFingerprint?: string | null;
+  skipDiscovery?: boolean;
+}
+
+export function* listCatalog(
+  endpoints: readonly ProviderEndpoint[],
+  options: CatalogQueryOptions = {},
+): HostIoSteps<ModelSpec[]> {
+  const targetEndpoints = options.endpointId
+    ? endpoints.filter((e) => e.id === options.endpointId)
+    : endpoints;
+  if (!targetEndpoints.length) return [];
+
+  const fingerprint = catalogFingerprint(endpoints, options.binaryFingerprint);
+  const bucket = getOrCreateCacheBucket(fingerprint);
+  const now = host.unixNowMs();
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const specs: ModelSpec[] = [];
+
+  for (const endpoint of targetEndpoints) {
+    const adapter = resolveProviderAdapter(endpoint);
+    let key: string | null = null;
+    let secretAvailable = true;
+    try {
+      key = yield* adapter.endpointKey(endpoint);
+    } catch {
+      secretAvailable = false;
+    }
+
+    let discovered: DiscoveredModel[] | null = null;
+    if (secretAvailable && !options.skipDiscovery) {
+      const cached = bucket.byEndpoint.get(endpoint.id);
+      if (cached && now - cached.discoveredAtMs >= 0 && now - cached.discoveredAtMs < CACHE_TTL_MS) {
+        discovered = cached.models;
+      } else {
+        const fresh = yield* adapter.discoverModels(endpoint, key, timeoutMs);
+        // Only cache successful discovery; failed probes never poison config or cache stale errors.
+        if (fresh !== null) {
+          bucket.byEndpoint.set(endpoint.id, { discoveredAtMs: now, models: fresh });
+          discovered = fresh;
+        }
+      }
+    }
+
+    specs.push(...buildEndpointSpecs(endpoint, discovered, secretAvailable));
+  }
+
+  return specs;
+}
+
+export function formatModelDescription(spec: ModelSpec): string {
+  const facts: string[] = [];
+  if (spec.contextWindow !== null) {
+    facts.push(`${spec.contextWindow} ctx`);
+  }
+  if (spec.providerKind === "decision_only" || spec.capabilities.decisionOnly) {
+    facts.push("decision-only, no tools");
+  } else {
+    const caps: string[] = [];
+    if (spec.capabilities.toolCalls) caps.push("tools");
+    if (spec.capabilities.streaming) caps.push("streaming");
+    if (spec.capabilities.reasoning) caps.push("reasoning");
+    facts.push(caps.length ? caps.join(", ") : "chat");
+  }
+  const summary = facts.join(" · ");
+  return spec.description ? `${spec.description} (${summary})` : summary;
+}
+
+export function projectPluginModel(spec: ModelSpec): Model {
+  return {
+    id: spec.id,
+    displayName: spec.displayName,
+    description: formatModelDescription(spec),
+    available: spec.available,
+    group: spec.group ?? null,
+  };
+}
+
+export function projectDecisionModel(spec: ModelSpec): DecisionModelInfo {
+  return {
+    id: spec.id,
+    display_name: spec.displayName,
+  };
+}
+
+export function* listPluginModels(
+  endpoints: readonly ProviderEndpoint[],
+  options: CatalogQueryOptions = {},
+): HostIoSteps<Model[]> {
+  const specs = yield* listCatalog(endpoints, options);
+  const seen = new Set<string>();
+  const out: Model[] = [];
+  for (const spec of specs) {
+    if (seen.has(spec.id)) continue;
+    seen.add(spec.id);
+    out.push(projectPluginModel(spec));
+  }
+  return out;
+}
+
+export function* listDecisionModels(
+  endpoints: readonly ProviderEndpoint[],
+  options: CatalogQueryOptions = {},
+): HostIoSteps<DecisionModelInfo[]> {
+  const specs = yield* listCatalog(endpoints, options);
+  const seen = new Set<string>();
+  const out: DecisionModelInfo[] = [];
+  for (const spec of specs) {
+    if (!spec.available || seen.has(spec.id)) continue;
+    seen.add(spec.id);
+    out.push(projectDecisionModel(spec));
+  }
+  return out;
+}
+
+export function isDecisionOnlyModel(endpoint: ProviderEndpoint, modelId?: string): boolean {
+  if (resolveEndpointKind(endpoint) === "decision_only") return true;
+  if (!modelId) return false;
+  const declared = findDeclaredModel(endpoint, modelId);
+  return declared?.capabilities?.decisionOnly === true;
+}
+
+export function assertModelChatCapable(endpoint: ProviderEndpoint, modelId: string): void {
+  if (isDecisionOnlyModel(endpoint, modelId)) {
+    throw new Error(`decision_only model (${endpoint.id}/${modelId}) cannot be used in chat or tool sessions`);
+  }
+}
+
+export function cachedDiscoveredContextWindow(
+  endpoint: ProviderEndpoint,
+  modelId: string,
+  allEndpoints?: readonly ProviderEndpoint[],
+): number | null | undefined {
+  const now = host.unixNowMs();
+  const buckets = allEndpoints
+    ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) as CatalogCacheBucket[]
+    : [...discoveryCache.values()];
+  for (const bucket of buckets) {
+    const cached = bucket.byEndpoint.get(endpoint.id);
+    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
+    const found = cached.models.find((m) => m.id === modelId);
+    if (found) return found.contextWindow;
+  }
+  return undefined;
+}
+
+export function* resolveCatalogContextWindow(
+  endpoint: ProviderEndpoint,
+  modelId: string,
+  allEndpoints?: readonly ProviderEndpoint[],
+): HostIoSteps<number | null> {
+  const declared = findDeclaredModel(endpoint, modelId);
+  if (declared && declared.contextWindow !== undefined) {
+    return declared.contextWindow;
+  }
+  const cached = cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints);
+  if (cached !== undefined) return cached;
+  if (endpoint.discoverModels === false) return null;
+
+  const endpoints = allEndpoints && allEndpoints.length ? allEndpoints : [endpoint];
+  const specs = yield* listCatalog(endpoints, { endpointId: endpoint.id, timeoutMs: 3000 });
+  const spec = specs.find((item) => item.id === modelId);
+  return spec?.contextWindow ?? null;
+}

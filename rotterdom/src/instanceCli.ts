@@ -1,22 +1,4 @@
 import { stateDir } from "../../shared/src/host-paths";
-export function posixDir(dir: string): string {
-  const unified = dir.replace(/\\/g, "/").replace(/\/+$/, "");
-  const drive = /^([A-Za-z]):\/(.*)$/.exec(unified);
-  return drive ? `/${drive[1].toLowerCase()}/${drive[2]}` : unified;
-}
-
-function shellQuote(s: string): string {
-  return `'${s.replace(/'/g, `'\\''`)}'`;
-}
-
-// The daemon's PATH can resolve `codeterm` to another build (on dev, the app binary itself); the instance CLI lives in <data dir>/bin.
-// The tab id gives `codeterm send` and `tab current` this tab's identity instead of the focused tab's.
-export function toolShell(shellCmd: string, binDir: string | null, tabId?: string): string {
-  const prefix: string[] = [];
-  if (binDir) prefix.push(`export PATH=${shellQuote(posixDir(binDir))}:"$PATH";`);
-  if (tabId) prefix.push(`export CODETERM_TAB_ID=${shellQuote(tabId)};`);
-  return prefix.length ? `${prefix.join(" ")} ${shellCmd}` : shellCmd;
-}
 
 export function instanceBinDir(): string | null {
   try {

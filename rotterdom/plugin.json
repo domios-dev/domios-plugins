@@ -4,7 +4,7 @@
   "minCodeterm": "1.24.0",
   "hostApi": 2,
   "displayName": "Rotterdom",
-  "description": "A lightweight profile harness for OpenAI-compatible endpoints.",
+  "description": "A lightweight, open, modular harness for OpenAI-compatible and decision-only endpoints.",
   "readme": "README.md",
   "icon": "icon.svg",
   "entry": "plugin.js",
@@ -17,9 +17,11 @@
     },
     "decisionModel": {
       "tokenMode": "none"
-    }
+    },
+    "agentCommands": true
   },
   "permissions": {
+    "agentCommands": true,
     "network": {
       "allow": [
         "localhost:1234",
@@ -41,7 +43,12 @@
       "/profiles/*/root"
     ]
   },
-  "configHelp": "Configure endpoints and profiles. Each profile selects an endpoint, model, exact systemPrompt, absolute root, sampling params, budgets, allow and deny tools. Host grants remain the ceiling. Arbitrary shell is disabled for readOnly profiles; shell permission also permits filesystem writes. Remote endpoints require exact-host grants.",
+  "agentVerbs": [
+    "profile list",
+    "profile show <id>",
+    "profile set <id> --from-pad -"
+  ],
+  "configHelp": "Configure endpoints (kind: openai_chat | decision_only) and profiles. Structured model declarations may specify contextWindow and capabilities; unreported context windows remain null. Inspect profiles with `domios plugin rotterdom profile list|show|set`. Host grants remain the ceiling; decision_only models never offer tools or enter chat/agent loops.",
   "modelCatalogue": {
     "authority": "free_form"
   },

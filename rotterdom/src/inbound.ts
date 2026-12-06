@@ -38,7 +38,7 @@ export function* pauseForResult(s: BoundarySession, callId: string, resultId: st
   const caller=s.history.profile.ownTab;
   if (!caller) return;
   const ready:ReadyBoundary={sessionId:s.history.id,bindingNonce:caller.bindingNonce,boundaryId:`${s.history.id}:result:${s.history.run}:${s.rounds}:${callId}`,run:s.history.run,round:s.rounds,kind:"domios_result",callId,resultId,state:"ready"};
-  const inbound=s.history.inbound ?? {receipts:Object.create(null),claims:Object.create(null)};
+  const inbound: InboundState = s.history.inbound ?? {receipts:Object.create(null),claims:Object.create(null)};
   if (Object.keys(inbound.receipts).length >= 2048) throw new Error("inbound receipt limit reached");
   const next={...s.history,inbound:{...inbound,ready,continuation:{round:s.rounds,tokens:s.tokens,deadline:s.deadline}}};
   yield* save(next);
@@ -66,19 +66,21 @@ export function* consumeInboundBoundary(s:BoundarySession, request:ConsumeReques
   if (!request || Object.keys(request).some(key=>key !== "claims" && !identityKeys.some(allowed=>allowed === key)) || (request.sessionId !== undefined && request.sessionId !== s.history.id) || request.bindingNonce !== s.history.profile.ownTab?.bindingNonce) return reject();
   let digests:Map<string,string>;
   try { digests=hashes(request.claims); } catch { return reject(); }
-  const inbound=s.history.inbound ?? {receipts:Object.create(null),claims:Object.create(null)};
+  const inbound: InboundState = s.history.inbound ?? {receipts:Object.create(null),claims:Object.create(null)};
   const previous=own(inbound.receipts,request.boundaryId);
   if (previous) {
     if (!sameIdentity(previous,identity) || previous.sendIds.length !== sendIds.length || previous.sendIds.some((id,i)=>id !== sendIds[i] || own(inbound.claims,id)?.hash !== digests.get(id))) return reject();
     return previous;
   }
-  if (!ready || !sameIdentity(ready,identity) || s.history.turns.length+sendIds.length > 1000 || Object.keys(inbound.receipts).length >= 2048 || Object.keys(inbound.claims).length+sendIds.length > 1024) return reject();
+  if (!ready || !sameIdentity(ready,identity) || Object.keys(inbound.receipts).length >= 2048 || Object.keys(inbound.claims).length+sendIds.length > 1024) return reject();
   if (sendIds.some(id=>own(inbound.claims,id) || s.history.turns.some(turn=>turn.sourceId === id || turn.toolCalls?.some(call=>call.sourceId === id)))) return reject();
   if (ready.kind === "idle" && !sendIds.length) return receipt(ready,[],"released");
   const accepted=receipt(ready,sendIds,sendIds.length ? "consumed" : "released");
   const nextInbound:InboundState={...inbound,ready:undefined,claims:{...inbound.claims},receipts:{...inbound.receipts,[ready.boundaryId]:accepted}};
   for (const [id,hash] of digests) Object.defineProperty(nextInbound.claims,id,{value:{hash,boundaryId:ready.boundaryId},enumerable:true,writable:true,configurable:true});
-  const next:History={...s.history,run:ready.kind === "idle" ? ready.run : s.history.run,turns:[...s.history.turns,...request.claims.map(claim=>({role:"user" as const,content:claim.text,sourceId:claim.sendId}))],inbound:nextInbound};
+  let nextRowSeq = s.history.nextRow ?? 0;
+  const appendedTurns = request.claims.map(claim => ({ role: "user" as const, content: claim.text, sourceId: claim.sendId, rowSeq: nextRowSeq++ }));
+  const next:History={...s.history,run:ready.kind === "idle" ? ready.run : s.history.run,nextRow:nextRowSeq,turns:[...s.history.turns,...appendedTurns],inbound:nextInbound};
   try { yield* save(next); }
   catch { s.frozen=receipt(ready,sendIds,"unknown");return s.frozen; }
   s.history=next;s.boundary=undefined;

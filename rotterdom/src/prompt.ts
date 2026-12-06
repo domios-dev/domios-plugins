@@ -1,34 +1,135 @@
 import type { Profile, PromptMode } from "./types";
 import { TOOL_SPECS } from "./toolspec";
+import { bundledHarnessBase, indexPluginVerbs, parseExternalToolRef } from "./specializations";
+
 const byteLength = (text: string): number => unescape(encodeURIComponent(text)).length;
-export interface PromptSettings { customPrompt?: string; hostContext?: string; promptMode?: PromptMode }
+
+export interface PromptSettings {
+  customPrompt?: string;
+  hostContext?: string;
+  promptMode?: PromptMode;
+}
+
+export interface ComposedLayer {
+  name: string;
+  bytes: number;
+  chars: number;
+  text: string;
+}
+
 export function withPromptSettings(profile: Profile, settings: PromptSettings): Profile {
   const next = { ...profile, ...settings };
-  if (next.promptMode !== undefined && next.promptMode !== "normal" && next.promptMode !== "full_custom") throw new Error("invalid prompt mode");
-  for (const fragment of [next.systemPrompt, next.hostContext, next.customPrompt]) {
-    if (fragment !== undefined && (typeof fragment !== "string" || byteLength(fragment) > 256 * 1024)) throw new Error("system context exceeds limit");
+  if (next.promptMode !== undefined && next.promptMode !== "normal" && next.promptMode !== "full_custom") {
+    throw new Error("invalid prompt mode");
+  }
+  for (const fragment of [next.basePrompt, next.systemPrompt, next.hostContext, next.customPrompt]) {
+    if (fragment !== undefined && (typeof fragment !== "string" || byteLength(fragment) > 256 * 1024)) {
+      throw new Error("system context exceeds limit");
+    }
   }
   return next;
 }
-export function composedPrompt(profile: Profile, offered: readonly string[]): { text: string; layers: { name: string; bytes: number }[] } {
+
+function buildIdentityLine(profile: Profile): string {
+  const tab = profile.identity?.tabId ?? profile.ownTab?.id ?? "unbound task";
+  const cwd = profile.identity?.cwd ?? profile.root;
+  const parts = [`Harness: Rotterdom.`, `Domios tab: ${tab}.`];
+  if (profile.identity?.teamId) parts.push(`Team: ${profile.identity.teamId}.`);
+  if (profile.identity?.role) parts.push(`Role: ${profile.identity.role}.`);
+  parts.push(`Project root: ${cwd}.`, `Model: ${profile.model}.`);
+  return parts.join(" ");
+}
+
+function buildPolicyLine(profile: Profile): string {
+  const policyMode = profile.toolPolicy ?? "default";
+  const access = profile.readOnly ? "read-only" : "read-write";
+  return `Policy: mode=${policyMode}, access=${access}, budgets=(tokens=${profile.budgets.tokens}, turns=${profile.budgets.turns}, deadlineMs=${profile.budgets.deadlineMs}).`;
+}
+
+/**
+ * Single authoritative 4-layer system-prompt composer boundary for Rotterdom.
+ * Layer 1 (base): mandatory host identity facts + open data-driven/specialization basePrompt + offered tools + policy limits.
+ * Layer 2 (host): opaque Domios-owned host context (`ctx.systemPrompt`), never rewritten.
+ * Layer 3 (custom): replaceable task/session custom section (`ctx.customPrompt` or profile default).
+ * Layer 4 (full_custom): explicit typed opt-in (`promptMode: "full_custom"`) replacing layers 1-3 without broadening tools/policy.
+ */
+export function composedPrompt(
+  profile: Profile,
+  offered: readonly string[],
+): { text: string; layers: ComposedLayer[] } {
   profile = withPromptSettings(profile, {});
   const custom = profile.customPrompt ?? profile.systemPrompt;
-  if (profile.promptMode === "full_custom") return { text: custom, layers: [{ name: "full_custom", bytes: byteLength(custom) }] };
-  if (byteLength(profile.systemPrompt) > 256 * 1024 || byteLength(profile.root) > 4096 || byteLength(profile.context ?? "") > 16384) throw new Error("system context exceeds limit");
-  const tools = TOOL_SPECS.filter(tool => offered.includes(tool.name));
-  const lines = ["You are Rotterdom, the Domios-native harness. Complete the user's task using only the supplied structured tools and verified results.", `Domios tab: ${profile.ownTab?.id ?? "unbound task"}. Project root: ${profile.root}. Model: ${profile.model}.`];
-  if (tools.length) {
-    lines.push("Available tools:", ...tools.map(tool => `${tool.name}: ${tool.description}`));
-    lines.push("Issue structured calls only. Prose is not an executed action. Match each result to its call before continuing; report actual failures and uncertain effects without replaying them.");
-  } else lines.push("No tools are available for this request. Answer without claiming actions or tool execution.");
-  if (offered.includes("read_file")) lines.push("Read relevant current files before making changes; keep discovery inside the approved project root.");
-  if (offered.includes("write_file") || offered.includes("edit_file")) lines.push("Read current content before writing. Supply the entire expected content; replacements must match exactly once. Re-read after stale-content refusal.");
-  if (offered.includes("shell")) lines.push("Shell can write outside the project root and is not filesystem-confined. Use it only with explicit user and profile permission; obtain consent for broader or irreversible effects. Never use it to bypass a refused structured action.");
-  if (tools.some(tool => tool.domios)) lines.push("Use Domios tools under the host-provided own-tab authority and approved targets. Follow the delivered Domios instructions; do not invent commands, override caller identity, or resend uncertain input or notifications.");
-  if (profile.context) lines.push("Approved project context:", profile.context);
+  if (profile.promptMode === "full_custom") {
+    const layer: ComposedLayer = {
+      name: "full_custom",
+      bytes: byteLength(custom),
+      chars: custom.length,
+      text: custom,
+    };
+    return { text: custom, layers: [layer] };
+  }
+
+  const projectContext = typeof profile.context === "string" ? profile.context : "";
+  const cwd = profile.identity?.cwd ?? profile.root;
+  if (
+    byteLength(profile.systemPrompt) > 256 * 1024 ||
+    byteLength(cwd) > 4096 ||
+    byteLength(projectContext) > 16384
+  ) {
+    throw new Error("system context exceeds limit");
+  }
+
+  const harnessBase = bundledHarnessBase();
+  const guidance = harnessBase.toolGuidance;
+  const builtInTools = TOOL_SPECS.filter((tool) => offered.includes(tool.name));
+  const verbMap = indexPluginVerbs(profile.pluginVerbs);
+  const externalTools = offered.filter((name) => parseExternalToolRef(name)?.kind === "plugin");
+
+  const lines: string[] = [
+    profile.basePrompt !== undefined ? profile.basePrompt : harnessBase.defaultBasePrompt,
+    buildIdentityLine(profile),
+    buildPolicyLine(profile),
+  ];
+
+  if (builtInTools.length || externalTools.length) {
+    const toolEntries: string[] = [
+      ...builtInTools.map((tool) => `${tool.name}: ${tool.description}`),
+      ...externalTools.map((name) => {
+        const verb = verbMap.get(name);
+        return verb?.usage
+          ? `${name}: External plugin verb (${verb.usage}).`
+          : `${name}: External plugin verb executed under the owning plugin's grants.`;
+      }),
+    ];
+    lines.push("Available tools:", ...toolEntries);
+    lines.push(guidance.withTools);
+  } else {
+    lines.push(guidance.withoutTools);
+  }
+
+  if (offered.includes("read_file")) lines.push(guidance.readFile);
+  if (offered.includes("write_file") || offered.includes("edit_file")) lines.push(guidance.writeOrEdit);
+  if (offered.includes("shell")) lines.push(guidance.shell);
+  if (builtInTools.some((tool) => tool.domios)) lines.push(guidance.domios);
+  if (externalTools.length) lines.push(guidance.external);
+  if (projectContext) lines.push("Approved project context:", projectContext);
+
   const base = lines.join("\n\n");
-  const fragments = [{ name: "base", text: base }, ...(profile.hostContext === undefined ? [] : [{ name: "host", text: profile.hostContext }]), { name: "custom", text: custom }];
-  const text = fragments.map(fragment => fragment.text).join("\n\n");
+  const fragments = [
+    { name: "base", text: base },
+    ...(profile.hostContext === undefined ? [] : [{ name: "host", text: profile.hostContext }]),
+    { name: "custom", text: custom },
+  ];
+  const text = fragments.map((fragment) => fragment.text).join("\n\n");
   if (byteLength(text) > 288 * 1024) throw new Error("composed prompt exceeds limit");
-  return { text, layers: fragments.map(fragment => ({ name: fragment.name, bytes: byteLength(fragment.text) })) };
+
+  return {
+    text,
+    layers: fragments.map((fragment) => ({
+      name: fragment.name,
+      bytes: byteLength(fragment.text),
+      chars: fragment.text.length,
+      text: fragment.text,
+    })),
+  };
 }

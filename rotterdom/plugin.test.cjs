@@ -28,7 +28,14 @@ function sseReply(value) {
 }
 function reply(content, calls) {return {choices:[{message:{content,tool_calls:calls},finish_reason:calls?.length?'tool_calls':'stop'}],usage:{total_tokens:10}}}
 function call(id,name,args) {return {id,type:'function',function:{name,arguments:JSON.stringify(args)}}}
-function openBound(f,id,config={}) {return f.plugin.openSession({tabId:id,bindingNonce:`nonce-${id}`,systemPrompt:`opaque-host-${id}`,config:{profile:'coding',...config}})}
+function openBound(f,id,opts={}) {
+ const {profile:prof,customPrompt,promptMode,specialization,identity,...rest}=opts;
+ return f.plugin.openSession({tabId:id,bindingNonce:`nonce-${id}`,systemPrompt:`opaque-host-${id}`,
+  ...(customPrompt!==undefined?{customPrompt}:{}),...(promptMode!==undefined?{promptMode}:{}),
+  ...(specialization!==undefined?{specialization}:{}),...(identity!==undefined?{identity}:{}),
+  config:{profile:prof||'coding',...rest}});
+}
+function openChat(p,id,profileId='coding') {return p.openSession({tabId:id,config:{profile:profileId}})}
 function consume(p,id,ready,claims=[]) {const {state,sessionId,...identity}=ready;return p.consumeInboundBoundary(id,{...identity,claims})}
 function advance(p,id) {p.pump(id);const ready=p.inboundBoundary(id);if(ready?.kind==='domios_result')consume(p,id,ready)}
 
@@ -40,34 +47,34 @@ test('completed usage keeps response identity and response model across reload',
  const f=fixture([a,b,reply('total only')]);
  f.config.endpoints[0].models.push('changed');
  const p=f.plugin;
- p.profileOpen('usage','coding');
+ openChat(p,'usage','coding');
  assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage('usage'))),[]);
- p.profileSend('usage','one');
+ p.sendMessage('usage','one');
  assert.equal(p.completedUsage('usage').length,0);
- p.profilePump('usage');
+ p.pump('usage');
  p.setModel('usage','changed');
- p.profileSend('usage','two');p.profilePump('usage');
- p.profileSend('usage','three');p.profilePump('usage');
+ p.sendMessage('usage','two');p.pump('usage');
+ p.sendMessage('usage','three');p.pump('usage');
  const expected=[
   {response_id:'1:1',timestamp:0,model:'fixture',tokens:{input:7,uncached_input:5,output:3}},
   {response_id:'2:1',timestamp:0,model:'changed',tokens:{input:8,uncached_input:8,output:2}},
  ];
  assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage('usage'))),expected);
- p.profileClose('usage');p.profileOpen('usage','coding',true);
+ p.closeSession('usage');openChat(p,'usage','coding');
  assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage('usage'))),expected);
  assert.throws(()=>p.completedUsage('foreign'),/not open/);
 });
 
 test('completed usage bounds restored history and new responses to the most recent 1024',()=>{
  const f=fixture([{...reply('next'),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}}]);
- const p=f.plugin;p.profileOpen('bounded-usage','coding');p.profileClose('bounded-usage');
+ const p=f.plugin;openChat(p,'bounded-usage','coding');p.closeSession('bounded-usage');
  const path='/instance/rotterdom/session-bounded-usage.json';
  const history=JSON.parse(f.files.get(path));
  history.usage=Array.from({length:1100},(_,i)=>({response_id:`old-${i}`,timestamp:0,model:'fixture',tokens:{input:7,uncached_input:7,output:3}}));
- f.files.set(path,JSON.stringify(history));p.profileOpen('bounded-usage','coding',true);
+ f.files.set(path,JSON.stringify(history));openChat(p,'bounded-usage','coding');
  assert.equal(p.completedUsage('bounded-usage').length,1024);
  assert.equal(p.completedUsage('bounded-usage')[0].response_id,'old-76');
- p.profileSend('bounded-usage','new');p.profilePump('bounded-usage');
+ p.sendMessage('bounded-usage','new');p.pump('bounded-usage');
  assert.equal(p.completedUsage('bounded-usage').length,1024);
  assert.equal(p.completedUsage('bounded-usage')[0].response_id,'old-77');
  assert.equal(p.completedUsage('bounded-usage').at(-1).response_id,'1:1');
@@ -127,29 +134,29 @@ test('completed and unconfirmed ledger calls never replay',()=>{
 });
 test('tool loop writes, edits, persists history and returns final response',()=>{
  const f=fixture([reply('',[call('write','write_file',{path:'a.txt',content:'one',expected:''})]),reply('',[call('edit','edit_file',{path:'a.txt',expected:'one',old:'one',new:'two'})]),reply('finished')]);
- const p=f.plugin;p.profileOpen('session','coding');p.profileSend('session','create then edit');
- for(let i=0;i<5;i++) p.profilePump('session');
+ const p=f.plugin;openChat(p,'session','coding');p.sendMessage('session','create then edit');
+ for(let i=0;i<5;i++) p.pump('session');
  assert.equal(f.files.get('/project/a.txt'),'two');
- assert.equal(p.profilePoll('session').done,true);
- assert.equal(p.profilePoll('session').messages.at(-1).content,'finished');
+ assert.equal(p.poll('session').done,true);
+ assert.equal(p.poll('session').messages.at(-1).content,'finished');
  const h=JSON.parse(f.files.get('/instance/rotterdom/session-session.json'));
  assert.equal(h.ledger.write.state,'completed');assert.equal(h.ledger.edit.state,'completed');
  assert.equal(f.requests[1].messages.at(-1).role,'tool');
- p.profileClose('session');p.profileOpen('session','coding',true);
- assert.equal(p.profilePoll('session').messages.at(-1).content,'finished');
+ p.closeSession('session');openChat(p,'session','coding');
+ assert.equal(p.poll('session').messages.at(-1).content,'finished');
 });
 test('dispatch refuses denied writes even if endpoint emits them',()=>{
  const f=fixture([reply('',[call('bad','write_file',{path:'a.txt',expected:'',content:'bad'})]),reply('refused')]);
  f.config.profiles=[{...profile,readOnly:true}];
- const p=f.plugin;p.profileOpen('reader','coding');p.profileSend('reader','write');
- for(let i=0;i<3;i++)p.profilePump('reader');
+ const p=f.plugin;openChat(p,'reader','coding');p.sendMessage('reader','write');
+ for(let i=0;i<3;i++)p.pump('reader');
  assert.equal(f.files.has('/project/a.txt'),false);
- assert.match(JSON.stringify(p.profilePoll('reader').messages),/tool refused/);
+ assert.match(JSON.stringify(p.poll('reader').messages),/tool refused/);
 });
 test('deadline cancels before tool execution',()=>{
  const f=fixture([reply('',[call('bad','write_file',{path:'a.txt',expected:'',content:'bad'})])]);
- const p=f.plugin;p.profileOpen('deadline','coding');p.profileSend('deadline','write');f.advance();p.profilePump('deadline');
- assert.equal(f.files.has('/project/a.txt'),false);assert.equal(p.profilePoll('deadline').done,true);
+ const p=f.plugin;openChat(p,'deadline','coding');p.sendMessage('deadline','write');f.advance();p.pump('deadline');
+ assert.equal(f.files.has('/project/a.txt'),false);assert.equal(p.poll('deadline').done,true);
 });
 test('chat_backend preserves session config, cursor, model and recovered history',()=>{
  const f=fixture([reply('answer')]);f.config.endpoints[0].models.push('other');
@@ -164,7 +171,7 @@ test('chat_backend preserves session config, cursor, model and recovered history
 });
 test('predefined profiles separate read and operator capabilities',()=>{
  const t=fixture().plugin.__test, profiles=t.predefinedProfiles('local','fixture','/project');
- assert.equal(profiles.length,4);
+ assert.equal(profiles.length,5);
  for(const p of profiles.filter(p=>p.readOnly)) for(const name of ['shell','write_file','send','report']) assert.equal(t.permitted(p,name),false);
  const operator={...profiles[3],ownTab:{id:"owner",bindingNonce:"nonce"}};assert.throws(()=>t.domiosCommand(operator,'send',{tab:'outside',text:'hello'}),/refused|scope/);
  const scoped={...operator,targets:{tabs:['inside']}};
@@ -204,22 +211,22 @@ test('Blueprint Agent entry returns structured output, executes native tools and
 test('ungranted project omits and refuses writers and shell even for Coding',()=>{
  const f=fixture([reply('',[call('bad','write_file',{path:'a.txt',expected:'',content:'bad'})]),reply('refused')]);
  f.host.projectWriteAllowed=()=>false;
- const p=f.plugin;p.profileOpen('ungranted','coding');p.profileSend('ungranted','write');
- for(let i=0;i<3;i++)p.profilePump('ungranted');
+ const p=f.plugin;openChat(p,'ungranted','coding');p.sendMessage('ungranted','write');
+ for(let i=0;i<3;i++)p.pump('ungranted');
  assert.equal(f.files.has('/project/a.txt'),false);
  for(const name of ['shell','write_file','edit_file']) assert.equal(f.requests[0].tools.some(t=>t.function.name===name),false);
- assert.match(JSON.stringify(p.profilePoll('ungranted').messages),/tool refused/);
+ assert.match(JSON.stringify(p.poll('ungranted').messages),/tool refused/);
 });
 test('failed history persistence prevents endpoint and tool effects',()=>{
  const f=fixture();f.host.writeFileAtomic=()=>false;
- assert.throws(()=>f.plugin.profileOpen('unpersisted','coding'),/persistence/);
+ assert.throws(()=>openChat(f.plugin,'unpersisted','coding'),/persistence/);
  assert.equal(f.requests.length,0);assert.equal(f.files.size,0);
 });
 test('symlink paths and stale create are refused before lock mutation',()=>{
  const f=fixture([reply('',[call('bad','write_file',{path:'link/a.txt',expected:'',content:'bad'})]),reply('refused')]);
  f.host.isSymlink=p=>p==='/project/link';f.host.canonicalPath=p=>p==='/project'?p:null;
- const p=f.plugin;p.profileOpen('symlink','coding');p.profileSend('symlink','write');
- for(let i=0;i<3;i++)p.profilePump('symlink');
+ const p=f.plugin;openChat(p,'symlink','coding');p.sendMessage('symlink','write');
+ for(let i=0;i<3;i++)p.pump('symlink');
  assert.equal(f.files.has('/project/link/a.txt'),false);
 });
 test('aborting an awaiting Agent task persists cancellation and refuses late tool effects',()=>{
@@ -255,16 +262,28 @@ test('decision capability and independently released metadata agree',()=>{
  const f=decisionFixture();assert.deepEqual(JSON.parse(JSON.stringify(f.plugin.primitives())),{choice:true,noul:true,score:true});
  assert.equal(f.plugin.supportsQuestionBatch(),true);assert.equal(f.plugin.supportsCalibratedChoiceConfidence(),false);
 });
-test('decision models come from the selected endpoint and secrets stay in headers',()=>{
+test('decision models share the unified catalogue with secrets in headers and fail-safe discovery',()=>{
  const f=decisionFixture();
  f.config.endpoints.push({id:'remote',baseUrl:'https://fixture.test/api/v1/',models:['configured-only'],secret:'key'});
  f.config.profiles.push({...profile,id:'decision',endpoint:'remote',model:'remote-configured'});
  f.config.decision={profile:'decision'};f.host.secretGet=id=>id==='key'?'opaque-secret':null;
- assert.deepEqual(JSON.parse(JSON.stringify(f.plugin.models())),[{id:'live',display_name:'Live endpoint model'}]);
+ assert.deepEqual(JSON.parse(JSON.stringify(f.plugin.models())),[
+  {id:'configured-only',display_name:'configured-only'},
+  {id:'live',display_name:'Live endpoint model'},
+ ]);
  assert.equal(f.fetches[0].url,'https://fixture.test/api/v1/models');assert.equal(f.fetches[0].headers.authorization,'Bearer opaque-secret');
+ // Calling listModels reuses the same cached discovery for remote without a duplicate probe.
+ const remoteProbesBefore=f.fetches.filter(req=>req.url==='https://fixture.test/api/v1/models').length;
+ const listed=f.plugin.listModels();
+ assert.equal(f.fetches.filter(req=>req.url==='https://fixture.test/api/v1/models').length,remoteProbesBefore);
+ assert.equal(listed.some(m=>m.id==='live'&&m.available===true),true);
  assert.equal(f.plugin.selectModel('live'),true);assert.equal(f.plugin.modelId(),'live');assert.equal(f.plugin.selectModel(''),false);
  assert.equal(f.plugin.metadata().server_address,'https://fixture.test/api/v1/');
- f.result({status:500,body:'private error'});assert.equal(f.plugin.models().length,0);
+ // Failed discovery preserves configured declarations without poisoning them.
+ f.plugin.__test.clearCatalogCache();
+ f.result({status:500,body:'private error'});
+ assert.deepEqual(JSON.parse(JSON.stringify(f.plugin.models())),[{id:'configured-only',display_name:'configured-only'}]);
+ // Missing secret makes endpoint unavailable.
  f.host.secretGet=()=>null;assert.equal(f.plugin.models().length,0);
  assert.equal(f.plugin.decide(decisionFixtures[0].request,1000).error,'unavailable');
 });
@@ -345,9 +364,9 @@ test('stream failure and cancellation close the job without executing partial to
   const f=fixture();let closed=0;
   f.host.fetch.streamClose=()=>{closed++};
   f.host.fetch.streamPoll=()=>({done:false,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"late","type":"function","function":{"name":"write_file","arguments":"{}"}}]},"finish_reason":null}]}\n\n']});
-  const p=f.plugin;p.profileOpen('interrupted','coding');p.profileSend('interrupted','test');p.profilePump('interrupted');
-  if(cancel) p.profileClose('interrupted');
-  else { f.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[],error:'connection lost'});p.profilePump('interrupted');assert.equal(p.profilePoll('interrupted').messages.at(-1).systemSubtype,'turn_stop_reason'); }
+  const p=f.plugin;openChat(p,'interrupted','coding');p.sendMessage('interrupted','test');p.pump('interrupted');
+  if(cancel) p.closeSession('interrupted');
+  else { f.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[],error:'connection lost'});p.pump('interrupted');assert.equal(p.poll('interrupted').messages.at(-1).systemSubtype,'turn_stop_reason'); }
   assert.equal(closed,1);assert.equal(f.files.has('/project/a.txt'),false);
   const h=JSON.parse(f.files.get('/instance/rotterdom/session-interrupted.json'));
   assert.equal(h.turns.filter(t=>t.role==='assistant').length,0);
@@ -364,29 +383,29 @@ test('body read failure retains final partial chunks, ends quietly and permits t
   {done:true,status:200,chunks:[delta('tail')],error:'stream failed: error decoding response body http://private.invalid/path'},
  ];
  f.host.fetch.streamPoll=()=>polls.shift();
- const p=f.plugin;p.profileOpen('truncated','coding');p.profileSend('truncated','first');p.profilePump('truncated');
- const first=p.profilePoll('truncated');const partial=first.messages.at(-1);
- p.profilePump('truncated');const stopped=p.profilePoll('truncated',first.cursor);
+ const p=f.plugin;openChat(p,'truncated','coding');p.sendMessage('truncated','first');p.pump('truncated');
+ const first=p.poll('truncated');const partial=first.messages.at(-1);
+ p.pump('truncated');const stopped=p.poll('truncated',first.cursor);
  assert.equal(stopped.done,true);
  assert.deepEqual(JSON.parse(JSON.stringify(stopped.messages.map(m=>({id:m.id,type:m.type,content:m.content,systemSubtype:m.systemSubtype})))),[
   {id:partial.id,type:'assistant',content:'partial tail'},
   {id:stopped.messages[1].id,type:'system',content:'Response interrupted',systemSubtype:'turn_stop_reason'},
  ]);
  assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage('truncated'))),[]);
- p.profilePump('truncated');assert.equal(p.profilePoll('truncated',stopped.cursor).messages.length,0);
+ p.pump('truncated');assert.equal(p.poll('truncated',stopped.cursor).messages.length,0);
  assert.equal(f.requests.length,1);assert.equal(closed,1);
  assert.deepEqual(diagnostics.filter(entry=>entry.message.startsWith('[rotterdom.stream]')),[{level:'debug',message:'[rotterdom.stream] body_read_failed'}]);
  assert.equal(diagnostics.some(entry=>entry.message.includes('private.invalid')),false);
  f.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[sseReply({...reply('recovered'),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}})]});
- p.profileSend('truncated','second');p.profilePump('truncated');
- assert.equal(p.profilePoll('truncated').messages.at(-1).content,'recovered');
+ p.sendMessage('truncated','second');p.pump('truncated');
+ assert.equal(p.poll('truncated').messages.at(-1).content,'recovered');
  assert.equal(p.completedUsage('truncated').length,1);assert.equal(p.completedUsage('truncated')[0].response_id,'2:1');
  assert.equal(f.requests.length,2);
  const late=fixture();
  late.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[sseReply({...reply('complete text'),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}})],error:'stream failed: error decoding response body'});
- late.plugin.profileOpen('late-error','coding');late.plugin.profileSend('late-error','one');late.plugin.profilePump('late-error');
+ openChat(late.plugin,'late-error','coding');late.plugin.sendMessage('late-error','one');late.plugin.pump('late-error');
  assert.deepEqual(JSON.parse(JSON.stringify(late.plugin.completedUsage('late-error'))),[]);
- assert.equal(late.plugin.profilePoll('late-error').messages.at(-1).systemSubtype,'turn_stop_reason');
+ assert.equal(late.plugin.poll('late-error').messages.at(-1).systemSubtype,'turn_stop_reason');
 });
 
 
@@ -407,7 +426,7 @@ test('ordered prompt layers preserve opaque host context and replace only idle c
  assert.throws(()=>p.setSessionPrompt('layered',{promptMode:'guessed'}),/mode/);
  assert.throws(()=>p.openSession({tabId:'ambiguous',config:{profile:'coding',systemPrompt:'old'}}),/customPrompt/);
  const composed=p.__test.composedPrompt({...profile,hostContext:'opaque-host-529',customPrompt:'opaque-custom-865'},['read_file']);
- assert.deepEqual(composed.layers.map(layer=>layer.name),['base','host','custom']);
+ assert.deepEqual(JSON.parse(JSON.stringify(composed.layers.map(layer=>layer.name))),['base','host','custom']);
  assert.equal(composed.text.includes('write_file'),false);assert.equal(composed.text.includes('shell:'),false);
  assert.throws(()=>p.__test.composedPrompt({...profile,customPrompt:'x'.repeat(262145)},[]),/limit/);
 });
@@ -424,20 +443,20 @@ test('effective native catalog requires own context, per-tool permission and hos
  assert.throws(()=>t.domiosCommand(owned,'send',{tab:'inside',text:'opaque',env:'forged'}),/argument/);
  assert.throws(()=>t.domiosCommand(owned,'notify',{title:'x',text:'y',caller:'forged'}),/argument/);
  const read=fixture([reply('plain')]);read.config.profiles[0]={...profile,allow:['tab_list'],ownTab:owned.ownTab};
- read.plugin.profileOpen('unbound-native','coding');read.plugin.profileSend('unbound-native','inspect');
+ openChat(read.plugin,'unbound-native','coding');read.plugin.sendMessage('unbound-native','inspect');
  assert.equal(read.requests[0].tools,undefined);
 });
 
 test('fallback call identity changes by run and round and malformed batches execute nothing',()=>{
  const f=fixture([reply('',[call(undefined,'write_file',{path:'fallback.txt',expected:'',content:'one'})]),reply('',[call(undefined,'edit_file',{path:'fallback.txt',expected:'one',old:'one',new:'two'})]),reply('done')]);
- const p=f.plugin;p.profileOpen('fallback','coding');p.profileSend('fallback','update');for(let i=0;i<6;i++)p.profilePump('fallback');
+ const p=f.plugin;openChat(p,'fallback','coding');p.sendMessage('fallback','update');for(let i=0;i<6;i++)p.pump('fallback');
  assert.equal(f.files.get('/project/fallback.txt'),'two');
  const history=JSON.parse(f.files.get('/instance/rotterdom/session-fallback.json'));
  const keys=Object.keys(history.ledger);assert.equal(keys.length,2);assert.notEqual(keys[0],keys[1]);
  assert.ok(keys[0].includes('run_1_round_1'));assert.ok(keys[1].includes('run_1_round_2'));
  const bad=fixture([reply('',[call('good','write_file',{path:'bad.txt',expected:'',content:'bad'}),{id:'bad',type:'function',function:{name:'write_file',arguments:'{"path":'}}])]);
- bad.plugin.profileOpen('malformed-batch','coding');bad.plugin.profileSend('malformed-batch','x');bad.plugin.profilePump('malformed-batch');
- assert.equal(bad.files.has('/project/bad.txt'),false);assert.equal(bad.plugin.profilePoll('malformed-batch').messages.at(-1).systemSubtype,'turn_stop_reason');
+ openChat(bad.plugin,'malformed-batch','coding');bad.plugin.sendMessage('malformed-batch','x');bad.plugin.pump('malformed-batch');
+ assert.equal(bad.files.has('/project/bad.txt'),false);assert.equal(bad.plugin.poll('malformed-batch').messages.at(-1).systemSubtype,'turn_stop_reason');
  assert.throws(()=>p.__test.finishToolCalls([{index:0,name:'read_file',args:'{}'}]),/identity/);
 });
 
@@ -578,8 +597,8 @@ test('shell and file effects retain canonical cross-id claims after uncertain ex
   const f=fixture([reply('',[call('original',tool,args)]),reply('',[call('new-id',tool,Object.fromEntries(Object.entries(args).reverse()))]),reply('done')]);let effects=0;
   if(tool==='shell'){f.host.exec.start=()=>{effects++;return {jobId:'shell'}};f.host.exec.poll=()=>({done:true,code:1,stdout:'partial'})}
   else{const write=f.host.writeFileAtomic;f.host.writeFileAtomic=(path,body)=>{if(path==='/project/uncertain.txt'){effects++;return false}return write(path,body)}}
-  const p=f.plugin,id=`uncertain-${tool.replace('_','-')}`;p.profileOpen(id,'coding');p.profileSend(id,'one');for(let i=0;i<8;i++)p.profilePump(id);
-  assert.equal(effects,1);assert.equal(p.profilePoll(id).done,true);assert.equal(JSON.parse(f.files.get(`/instance/rotterdom/session-${id}.json`)).ledger.original.state,'claimed');
+  const p=f.plugin,id=`uncertain-${tool.replace('_','-')}`;openChat(p,id,'coding');p.sendMessage(id,'one');for(let i=0;i<8;i++)p.pump(id);
+  assert.equal(effects,1);assert.equal(p.poll(id).done,true);assert.equal(JSON.parse(f.files.get(`/instance/rotterdom/session-${id}.json`)).ledger.original.state,'claimed');
  }
 });
 
@@ -593,9 +612,9 @@ test('schema-invalid effectful calls produce recoverable results and keep siblin
   ]),reply('{"finished":true}')];
   const f=fixture(replies),p=f.plugin;let historyId;
   if(mode==='chat'){
-   historyId='invalid-effect-chat';p.profileOpen(historyId,'coding');p.profileSend(historyId,'one');
-   for(let i=0;i<8&&!p.profilePoll(historyId).done;i++)p.profilePump(historyId);
-   assert.equal(p.profilePoll(historyId).done,true);assert.equal(p.profilePoll(historyId).messages.at(-1).content,'{"finished":true}');
+   historyId='invalid-effect-chat';openChat(p,historyId,'coding');p.sendMessage(historyId,'one');
+   for(let i=0;i<8&&!p.poll(historyId).done;i++)p.pump(historyId);
+   assert.equal(p.poll(historyId).done,true);assert.equal(p.poll(historyId).messages.at(-1).content,'{"finished":true}');
   }else{
    f.host.fetchStart=()=>JSON.stringify({jobId:'fetch'});f.host.awaitJob=(job,then)=>then({status:200,body:JSON.stringify(replies.shift())});
    const result=p.runAgentTask({runId:'invalid-effect-task',tabId:'owner',workspaceId:'workspace',profile:'coding',task:'write',input:'',timeoutMs:10000,maxTokens:1000,maxTurns:4});
@@ -610,4 +629,81 @@ test('schema-invalid effectful calls produce recoverable results and keep siblin
   for(const result of results.slice(0,2)){assert.ok(JSON.parse(result.content).error);assert.equal(result.content.includes('unconfirmed'),false)}
   assert.equal(JSON.parse(results[2].content).written,true);
  }
+});
+
+test('decision_only Jev slot fails closed on tools/chat/setModel/runAgentTask and passes System One fixtures',()=>{
+ const f=decisionFixture();
+ f.config.endpoints.push({id:'typesafe',kind:'decision_only',adapter:'jev',baseUrl:'https://api.typesafe.ai/v1/systemone',secret:'jev-key',models:['jev-latest']});
+ f.config.profiles.push({...profile,id:'jev-profile',endpoint:'typesafe',model:'jev-latest'});
+ f.config.decision={endpoint:'typesafe',model:'jev-latest',deadlineMs:10000,tokens:4096};
+ f.host.secretGet=id=>id==='jev-key'?'opaque-jev-secret':null;
+ const p=f.plugin;
+ assert.equal(p.supportsCalibratedChoiceConfidence(),true);
+ assert.deepEqual(JSON.parse(JSON.stringify(p.models())),[{id:'jev-latest',display_name:'jev-latest'}]);
+ // Hard no-tools enforcement across openSession, setModel, runAgentTask, offeredTools.
+ assert.throws(()=>p.openSession({tabId:'jev-chat',config:{profile:'jev-profile'}}),/decision_only/);
+ assert.throws(()=>p.runAgentTask({runId:'jev-task',tabId:'owner',workspaceId:'ws',profile:'jev-profile',task:'t',input:'',timeoutMs:5000,maxTokens:1000,maxTurns:2}),/decision_only/);
+ f.config.endpoints[0].models.push({id:'dec-only',capabilities:{decisionOnly:true}});
+ openChat(p,'chat-dec','coding');
+ assert.throws(()=>p.setModel('chat-dec','dec-only'),/decision_only/);
+ assert.deepEqual(JSON.parse(JSON.stringify(p.__test.offeredTools({...profile,decisionOnly:true}))),[]);
+ // Jev System One execution across all shared fixtures.
+ for(const item of decisionFixtures){
+  const wire=item.answer.type==='noul'?{type:'noul',noul:item.answer.p}:item.answer;
+  f.result({status:200,body:JSON.stringify({answers:{q:wire}})});
+  assert.deepEqual(JSON.parse(JSON.stringify(p.decide(item.request,500))),item.answer);
+ }
+});
+
+test('specialization exclusive allowlist, external plugin CLI dispatch, mandatory identity, and profile verbs',()=>{
+ const starts=[];const diagnostics=[];
+ const f=fixture([reply('',[call('ext-1','plugin:elevenlabs:voices',{args:['--limit','5'],body:'opaque-body'})]),reply('done')]);
+ f.host.log=(level,message)=>diagnostics.push({level,message});
+ f.host.exec.start=opts=>{starts.push(opts);return {jobId:'ext-job'}};
+ f.host.exec.poll=()=>({done:true,code:0,stdout:'{"result":"ok"}'});
+ f.config.endpoints[0].secret='ep-secret';
+ f.host.secretGet=id=>id==='ep-secret'?'super-secret-value':null;
+ const p=f.plugin;
+ const spec={
+  id:'media-only',harness:'rotterdom',source:'plugin:elevenlabs',revision:3,displayName:'Media Only',summary:'Exclusive media verbs',
+  basePrompt:'OPAQUE_SPEC_BASE_901',promptMode:'normal',
+  tools:{policy:'exclusive',allow:['plugin:elevenlabs:voices']},
+  pluginVerbs:[{plugin:'elevenlabs',verb:'voices',usage:'voices',readOnly:true}],
+ };
+ openBound(f,'spec-tab',{specialization:spec,identity:{tabId:'spec-tab',teamId:'team-alpha',cwd:'/project',role:'specialist'}});
+ p.sendMessage('spec-tab','list voices');
+ for(let i=0;i<6;i++)advance(p,'spec-tab');
+ assert.equal(p.poll('spec-tab').done,true);
+ // Exclusive allowlist excludes all coding and unlisted Domios tools.
+ assert.deepEqual(f.requests[0].tools.map(t=>t.function.name),['plugin:elevenlabs:voices']);
+ // Mandatory host identity facts retained alongside specialization basePrompt.
+ const sys=f.requests[0].messages[0].content;
+ for(const frag of ['OPAQUE_SPEC_BASE_901','Rotterdom','spec-tab','team-alpha','specialist','/project','fixture','opaque-host-spec-tab'])assert.ok(sys.includes(frag));
+ // Prompt debug logs record layer names and lengths only, never prompt text.
+ const promptLogs=diagnostics.filter(d=>d.message.startsWith('[rotterdom.prompt]'));
+ assert.ok(promptLogs.length>0);
+ for(const log of promptLogs){assert.equal(log.message.includes('OPAQUE_SPEC_BASE_901'),false);assert.equal(log.message.includes('opaque-host-spec-tab'),false)}
+ // External plugin tool executes through single Domios instance CLI with --from-pad - stdin, never a shell.
+ assert.equal(starts.length,1);
+ assert.equal(starts[0].bin,'/instance/bin/codeterm');
+ assert.deepEqual(JSON.parse(JSON.stringify(starts[0].args)),['--json','plugin','elevenlabs','voices','--limit','5','--from-pad','-']);
+ assert.equal(starts[0].stdin,'opaque-body');
+ // onAgentCommand profile list/show/set expose open data with zero secrets.
+ const shown=p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['show','coding']});
+ assert.ok('result' in shown);
+ assert.equal(shown.result.includes('super-secret-value'),false);
+ assert.equal(shown.result.includes('ep-secret'),false);
+ const updated=p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['set','coding'],body:JSON.stringify({summary:'Tightened',allow:['read_file'],budgets:{tokens:4096}})});
+ assert.ok('result' in updated);
+ assert.equal(JSON.parse(updated.result).revision,2);
+ // Consecutive profile set merges cumulatively and preserves revision 2 narrowing.
+ const updated2=p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['set','coding'],body:JSON.stringify({summary:'Step 3'})});
+ assert.ok('result' in updated2);
+ assert.equal(JSON.parse(updated2.result).revision,3);
+ const shown3=JSON.parse(p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['show','coding']}).result);
+ assert.deepEqual(shown3.offeredToolNames,['read_file']);
+ assert.equal(shown3.profile.budgets.tokens,4096);
+ // Adding targets when undefined fails closed as privilege broadening.
+ const badTargets=p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['set','coding'],body:JSON.stringify({targets:{tabs:['injected']}})});
+ assert.ok('error' in badTargets);
 });

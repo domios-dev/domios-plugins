@@ -1,3 +1,10 @@
+import type { Profile } from "./types";
+import {
+  externalToolOpenAiSpec,
+  indexPluginVerbs,
+  parseExternalToolRef,
+} from "./specializations";
+
 export type TargetKind = "tabs" | "plans" | "blueprints" | "providers" | "memoryAreas";
 export interface ToolSpec {
   name: string; description: string; required: string[]; optional?: string[];
@@ -31,10 +38,13 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
   { name: "mem_get", description: "Read one memory item available to this caller.", required: ["id"], effect: "read", domios: true },
   { name: "mem_save", description: "Save an explicitly requested fact or note in an approved memory area.", required: ["kind", "area", "title", "text"], effect: "write", domios: true, target: "memoryAreas", values: { kind: ["fact", "note"] } },
   { name: "notify", description: "Notify this caller's owner with an approved message. An uncertain outcome must never be retried.", required: ["title", "text"], optional: ["level", "severity"], effect: "write", domios: true, values: { level: ["verbose", "action_needed", "failure"], severity: ["info", "warning", "error"] } },
-
 ];
+
+export const BUILTIN_TOOL_NAMES = new Set(TOOL_SPECS.map((t) => t.name));
+export const BUILTIN_WRITER_NAMES = new Set(TOOL_SPECS.filter((t) => t.effect === "write").map((t) => t.name));
+
 export function checkToolArgs(name: string, raw: unknown): Record<string, string> {
-  const spec = TOOL_SPECS.find(t => t.name === name);
+  const spec = TOOL_SPECS.find((t) => t.name === name);
   if (!spec) throw new Error(`unknown tool: ${name}`);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("arguments must be an object");
   const args = raw as Record<string, unknown>;
@@ -51,22 +61,59 @@ export function checkToolArgs(name: string, raw: unknown): Record<string, string
   }
   return args as Record<string, string>;
 }
-export function openAiTools(names: string[]): unknown[] {
-  return TOOL_SPECS.filter(t => names.includes(t.name)).map(t => ({ type: "function", function: {
-    name: t.name, description: t.description, parameters: { type: "object",
-      properties: Object.fromEntries([...t.required, ...(t.optional || [])].map(k => [k, { type: "string", ...(t.values?.[k] ? { enum: t.values[k] } : {}) }])),
-      required: t.required, additionalProperties: false },
-  } }));
+
+export function openAiTools(names: readonly string[], profile?: Pick<Profile, "pluginVerbs">): unknown[] {
+  const verbMap = indexPluginVerbs(profile?.pluginVerbs);
+  const out: unknown[] = [];
+  for (const spec of TOOL_SPECS) {
+    if (!names.includes(spec.name)) continue;
+    out.push({
+      type: "function",
+      function: {
+        name: spec.name,
+        description: spec.description,
+        parameters: {
+          type: "object",
+          properties: Object.fromEntries(
+            [...spec.required, ...(spec.optional || [])].map((k) => [
+              k,
+              { type: "string", ...(spec.values?.[k] ? { enum: spec.values[k] } : {}) },
+            ]),
+          ),
+          required: spec.required,
+          additionalProperties: false,
+        },
+      },
+    });
+  }
+  for (const name of names) {
+    if (BUILTIN_TOOL_NAMES.has(name)) continue;
+    const ref = parseExternalToolRef(name);
+    if (ref?.kind === "plugin") {
+      out.push(externalToolOpenAiSpec(name, verbMap.get(name)));
+    }
+  }
+  return out;
 }
 
-export const DOMIOS_READ_TOOLS = TOOL_SPECS.filter(tool => tool.domios && tool.effect === "read").map(tool => tool.name);
-export const DOMIOS_WRITE_TOOLS = TOOL_SPECS.filter(tool => tool.domios && tool.effect === "write").map(tool => tool.name);
+export function isEffectful(name: string, profile?: Pick<Profile, "pluginVerbs">): boolean {
+  const builtIn = TOOL_SPECS.find((tool) => tool.name === name);
+  if (builtIn) return builtIn.effect === "write";
+  const ref = parseExternalToolRef(name);
+  if (ref?.kind === "plugin") {
+    const verb = indexPluginVerbs(profile?.pluginVerbs).get(name);
+    return verb ? !verb.readOnly : true;
+  }
+  return false;
+}
 
-export const isEffectful = (name: string): boolean => TOOL_SPECS.some(tool => tool.name === name && tool.effect === "write");
-export function canonicalToolArgs(name: string, raw: unknown, ownTabId?: string): Record<string,string> {
-  const args={...checkToolArgs(name,raw)};
-  if (name === "notify") { args.level ||= "verbose";args.severity ||= "info"; }
-  const spec=TOOL_SPECS.find(tool=>tool.name === name);
-  if (spec?.target === "tabs" && args.tab === "self" && ownTabId) args.tab=ownTabId;
-  return Object.fromEntries(Object.keys(args).sort().map(key=>[key,args[key]]));
+export function canonicalToolArgs(name: string, raw: unknown, ownTabId?: string): Record<string, string> {
+  const args = { ...checkToolArgs(name, raw) };
+  if (name === "notify") {
+    args.level ||= "verbose";
+    args.severity ||= "info";
+  }
+  const spec = TOOL_SPECS.find((tool) => tool.name === name);
+  if (spec?.target === "tabs" && args.tab === "self" && ownTabId) args.tab = ownTabId;
+  return Object.fromEntries(Object.keys(args).sort().map((key) => [key, args[key]]));
 }
