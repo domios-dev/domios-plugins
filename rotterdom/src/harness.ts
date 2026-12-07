@@ -196,6 +196,18 @@ function resolveToolCallStatus(s: Session, toolId: string, status: string): void
   }
 }
 
+const MAX_IN_MEMORY_ROWS = 2000;
+
+function trimRowsInMemory(s: Session): void {
+  if (s.rows.length <= MAX_IN_MEMORY_ROWS) return;
+  const drop = s.rows.length - MAX_IN_MEMORY_ROWS;
+  s.rows.splice(0, drop);
+  s.revisions.splice(0, drop);
+  if (s.request?.row !== undefined) {
+    s.request.row = s.request.row >= drop ? s.request.row - drop : undefined;
+  }
+}
+
 function addRow(
   s: Session,
   type: string,
@@ -233,6 +245,7 @@ function addRow(
   const timestamp = rest.timestamp ?? new Date(host.unixNowMs()).toISOString();
   s.rows.push({ id, type, content, timestamp, ...rest });
   s.revisions.push(++s.revision);
+  trimRowsInMemory(s);
   if (type === "tool_call" || type === "tool_result") host.log("debug", `[rotterdom.projection] ${type}=1`);
   return { id, seq };
 }
