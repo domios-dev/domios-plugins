@@ -765,6 +765,20 @@ test('a shell call is marked running while its process runs, then completed',()=
  assert.equal(p.poll(sid).messages.find(m=>m.type==='tool_call'&&m.toolId==='sh1').toolStatus,'completed');
 });
 
+test('output a running command has produced so far shows on its running row, whole or incremental',()=>{
+ for(const incremental of [false,true]){
+  const f=fixture([reply('',[call('sh2','shell',{command:'npm test'})]),reply('ok')]);
+  const outs=incremental?['a\n','b\n']:['a\n','a\nb\n'];let finished=false;
+  f.host.exec.start=()=>({jobId:'sh-tail'});
+  f.host.exec.poll=()=>finished?{done:true,code:0,stdout:'a\nb\nc\n',stderr:''}:outs.length?{done:false,stdout:outs.shift()}:{done:false};
+  const p=f.plugin;const {sessionId:sid}=p.openSession({config:{profile:'coding'}});p.sendMessage(sid,'run tests');
+  let row;for(let i=0;i<12;i++){advance(p,sid);row=p.poll(sid).messages.find(m=>m.type==='tool_call'&&m.toolId==='sh2');if(row&&row.toolResult==='a\nb\n')break;}
+  assert.equal(row.toolStatus,'running');assert.equal(row.toolResult,'a\nb\n');
+  finished=true;for(let i=0;i<8;i++)advance(p,sid);
+  const done=p.poll(sid).messages.find(m=>m.type==='tool_call'&&m.toolId==='sh2');assert.equal(done.toolStatus,'completed');assert.equal(done.toolResult,undefined);
+ }
+});
+
 test('Claude-grade tools: line-range read_file, multi-edit/replace_all edit_file, regex/context search, and shell cwd/timeout',()=>{
  const execCalls=[];
  const f=fixture([

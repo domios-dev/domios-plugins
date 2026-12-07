@@ -4386,6 +4386,24 @@ function resolveToolCallStatus(s, toolId, status) {
     }
   }
 }
+var LIVE_OUTPUT_CHARS = 4096;
+function liveOutput(s, pending, polled, clear = false) {
+  const chunk = `${polled.stdout ?? ""}${polled.stderr ?? ""}`;
+  if (!chunk && !clear) return;
+  const before = pending.live ?? "";
+  const grown = chunk.startsWith(before) ? chunk : before + chunk;
+  pending.live = grown.length > LIVE_OUTPUT_CHARS ? grown.slice(-LIVE_OUTPUT_CHARS) : grown;
+  if (pending.live === before && !clear) return;
+  for (let i = s.rows.length - 1; i >= 0; i--) {
+    const entry = s.rows[i];
+    if (entry.type === "tool_call" && entry.toolId === pending.call.id) {
+      if (clear) delete entry.toolResult;
+      else entry.toolResult = pending.live;
+      s.revisions[i] = ++s.revision;
+      return;
+    }
+  }
+}
 var MAX_IN_MEMORY_ROWS = 2e3;
 function trimRowsInMemory(s) {
   if (s.rows.length <= MAX_IN_MEMORY_ROWS) return;
@@ -4817,9 +4835,13 @@ function* pump(id) {
     if (s.execution) {
       const pending = s.execution;
       const polled = yield* ioValue({ op: "execPoll", job: pending.job });
-      if (!polled.done) return;
+      if (!polled.done) {
+        liveOutput(s, pending, polled);
+        return;
+      }
       yield* ioValue({ op: "execClose", job: pending.job });
       s.execution = void 0;
+      if (pending.live !== void 0) liveOutput(s, { ...pending, live: void 0 }, {}, true);
       yield* recordResult(s, pending.call, polled, pending.domios, false, true);
     }
     const call = s.calls.shift();

@@ -46,7 +46,7 @@ interface Session extends LoopState, inbound.BoundarySession {
   done: boolean;
   request?: { job: string; stream: CompletionStream; row?: number; rowSeq?: number; thinkingRow?: number; provisional?: Record<number, string> };
   calls: NativeToolCall[];
-  execution?: { job: string; call: NativeToolCall; domios: boolean };
+  execution?: { job: string; call: NativeToolCall; domios: boolean; live?: string };
   candidate?: { callId: string; resultId: string };
 }
 
@@ -192,6 +192,28 @@ function resolveToolCallStatus(s: Session, toolId: string, status: string): void
         entry.toolStatus = status;
         s.revisions[i] = ++s.revision;
       }
+      return;
+    }
+  }
+}
+
+const LIVE_OUTPUT_CHARS = 4096;
+
+/** Output a command has produced so far, shown on its running row. Hosts that stream output return it while the
+ *  job runs, either whole so far or only what is new since the last poll; both read as one growing text. */
+function liveOutput(s: Session, pending: NonNullable<Session["execution"]>, polled: { stdout?: string; stderr?: string }, clear = false): void {
+  const chunk = `${polled.stdout ?? ""}${polled.stderr ?? ""}`;
+  if (!chunk && !clear) return;
+  const before = pending.live ?? "";
+  const grown = chunk.startsWith(before) ? chunk : before + chunk;
+  pending.live = grown.length > LIVE_OUTPUT_CHARS ? grown.slice(-LIVE_OUTPUT_CHARS) : grown;
+  if (pending.live === before && !clear) return;
+  for (let i = s.rows.length - 1; i >= 0; i--) {
+    const entry = s.rows[i];
+    if (entry.type === "tool_call" && entry.toolId === pending.call.id) {
+      if (clear) delete entry.toolResult;
+      else entry.toolResult = pending.live;
+      s.revisions[i] = ++s.revision;
       return;
     }
   }
@@ -729,9 +751,14 @@ export function* pump(id: string): HostIoSteps<void> {
     if (s.execution) {
       const pending = s.execution;
       const polled = yield* ioValue<HostIoResult<"execPoll">>({ op: "execPoll", job: pending.job });
-      if (!polled.done) return;
+      if (!polled.done) {
+        liveOutput(s, pending, polled);
+        return;
+      }
       yield* ioValue<HostIoResult<"execClose">>({ op: "execClose", job: pending.job });
       s.execution = undefined;
+      // The live tail gives way to the real result row, so the finished card never shows the output twice.
+      if (pending.live !== undefined) liveOutput(s, { ...pending, live: undefined }, {}, true);
       yield* recordResult(s, pending.call, polled, pending.domios, false, true);
     }
 
