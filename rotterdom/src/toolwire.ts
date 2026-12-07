@@ -64,3 +64,44 @@ export function openAiMessage(t: ChatTurn): Json {
   }
   return { role: t.role, content: t.content };
 }
+
+/** Best-effort parse of a JSON object whose text is still streaming: closes an open string and open brackets and
+ *  drops a dangling key or comma. Returns undefined when nothing usable can be recovered yet. */
+export function partialJsonObject(text: string): Record<string, unknown> | undefined {
+  const asObject = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  try { return asObject(JSON.parse(text)); } catch { /* still streaming */ }
+  let body = "";
+  const closers: string[] = [];
+  let inString = false;
+  let escaped = false;
+  for (const ch of text) {
+    body += ch;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") closers.push("}");
+    else if (ch === "[") closers.push("]");
+    else if (ch === "}" || ch === "]") closers.pop();
+  }
+  if (inString) {
+    if (escaped) body = body.slice(0, -1);
+    body = body.replace(/\\u[0-9a-fA-F]{0,3}$/, "") + '"';
+  }
+  const close = closers.slice().reverse().join("");
+  let candidate = body;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try { return asObject(JSON.parse(candidate + close)); } catch { /* trim and retry */ }
+    const trimmed = candidate
+      .replace(/\s+$/, "")
+      .replace(/,$/, "")
+      .replace(/(?:,|\{)\s*"(?:[^"\\]|\\.)*"\s*:?$/, (match) => (match.startsWith("{") ? "{" : ""))
+      .replace(/:\s*$/, ": null");
+    if (trimmed === candidate) break;
+    candidate = trimmed;
+  }
+  return undefined;
+}

@@ -26,6 +26,10 @@ export class CompletionStream {
   content = "";
   /** Reasoning the model streams before its answer (OpenAI-compatible `reasoning_content` / `reasoning`). */
   reasoning = "";
+  /** Tool calls as they stream, before the response ends: slot index, id and name so far, raw argument text. */
+  inflightCalls(): { index: number; id: string; name: string; args: string }[] {
+    return this.calls.flatMap((call, index) => (call && call.name ? [{ index, ...call }] : []));
+  }
   summary(): { finish: string; calls: number } { return { finish: this.finish ?? "pending", calls: this.calls.length }; }
 
   push(chunk: string): void {

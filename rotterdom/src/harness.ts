@@ -1,6 +1,7 @@
 import { ioValue, type ChatSessionInfo, type ChatTimelineMarker, type HostIoResult, type HostIoSteps, type NormalizedChatMessage } from "@codeterm/plugin-sdk";
 import type { ChatTurn, Endpoint, NativeToolCall, Profile } from "./types";
 import { CompletionStream } from "./stream";
+import { partialJsonObject } from "./toolwire";
 import {
   CallLedgerLimitError,
   createHistory,
@@ -43,7 +44,7 @@ interface Session extends LoopState, inbound.BoundarySession {
   revisions: number[];
   revision: number;
   done: boolean;
-  request?: { job: string; stream: CompletionStream; row?: number; rowSeq?: number; thinkingRow?: number };
+  request?: { job: string; stream: CompletionStream; row?: number; rowSeq?: number; thinkingRow?: number; provisional?: Record<number, string> };
   calls: NativeToolCall[];
   execution?: { job: string; call: NativeToolCall; domios: boolean };
   candidate?: { callId: string; resultId: string };
@@ -491,7 +492,19 @@ function* cancel(s: Session): HostIoSteps<void> {
   s.calls = [];
 }
 
+/** Provisional call rows of a response that never completed did not run: mark them abandoned. */
+function abandonProvisional(s: Session, provisional: Record<number, string> | undefined): void {
+  for (const rowId of Object.values(provisional ?? {})) {
+    const at = s.rows.findIndex((entry) => entry.id === rowId);
+    if (at >= 0 && s.rows[at].toolStatus === "running") {
+      s.rows[at].toolStatus = "abandoned";
+      s.revisions[at] = ++s.revision;
+    }
+  }
+}
+
 function* stop(s: Session, reason: string, systemRow = false): HostIoSteps<void> {
+  abandonProvisional(s, s.request?.provisional);
   yield* cancel(s);
   recoverLoopHistory(s.history);
   s.boundary = undefined;
@@ -525,6 +538,23 @@ function partial(s: Session, current: NonNullable<Session["request"]>): void {
   } else if (current.row !== undefined && s.rows[current.row].content !== current.stream.content) {
     s.rows[current.row].content = current.stream.content;
     s.revisions[current.row] = ++s.revision;
+  }
+  // Tool calls show up while the model is still writing their arguments: a provisional row per call that grows
+  // with the arguments (an edit's diff is visible before the response ends) and becomes the real call row.
+  for (const part of current.stream.inflightCalls()) {
+    const input = partialJsonObject(part.args);
+    const fields = { toolName: part.name, toolArgs: part.args, ...(input ? { toolInput: input, ...toolPresentation(part.name, input) } : {}) };
+    const rowId = current.provisional?.[part.index];
+    if (!rowId) {
+      const meta = addRow(s, "tool_call", part.args, { toolId: part.id || `rotterdom_pending_${part.index}`, ...fields, toolStatus: "running" });
+      (current.provisional ??= {})[part.index] = meta.id;
+      continue;
+    }
+    const at = s.rows.findIndex((entry) => entry.id === rowId);
+    if (at >= 0 && s.rows[at].toolArgs !== part.args) {
+      Object.assign(s.rows[at], { content: part.args, ...fields });
+      s.revisions[at] = ++s.revision;
+    }
   }
 }
 
@@ -665,9 +695,12 @@ export function* pump(id: string): HostIoSteps<void> {
       turn.rowSeq = current.rowSeq;
       s.history.turns.push(turn);
       s.calls = [...(turn.toolCalls || [])];
-      for (const call of s.calls) {
+      const provisional = current.provisional ?? {};
+      const slots = Object.keys(provisional).map(Number).sort((a, b) => a - b);
+      const reuse = slots.length === s.calls.length;
+      s.calls.forEach((call, index) => {
         const parsedInput = JSON.parse(call.arguments);
-        call.sourceId = row(s, "tool_call", call.arguments, {
+        const fields = {
           toolId: call.id,
           toolName: call.name,
           toolArgs: call.arguments,
@@ -675,8 +708,17 @@ export function* pump(id: string): HostIoSteps<void> {
           ...toolPresentation(call.name, parsedInput),
           toolStatus: "pending",
           replyId,
-        });
-      }
+        };
+        const at = reuse ? s.rows.findIndex((entry) => entry.id === provisional[slots[index]]) : -1;
+        if (at >= 0) {
+          Object.assign(s.rows[at], { content: call.arguments, ...fields });
+          s.revisions[at] = ++s.revision;
+          call.sourceId = s.rows[at].id;
+        } else {
+          call.sourceId = row(s, "tool_call", call.arguments, fields);
+        }
+      });
+      if (!reuse) abandonProvisional(s, provisional);
       yield* save(s.history);
       if (!s.calls.length) {
         s.done = true;

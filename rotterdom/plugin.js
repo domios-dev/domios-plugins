@@ -1365,6 +1365,46 @@ function openAiMessage(t) {
   }
   return { role: t.role, content: t.content };
 }
+function partialJsonObject(text) {
+  const asObject = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+  try {
+    return asObject(JSON.parse(text));
+  } catch {
+  }
+  let body = "";
+  const closers = [];
+  let inString = false;
+  let escaped = false;
+  for (const ch of text) {
+    body += ch;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") closers.push("}");
+    else if (ch === "[") closers.push("]");
+    else if (ch === "}" || ch === "]") closers.pop();
+  }
+  if (inString) {
+    if (escaped) body = body.slice(0, -1);
+    body = body.replace(/\\u[0-9a-fA-F]{0,3}$/, "") + '"';
+  }
+  const close2 = closers.slice().reverse().join("");
+  let candidate = body;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      return asObject(JSON.parse(candidate + close2));
+    } catch {
+    }
+    const trimmed = candidate.replace(/\s+$/, "").replace(/,$/, "").replace(/(?:,|\{)\s*"(?:[^"\\]|\\.)*"\s*:?$/, (match) => match.startsWith("{") ? "{" : "").replace(/:\s*$/, ": null");
+    if (trimmed === candidate) break;
+    candidate = trimmed;
+  }
+  return void 0;
+}
 
 // src/stream.ts
 function usageTokens(value) {
@@ -1389,6 +1429,10 @@ var CompletionStream = class {
     this.content = "";
     /** Reasoning the model streams before its answer (OpenAI-compatible `reasoning_content` / `reasoning`). */
     this.reasoning = "";
+  }
+  /** Tool calls as they stream, before the response ends: slot index, id and name so far, raw argument text. */
+  inflightCalls() {
+    return this.calls.flatMap((call, index) => call && call.name ? [{ index, ...call }] : []);
   }
   summary() {
     return { finish: this.finish ?? "pending", calls: this.calls.length };
@@ -4560,7 +4604,17 @@ function* cancel(s) {
   s.execution = void 0;
   s.calls = [];
 }
+function abandonProvisional(s, provisional) {
+  for (const rowId of Object.values(provisional ?? {})) {
+    const at = s.rows.findIndex((entry) => entry.id === rowId);
+    if (at >= 0 && s.rows[at].toolStatus === "running") {
+      s.rows[at].toolStatus = "abandoned";
+      s.revisions[at] = ++s.revision;
+    }
+  }
+}
 function* stop(s, reason, systemRow = false) {
+  abandonProvisional(s, s.request?.provisional);
   yield* cancel(s);
   recoverLoopHistory(s.history);
   s.boundary = void 0;
@@ -4592,6 +4646,21 @@ function partial(s, current) {
   } else if (current.row !== void 0 && s.rows[current.row].content !== current.stream.content) {
     s.rows[current.row].content = current.stream.content;
     s.revisions[current.row] = ++s.revision;
+  }
+  for (const part of current.stream.inflightCalls()) {
+    const input = partialJsonObject(part.args);
+    const fields = { toolName: part.name, toolArgs: part.args, ...input ? { toolInput: input, ...toolPresentation(part.name, input) } : {} };
+    const rowId = current.provisional?.[part.index];
+    if (!rowId) {
+      const meta = addRow(s, "tool_call", part.args, { toolId: part.id || `rotterdom_pending_${part.index}`, ...fields, toolStatus: "running" });
+      (current.provisional ??= {})[part.index] = meta.id;
+      continue;
+    }
+    const at = s.rows.findIndex((entry) => entry.id === rowId);
+    if (at >= 0 && s.rows[at].toolArgs !== part.args) {
+      Object.assign(s.rows[at], { content: part.args, ...fields });
+      s.revisions[at] = ++s.revision;
+    }
   }
 }
 function* startRequest(s) {
@@ -4715,9 +4784,12 @@ function* pump(id) {
       turn.rowSeq = current.rowSeq;
       s.history.turns.push(turn);
       s.calls = [...turn.toolCalls || []];
-      for (const call2 of s.calls) {
+      const provisional = current.provisional ?? {};
+      const slots = Object.keys(provisional).map(Number).sort((a, b) => a - b);
+      const reuse = slots.length === s.calls.length;
+      s.calls.forEach((call2, index) => {
         const parsedInput = JSON.parse(call2.arguments);
-        call2.sourceId = row(s, "tool_call", call2.arguments, {
+        const fields = {
           toolId: call2.id,
           toolName: call2.name,
           toolArgs: call2.arguments,
@@ -4725,8 +4797,17 @@ function* pump(id) {
           ...toolPresentation(call2.name, parsedInput),
           toolStatus: "pending",
           replyId
-        });
-      }
+        };
+        const at = reuse ? s.rows.findIndex((entry) => entry.id === provisional[slots[index]]) : -1;
+        if (at >= 0) {
+          Object.assign(s.rows[at], { content: call2.arguments, ...fields });
+          s.revisions[at] = ++s.revision;
+          call2.sourceId = s.rows[at].id;
+        } else {
+          call2.sourceId = row(s, "tool_call", call2.arguments, fields);
+        }
+      });
+      if (!reuse) abandonProvisional(s, provisional);
       yield* save(s.history);
       if (!s.calls.length) {
         s.done = true;

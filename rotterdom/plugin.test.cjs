@@ -375,6 +375,32 @@ test('reasoning streams as a live thinking row ahead of the answer and grows in 
  assert.equal(last.messages.at(-1).type,'assistant');assert.equal(last.messages.at(-1).content,'Done.');
 });
 
+test('a tool call shows as a running row while its arguments stream and becomes the real call in place',()=>{
+ const f=fixture(); const d=(args,extra='')=>'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0'+extra+',"function":{'+(extra?'"name":"write_file",':'')+'"arguments":'+JSON.stringify(args)+'}}]},"finish_reason":null}]}\n\n';
+ const polls=[
+  {done:false,status:200,chunks:[d('{"path":"a.txt","content":"one\\n',',"id":"w1","type":"function"')]},
+  {done:false,status:200,chunks:[d('two\\n')]},
+  {done:true,status:200,chunks:[d('three"}'),'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n']}
+ ];
+ f.host.fetch.streamPoll=()=>polls.shift()||{done:true,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n']};
+ const p=f.plugin;openChat(p,'live','coding');p.sendMessage('live','write');
+ p.pump('live');const first=p.poll('live');const call=first.messages.find(m=>m.type==='tool_call');
+ assert.ok(call);assert.equal(call.toolStatus,'running');assert.equal(call.toolKind,'edit');assert.equal(call.toolInput.path,'a.txt');assert.equal(call.toolInput.content,'one\n');
+ p.pump('live');const second=p.poll('live',first.cursor);const grown=second.messages.find(m=>m.id===call.id);
+ assert.ok(grown);assert.equal(grown.toolInput.content,'one\ntwo\n');
+ p.pump('live');const all=p.poll('live').messages.filter(m=>m.type==='tool_call');
+ assert.equal(all.length,1);assert.equal(all[0].id,call.id);assert.equal(all[0].toolId,'w1');assert.equal(all[0].toolInput.content,'one\ntwo\nthree');
+});
+
+test('a provisional call row is marked abandoned when the response breaks before it completes',()=>{
+ const f=fixture();
+ f.host.fetch.streamPoll=()=>({done:false,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"late","type":"function","function":{"name":"write_file","arguments":"{\\"path\\":\\"a.txt\\""}}]},"finish_reason":null}]}\n\n']});
+ const p=f.plugin;openChat(p,'broken','coding');p.sendMessage('broken','write');p.pump('broken');
+ assert.equal(p.poll('broken').messages.find(m=>m.type==='tool_call').toolStatus,'running');
+ f.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[],error:'connection lost'});p.pump('broken');
+ assert.equal(p.poll('broken').messages.find(m=>m.type==='tool_call').toolStatus,'abandoned');
+});
+
 test('stream failure and cancellation close the job without executing partial tool calls',()=>{
  for(const cancel of [false,true]) {
   const f=fixture();let closed=0;
