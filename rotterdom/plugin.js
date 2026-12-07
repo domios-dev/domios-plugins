@@ -24,7 +24,7 @@ __export(plugin_exports, {
 });
 module.exports = __toCommonJS(plugin_exports);
 
-// ../../codeterm/codeterm/packages/plugin-sdk/src/ioPrograms.ts
+// ../codeterm/codeterm/packages/plugin-sdk/src/ioPrograms.ts
 function* ioValue(request2) {
   return yield request2;
 }
@@ -34,8 +34,8 @@ function defineProviderIo(source, io) {
     const value = source[key];
     if (typeof value !== "function") continue;
     exports[key] = function(...args) {
-      const result2 = value.apply(source, args);
-      return result2 && typeof result2.next === "function" ? io().run(result2) : result2;
+      const result = value.apply(source, args);
+      return result && typeof result.next === "function" ? io().run(result) : result;
     };
   }
   return exports;
@@ -51,62 +51,1271 @@ function* ioThen(steps, then) {
   return yield* ioResolve(then(yield* steps));
 }
 
-// rotterdom/src/profiles.ts
-var READ = ["read_file", "glob", "search"];
-var INSPECT = ["identify", "tab_list", "plan_list", "mem_search", "blueprint_list", "tab_read"];
-function predefinedProfiles(endpoint, model, root) {
-  const base = { endpoint, model, root, deny: [], budgets: { tokens: 64e3, turns: 24, deadlineMs: 3e5 } };
-  return [
-    { ...base, id: "coding", name: "Coding", systemPrompt: "Complete the coding task using the available file and search tools. Read current content before edits. Verify your changes and report the result.", allow: [...READ, "write_file", "edit_file", "shell", "report"] },
-    { ...base, id: "reader", name: "Reader", systemPrompt: "Read and explain the material requested by the user. Use only the supplied read and search tools.", allow: READ, readOnly: true },
-    { ...base, id: "domios-inspector", name: "Domios Inspector", systemPrompt: "Inspect Domios using the supplied read tools. Distinguish observations from assumptions and report your findings in your answer.", allow: INSPECT, readOnly: true },
-    { ...base, id: "domios-operator", name: "Domios Operator", systemPrompt: "Operate Domios through the supplied scoped tools. Act only on the approved targets. Report each action's observable result.", allow: [...INSPECT, "tab_describe", "send", "plan_report", "report", "blueprint_input", "blueprint_stop"], targets: { tabs: [], plans: [], blueprints: [] } }
-  ];
+// shared/src/host-paths.ts
+function stateDir(dataDir, pluginId) {
+  if (!dataDir || !dataDir.trim()) throw new Error("Host data directory is unavailable");
+  if (!/^[a-z][a-z0-9-]*$/.test(pluginId)) throw new Error("Invalid plugin id");
+  return `${dataDir.replace(/[\\/]+$/, "")}/${pluginId}`;
 }
 
-// rotterdom/src/config.ts
-function settings() {
-  const value = JSON.parse(host.settingsJson() || "{}");
-  if (!Array.isArray(value.endpoints)) throw new Error("configure endpoints first");
-  if (value.profiles === void 0) {
-    value.profiles = predefinedProfiles(value.endpoints[0]?.id || "", value.model || value.endpoints[0]?.models?.[0] || "", value.root || "");
-    value.defaultProfile || (value.defaultProfile = "coding");
-  }
-  if (!Array.isArray(value.profiles)) throw new Error("invalid profiles");
-  for (const group of [value.endpoints, value.profiles]) {
-    const ids = /* @__PURE__ */ new Set();
-    for (const item of group) {
-      if (!item || typeof item.id !== "string" || !/^[a-z0-9_-]+$/.test(item.id) || ids.has(item.id)) throw new Error("invalid or duplicate config id");
-      ids.add(item.id);
+// rotterdom/src/profiles.data.json
+var profiles_data_default = {
+  schemaVersion: 1,
+  harnessBase: {
+    defaultBasePrompt: "You are Rotterdom, the Domios-native harness. Complete the user's task using only the supplied structured tools and verified results.",
+    toolGuidance: {
+      withTools: "Issue structured calls only. Prose is not an executed action. Match each result to its call before continuing; report actual failures and uncertain effects without replaying them.",
+      withoutTools: "No tools are available for this request. Answer without claiming actions or tool execution.",
+      readFile: "Read relevant current files before making changes; keep discovery inside the approved project root.",
+      writeOrEdit: "Prefer read_file, write_file, edit_file, glob, and search over shell for all file inspection and edits inside the project root. Read current content before editing; replacements must match exactly once.",
+      shell: "Use shell only for commands (builds, tests, package installs, git, domios CLI), never to read or edit project files. Always include a short description explaining what the command does and why. Never use shell to bypass a refused structured action, and never run sleep/Start-Sleep or polling loops to wait for other agents.",
+      domios: "Use Domios tools under the host-provided own-tab authority and approved targets. Follow the delivered Domios instructions; do not invent commands, override caller identity, or resend uncertain input or notifications. After spawning or messaging another agent, end your turn immediately \u2014 Domios wakes you automatically when reports or replies arrive; never sleep or poll.",
+      external: "External plugin tools run through the authenticated Domios instance CLI under the owning plugin's own grants and policy. Never treat external tool errors as permission to bypass policy."
     }
+  },
+  profiles: [
+    {
+      id: "coding",
+      displayName: "Coding",
+      summary: "General coding and Domios task profile with workspace file, search, shell, and Domios tools.",
+      harness: "rotterdom",
+      source: "bundled",
+      revision: 1,
+      promptMode: "normal",
+      systemPrompt: "Complete the coding task using the available file and search tools. Read current content before edits. Verify your changes and report the result.",
+      context: {
+        mode: "compact",
+        compactThreshold: 0.8,
+        keepRecentTurns: 4
+      },
+      tools: {
+        policy: "default",
+        allow: [
+          "read_file",
+          "glob",
+          "search",
+          "write_file",
+          "edit_file",
+          "shell",
+          "identify",
+          "tab_list",
+          "plan_list",
+          "mem_search",
+          "blueprint_list",
+          "tab_read",
+          "agent_list",
+          "agent_inspect",
+          "plan_get",
+          "mem_get",
+          "tab_describe",
+          "send",
+          "plan_report",
+          "report",
+          "blueprint_input",
+          "blueprint_stop",
+          "agent_compact",
+          "agent_spawn",
+          "mem_save",
+          "notify"
+        ],
+        deny: []
+      },
+      budgets: {
+        tokens: 1e6,
+        turns: 64,
+        deadlineMs: 36e5
+      }
+    },
+    {
+      id: "reader",
+      displayName: "Reader",
+      summary: "Read-only workspace inspection profile limited to file reading and search.",
+      harness: "rotterdom",
+      source: "bundled",
+      revision: 1,
+      promptMode: "normal",
+      readOnly: true,
+      systemPrompt: "Read and explain the material requested by the user. Use only the supplied read and search tools.",
+      context: {
+        mode: "compact",
+        compactThreshold: 0.8,
+        keepRecentTurns: 4
+      },
+      tools: {
+        policy: "default",
+        allow: [
+          "read_file",
+          "glob",
+          "search"
+        ],
+        deny: []
+      },
+      budgets: {
+        tokens: 1e6,
+        turns: 64,
+        deadlineMs: 36e5
+      }
+    },
+    {
+      id: "domios-inspector",
+      displayName: "Domios Inspector",
+      summary: "Read-only Domios inspection profile limited to Domios read tools.",
+      harness: "rotterdom",
+      source: "bundled",
+      revision: 1,
+      promptMode: "normal",
+      readOnly: true,
+      systemPrompt: "Inspect Domios using the supplied read tools. Distinguish observations from assumptions and report your findings in your answer.",
+      context: {
+        mode: "compact",
+        compactThreshold: 0.8,
+        keepRecentTurns: 4
+      },
+      tools: {
+        policy: "default",
+        allow: [
+          "identify",
+          "tab_list",
+          "plan_list",
+          "mem_search",
+          "blueprint_list",
+          "tab_read",
+          "agent_list",
+          "agent_inspect",
+          "plan_get",
+          "mem_get"
+        ],
+        deny: []
+      },
+      budgets: {
+        tokens: 1e6,
+        turns: 64,
+        deadlineMs: 36e5
+      }
+    },
+    {
+      id: "domios-operator",
+      displayName: "Domios Operator",
+      summary: "Scoped Domios operator profile restricted to approved target tabs, plans, and blueprints.",
+      harness: "rotterdom",
+      source: "bundled",
+      revision: 1,
+      promptMode: "normal",
+      systemPrompt: "Operate Domios through the supplied scoped tools. Act only on the approved targets. Report each action's observable result.",
+      context: {
+        mode: "compact",
+        compactThreshold: 0.8,
+        keepRecentTurns: 4
+      },
+      tools: {
+        policy: "default",
+        allow: [
+          "identify",
+          "tab_list",
+          "plan_list",
+          "mem_search",
+          "blueprint_list",
+          "tab_read",
+          "agent_list",
+          "agent_inspect",
+          "plan_get",
+          "mem_get",
+          "tab_describe",
+          "send",
+          "plan_report",
+          "report",
+          "blueprint_input",
+          "blueprint_stop"
+        ],
+        deny: []
+      },
+      budgets: {
+        tokens: 1e6,
+        turns: 64,
+        deadlineMs: 36e5
+      },
+      targets: {
+        tabs: [],
+        plans: [],
+        blueprints: []
+      }
+    },
+    {
+      id: "limited",
+      displayName: "Limited Context",
+      summary: "Bounded sliding-window coding profile with zero summarization calls and pinned harness identity.",
+      harness: "rotterdom",
+      source: "bundled",
+      revision: 1,
+      promptMode: "normal",
+      systemPrompt: "Complete the task concisely within the bounded context window using the available tools.",
+      context: {
+        mode: "limited",
+        keepRecentTurns: 6,
+        pinInitialUserTurn: true
+      },
+      tools: {
+        policy: "default",
+        allow: [
+          "read_file",
+          "glob",
+          "search",
+          "write_file",
+          "edit_file",
+          "shell",
+          "identify",
+          "tab_list",
+          "plan_list",
+          "mem_search",
+          "blueprint_list",
+          "tab_read",
+          "agent_list",
+          "agent_inspect",
+          "plan_get",
+          "mem_get"
+        ],
+        deny: []
+      },
+      budgets: {
+        tokens: 1e6,
+        turns: 64,
+        deadlineMs: 36e5
+      }
+    }
+  ]
+};
+
+// rotterdom/src/specializations.ts
+var ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+var BUILTIN_TOOL_RE = /^[a-z][a-z0-9_]{0,63}$/;
+var PLUGIN_TOOL_RE = /^plugin:([a-z0-9][a-z0-9_-]{0,63}):([a-z0-9][a-z0-9_-]{0,63})$/;
+var BLUEPRINT_TOOL_RE = /^blueprint:([a-z0-9][a-z0-9_.:/-]{0,127})$/;
+var MCP_TOOL_RE = /^mcp:([a-z0-9][a-z0-9_.:-]{0,127})$/;
+var PLUGIN_SOURCE_RE = /^plugin:([a-z0-9][a-z0-9_-]{0,63})$/;
+var SECRET_FIELD_RE = /(?:^|_)secret(?:$|s?$)|apikey|api_key|password|authorization|credential|(?:^|auth|access|bearer|api|refresh|secret)_?token$/i;
+var RESERVED_PLUGIN_SUBCOMMANDS = /* @__PURE__ */ new Set([
+  "list",
+  "install",
+  "update",
+  "update-system",
+  "system-update",
+  "remove",
+  "channel",
+  "get",
+  "config",
+  "settings",
+  "validate",
+  "export",
+  "import",
+  "receiver-target",
+  "help"
+]);
+var RESERVED_BODY_FLAGS = /* @__PURE__ */ new Set(["--from-pad", "--from-file", "--stdin", "--"]);
+var VERIFIED_PLUGIN_VERB_KEYS = /* @__PURE__ */ new Set(["plugin", "verb", "usage", "readOnly"]);
+var SPECIALIZATION_KEYS = /* @__PURE__ */ new Set([
+  "id",
+  "harness",
+  "source",
+  "revision",
+  "displayName",
+  "summary",
+  "basePrompt",
+  "promptMode",
+  "context",
+  "tools",
+  "pluginVerbs"
+]);
+var CONTEXT_KEYS = /* @__PURE__ */ new Set([
+  "mode",
+  "windowTokens",
+  "compactThreshold",
+  "reserveOutputTokens",
+  "keepRecentTurns",
+  "pinnedState",
+  "pinInitialUserTurn",
+  "compactInstructions"
+]);
+var TOOLS_KEYS = /* @__PURE__ */ new Set(["policy", "allow", "deny"]);
+var IDENTITY_KEYS = /* @__PURE__ */ new Set(["tabId", "teamId", "cwd", "role"]);
+var EDITABLE_PATCH_KEYS = /* @__PURE__ */ new Set([
+  "displayName",
+  "summary",
+  "basePrompt",
+  "systemPrompt",
+  "customPrompt",
+  "promptMode",
+  "readOnly",
+  "toolPolicy",
+  "allow",
+  "deny",
+  "model",
+  "context",
+  "params",
+  "budgets",
+  "targets"
+]);
+var byteLength = (text) => unescape(encodeURIComponent(text)).length;
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function assertAllowedKeys(obj, allowed, label) {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) throw new Error(`unknown ${label} field: ${key}`);
+  }
+}
+function bundledHarnessBase() {
+  return profiles_data_default.harnessBase;
+}
+function bundledProfileDefinitions() {
+  return profiles_data_default.profiles.map((p) => {
+    const { context: rawContext, ...rest } = p;
+    return {
+      ...rest,
+      source: "bundled",
+      promptMode: p.promptMode,
+      ...rawContext ? { context: { ...rawContext } } : {},
+      tools: {
+        policy: p.tools.policy,
+        allow: [...p.tools.allow],
+        deny: [...p.tools.deny ?? []]
+      },
+      budgets: { ...p.budgets },
+      ...p.targets ? {
+        targets: Object.fromEntries(
+          Object.entries(p.targets).map(([k, v]) => [k, [...v]])
+        )
+      } : {}
+    };
+  });
+}
+function parseExternalToolRef(name) {
+  const plugin = PLUGIN_TOOL_RE.exec(name);
+  if (plugin) {
+    if (RESERVED_PLUGIN_SUBCOMMANDS.has(plugin[1])) return null;
+    return { kind: "plugin", pluginId: plugin[1], verb: plugin[2], toolName: name };
+  }
+  const bp = BLUEPRINT_TOOL_RE.exec(name);
+  if (bp) return { kind: "blueprint", ref: bp[1], toolName: name };
+  const mcp = MCP_TOOL_RE.exec(name);
+  if (mcp) return { kind: "mcp", name: mcp[1], toolName: name };
+  return null;
+}
+function isValidToolEntry(name, allowWildcard = false) {
+  if (typeof name !== "string" || !name) return false;
+  if (allowWildcard && name === "*") return true;
+  return BUILTIN_TOOL_RE.test(name) || parseExternalToolRef(name) !== null;
+}
+function isValidSpecializationSource(source) {
+  if (typeof source !== "string") return false;
+  return source === "bundled" || source === "team" || PLUGIN_SOURCE_RE.test(source);
+}
+function validateSessionIdentity(raw) {
+  if (!isPlainObject(raw)) throw new Error("invalid session identity");
+  assertAllowedKeys(raw, IDENTITY_KEYS, "identity");
+  if (typeof raw.tabId !== "string" || !raw.tabId || raw.tabId.length > 256 || /[\x00-\x1f]/.test(raw.tabId)) {
+    throw new Error("invalid identity tabId");
+  }
+  if (typeof raw.cwd !== "string" || !raw.cwd || byteLength(raw.cwd) > 4096 || /[\x00-\x1f]/.test(raw.cwd)) {
+    throw new Error("invalid identity cwd");
+  }
+  if (raw.teamId !== void 0 && (typeof raw.teamId !== "string" || !raw.teamId || raw.teamId.length > 256 || /[\x00-\x1f]/.test(raw.teamId))) {
+    throw new Error("invalid identity teamId");
+  }
+  if (raw.role !== void 0 && (typeof raw.role !== "string" || !raw.role || raw.role.length > 128 || /[\x00-\x1f]/.test(raw.role))) {
+    throw new Error("invalid identity role");
+  }
+  return {
+    tabId: raw.tabId,
+    cwd: raw.cwd,
+    ...raw.teamId !== void 0 ? { teamId: raw.teamId } : {},
+    ...raw.role !== void 0 ? { role: raw.role } : {}
+  };
+}
+function validateSpecializationContext(raw) {
+  if (!isPlainObject(raw)) throw new Error("invalid specialization context");
+  assertAllowedKeys(raw, CONTEXT_KEYS, "context");
+  if (raw.mode !== "compact" && raw.mode !== "limited") {
+    throw new Error("invalid context mode");
+  }
+  if (raw.windowTokens !== void 0 && (!Number.isSafeInteger(raw.windowTokens) || raw.windowTokens <= 0 || raw.windowTokens > 1e7)) {
+    throw new Error("invalid context windowTokens");
+  }
+  if (raw.compactThreshold !== void 0 && (typeof raw.compactThreshold !== "number" || !Number.isFinite(raw.compactThreshold) || raw.compactThreshold <= 0 || raw.compactThreshold >= 1)) {
+    throw new Error("invalid context compactThreshold");
+  }
+  if (raw.reserveOutputTokens !== void 0 && (!Number.isSafeInteger(raw.reserveOutputTokens) || raw.reserveOutputTokens <= 0 || raw.reserveOutputTokens > 1e7)) {
+    throw new Error("invalid context reserveOutputTokens");
+  }
+  if (raw.windowTokens !== void 0 && raw.reserveOutputTokens !== void 0 && raw.reserveOutputTokens >= raw.windowTokens) {
+    throw new Error("context reserveOutputTokens must be smaller than windowTokens");
+  }
+  if (raw.keepRecentTurns !== void 0 && (!Number.isSafeInteger(raw.keepRecentTurns) || raw.keepRecentTurns < 0)) {
+    throw new Error("invalid context keepRecentTurns");
+  }
+  if (raw.pinnedState !== void 0 && (typeof raw.pinnedState !== "string" || byteLength(raw.pinnedState) > 32768)) {
+    throw new Error("invalid context pinnedState");
+  }
+  if (raw.pinInitialUserTurn !== void 0 && typeof raw.pinInitialUserTurn !== "boolean") {
+    throw new Error("invalid context pinInitialUserTurn");
+  }
+  if (raw.compactInstructions !== void 0 && (typeof raw.compactInstructions !== "string" || !raw.compactInstructions.trim() || raw.compactInstructions.includes("\0") || byteLength(raw.compactInstructions) > 4096)) {
+    throw new Error("invalid context compactInstructions");
+  }
+  return raw;
+}
+function validateVerifiedPluginVerb(entry) {
+  if (!isPlainObject(entry)) throw new Error("invalid verified plugin verb");
+  assertAllowedKeys(entry, VERIFIED_PLUGIN_VERB_KEYS, "pluginVerb");
+  if (typeof entry.plugin !== "string" || !ID_RE.test(entry.plugin) || RESERVED_PLUGIN_SUBCOMMANDS.has(entry.plugin)) {
+    throw new Error("invalid plugin verb plugin id");
+  }
+  if (typeof entry.verb !== "string" || !ID_RE.test(entry.verb)) {
+    throw new Error("invalid plugin verb name");
+  }
+  if (typeof entry.usage !== "string" || entry.usage.length > 512) {
+    throw new Error("invalid plugin verb usage");
+  }
+  if (typeof entry.readOnly !== "boolean") {
+    throw new Error("invalid plugin verb readOnly");
+  }
+  return {
+    plugin: entry.plugin,
+    verb: entry.verb,
+    usage: entry.usage,
+    readOnly: entry.readOnly
+  };
+}
+function validateSpecialization(raw) {
+  if (!isPlainObject(raw)) throw new Error("invalid specialization");
+  assertAllowedKeys(raw, SPECIALIZATION_KEYS, "specialization");
+  if (typeof raw.id !== "string" || !ID_RE.test(raw.id)) throw new Error("invalid specialization id");
+  if (raw.harness !== "rotterdom") throw new Error(`unsupported specialization harness: ${String(raw.harness)}`);
+  if (!isValidSpecializationSource(raw.source)) throw new Error(`invalid specialization source: ${String(raw.source)}`);
+  if (raw.revision !== void 0 && (!Number.isSafeInteger(raw.revision) || raw.revision <= 0)) {
+    throw new Error("invalid specialization revision");
+  }
+  if (raw.displayName !== void 0 && (typeof raw.displayName !== "string" || !raw.displayName || raw.displayName.length > 128)) {
+    throw new Error("invalid specialization displayName");
+  }
+  if (raw.summary !== void 0 && (typeof raw.summary !== "string" || raw.summary.length > 1024)) {
+    throw new Error("invalid specialization summary");
+  }
+  if (raw.basePrompt !== void 0 && (typeof raw.basePrompt !== "string" || byteLength(raw.basePrompt) > 128 * 1024)) {
+    throw new Error("invalid specialization basePrompt");
+  }
+  if (raw.promptMode !== void 0 && raw.promptMode !== "normal" && raw.promptMode !== "full_custom") {
+    throw new Error("invalid specialization promptMode");
+  }
+  if (raw.context !== void 0) validateSpecializationContext(raw.context);
+  let allowTools = [];
+  if (raw.tools !== void 0) {
+    if (!isPlainObject(raw.tools)) throw new Error("invalid specialization tools");
+    assertAllowedKeys(raw.tools, TOOLS_KEYS, "specialization.tools");
+    if (raw.tools.policy !== "default" && raw.tools.policy !== "exclusive") {
+      throw new Error("invalid specialization tools.policy");
+    }
+    if (!Array.isArray(raw.tools.allow) || raw.tools.allow.some((t) => !isValidToolEntry(t, false))) {
+      throw new Error("invalid specialization tools.allow");
+    }
+    if (raw.tools.deny !== void 0 && (!Array.isArray(raw.tools.deny) || raw.tools.deny.some((t) => !isValidToolEntry(t, true)))) {
+      throw new Error("invalid specialization tools.deny");
+    }
+    allowTools = raw.tools.allow;
+  }
+  let verifiedPluginVerbs = null;
+  if (raw.pluginVerbs !== void 0) {
+    if (!Array.isArray(raw.pluginVerbs)) throw new Error("invalid specialization pluginVerbs");
+    verifiedPluginVerbs = /* @__PURE__ */ new Set();
+    for (const item of raw.pluginVerbs) {
+      const normalized = validateVerifiedPluginVerb(item);
+      verifiedPluginVerbs.add(`plugin:${normalized.plugin}:${normalized.verb}`);
+    }
+  }
+  for (const name of allowTools) {
+    const ref = parseExternalToolRef(name);
+    if (ref?.kind === "plugin" && (!verifiedPluginVerbs || !verifiedPluginVerbs.has(name))) {
+      throw new Error(`unverified plugin tool in specialization: ${name}`);
+    }
+  }
+  return raw;
+}
+function resolvePromptMode(sessionMode, specializationMode, profileDefault = "normal") {
+  const mode = sessionMode ?? specializationMode ?? profileDefault;
+  if (mode !== "normal" && mode !== "full_custom") throw new Error("invalid prompt mode");
+  return mode;
+}
+var DEFAULT_FS_WRITERS = /* @__PURE__ */ new Set(["shell", "write_file", "edit_file"]);
+function resolveEffectiveTools(input) {
+  if (input.decisionOnly) return [];
+  if (input.deny.includes("*")) return [];
+  const denySet = new Set(input.deny);
+  const fsWriters = input.filesystemWriters ?? DEFAULT_FS_WRITERS;
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const name of input.allow) {
+    if (seen.has(name) || denySet.has(name)) continue;
+    if (input.knownBuiltIns.has(name)) {
+      if (input.readOnly && input.builtInWriters.has(name)) continue;
+      if (input.rootWritable === false && fsWriters.has(name)) continue;
+      const domios = input.domiosMeta?.get(name);
+      if (domios) {
+        if (domios.target && !input.targets?.[domios.target]?.length) continue;
+        if (domios.effect === "write" && (input.rootWritable === false || denySet.has("shell"))) continue;
+      }
+      seen.add(name);
+      out.push(name);
+      continue;
+    }
+    const ref = parseExternalToolRef(name);
+    if (!ref || ref.kind !== "plugin") continue;
+    const verbDecl = input.pluginVerbs?.get(name);
+    if (!verbDecl) continue;
+    if (input.readOnly && !verbDecl.readOnly) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
+}
+function indexPluginVerbs(entries) {
+  const map = /* @__PURE__ */ new Map();
+  if (!entries) return map;
+  for (const raw of entries) {
+    const desc = validateVerifiedPluginVerb(raw);
+    map.set(`plugin:${desc.plugin}:${desc.verb}`, desc);
+  }
+  return map;
+}
+function externalToolOpenAiSpec(name, verbDecl) {
+  const ref = parseExternalToolRef(name);
+  if (!ref || ref.kind !== "plugin") throw new Error(`unsupported external tool schema: ${name}`);
+  const description = verbDecl?.usage ? `Invoke installed Domios plugin '${ref.pluginId}' verb '${ref.verb}' (${verbDecl.usage}) under the owning plugin's grants and policy.` : `Invoke installed Domios plugin '${ref.pluginId}' verb '${ref.verb}' under the owning plugin's grants and policy.`;
+  return {
+    type: "function",
+    function: {
+      name,
+      description,
+      parameters: {
+        type: "object",
+        properties: {
+          args: {
+            type: "array",
+            items: { type: "string" },
+            description: "Positional or flag arguments passed directly as argv to the owning plugin."
+          },
+          body: {
+            type: "string",
+            description: "Optional payload delivered on stdin via --from-pad -."
+          }
+        },
+        required: [],
+        additionalProperties: false
+      }
+    }
+  };
+}
+function assertSafePluginArg(value, label) {
+  if (value.includes("\0") || value.length > 32768) {
+    throw new Error(`invalid external tool argument: ${label}`);
+  }
+  if (RESERVED_BODY_FLAGS.has(value) || value.startsWith("--from-pad=") || value.startsWith("--from-file=") || value.startsWith("--stdin=")) {
+    throw new Error(`forbidden body-source flag in external tool argument: ${label}`);
   }
   return value;
 }
-function resolve(id, model, systemPrompt) {
-  const s = settings();
-  const p = s.profiles.find((p2) => p2.id === (id || s.defaultProfile));
-  if (!p) throw new Error("unknown profile");
-  const profile = {
-    ...p,
-    model: model || p.model,
-    systemPrompt: systemPrompt === void 0 ? p.systemPrompt : systemPrompt
-  };
-  const endpoint = s.endpoints.find((e) => e.id === p.endpoint);
-  if (!endpoint || typeof endpoint.baseUrl !== "string" || !Array.isArray(endpoint.models)) throw new Error("unknown or invalid endpoint");
-  if (!profile.model || typeof profile.systemPrompt !== "string" || typeof profile.root !== "string" || !/^(\/|[A-Za-z]:[\\/])/.test(profile.root) || !Array.isArray(profile.allow) || !Array.isArray(profile.deny)) throw new Error("invalid profile");
-  for (const [key, ceiling] of [["tokens", 1e6], ["turns", 100], ["deadlineMs", 36e5]]) {
-    const budget = profile.budgets?.[key];
-    if (!Number.isInteger(budget) || budget <= 0 || budget > ceiling) throw new Error(`invalid ${key} budget`);
+function buildExternalPluginArgs(toolName, rawArgs) {
+  const ref = parseExternalToolRef(toolName);
+  if (!ref || ref.kind !== "plugin") throw new Error(`unsupported external tool: ${toolName}`);
+  if (!isPlainObject(rawArgs)) throw new Error("arguments must be an object");
+  for (const key of Object.keys(rawArgs)) {
+    if (key !== "args" && key !== "body") throw new Error(`unknown external tool argument: ${key}`);
   }
-  if (profile.params) {
-    for (const [key, value] of Object.entries(profile.params)) {
-      if (!["temperature", "top_p", "seed"].includes(key) || typeof value !== "number" || !Number.isFinite(value) || key === "temperature" && (value < 0 || value > 2) || key === "top_p" && (value < 0 || value > 1) || key === "seed" && !Number.isInteger(value)) throw new Error("invalid sampling parameter");
+  const args = ["--json", "plugin", ref.pluginId, ref.verb];
+  let stdin;
+  if (rawArgs.args !== void 0) {
+    if (!Array.isArray(rawArgs.args) || rawArgs.args.length > 64) throw new Error("invalid args array");
+    for (const item of rawArgs.args) {
+      if (typeof item !== "string") throw new Error("external tool args must be strings");
+      args.push(assertSafePluginArg(item, "args"));
     }
   }
-  return { profile, endpoint };
+  if (rawArgs.body !== void 0) {
+    if (typeof rawArgs.body !== "string" || rawArgs.body.includes("\0") || rawArgs.body.length > 32768) {
+      throw new Error("invalid body argument");
+    }
+    args.push("--from-pad", "-");
+    stdin = rawArgs.body;
+  }
+  return stdin === void 0 ? { args } : { args, stdin };
+}
+function assertNoSecretFields(value, path = "payload") {
+  if (!value || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) assertNoSecretFields(value[i], `${path}[${i}]`);
+    return;
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    if (SECRET_FIELD_RE.test(key)) throw new Error(`secret fields are forbidden in profile data: ${path}.${key}`);
+    assertNoSecretFields(entry, `${path}.${key}`);
+  }
+}
+function validateProfileRevisionPatch(current, rawPatch, knownBuiltIns) {
+  if (current.source !== "user") {
+    throw new Error(`cannot modify ${current.source} profile; only user profiles are editable`);
+  }
+  if (!isPlainObject(rawPatch)) throw new Error("profile update payload must be an object");
+  assertNoSecretFields(rawPatch);
+  assertAllowedKeys(rawPatch, EDITABLE_PATCH_KEYS, "profile update");
+  if (!Object.keys(rawPatch).length) throw new Error("empty profile update");
+  const patch = rawPatch;
+  if (patch.displayName !== void 0 && (typeof patch.displayName !== "string" || !patch.displayName || patch.displayName.length > 128)) {
+    throw new Error("invalid displayName");
+  }
+  if (patch.summary !== void 0 && (typeof patch.summary !== "string" || patch.summary.length > 1024)) {
+    throw new Error("invalid summary");
+  }
+  for (const field of ["basePrompt", "systemPrompt", "customPrompt"]) {
+    const val = patch[field];
+    if (val !== void 0 && (typeof val !== "string" || byteLength(val) > 256 * 1024)) {
+      throw new Error(`invalid ${field}`);
+    }
+  }
+  if (patch.promptMode !== void 0 && patch.promptMode !== "normal" && patch.promptMode !== "full_custom") {
+    throw new Error("invalid promptMode");
+  }
+  if (patch.readOnly !== void 0) {
+    if (typeof patch.readOnly !== "boolean") throw new Error("invalid readOnly");
+    if (current.readOnly && patch.readOnly === false) {
+      throw new Error("privilege broadening refused: cannot disable readOnly");
+    }
+  }
+  if (patch.toolPolicy !== void 0) {
+    if (patch.toolPolicy !== "default" && patch.toolPolicy !== "exclusive") throw new Error("invalid toolPolicy");
+    if (current.toolPolicy === "exclusive" && patch.toolPolicy === "default") {
+      throw new Error("privilege broadening refused: cannot widen exclusive toolPolicy");
+    }
+  }
+  if (patch.allow !== void 0) {
+    if (!Array.isArray(patch.allow) || patch.allow.some((t) => typeof t !== "string" || !isValidToolEntry(t, false))) {
+      throw new Error("invalid allow list");
+    }
+    const existingAllow = new Set(current.allow);
+    for (const tool of patch.allow) {
+      if (!existingAllow.has(tool)) {
+        throw new Error(`privilege broadening refused: cannot add tool '${tool}'`);
+      }
+      if (!knownBuiltIns.has(tool) && !parseExternalToolRef(tool)) {
+        throw new Error(`unknown tool in allow list: ${tool}`);
+      }
+    }
+  }
+  if (patch.deny !== void 0) {
+    if (!Array.isArray(patch.deny) || patch.deny.some((t) => typeof t !== "string" || !isValidToolEntry(t, true))) {
+      throw new Error("invalid deny list");
+    }
+    const nextDeny = new Set(patch.deny);
+    for (const existing of current.deny) {
+      if (!nextDeny.has(existing)) {
+        throw new Error(`privilege broadening refused: cannot remove denied tool '${existing}'`);
+      }
+    }
+  }
+  if (patch.context !== void 0) validateSpecializationContext(patch.context);
+  if (patch.budgets !== void 0) {
+    if (!isPlainObject(patch.budgets)) throw new Error("invalid budgets");
+    const limits = {
+      tokens: current.budgets.tokens,
+      turns: current.budgets.turns,
+      deadlineMs: current.budgets.deadlineMs
+    };
+    for (const [k, v] of Object.entries(patch.budgets)) {
+      if (!(k in limits)) throw new Error(`unknown budget field: ${k}`);
+      if (typeof v !== "number" || !Number.isInteger(v) || v <= 0) throw new Error(`invalid ${k} budget`);
+      if (v > limits[k]) throw new Error(`privilege broadening refused: cannot increase ${k} budget`);
+    }
+  }
+  if (patch.params !== void 0) {
+    if (!isPlainObject(patch.params)) throw new Error("invalid params");
+    for (const [key, value] of Object.entries(patch.params)) {
+      if (key === "enable_thinking") {
+        if (typeof value !== "boolean") throw new Error("invalid thinking parameter");
+        continue;
+      }
+      if (!["temperature", "top_p", "seed"].includes(key) || typeof value !== "number" || !Number.isFinite(value) || key === "temperature" && (value < 0 || value > 2) || key === "top_p" && (value < 0 || value > 1) || key === "seed" && !Number.isInteger(value)) {
+        throw new Error("invalid sampling parameter");
+      }
+    }
+  }
+  if (patch.targets !== void 0) {
+    if (!isPlainObject(patch.targets)) throw new Error("invalid targets");
+    const allowedKinds = /* @__PURE__ */ new Set(["tabs", "plans", "blueprints", "providers", "memoryAreas"]);
+    for (const [kind, values] of Object.entries(patch.targets)) {
+      if (!allowedKinds.has(kind)) throw new Error(`unknown target kind: ${kind}`);
+      if (!Array.isArray(values) || values.length > 128 || values.some((v) => typeof v !== "string" || !v || v.startsWith("-") || /[\x00-\x1f]/.test(v))) {
+        throw new Error(`invalid target list: ${kind}`);
+      }
+      const existingTargets = current.targets?.[kind] ?? [];
+      const existingSet = new Set(existingTargets);
+      for (const v of values) {
+        if (!existingSet.has(v)) {
+          throw new Error(`privilege broadening refused: cannot add target '${v}' to ${kind}`);
+        }
+      }
+    }
+  }
+  if (patch.model !== void 0 && (typeof patch.model !== "string" || !patch.model || patch.model.length > 256)) {
+    throw new Error("invalid model");
+  }
+  return patch;
+}
+function* revisionsFilePath() {
+  const manifest = host.manifestJson();
+  const pluginId = manifest ? JSON.parse(manifest).id : null;
+  if (typeof pluginId !== "string" || !/^[a-z0-9_-]{1,64}$/.test(pluginId)) {
+    throw new Error("Host plugin identity is unavailable");
+  }
+  const dir = stateDir(host.dataDir(), pluginId);
+  if (!dir || !(yield* host.io.fs.makeDirs(dir))) throw new Error("profile revision directory unavailable");
+  return `${dir}/profile-revisions.json`;
+}
+function* loadProfileRevisions() {
+  const file = yield* revisionsFilePath();
+  const raw = yield* host.io.fs.readFile(file);
+  if (raw === null) return {};
+  const parsed = JSON.parse(raw);
+  if (!isPlainObject(parsed)) throw new Error("invalid profile revisions store");
+  return parsed;
+}
+function mergeEditableProfilePatch(prev, next) {
+  if (!prev) return { ...next };
+  return {
+    ...prev,
+    ...next,
+    ...prev.params || next.params ? { params: { ...prev.params ?? {}, ...next.params ?? {} } } : {},
+    ...prev.budgets || next.budgets ? { budgets: { ...prev.budgets ?? {}, ...next.budgets ?? {} } } : {},
+    ...prev.targets || next.targets ? { targets: { ...prev.targets ?? {}, ...next.targets ?? {} } } : {}
+  };
+}
+function* saveProfileRevision(record) {
+  const file = yield* revisionsFilePath();
+  const lock = yield* host.io.fs.lockFile(file);
+  if (!lock) throw new Error("profile revision lock unavailable");
+  try {
+    const raw = yield* host.io.fs.readFile(file);
+    const all = raw === null ? {} : JSON.parse(raw);
+    const prior = all[record.id];
+    all[record.id] = {
+      ...record,
+      patch: mergeEditableProfilePatch(prior?.patch, record.patch)
+    };
+    if (!(yield* host.io.fs.writeFileAtomic(file, JSON.stringify(all)))) {
+      throw new Error("profile revision persistence failed");
+    }
+  } finally {
+    yield* host.io.fs.unlockFile(lock);
+  }
+}
+
+// rotterdom/src/toolspec.ts
+var TOOL_SPECS = [
+  {
+    name: "shell",
+    description: "Run a shell command in the profile root (or root-relative cwd). Always pass a short description of what and why. Never use sleep, Start-Sleep, or polling loops to wait for other agents or replies \u2014 end your turn instead so Domios wakes you when they arrive. Do not use shell for file reads/writes/edits inside the project root; use read_file, write_file, edit_file, glob, or search instead.",
+    required: ["command"],
+    optional: ["description", "cwd", "timeout_ms"],
+    types: { timeout_ms: "integer" },
+    effect: "write"
+  },
+  {
+    name: "read_file",
+    description: "Read a bounded UTF-8 file under the profile root or your own agent pad (`pad:<name>` or `<padDir>/<name>`). Use optional 1-indexed offset and limit to read a specific line range with line numbers.",
+    required: ["path"],
+    optional: ["offset", "limit", "numbered"],
+    types: { offset: "integer", limit: "integer", numbered: "boolean" },
+    effect: "read"
+  },
+  {
+    name: "write_file",
+    description: "Create or replace a file under the profile root or your own agent pad (`pad:<name>` or `<padDir>/<name>`). Prefer this over shell for creating or rewriting files. Keep each write_file payload compact (split large batches or scripts into smaller files instead of one huge tool call). Optional expected checks current content before writing.",
+    required: ["path", "content"],
+    optional: ["expected"],
+    effect: "write"
+  },
+  {
+    name: "edit_file",
+    description: "Edit a file under the profile root or your own agent pad atomically. Pass either {old, new, replace_all?} for a single replacement or {edits: [{old, new, replace_all?}]} for multiple replacements in one call. Prefer this over shell.",
+    required: ["path"],
+    optional: ["old", "new", "replace_all", "edits", "expected"],
+    types: { replace_all: "boolean", edits: "edits" },
+    effect: "write"
+  },
+  { name: "glob", description: "List files matching a root-relative glob (*, **, ?).", required: ["pattern"], effect: "read" },
+  {
+    name: "search",
+    description: "Search root-confined files for literal text or a regular expression (regex: true), with optional glob pattern, case_insensitive, and context lines (0-5).",
+    required: ["text"],
+    optional: ["pattern", "regex", "case_insensitive", "context"],
+    types: { regex: "boolean", case_insensitive: "boolean", context: "integer" },
+    effect: "read"
+  },
+  { name: "identify", description: "Identify this Domios instance.", required: [], effect: "read", domios: true },
+  { name: "tab_list", description: "List Domios tabs.", required: [], effect: "read", domios: true },
+  { name: "plan_list", description: "List Domios plans in this workspace.", required: [], effect: "read", domios: true },
+  { name: "mem_search", description: "Search Domios memory.", required: ["query"], effect: "read", domios: true },
+  { name: "blueprint_list", description: "List this caller's Blueprints.", required: [], effect: "read", domios: true },
+  { name: "tab_read", description: "Read a profile-approved tab.", required: ["tab"], effect: "read", domios: true, target: "tabs" },
+  { name: "tab_describe", description: "Describe a profile-approved tab.", required: ["tab", "description"], effect: "write", domios: true, target: "tabs" },
+  { name: "send", description: "Send a message to a profile-approved agent tab. After sending, end your turn to wait for the reply \u2014 never sleep or poll.", required: ["tab", "text"], effect: "write", domios: true, target: "tabs" },
+  { name: "plan_report", description: "Report to a profile-approved plan.", required: ["plan", "text"], effect: "write", domios: true, target: "plans" },
+  { name: "report", description: "Report to this agent's assigned parent and task.", required: ["text"], effect: "write", domios: true },
+  { name: "blueprint_input", description: "Submit text to a profile-approved Blueprint.", required: ["blueprint", "text"], effect: "write", domios: true, target: "blueprints" },
+  { name: "blueprint_stop", description: "Stop a profile-approved Blueprint.", required: ["blueprint"], effect: "write", domios: true, target: "blueprints" },
+  { name: "agent_list", description: "Read this caller's durable agent ledger.", required: [], effect: "read", domios: true },
+  { name: "agent_inspect", description: "Inspect one approved agent tab.", required: ["tab"], effect: "read", domios: true, target: "tabs" },
+  { name: "agent_compact", description: "Request compaction of an approved agent tab. Daemon authority still applies.", required: ["tab"], effect: "write", domios: true, target: "tabs" },
+  { name: "agent_spawn", description: "Spawn an approved provider in this caller's workspace with an exact task and description. After spawning, end your turn \u2014 Domios delivers the worker's report into your next turn; never sleep or poll.", required: ["provider", "task", "description"], optional: ["model"], effect: "write", domios: true, target: "providers" },
+  { name: "plan_get", description: "Read a profile-approved Domios plan.", required: ["plan"], effect: "read", domios: true, target: "plans" },
+  { name: "mem_get", description: "Read one memory item available to this caller.", required: ["id"], effect: "read", domios: true },
+  { name: "mem_save", description: "Save an explicitly requested fact or note in an approved memory area.", required: ["kind", "area", "title", "text"], effect: "write", domios: true, target: "memoryAreas", values: { kind: ["fact", "note"] } },
+  { name: "notify", description: "Notify this caller's owner with an approved message. An uncertain outcome must never be retried.", required: ["title", "text"], optional: ["level", "severity"], effect: "write", domios: true, values: { level: ["verbose", "action_needed", "failure"], severity: ["info", "warning", "error"] } }
+];
+var BUILTIN_TOOL_NAMES = new Set(TOOL_SPECS.map((t) => t.name));
+var BUILTIN_WRITER_NAMES = new Set(TOOL_SPECS.filter((t) => t.effect === "write").map((t) => t.name));
+function checkToolArgs(name, raw) {
+  const spec = TOOL_SPECS.find((t) => t.name === name);
+  if (!spec) throw new Error(`unknown tool: ${name}`);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("arguments must be an object");
+  const args = raw;
+  const allowedKeys = [...spec.required, ...spec.optional || []];
+  for (const key of Object.keys(args)) {
+    if (!allowedKeys.includes(key)) throw new Error(`invalid argument: ${key}`);
+    const kind = spec.types?.[key] ?? "string";
+    const val = args[key];
+    if (kind === "string") {
+      if (typeof val !== "string") throw new Error(`invalid argument: ${key}`);
+      const limit = ["content", "expected", "old", "new"].includes(key) ? 128 * 1024 : key === "query" ? 4096 : 32768;
+      if (val.length > limit || val.includes("\0")) throw new Error(`argument exceeds limit: ${key}`);
+      if (spec.values?.[key] && !spec.values[key].includes(val)) throw new Error(`invalid ${key}`);
+    } else if (kind === "integer") {
+      if (typeof val !== "number" || !Number.isInteger(val)) throw new Error(`invalid argument: ${key}`);
+    } else if (kind === "boolean") {
+      if (typeof val !== "boolean") throw new Error(`invalid argument: ${key}`);
+    } else if (kind === "edits") {
+      if (!Array.isArray(val) || val.length === 0 || val.length > 64) throw new Error(`invalid argument: ${key}`);
+      for (const item of val) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`invalid argument: ${key}`);
+        const op = item;
+        for (const k of Object.keys(op)) {
+          if (!["old", "new", "replace_all"].includes(k)) throw new Error(`invalid argument: ${key}.${k}`);
+        }
+        if (typeof op.old !== "string" || typeof op.new !== "string") throw new Error(`invalid argument: ${key}`);
+        if (op.replace_all !== void 0 && typeof op.replace_all !== "boolean") throw new Error(`invalid argument: ${key}.replace_all`);
+        if (op.old.length > 128 * 1024 || op.new.length > 128 * 1024 || op.old.includes("\0") || op.new.includes("\0")) {
+          throw new Error(`argument exceeds limit: ${key}`);
+        }
+      }
+    }
+  }
+  for (const key of spec.required) {
+    if (args[key] === void 0) throw new Error(`missing argument: ${key}`);
+  }
+  if (name === "edit_file") {
+    const hasSingle = typeof args.old === "string" && typeof args.new === "string";
+    const hasBatch = Array.isArray(args.edits) && args.edits.length > 0;
+    if (!hasSingle && !hasBatch) throw new Error("missing argument: old/new or edits");
+    if (hasSingle && hasBatch) throw new Error("invalid argument: pass either old/new or edits, not both");
+  }
+  return args;
+}
+function paramSchema(spec, key) {
+  const kind = spec.types?.[key] ?? "string";
+  if (kind === "integer") return { type: "integer" };
+  if (kind === "boolean") return { type: "boolean" };
+  if (kind === "edits") {
+    return {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          old: { type: "string" },
+          new: { type: "string" },
+          replace_all: { type: "boolean" }
+        },
+        required: ["old", "new"],
+        additionalProperties: false
+      }
+    };
+  }
+  return { type: "string", ...spec.values?.[key] ? { enum: spec.values[key] } : {} };
+}
+function openAiTools(names, profile) {
+  const verbMap = indexPluginVerbs(profile?.pluginVerbs);
+  const out = [];
+  for (const spec of TOOL_SPECS) {
+    if (!names.includes(spec.name)) continue;
+    out.push({
+      type: "function",
+      function: {
+        name: spec.name,
+        description: spec.description,
+        parameters: {
+          type: "object",
+          properties: Object.fromEntries(
+            [...spec.required, ...spec.optional || []].map((k) => [k, paramSchema(spec, k)])
+          ),
+          required: spec.required,
+          additionalProperties: false
+        }
+      }
+    });
+  }
+  for (const name of names) {
+    if (BUILTIN_TOOL_NAMES.has(name)) continue;
+    const ref = parseExternalToolRef(name);
+    if (ref?.kind === "plugin") {
+      out.push(externalToolOpenAiSpec(name, verbMap.get(name)));
+    }
+  }
+  return out;
+}
+function isEffectful(name, profile) {
+  const builtIn = TOOL_SPECS.find((tool) => tool.name === name);
+  if (builtIn) return builtIn.effect === "write";
+  const ref = parseExternalToolRef(name);
+  if (ref?.kind === "plugin") {
+    const verb = indexPluginVerbs(profile?.pluginVerbs).get(name);
+    return verb ? !verb.readOnly : true;
+  }
+  return false;
+}
+function canonicalToolArgs(name, raw, ownTabId) {
+  const args = { ...checkToolArgs(name, raw) };
+  if (name === "notify") {
+    args.level || (args.level = "verbose");
+    args.severity || (args.severity = "info");
+  }
+  const spec = TOOL_SPECS.find((tool) => tool.name === name);
+  if (spec?.target === "tabs" && args.tab === "self" && ownTabId) args.tab = ownTabId;
+  return Object.fromEntries(Object.keys(args).sort().map((key) => [key, args[key]]));
+}
+
+// rotterdom/src/prompt.ts
+var byteLength2 = (text) => unescape(encodeURIComponent(text)).length;
+function withPromptSettings(profile, settings2) {
+  const next = { ...profile, ...settings2 };
+  if (next.promptMode !== void 0 && next.promptMode !== "normal" && next.promptMode !== "full_custom") {
+    throw new Error("invalid prompt mode");
+  }
+  for (const fragment of [next.basePrompt, next.systemPrompt, next.hostContext, next.customPrompt]) {
+    if (fragment !== void 0 && (typeof fragment !== "string" || byteLength2(fragment) > 256 * 1024)) {
+      throw new Error("system context exceeds limit");
+    }
+  }
+  return next;
+}
+function buildIdentityLine(profile) {
+  const tab = profile.identity?.tabId ?? profile.ownTab?.id ?? "unbound task";
+  const cwd = profile.identity?.cwd ?? profile.root;
+  const parts = [`Harness: Rotterdom.`, `Domios tab: ${tab}.`];
+  if (profile.identity?.teamId) parts.push(`Team: ${profile.identity.teamId}.`);
+  if (profile.identity?.role) parts.push(`Role: ${profile.identity.role}.`);
+  parts.push(`Project root: ${cwd}.`, `Model: ${profile.model}.`);
+  return parts.join(" ");
+}
+function buildPolicyLine(profile) {
+  const policyMode = profile.toolPolicy ?? "default";
+  const access = profile.readOnly ? "read-only" : "read-write";
+  return `Policy: mode=${policyMode}, access=${access}, budgets=(tokens=${profile.budgets.tokens}, turns=${profile.budgets.turns}, deadlineMs=${profile.budgets.deadlineMs}).`;
+}
+function composedPrompt(profile, offered) {
+  profile = withPromptSettings(profile, {});
+  const custom = profile.customPrompt ?? profile.systemPrompt;
+  if (profile.promptMode === "full_custom") {
+    const fullText = profile.customPrompt ?? profile.basePrompt ?? profile.systemPrompt;
+    const layer = {
+      name: "full_custom",
+      bytes: byteLength2(fullText),
+      chars: fullText.length,
+      text: fullText
+    };
+    return { text: fullText, layers: [layer] };
+  }
+  const projectContext = typeof profile.context === "string" ? profile.context : "";
+  const cwd = profile.identity?.cwd ?? profile.root;
+  if (byteLength2(profile.systemPrompt) > 256 * 1024 || byteLength2(cwd) > 4096 || byteLength2(projectContext) > 16384) {
+    throw new Error("system context exceeds limit");
+  }
+  const harnessBase = bundledHarnessBase();
+  const guidance = harnessBase.toolGuidance;
+  const builtInTools = TOOL_SPECS.filter((tool) => offered.includes(tool.name));
+  const verbMap = indexPluginVerbs(profile.pluginVerbs);
+  const externalTools = offered.filter((name) => parseExternalToolRef(name)?.kind === "plugin");
+  const lines = [
+    profile.basePrompt !== void 0 ? profile.basePrompt : harnessBase.defaultBasePrompt,
+    buildIdentityLine(profile),
+    buildPolicyLine(profile)
+  ];
+  if (builtInTools.length || externalTools.length) {
+    const toolEntries = [
+      ...builtInTools.map((tool) => `${tool.name}: ${tool.description}`),
+      ...externalTools.map((name) => {
+        const verb = verbMap.get(name);
+        return verb?.usage ? `${name}: External plugin verb (${verb.usage}).` : `${name}: External plugin verb executed under the owning plugin's grants.`;
+      })
+    ];
+    lines.push("Available tools:", ...toolEntries);
+    lines.push(guidance.withTools);
+  } else {
+    lines.push(guidance.withoutTools);
+  }
+  if (offered.includes("read_file")) lines.push(guidance.readFile);
+  if (offered.includes("write_file") || offered.includes("edit_file")) lines.push(guidance.writeOrEdit);
+  if (offered.includes("shell")) {
+    lines.push(guidance.shell);
+    if (typeof host !== "undefined" && typeof host.platform === "function" && host.platform() === "windows") {
+      lines.push(
+        "Shell environment: Windows PowerShell 5.1 (not bash, not PowerShell 7). Do not use `&&` or `||` command chaining \u2014 use `;` and check `$LASTEXITCODE` or `$?`. Use PowerShell cmdlets instead of POSIX-only utilities (`head -n`, `tail -n`, `rm -rf`, `grep`)."
+      );
+    }
+  }
+  if (builtInTools.some((tool) => tool.domios)) lines.push(guidance.domios);
+  if (externalTools.length) lines.push(guidance.external);
+  if (projectContext) lines.push("Approved project context:", projectContext);
+  const base = lines.join("\n\n");
+  const fragments = [
+    { name: "base", text: base },
+    ...profile.hostContext === void 0 ? [] : [{ name: "host", text: profile.hostContext }],
+    { name: "custom", text: custom }
+  ];
+  const text = fragments.map((fragment) => fragment.text).join("\n\n");
+  if (byteLength2(text) > 288 * 1024) throw new Error("composed prompt exceeds limit");
+  return {
+    text,
+    layers: fragments.map((fragment) => ({
+      name: fragment.name,
+      bytes: byteLength2(fragment.text),
+      chars: fragment.text.length,
+      text: fragment.text
+    }))
+  };
+}
+
+// rotterdom/src/profiles.ts
+function predefinedProfiles(endpoint, model, root) {
+  return bundledProfileDefinitions().map((def) => ({
+    id: def.id,
+    name: def.displayName,
+    summary: def.summary,
+    source: "bundled",
+    revision: def.revision,
+    endpoint,
+    model,
+    root,
+    ...def.basePrompt !== void 0 ? { basePrompt: def.basePrompt } : {},
+    systemPrompt: def.systemPrompt,
+    promptMode: def.promptMode,
+    ...def.context !== void 0 ? { context: { ...def.context } } : {},
+    toolPolicy: def.tools.policy,
+    allow: [...def.tools.allow],
+    deny: [...def.tools.deny ?? []],
+    ...def.readOnly !== void 0 ? { readOnly: def.readOnly } : {},
+    budgets: { ...def.budgets },
+    ...def.targets ? { targets: { ...def.targets } } : {}
+  }));
+}
+
+// rotterdom/src/providers/types.ts
+function validateEndpointUrl(baseUrl) {
+  if (typeof baseUrl !== "string" || !/^https?:\/\/[^\s?#]+$/.test(baseUrl) || /\/\/[^/]*@/.test(baseUrl)) {
+    throw new Error("invalid endpoint URL");
+  }
+  return baseUrl.replace(/\/+$/, "");
+}
+function buildEndpointRequest(endpoint, path, key) {
+  const base = validateEndpointUrl(endpoint.baseUrl);
+  const suffix = path ? path.startsWith("/") ? path : `/${path}` : "";
+  return {
+    url: `${base}${suffix}`,
+    headers: {
+      "content-type": "application/json",
+      ...key ? { authorization: `Bearer ${key}` } : {}
+    }
+  };
+}
+function* resolveEndpointKey(endpoint) {
+  const key = endpoint.secret ? yield* ioValue({ op: "secretGet", name: endpoint.secret }) : null;
+  if (endpoint.secret && !key) throw new Error("endpoint secret unavailable");
+  return key;
+}
+function positiveInt(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+function extractContextWindow(raw) {
+  for (const field of ["context_length", "max_context_length", "max_model_len", "n_ctx"]) {
+    const parsed = positiveInt(raw[field]);
+    if (parsed !== null) return parsed;
+  }
+  const meta = raw.meta;
+  if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+    const parsed = positiveInt(meta.n_ctx_train);
+    if (parsed !== null) return parsed;
+  }
+  return null;
+}
+function parseDiscoveredModelsPayload(body) {
+  try {
+    const parsed = JSON.parse(body || "{}");
+    if (!Array.isArray(parsed.data)) return null;
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const entry of parsed.data) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const item = entry;
+      if (typeof item.id !== "string" || !item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      const displayName = typeof item.name === "string" && item.name ? item.name : item.id;
+      const contextWindow = extractContextWindow(item);
+      const capabilities = {};
+      if (typeof item.supports_tools === "boolean") capabilities.toolCalls = item.supports_tools;
+      if (typeof item.supports_streaming === "boolean") capabilities.streaming = item.supports_streaming;
+      if (typeof item.supports_reasoning === "boolean") capabilities.reasoning = item.supports_reasoning;
+      const rawCaps = item.capabilities;
+      if (rawCaps && typeof rawCaps === "object" && !Array.isArray(rawCaps)) {
+        const c = rawCaps;
+        if (typeof c.toolCalls === "boolean") capabilities.toolCalls = c.toolCalls;
+        if (typeof c.tool_calls === "boolean") capabilities.toolCalls = c.tool_calls;
+        if (typeof c.streaming === "boolean") capabilities.streaming = c.streaming;
+        if (typeof c.reasoning === "boolean") capabilities.reasoning = c.reasoning;
+      }
+      out.push({
+        id: item.id,
+        displayName,
+        contextWindow,
+        ...Object.keys(capabilities).length ? { capabilities } : {},
+        ...typeof item.group === "string" && item.group ? { group: item.group } : {},
+        ...typeof item.description === "string" && item.description ? { description: item.description } : {}
+      });
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+function declarationId(entry) {
+  return typeof entry === "string" ? entry : entry.id;
+}
+
+// rotterdom/src/providers/decisionValidation.ts
+var SUM_TOLERANCE = 1e-6;
+function isValidProbability(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+function isNonNegSafeInt(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+function validateDecisionQuestion(question) {
+  if (!question || typeof question !== "object") throw new Error("invalid decision question");
+  if (question.type === "choice") {
+    if (!question.options || typeof question.options !== "object" || Array.isArray(question.options)) {
+      throw new Error("invalid choice options");
+    }
+    if (!Object.keys(question.options).length) throw new Error("empty decision options");
+    return;
+  }
+  if (question.type === "score") {
+    if (!Array.isArray(question.levels) || !question.levels.length) {
+      throw new Error("empty score levels");
+    }
+    return;
+  }
+  if (question.type === "noul") {
+    if (question.criteria != null) {
+      if (typeof question.criteria !== "object" || typeof question.criteria.true !== "string" || typeof question.criteria.false !== "string") {
+        throw new Error("invalid noul criteria");
+      }
+    }
+    return;
+  }
+  throw new Error("unknown decision primitive");
+}
+function validateDecisionQuestions(questions) {
+  const entries = Object.entries(questions);
+  if (!entries.length) throw new Error("empty decision questions");
+  for (const [name, spec] of entries) {
+    if (!name || !spec || typeof spec.instructions !== "string") throw new Error("invalid question spec");
+    validateDecisionQuestion(spec.question);
+  }
+}
+function validateDecisionAnswer(question, value, options = {}) {
+  validateDecisionQuestion(question);
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("invalid decision answer");
+  }
+  const raw = value;
+  if (raw.type !== question.type) throw new Error("wrong decision primitive");
+  if (question.type === "noul") {
+    const key = options.noulKey ?? "p";
+    const p = raw[key];
+    if (!isValidProbability(p)) throw new Error("invalid noul probability");
+    return { type: "noul", p };
+  }
+  const labels = question.type === "choice" ? Object.keys(question.options) : question.levels.map((_, index) => String(index));
+  const rawProbs = raw.probabilities;
+  if (!rawProbs || typeof rawProbs !== "object" || Array.isArray(rawProbs)) {
+    throw new Error("invalid decision probabilities");
+  }
+  const probsObj = rawProbs;
+  const keys = Object.keys(probsObj);
+  if (keys.length !== labels.length) throw new Error("mismatched decision probability buckets");
+  const probabilities = {};
+  let sum = 0;
+  for (const label of labels) {
+    if (!Object.prototype.hasOwnProperty.call(probsObj, label)) {
+      throw new Error(`missing decision bucket: ${label}`);
+    }
+    const p = probsObj[label];
+    if (!isValidProbability(p)) throw new Error("invalid bucket probability");
+    probabilities[label] = p;
+    sum += p;
+  }
+  if (Math.abs(sum - 1) > SUM_TOLERANCE) throw new Error("decision probabilities must sum to 1");
+  const rawConfidence = raw.confidence;
+  let confidence;
+  if (rawConfidence === void 0 || rawConfidence === null) {
+    confidence = null;
+  } else if (isValidProbability(rawConfidence)) {
+    confidence = rawConfidence;
+  } else {
+    throw new Error("invalid decision confidence");
+  }
+  if (question.type === "choice") {
+    if (typeof raw.choice !== "string" || !labels.includes(raw.choice)) {
+      throw new Error("unknown decision choice");
+    }
+    return { type: "choice", choice: raw.choice, probabilities, confidence };
+  }
+  if (typeof raw.score !== "number" || !Number.isFinite(raw.score) || raw.score < 0 || raw.score > labels.length - 1) {
+    throw new Error("invalid decision score");
+  }
+  return { type: "score", score: raw.score, probabilities, confidence };
+}
+function parseSystemOneUsage(raw) {
+  if (raw === void 0 || raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) throw new Error("invalid decision usage");
+  const u = raw;
+  if (!isNonNegSafeInt(u.input_tokens) || !isNonNegSafeInt(u.output_tokens)) {
+    throw new Error("invalid decision usage counters");
+  }
+  return { input_tokens: u.input_tokens, output_tokens: u.output_tokens };
+}
+function parseOpenAiDecisionUsage(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const u = raw;
+  if (!isNonNegSafeInt(u.prompt_tokens) || !isNonNegSafeInt(u.completion_tokens)) return null;
+  return { input_tokens: u.prompt_tokens, output_tokens: u.completion_tokens };
 }
 
 // rotterdom/src/toolwire.ts
+var TOOL_NAME_RE = /^(?:[A-Za-z0-9_-]{1,128}|plugin:[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63})$/;
 function pairToolCalls(turns) {
   const answered = /* @__PURE__ */ new Set();
   for (const t of turns) if (t.role === "tool" && t.toolCallId) answered.add(t.toolCallId);
@@ -130,20 +1339,28 @@ function pairToolCalls(turns) {
   }
   return out;
 }
-function mergeToolParts(into, parts) {
-  for (const part of parts) {
-    const slot = into.find((x) => x.index === part.index);
-    if (!slot) {
-      into.push({ ...part });
-      continue;
-    }
-    if (part.id) slot.id = part.id;
-    if (part.name) slot.name = part.name;
-    slot.args += part.args;
+function toolCallScope(session2, run, round) {
+  if (!/^[A-Za-z0-9_-]{1,120}$/.test(session2) || !Number.isSafeInteger(run) || run < 1 || !Number.isSafeInteger(round) || round < 1) {
+    throw new Error("invalid tool call scope");
   }
+  return `${session2}_run_${run}_round_${round}`;
 }
-function finishToolCalls(parts) {
-  return parts.filter((x) => x.name).sort((a, b) => a.index - b.index).map((x) => ({ id: x.id || `call_${x.index}`, name: x.name, arguments: x.args.trim() || "{}" }));
+function finishToolCalls(parts, scope) {
+  if (parts.length > 16) throw new Error("too many tool calls");
+  const ids = /* @__PURE__ */ new Set(), indexes = /* @__PURE__ */ new Set();
+  return [...parts].sort((a, b) => a.index - b.index).map((part) => {
+    if (!part || !Number.isInteger(part.index) || part.index < 0 || part.index >= 16 || indexes.has(part.index) || !part.name || !TOOL_NAME_RE.test(part.name)) {
+      throw new Error("invalid tool call");
+    }
+    indexes.add(part.index);
+    if (!part.id && (!scope || !/^[A-Za-z0-9_-]{1,220}$/.test(scope))) throw new Error("missing scoped tool identity");
+    const id = part.id || `call_${scope}_${part.index}`;
+    if (id.length > 256 || !/^[A-Za-z0-9_.:-]+$/.test(id) || ids.has(id)) throw new Error("invalid or duplicate tool identity");
+    ids.add(id);
+    const args = JSON.parse(part.args);
+    if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("invalid tool arguments");
+    return { id, name: part.name, arguments: part.args };
+  });
 }
 function openAiMessage(t) {
   if (t.role === "tool") return { role: "tool", tool_call_id: t.toolCallId, content: t.content };
@@ -156,73 +1373,1990 @@ function openAiMessage(t) {
   }
   return { role: t.role, content: t.content };
 }
+function partialJsonObject(text) {
+  const asObject = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+  try {
+    return asObject(JSON.parse(text));
+  } catch {
+  }
+  let body = "";
+  const closers = [];
+  let inString = false;
+  let escaped = false;
+  for (const ch of text) {
+    body += ch;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") closers.push("}");
+    else if (ch === "[") closers.push("]");
+    else if (ch === "}" || ch === "]") closers.pop();
+  }
+  if (inString) {
+    if (escaped) body = body.slice(0, -1);
+    body = body.replace(/\\u[0-9a-fA-F]{0,3}$/, "") + '"';
+  }
+  const close2 = closers.slice().reverse().join("");
+  let candidate = body;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      return asObject(JSON.parse(candidate + close2));
+    } catch {
+    }
+    const trimmed = candidate.replace(/\s+$/, "").replace(/,$/, "").replace(/(?:,|\{)\s*"(?:[^"\\]|\\.)*"\s*:?$/, (match) => match.startsWith("{") ? "{" : "").replace(/:\s*$/, ": null");
+    if (trimmed === candidate) break;
+    candidate = trimmed;
+  }
+  return void 0;
+}
 
-// rotterdom/src/toolspec.ts
-var TOOL_SPECS = [
-  { name: "shell", description: "Run an arbitrary shell command in the profile root. Shell can write and is not filesystem-confined.", required: ["command"] },
-  { name: "read_file", description: "Read a bounded UTF-8 file under the profile root.", required: ["path"] },
-  { name: "write_file", description: "Create or replace a file. expected must equal its entire current content (empty for a new file).", required: ["path", "content", "expected"] },
-  { name: "edit_file", description: "Replace one unique occurrence after checking the entire current content against expected.", required: ["path", "old", "new", "expected"] },
-  { name: "glob", description: "List files matching a root-relative glob (*, **, ?).", required: ["pattern"] },
-  { name: "search", description: "Find literal text in root-confined files.", required: ["text"], optional: ["pattern"] },
-  { name: "identify", description: "Identify this Domios instance.", required: [] },
-  { name: "tab_list", description: "List Domios tabs.", required: [] },
-  { name: "plan_list", description: "List Domios plans in this workspace.", required: [] },
-  { name: "mem_search", description: "Search Domios memory.", required: ["query"] },
-  { name: "blueprint_list", description: "List this caller's Blueprints.", required: [] },
-  { name: "tab_read", description: "Read a profile-approved tab.", required: ["tab"] },
-  { name: "tab_describe", description: "Describe a profile-approved tab.", required: ["tab", "description"] },
-  { name: "send", description: "Send a message to a profile-approved agent tab.", required: ["tab", "text"] },
-  { name: "plan_report", description: "Report to a profile-approved plan.", required: ["plan", "text"] },
-  { name: "report", description: "Report to this agent's assigned parent and task.", required: ["text"] },
-  { name: "blueprint_input", description: "Submit text to a profile-approved Blueprint.", required: ["blueprint", "text"] },
-  { name: "blueprint_stop", description: "Stop a profile-approved Blueprint.", required: ["blueprint"] }
-];
-function checkToolArgs(name, raw) {
-  const spec = TOOL_SPECS.find((t) => t.name === name);
-  if (!spec) throw new Error(`unknown tool: ${name}`);
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("arguments must be an object");
-  const args = raw;
-  for (const key of Object.keys(args)) {
-    if (![...spec.required, ...spec.optional || []].includes(key) || typeof args[key] !== "string") {
-      throw new Error(`invalid argument: ${key}`);
+// rotterdom/src/stream.ts
+function usageTokens(value) {
+  if (!value || typeof value !== "object") return;
+  const usage = value;
+  const valid = (count) => typeof count === "number" && Number.isSafeInteger(count) && count >= 0;
+  if (!valid(usage.prompt_tokens) || !valid(usage.completion_tokens)) return;
+  const cached = usage.prompt_tokens_details?.cached_tokens;
+  if (cached !== void 0 && (!valid(cached) || cached > usage.prompt_tokens)) return;
+  return { input: usage.prompt_tokens, uncached_input: usage.prompt_tokens - (cached ?? 0), output: usage.completion_tokens };
+}
+var CompletionStream = class {
+  constructor(scope) {
+    this.scope = scope;
+    this.buffer = "";
+    this.data = [];
+    this.size = 0;
+    this.ended = false;
+    this.finish = null;
+    this.tokens = null;
+    this.calls = [];
+    this.content = "";
+    /** Reasoning the model streams before its answer (OpenAI-compatible `reasoning_content` / `reasoning`). */
+    this.reasoning = "";
+  }
+  /** Tool calls as they stream, before the response ends: slot index, id and name so far, raw argument text. */
+  inflightCalls() {
+    return this.calls.flatMap((call, index) => call && call.name ? [{ index, ...call }] : []);
+  }
+  summary() {
+    return { finish: this.finish ?? "pending", calls: this.calls.length };
+  }
+  push(chunk) {
+    this.size += chunk.length;
+    if (this.size > 2 * 1024 * 1024) throw new Error("response exceeds limit");
+    this.buffer += chunk;
+    let end;
+    while ((end = this.buffer.indexOf("\n")) >= 0) {
+      let line2 = this.buffer.slice(0, end);
+      this.buffer = this.buffer.slice(end + 1);
+      if (line2.endsWith("\r")) line2 = line2.slice(0, -1);
+      if (!line2) {
+        this.event();
+        continue;
+      }
+      if (line2[0] === ":") continue;
+      const colon = line2.indexOf(":");
+      const field = colon < 0 ? line2 : line2.slice(0, colon);
+      let value = colon < 0 ? "" : line2.slice(colon + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "data") this.data.push(value);
     }
   }
-  for (const key of spec.required) if (typeof args[key] !== "string") throw new Error(`missing argument: ${key}`);
-  return args;
-}
-function openAiTools(names) {
-  return TOOL_SPECS.filter((t) => names.includes(t.name)).map((t) => ({ type: "function", function: {
-    name: t.name,
-    description: t.description,
-    parameters: {
-      type: "object",
-      properties: Object.fromEntries([...t.required, ...t.optional || []].map((k) => [k, { type: "string" }])),
-      required: t.required,
-      additionalProperties: false
+  event() {
+    var _a, _b;
+    if (!this.data.length) return;
+    const raw = this.data.join("\n");
+    this.data = [];
+    if (this.ended) throw new Error("data after stream end");
+    if (raw === "[DONE]") {
+      this.ended = true;
+      return;
     }
-  } }));
+    const value = JSON.parse(raw);
+    if (value.error) throw new Error(String(value.error.message || "endpoint error"));
+    if (value.usage != null) {
+      const n = value.usage.total_tokens;
+      if (!Number.isInteger(n) || n < 0) throw new Error("invalid token usage");
+      this.tokens = n;
+      this.usage = usageTokens(value.usage);
+    }
+    if (!Array.isArray(value.choices)) throw new Error("invalid stream choices");
+    for (const choice of value.choices) {
+      if (choice.index !== void 0 && choice.index !== 0) throw new Error("multiple choices unsupported");
+      if (choice.finish_reason != null) {
+        if (this.finish || !["stop", "tool_calls", "length"].includes(choice.finish_reason)) throw new Error("invalid finish reason");
+        this.finish = choice.finish_reason;
+      }
+      const delta = choice.delta;
+      if (!delta || typeof delta !== "object") throw new Error("invalid stream delta");
+      if (delta.content != null) {
+        if (typeof delta.content !== "string") throw new Error("invalid stream content");
+        this.content += delta.content;
+      }
+      const reasoning = delta.reasoning_content ?? delta.reasoning;
+      if (typeof reasoning === "string") this.reasoning += reasoning;
+      if (delta.tool_calls !== void 0) {
+        if (!Array.isArray(delta.tool_calls)) throw new Error("invalid tool calls");
+        for (const part of delta.tool_calls) {
+          if (!Number.isInteger(part.index) || part.index < 0 || part.index >= 16) throw new Error("invalid tool call index");
+          const slot = (_a = this.calls)[_b = part.index] || (_a[_b] = { id: "", name: "", args: "" });
+          if (part.type != null && part.type !== "function") throw new Error("invalid tool type");
+          for (const [key, val] of [["id", part.id], ["name", part.function?.name], ["args", part.function?.arguments]]) {
+            if (val != null) {
+              if (typeof val !== "string") throw new Error("invalid tool fragment");
+              slot[key] += val;
+            }
+          }
+        }
+      }
+    }
+  }
+  result() {
+    if (this.buffer || this.data.length || !this.ended || !this.finish || this.tokens === null) throw new Error("incomplete stream or missing usage");
+    const calls = finishToolCalls(this.calls.map((call, index) => ({ index, id: call.id || void 0, name: call.name, args: call.args })), this.scope);
+    if (this.finish === "tool_calls" !== calls.length > 0) throw new Error("tool call finish mismatch");
+    if (this.finish === "length" && !this.content && !calls.length) throw new Error("response budget exhausted before visible output");
+    return { turn: { role: "assistant", content: this.content, ...calls.length ? { toolCalls: calls } : {} }, tokens: this.tokens, ...this.usage ? { usage: this.usage } : {} };
+  }
+};
+
+// rotterdom/src/providers/openai.ts
+var PROBABILITY_SCHEMA = { type: "number", minimum: 0, maximum: 1 };
+function strictObject(properties) {
+  return {
+    type: "object",
+    properties,
+    required: Object.keys(properties),
+    additionalProperties: false
+  };
+}
+function decisionQuestionSchema(question) {
+  const type = { type: "string", enum: [question.type] };
+  if (question.type === "noul") return strictObject({ type, p: PROBABILITY_SCHEMA });
+  const labels = question.type === "choice" ? Object.keys(question.options) : question.levels.map((_, i) => String(i));
+  if (!labels.length) throw new Error("empty decision options");
+  return strictObject({
+    type,
+    ...question.type === "choice" ? { choice: { type: "string", enum: labels } } : { score: { type: "number", minimum: 0, maximum: labels.length - 1 } },
+    probabilities: strictObject(Object.fromEntries(labels.map((key) => [key, PROBABILITY_SCHEMA]))),
+    confidence: { type: ["number", "null"], minimum: 0, maximum: 1 }
+  });
+}
+function* executeOpenAiDecision(input, batch, decode) {
+  if (input.remainingMs !== void 0 && (!Number.isFinite(input.remainingMs) || input.remainingMs < 1)) {
+    return { error: "timeout" };
+  }
+  if (!input.model) return { error: "unavailable" };
+  let responseSchema;
+  try {
+    validateDecisionQuestions(input.questions);
+    const properties = Object.fromEntries(
+      Object.entries(input.questions).map(([name, spec]) => [name, decisionQuestionSchema(spec.question)])
+    );
+    responseSchema = batch ? strictObject({ answers: strictObject(properties) }) : properties.single;
+  } catch {
+    return { error: "invalid_response" };
+  }
+  const deadline = host.unixNowMs() + Math.min(input.remainingMs ?? 3e4, input.maxDeadlineMs);
+  try {
+    const req = openaiChatAdapter.buildChatRequest({
+      endpoint: input.endpoint,
+      model: input.model,
+      systemPrompt: "Return only JSON matching the supplied schema. Evaluate each question using the shared state. Probabilities must sum to one; confidence is your estimated certainty, or null when unknown.",
+      turns: [{ role: "user", content: JSON.stringify({ state: input.state, questions: input.questions }) }],
+      tools: [],
+      maxTokens: Math.min(4096, input.maxTokens),
+      timeoutMs: input.maxDeadlineMs,
+      stream: false,
+      params: { temperature: 0 },
+      key: input.key
+    });
+    const body = JSON.parse(req.body);
+    body.response_format = {
+      type: "json_schema",
+      json_schema: { name: "domios_decision", strict: true, schema: responseSchema }
+    };
+    req.body = JSON.stringify(body);
+    req.timeoutMs = Math.floor(deadline - host.unixNowMs());
+    if (req.timeoutMs < 1) return { error: "timeout" };
+    return yield* ioThen(host.io.fetch(req), (result) => {
+      if (host.unixNowMs() >= deadline || /timeout|timed out|deadline/i.test(result.error || "")) {
+        return { error: "timeout" };
+      }
+      if (result.error || !result.status || result.status < 200 || result.status >= 300) {
+        return { error: "transport" };
+      }
+      try {
+        const completion = JSON.parse(result.body || "{}");
+        const choices = completion.choices;
+        const message = choices?.[0]?.message;
+        if (completion.error || typeof message?.content !== "string" || message.tool_calls?.length || choices?.[0]?.finish_reason === "length") {
+          throw new Error("invalid decision completion");
+        }
+        return decode(JSON.parse(message.content), completion);
+      } catch {
+        return { error: "invalid_response" };
+      }
+    });
+  } catch {
+    return { error: "transport" };
+  }
+}
+var openaiChatAdapter = {
+  kind: "openai_chat",
+  ids: ["openai_chat", "openai"],
+  supportsCalibratedChoiceConfidence: false,
+  supportsQuestionBatch: true,
+  defaultCapabilities() {
+    return { toolCalls: true, streaming: true, reasoning: false, decisionOnly: false };
+  },
+  endpointRequest(endpoint, path, key) {
+    return buildEndpointRequest(endpoint, path, key);
+  },
+  endpointKey(endpoint) {
+    return resolveEndpointKey(endpoint);
+  },
+  *discoverModels(endpoint, key, timeoutMs) {
+    try {
+      const req = buildEndpointRequest(endpoint, "/models", key);
+      return yield* ioThen(
+        host.io.fetch({ ...req, method: "GET", timeoutMs: Math.max(1, Math.min(3e4, timeoutMs)) }),
+        (result) => {
+          if (result.error || !result.status || result.status < 200 || result.status >= 300) return null;
+          return parseDiscoveredModelsPayload(result.body);
+        }
+      );
+    } catch {
+      return null;
+    }
+  },
+  buildChatRequest(input) {
+    const base = buildEndpointRequest(input.endpoint, "/chat/completions", input.key);
+    const body = {
+      temperature: input.params?.temperature,
+      top_p: input.params?.top_p,
+      seed: input.params?.seed,
+      model: input.model,
+      stream: input.stream,
+      ...input.stream ? { stream_options: { include_usage: true } } : {},
+      ...input.params?.enable_thinking === void 0 ? {} : { chat_template_kwargs: { enable_thinking: input.params.enable_thinking } },
+      max_tokens: Math.max(1, Math.min(65536, input.maxTokens)),
+      messages: [
+        { role: "system", content: input.systemPrompt },
+        ...pairToolCalls(input.turns).map(openAiMessage)
+      ],
+      ...input.tools.length ? { tools: input.tools, tool_choice: "auto" } : {}
+    };
+    return {
+      ...base,
+      method: "POST",
+      body: JSON.stringify(body),
+      timeoutMs: input.timeoutMs
+    };
+  },
+  parseChatResponse(raw, scope) {
+    const data = JSON.parse(raw);
+    if (data.error) throw new Error(String(data.error.message || "endpoint error"));
+    const message = data.choices?.[0]?.message;
+    if (!message || message.content != null && typeof message.content !== "string") {
+      throw new Error("invalid assistant response");
+    }
+    const calls = message.tool_calls;
+    if (calls !== void 0 && (!Array.isArray(calls) || calls.length > 16)) {
+      throw new Error("invalid tool calls");
+    }
+    const parts = (calls || []).map((item, index) => {
+      if (!item || typeof item !== "object") throw new Error("invalid tool call");
+      const c = item;
+      if (c.type !== "function" || c.id !== void 0 && typeof c.id !== "string" || typeof c.function?.name !== "string" || typeof c.function.arguments !== "string") {
+        throw new Error("invalid tool call");
+      }
+      return { index, id: c.id, name: c.function.name, args: c.function.arguments };
+    });
+    const toolCalls = finishToolCalls(parts, scope);
+    const tokens = data.usage?.total_tokens;
+    if (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 0) {
+      throw new Error("endpoint must report token usage for the token budget");
+    }
+    const finish2 = data.choices?.[0]?.finish_reason;
+    if (!["stop", "tool_calls", "length"].includes(String(finish2)) || finish2 === "tool_calls" !== toolCalls.length > 0) {
+      throw new Error("incomplete tool response");
+    }
+    return {
+      turn: { role: "assistant", content: message.content || "", ...toolCalls.length ? { toolCalls } : {} },
+      tokens,
+      usage: usageTokens(data.usage)
+    };
+  },
+  *decide(input) {
+    const single = input.questions.single;
+    if (!single) return { error: "invalid_response" };
+    return yield* executeOpenAiDecision(
+      input,
+      false,
+      (value) => validateDecisionAnswer(single.question, value, { noulKey: "p" })
+    );
+  },
+  *decideQuestions(input) {
+    return yield* executeOpenAiDecision(input, true, (value, completion) => {
+      const answers = value?.answers;
+      if (!answers || typeof answers !== "object" || Array.isArray(answers)) {
+        throw new Error("invalid answer set");
+      }
+      const expectedKeys = Object.keys(input.questions);
+      if (Object.keys(answers).length !== expectedKeys.length) throw new Error("invalid answer set");
+      const decoded = {};
+      for (const [name, spec] of Object.entries(input.questions)) {
+        if (!Object.prototype.hasOwnProperty.call(answers, name)) throw new Error("missing answer");
+        decoded[name] = validateDecisionAnswer(spec.question, answers[name], { noulKey: "p" });
+      }
+      return { answers: decoded, usage: parseOpenAiDecisionUsage(completion.usage) };
+    });
+  }
+};
+
+// rotterdom/src/providers/jev.ts
+function encodeSystemOneQuestion(spec) {
+  const { question, instructions } = spec;
+  if (question.type === "choice") {
+    return { type: "choice", instructions, criteria: question.options };
+  }
+  if (question.type === "score") {
+    return { type: "score", instructions, criteria: question.levels };
+  }
+  const encoded = { type: "noul", instructions };
+  if (question.criteria != null) {
+    encoded.criteria = { true: question.criteria.true, false: question.criteria.false };
+  }
+  return encoded;
+}
+function buildSystemOneRequestBody(model, state, questions) {
+  const encodedQuestions = {};
+  for (const [name, spec] of Object.entries(questions)) {
+    encodedQuestions[name] = encodeSystemOneQuestion(spec);
+  }
+  return { model, state, questions: encodedQuestions };
+}
+function parseSystemOneResponse(questions, body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error("invalid system one response");
+  }
+  const payload = body;
+  if (payload.error) throw new Error("endpoint returned error");
+  const rawAnswers = payload.answers;
+  if (!rawAnswers || typeof rawAnswers !== "object" || Array.isArray(rawAnswers)) {
+    throw new Error("missing system one answers");
+  }
+  const answersObj = rawAnswers;
+  const expectedNames = Object.keys(questions);
+  if (Object.keys(answersObj).length !== expectedNames.length) {
+    throw new Error("mismatched system one answer count");
+  }
+  const answers = {};
+  for (const [name, spec] of Object.entries(questions)) {
+    if (!Object.prototype.hasOwnProperty.call(answersObj, name)) {
+      throw new Error(`missing answer: ${name}`);
+    }
+    answers[name] = validateDecisionAnswer(spec.question, answersObj[name], { noulKey: "noul" });
+  }
+  const usage = parseSystemOneUsage(payload.usage);
+  return { answers, usage };
+}
+function* executeSystemOne(input, questions) {
+  if (input.remainingMs !== void 0 && (!Number.isFinite(input.remainingMs) || input.remainingMs < 1)) {
+    return { error: "timeout" };
+  }
+  if (!input.model) return { error: "unavailable" };
+  try {
+    validateDecisionQuestions(questions);
+  } catch {
+    return { error: "invalid_response" };
+  }
+  const deadline = host.unixNowMs() + Math.min(input.remainingMs ?? 3e4, input.maxDeadlineMs);
+  const timeoutMs = Math.floor(deadline - host.unixNowMs());
+  if (timeoutMs < 1) return { error: "timeout" };
+  try {
+    const req = buildEndpointRequest(input.endpoint, input.endpoint.decisionPath ?? "", input.key);
+    const body = JSON.stringify(buildSystemOneRequestBody(input.model, input.state, questions));
+    return yield* ioThen(
+      host.io.fetch({ ...req, method: "POST", body, timeoutMs }),
+      (result) => {
+        if (host.unixNowMs() >= deadline || /timeout|timed out|deadline/i.test(result.error || "")) {
+          return { error: "timeout" };
+        }
+        if (result.error || !result.status || result.status < 200 || result.status >= 300) {
+          return { error: "transport" };
+        }
+        try {
+          return parseSystemOneResponse(questions, JSON.parse(result.body || "{}"));
+        } catch {
+          return { error: "invalid_response" };
+        }
+      }
+    );
+  } catch {
+    return { error: "transport" };
+  }
+}
+var jevDecisionAdapter = {
+  kind: "decision_only",
+  ids: ["jev", "typesafe_system_one", "decision_only"],
+  supportsCalibratedChoiceConfidence: true,
+  supportsQuestionBatch: true,
+  defaultCapabilities() {
+    return { toolCalls: false, streaming: false, reasoning: false, decisionOnly: true };
+  },
+  endpointRequest(endpoint, path, key) {
+    return buildEndpointRequest(endpoint, path, key);
+  },
+  endpointKey(endpoint) {
+    return resolveEndpointKey(endpoint);
+  },
+  *discoverModels(endpoint, key, timeoutMs) {
+    if (endpoint.discoverModels !== true) return null;
+    try {
+      const req = buildEndpointRequest(endpoint, "/models", key);
+      return yield* ioThen(
+        host.io.fetch({ ...req, method: "GET", timeoutMs: Math.max(1, Math.min(3e4, timeoutMs)) }),
+        (result) => {
+          if (result.error || !result.status || result.status < 200 || result.status >= 300) return null;
+          return parseDiscoveredModelsPayload(result.body);
+        }
+      );
+    } catch {
+      return null;
+    }
+  },
+  *decide(input) {
+    const single = input.questions.single ?? input.questions.q;
+    if (!single) return { error: "invalid_response" };
+    const result = yield* executeSystemOne(input, { q: single });
+    if ("error" in result) return result;
+    return result.answers.q;
+  },
+  *decideQuestions(input) {
+    return yield* executeSystemOne(input, input.questions);
+  }
+};
+
+// rotterdom/src/providers/registry.ts
+var BUILTIN_ADAPTERS = [openaiChatAdapter, jevDecisionAdapter];
+var VALID_KINDS = /* @__PURE__ */ new Set(["openai_chat", "decision_only"]);
+function resolveEndpointKind(endpoint) {
+  const kind = endpoint.kind ?? "openai_chat";
+  if (!VALID_KINDS.has(kind)) throw new Error(`unsupported provider kind: ${String(endpoint.kind)}`);
+  return kind;
+}
+function resolveProviderAdapter(endpoint) {
+  const kind = resolveEndpointKind(endpoint);
+  const adapterId = endpoint.adapter;
+  if (adapterId !== void 0) {
+    if (typeof adapterId !== "string" || !adapterId) throw new Error("invalid provider adapter id");
+    const match = BUILTIN_ADAPTERS.find((a) => a.ids.includes(adapterId));
+    if (!match) throw new Error(`unknown provider adapter: ${adapterId}`);
+    if (match.kind !== kind) {
+      throw new Error(`provider adapter ${adapterId} does not match kind ${kind}`);
+    }
+    return match;
+  }
+  const byKind = BUILTIN_ADAPTERS.find((a) => a.kind === kind);
+  if (!byKind) throw new Error(`no adapter registered for provider kind: ${kind}`);
+  return byKind;
+}
+function assertChatCapableEndpoint(endpoint, modelId) {
+  const adapter = resolveProviderAdapter(endpoint);
+  if (adapter.kind === "decision_only" || !adapter.buildChatRequest) {
+    const label = modelId ? `${endpoint.id}/${modelId}` : endpoint.id;
+    throw new Error(`decision_only provider/model (${label}) does not support chat or tool execution`);
+  }
+  return adapter;
+}
+
+// rotterdom/src/catalog.ts
+var CACHE_TTL_MS = 6e4;
+var CACHE_MAX_ENTRIES = 16;
+var discoveryCache = /* @__PURE__ */ new Map();
+function clearCatalogCache() {
+  discoveryCache.clear();
+}
+function normalizeModelDeclaration(entry, endpoint) {
+  const kind = resolveEndpointKind(endpoint);
+  if (typeof entry === "string") {
+    if (!entry) throw new Error("empty model id");
+    return { id: entry };
+  }
+  if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.id !== "string" || !entry.id) {
+    throw new Error("invalid model declaration");
+  }
+  if (entry.contextWindow !== void 0 && entry.contextWindow !== null && (typeof entry.contextWindow !== "number" || !Number.isSafeInteger(entry.contextWindow) || entry.contextWindow <= 0)) {
+    throw new Error(`invalid contextWindow for model ${entry.id}`);
+  }
+  if (entry.capabilities !== void 0) {
+    if (!entry.capabilities || typeof entry.capabilities !== "object" || Array.isArray(entry.capabilities)) {
+      throw new Error(`invalid capabilities for model ${entry.id}`);
+    }
+    for (const key of ["toolCalls", "streaming", "reasoning", "decisionOnly"]) {
+      const value = entry.capabilities[key];
+      if (value !== void 0 && typeof value !== "boolean") {
+        throw new Error(`invalid capability ${key} for model ${entry.id}`);
+      }
+    }
+    if (kind === "decision_only" && (entry.capabilities.toolCalls === true || entry.capabilities.streaming === true || entry.capabilities.reasoning === true || entry.capabilities.decisionOnly === false)) {
+      throw new Error(`decision_only model ${entry.id} cannot enable chat or tool capabilities`);
+    }
+  }
+  return entry;
+}
+function isModelDeclaredOnEndpoint(endpoint, modelId) {
+  return (endpoint.models || []).some((entry) => declarationId(entry) === modelId);
+}
+function findDeclaredModel(endpoint, modelId) {
+  for (const entry of endpoint.models || []) {
+    if (declarationId(entry) === modelId) {
+      return normalizeModelDeclaration(entry, endpoint);
+    }
+  }
+  return null;
+}
+function catalogFingerprint(endpoints, extraFingerprint) {
+  const shape = endpoints.map((e) => ({
+    id: e.id,
+    baseUrl: e.baseUrl,
+    kind: e.kind ?? "openai_chat",
+    adapter: e.adapter ?? null,
+    secret: e.secret ?? null,
+    group: e.group ?? null,
+    discoverModels: e.discoverModels ?? null,
+    models: (e.models || []).map(
+      (m) => typeof m === "string" ? m : {
+        id: m.id,
+        displayName: m.displayName ?? null,
+        contextWindow: m.contextWindow ?? null,
+        capabilities: m.capabilities ?? null,
+        group: m.group ?? null,
+        description: m.description ?? null,
+        available: m.available ?? null
+      }
+    )
+  }));
+  return JSON.stringify({ extra: extraFingerprint ?? null, endpoints: shape });
+}
+function getOrCreateCacheBucket(fingerprint) {
+  const existing = discoveryCache.get(fingerprint);
+  if (existing) {
+    discoveryCache.delete(fingerprint);
+    discoveryCache.set(fingerprint, existing);
+    return existing;
+  }
+  if (discoveryCache.size >= CACHE_MAX_ENTRIES) {
+    const oldest = discoveryCache.keys().next().value;
+    if (oldest !== void 0) discoveryCache.delete(oldest);
+  }
+  const created = { fingerprint, byEndpoint: /* @__PURE__ */ new Map() };
+  discoveryCache.set(fingerprint, created);
+  return created;
+}
+function mergeCapabilities(defaults, providerKind, discovered, declared) {
+  if (providerKind === "decision_only") {
+    return { toolCalls: false, streaming: false, reasoning: false, decisionOnly: true };
+  }
+  const merged = {
+    toolCalls: declared?.toolCalls ?? discovered?.toolCalls ?? defaults.toolCalls,
+    streaming: declared?.streaming ?? discovered?.streaming ?? defaults.streaming,
+    reasoning: declared?.reasoning ?? discovered?.reasoning ?? defaults.reasoning
+  };
+  const decisionOnly = declared?.decisionOnly ?? discovered?.decisionOnly ?? defaults.decisionOnly;
+  if (decisionOnly !== void 0) merged.decisionOnly = decisionOnly;
+  return merged;
+}
+function buildEndpointSpecs(endpoint, discovered, secretAvailable) {
+  const adapter = resolveProviderAdapter(endpoint);
+  const providerKind = adapter.kind;
+  const defaults = adapter.defaultCapabilities();
+  const discoveredById = /* @__PURE__ */ new Map();
+  if (discovered) {
+    for (const item of discovered) discoveredById.set(item.id, item);
+  }
+  const specs = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const rawDecl of endpoint.models || []) {
+    const decl = normalizeModelDeclaration(rawDecl, endpoint);
+    if (seen.has(decl.id)) continue;
+    seen.add(decl.id);
+    const live = discoveredById.get(decl.id);
+    const contextWindow = decl.contextWindow !== void 0 ? decl.contextWindow : live?.contextWindow ?? null;
+    const capabilities = mergeCapabilities(defaults, providerKind, live?.capabilities, decl.capabilities);
+    const group = decl.group ?? live?.group ?? endpoint.group ?? endpoint.id;
+    const description = decl.description ?? live?.description;
+    specs.push({
+      id: decl.id,
+      displayName: decl.displayName ?? live?.displayName ?? decl.id,
+      endpointId: endpoint.id,
+      providerKind,
+      contextWindow,
+      capabilities,
+      available: secretAvailable && (decl.available ?? true),
+      ...group ? { group } : {},
+      ...description ? { description } : {}
+    });
+  }
+  if (discovered) {
+    for (const live of discovered) {
+      if (seen.has(live.id)) continue;
+      seen.add(live.id);
+      const capabilities = mergeCapabilities(defaults, providerKind, live.capabilities, void 0);
+      const group = live.group ?? endpoint.group ?? endpoint.id;
+      specs.push({
+        id: live.id,
+        displayName: live.displayName ?? live.id,
+        endpointId: endpoint.id,
+        providerKind,
+        contextWindow: live.contextWindow ?? null,
+        capabilities,
+        available: secretAvailable,
+        ...group ? { group } : {},
+        ...live.description ? { description: live.description } : {}
+      });
+    }
+  }
+  return specs;
+}
+function* listCatalog(endpoints, options = {}) {
+  const targetEndpoints = options.endpointId ? endpoints.filter((e) => e.id === options.endpointId) : endpoints;
+  if (!targetEndpoints.length) return [];
+  const fingerprint = catalogFingerprint(endpoints, options.binaryFingerprint);
+  const bucket = getOrCreateCacheBucket(fingerprint);
+  const now = host.unixNowMs();
+  const timeoutMs = options.timeoutMs ?? 15e3;
+  const specs = [];
+  for (const endpoint of targetEndpoints) {
+    const adapter = resolveProviderAdapter(endpoint);
+    let key = null;
+    let secretAvailable = true;
+    try {
+      key = yield* adapter.endpointKey(endpoint);
+    } catch {
+      secretAvailable = false;
+    }
+    let discovered = null;
+    if (secretAvailable && !options.skipDiscovery) {
+      const cached = bucket.byEndpoint.get(endpoint.id);
+      if (cached && now - cached.discoveredAtMs >= 0 && now - cached.discoveredAtMs < CACHE_TTL_MS) {
+        discovered = cached.models;
+      } else {
+        const fresh = yield* adapter.discoverModels(endpoint, key, timeoutMs);
+        if (fresh !== null) {
+          bucket.byEndpoint.set(endpoint.id, { discoveredAtMs: now, models: fresh });
+          discovered = fresh;
+        }
+      }
+    }
+    specs.push(...buildEndpointSpecs(endpoint, discovered, secretAvailable));
+  }
+  return specs;
+}
+function formatModelDescription(spec) {
+  const facts = [];
+  if (spec.contextWindow !== null) {
+    facts.push(`${spec.contextWindow} ctx`);
+  }
+  if (spec.providerKind === "decision_only" || spec.capabilities.decisionOnly) {
+    facts.push("decision-only, no tools");
+  } else {
+    const caps = [];
+    if (spec.capabilities.toolCalls) caps.push("tools");
+    if (spec.capabilities.streaming) caps.push("streaming");
+    if (spec.capabilities.reasoning) caps.push("reasoning");
+    facts.push(caps.length ? caps.join(", ") : "chat");
+  }
+  const summary = facts.join(" \xB7 ");
+  return spec.description ? `${spec.description} (${summary})` : summary;
+}
+function projectPluginModel(spec) {
+  return {
+    id: spec.id,
+    displayName: spec.displayName,
+    description: formatModelDescription(spec),
+    available: spec.available,
+    group: spec.group ?? null
+  };
+}
+function projectDecisionModel(spec) {
+  return {
+    id: spec.id,
+    display_name: spec.displayName
+  };
+}
+function* listPluginModels(endpoints, options = {}) {
+  const specs = yield* listCatalog(endpoints, options);
+  const declaredCounts = /* @__PURE__ */ new Map();
+  for (const endpoint of endpoints) {
+    for (const raw of endpoint.models || []) {
+      const id = typeof raw === "string" ? raw : raw?.id;
+      if (typeof id === "string" && id) {
+        declaredCounts.set(id, (declaredCounts.get(id) ?? 0) + 1);
+      }
+    }
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const spec of specs) {
+    const qualifiedId = (declaredCounts.get(spec.id) ?? 0) > 1 ? `${spec.endpointId}/${spec.id}` : spec.id;
+    if (seen.has(qualifiedId)) continue;
+    seen.add(qualifiedId);
+    out.push({
+      ...projectPluginModel(spec),
+      id: qualifiedId
+    });
+  }
+  return out;
+}
+function* listDecisionModels(endpoints, options = {}) {
+  const specs = yield* listCatalog(endpoints, options);
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const spec of specs) {
+    if (!spec.available || seen.has(spec.id)) continue;
+    seen.add(spec.id);
+    out.push(projectDecisionModel(spec));
+  }
+  return out;
+}
+function isDecisionOnlyModel(endpoint, modelId) {
+  if (resolveEndpointKind(endpoint) === "decision_only") return true;
+  if (!modelId) return false;
+  const declared = findDeclaredModel(endpoint, modelId);
+  return declared?.capabilities?.decisionOnly === true;
+}
+function assertModelChatCapable(endpoint, modelId) {
+  if (isDecisionOnlyModel(endpoint, modelId)) {
+    throw new Error(`decision_only model (${endpoint.id}/${modelId}) cannot be used in chat or tool sessions`);
+  }
+}
+function cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints) {
+  const now = host.unixNowMs();
+  const buckets = allEndpoints ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) : [...discoveryCache.values()];
+  for (const bucket of buckets) {
+    const cached = bucket.byEndpoint.get(endpoint.id);
+    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
+    const found = cached.models.find((m) => m.id === modelId);
+    if (found) return found.contextWindow;
+  }
+  return void 0;
+}
+function* resolveCatalogContextWindow(endpoint, modelId, allEndpoints) {
+  const declared = findDeclaredModel(endpoint, modelId);
+  if (declared && declared.contextWindow !== void 0) {
+    return declared.contextWindow;
+  }
+  const cached = cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints);
+  if (cached !== void 0) return cached;
+  if (endpoint.discoverModels === false) return null;
+  const endpoints = allEndpoints && allEndpoints.length ? allEndpoints : [endpoint];
+  const specs = yield* listCatalog(endpoints, { endpointId: endpoint.id, timeoutMs: 3e3 });
+  const spec = specs.find((item) => item.id === modelId);
+  return spec?.contextWindow ?? null;
+}
+
+// rotterdom/src/config.ts
+function settings() {
+  const value = JSON.parse(host.settingsJson() || "{}");
+  if (!Array.isArray(value.endpoints)) throw new Error("configure endpoints first");
+  const defaultEndpoint = value.endpoints[0];
+  const firstModel = defaultEndpoint?.models?.[0];
+  const defaultModelId = value.model || (typeof firstModel === "string" ? firstModel : firstModel?.id || "");
+  if (value.profiles === void 0) {
+    value.profiles = predefinedProfiles(defaultEndpoint?.id || "", defaultModelId, value.root || "");
+    value.defaultProfile || (value.defaultProfile = "coding");
+  } else if (Array.isArray(value.profiles)) {
+    value.profiles = value.profiles.map((item) => ({
+      ...item,
+      source: item?.source ?? "user",
+      revision: item?.revision ?? 1
+    }));
+  }
+  if (!Array.isArray(value.profiles)) throw new Error("invalid profiles");
+  for (const group of [value.endpoints, value.profiles]) {
+    const ids = /* @__PURE__ */ new Set();
+    for (const item of group) {
+      if (!item || typeof item.id !== "string" || !/^[a-z0-9_-]+$/.test(item.id) || ids.has(item.id)) {
+        throw new Error("invalid or duplicate config id");
+      }
+      ids.add(item.id);
+    }
+  }
+  for (const endpoint of value.endpoints) {
+    if (typeof endpoint.baseUrl !== "string" || !Array.isArray(endpoint.models)) {
+      throw new Error("unknown or invalid endpoint");
+    }
+    resolveProviderAdapter(endpoint);
+    for (const entry of endpoint.models) normalizeModelDeclaration(entry, endpoint);
+  }
+  return value;
+}
+function applyRevisionToProfile(profile, stored) {
+  if (!stored || profile.source !== "user") return profile;
+  const p = stored.patch;
+  return {
+    ...profile,
+    revision: stored.revision,
+    ...p.displayName !== void 0 ? { name: p.displayName } : {},
+    ...p.summary !== void 0 ? { summary: p.summary } : {},
+    ...p.basePrompt !== void 0 ? { basePrompt: p.basePrompt } : {},
+    ...p.systemPrompt !== void 0 ? { systemPrompt: p.systemPrompt } : {},
+    ...p.customPrompt !== void 0 ? { customPrompt: p.customPrompt } : {},
+    ...p.promptMode !== void 0 ? { promptMode: p.promptMode } : {},
+    ...p.readOnly !== void 0 ? { readOnly: p.readOnly } : {},
+    ...p.toolPolicy !== void 0 ? { toolPolicy: p.toolPolicy } : {},
+    ...p.allow !== void 0 ? { allow: [...p.allow] } : {},
+    ...p.deny !== void 0 ? { deny: [...p.deny] } : {},
+    ...p.model !== void 0 ? { model: p.model } : {},
+    ...p.context !== void 0 ? { context: { ...p.context } } : {},
+    ...p.params !== void 0 ? { params: { ...profile.params ?? {}, ...p.params } } : {},
+    ...p.budgets !== void 0 ? { budgets: { ...profile.budgets, ...p.budgets } } : {},
+    ...p.targets !== void 0 ? { targets: { ...profile.targets ?? {}, ...p.targets } } : {}
+  };
+}
+function applyHostSpecialization(base, spec, sessionPromptMode) {
+  const validated2 = validateSpecialization(spec);
+  const baseAllowSet = new Set(base.allow);
+  const verifiedVerbs = indexPluginVerbs(validated2.pluginVerbs);
+  let nextAllow;
+  if (!validated2.tools) {
+    nextAllow = [...base.allow];
+  } else if (validated2.tools.policy === "exclusive") {
+    const seen = /* @__PURE__ */ new Set();
+    nextAllow = [];
+    for (const name of validated2.tools.allow) {
+      if (seen.has(name)) continue;
+      const ext = parseExternalToolRef(name);
+      const allowed = ext ? ext.kind === "plugin" && verifiedVerbs.has(name) : baseAllowSet.has(name);
+      if (allowed) {
+        seen.add(name);
+        nextAllow.push(name);
+      }
+    }
+  } else {
+    const seen = new Set(base.allow);
+    nextAllow = [...base.allow];
+    for (const name of validated2.tools.allow) {
+      if (seen.has(name)) continue;
+      const ext = parseExternalToolRef(name);
+      if (ext?.kind === "plugin" && verifiedVerbs.has(name)) {
+        seen.add(name);
+        nextAllow.push(name);
+      }
+    }
+  }
+  const nextDeny = validated2.tools?.deny ? [.../* @__PURE__ */ new Set([...base.deny, ...validated2.tools.deny])] : [...base.deny];
+  const nextPolicy = validated2.tools?.policy ?? base.toolPolicy ?? "default";
+  const nextPromptMode = resolvePromptMode(sessionPromptMode, validated2.promptMode, base.promptMode ?? "normal");
+  return {
+    ...base,
+    name: validated2.displayName ?? base.name,
+    summary: validated2.summary ?? base.summary,
+    source: validated2.source,
+    revision: validated2.revision ?? base.revision ?? 1,
+    specializationId: validated2.id,
+    ...validated2.basePrompt !== void 0 ? { basePrompt: validated2.basePrompt } : {},
+    promptMode: nextPromptMode,
+    toolPolicy: nextPolicy,
+    allow: nextAllow,
+    deny: nextDeny,
+    ...validated2.context !== void 0 ? { context: validated2.context } : {},
+    ...validated2.pluginVerbs !== void 0 ? { pluginVerbs: [...validated2.pluginVerbs] } : {}
+  };
+}
+function resolve(idOrOptions, model, customPrompt, hostContext, promptMode) {
+  const opts = typeof idOrOptions === "object" && idOrOptions !== null ? idOrOptions : { id: idOrOptions, model, customPrompt, hostContext, promptMode };
+  const s = settings();
+  const rawProfile = s.profiles.find((p) => p.id === (opts.id || s.defaultProfile));
+  if (!rawProfile) throw new Error("unknown profile");
+  let working = applyRevisionToProfile(rawProfile, opts.revisions?.[rawProfile.id]);
+  const validatedIdentity = opts.identity !== void 0 ? validateSessionIdentity(opts.identity) : void 0;
+  if (opts.specialization !== void 0) {
+    working = applyHostSpecialization(working, opts.specialization, opts.promptMode);
+  }
+  const effectivePromptMode = resolvePromptMode(
+    opts.promptMode,
+    opts.specialization?.promptMode,
+    working.promptMode ?? "normal"
+  );
+  const rawModel = opts.model || working.model;
+  let normalizedModel = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
+  let explicitEndpointId;
+  if (typeof normalizedModel === "string") {
+    const slash = normalizedModel.indexOf("/");
+    if (slash > 0) {
+      const candidateEndpoint = normalizedModel.slice(0, slash);
+      const restModel = normalizedModel.slice(slash + 1);
+      if (restModel && s.endpoints.some((e) => e.id === candidateEndpoint)) {
+        explicitEndpointId = candidateEndpoint;
+        normalizedModel = restModel;
+      }
+    }
+  }
+  const profile = withPromptSettings(
+    {
+      ...working,
+      ...explicitEndpointId ? { endpoint: explicitEndpointId } : {},
+      model: normalizedModel,
+      root: validatedIdentity?.cwd ?? working.root,
+      ownTab: void 0,
+      hostContext: void 0,
+      identity: validatedIdentity,
+      decisionOnly: void 0
+    },
+    {
+      ...opts.customPrompt === void 0 ? {} : { customPrompt: opts.customPrompt },
+      hostContext: opts.hostContext,
+      promptMode: effectivePromptMode
+    }
+  );
+  let endpoint = s.endpoints.find((e) => e.id === (explicitEndpointId ?? working.endpoint));
+  if (rawProfile.source === "bundled" && endpoint && Array.isArray(endpoint.models) && !isModelDeclaredOnEndpoint(endpoint, profile.model)) {
+    const owner = s.endpoints.find(
+      (e) => typeof e.baseUrl === "string" && Array.isArray(e.models) && e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, profile.model)
+    );
+    if (owner) {
+      endpoint = owner;
+      profile.endpoint = owner.id;
+    }
+  }
+  if (!endpoint || typeof endpoint.baseUrl !== "string" || !Array.isArray(endpoint.models)) {
+    throw new Error("unknown or invalid endpoint");
+  }
+  assertChatCapableEndpoint(endpoint, profile.model);
+  assertModelChatCapable(endpoint, profile.model);
+  if (!isModelDeclaredOnEndpoint(endpoint, profile.model)) {
+    throw new Error("model is not configured on the selected profile endpoint");
+  }
+  if (!profile.model || typeof profile.systemPrompt !== "string" || typeof profile.root !== "string" || !/^(\/|[A-Za-z]:[\\/])/.test(profile.root) || !Array.isArray(profile.allow) || !Array.isArray(profile.deny)) {
+    throw new Error("invalid profile");
+  }
+  for (const [key, ceiling] of [
+    ["tokens", 1e7],
+    ["turns", 100],
+    ["deadlineMs", 36e5]
+  ]) {
+    const budget = profile.budgets?.[key];
+    if (!Number.isInteger(budget) || budget <= 0 || budget > ceiling) throw new Error(`invalid ${key} budget`);
+  }
+  if (profile.context !== void 0) {
+    if (typeof profile.context === "string") {
+      if (profile.context.length > 16384) throw new Error("project context exceeds limit");
+    } else {
+      validateSpecializationContext(profile.context);
+    }
+  }
+  if (profile.targets) {
+    for (const values of Object.values(profile.targets)) {
+      if (!Array.isArray(values) || values.length > 128 || values.some(
+        (value) => typeof value !== "string" || !value || value.length > 256 || value.startsWith("-") || /[\x00-\x1f]/.test(value)
+      )) {
+        throw new Error("invalid target scope");
+      }
+    }
+  }
+  if (profile.params) {
+    for (const [key, value] of Object.entries(profile.params)) {
+      if (key === "enable_thinking") {
+        if (typeof value !== "boolean") throw new Error("invalid thinking parameter");
+        continue;
+      }
+      if (!["temperature", "top_p", "seed"].includes(key) || typeof value !== "number" || !Number.isFinite(value) || key === "temperature" && (value < 0 || value > 2) || key === "top_p" && (value < 0 || value > 1) || key === "seed" && !Number.isInteger(value)) {
+        throw new Error("invalid sampling parameter");
+      }
+    }
+  }
+  return { profile, endpoint };
+}
+
+// rotterdom/src/decision.ts
+var selectedModel = "";
+function resolveDecisionSelection() {
+  const s = settings();
+  const endpoints = s.endpoints;
+  const decisionCfg = s.decision ?? {};
+  if (decisionCfg.endpoint) {
+    const endpoint2 = endpoints.find((e) => e.id === decisionCfg.endpoint);
+    if (!endpoint2) throw new Error("decision endpoint unavailable");
+    const adapter2 = resolveProviderAdapter(endpoint2);
+    const deadlineMs = decisionCfg.deadlineMs ?? 3e4;
+    const tokens = decisionCfg.tokens ?? 4096;
+    if (!Number.isInteger(deadlineMs) || deadlineMs <= 0 || deadlineMs > 36e5 || !Number.isInteger(tokens) || tokens <= 0 || tokens > 1e6) {
+      throw new Error("invalid decision budget");
+    }
+    const defaultModel = endpoint2.models?.[0] ? declarationId(endpoint2.models[0]) : "";
+    return {
+      endpoints,
+      endpoint: endpoint2,
+      adapter: adapter2,
+      model: selectedModel || decisionCfg.model || defaultModel,
+      maxDeadlineMs: deadlineMs,
+      maxTokens: tokens
+    };
+  }
+  const profile = s.profiles.find((p) => p.id === (decisionCfg.profile || s.defaultProfile));
+  const endpoint = endpoints.find((e) => e.id === profile?.endpoint);
+  if (!profile || !endpoint) throw new Error("decision profile unavailable");
+  if (!Number.isInteger(profile.budgets?.deadlineMs) || profile.budgets.deadlineMs <= 0 || profile.budgets.deadlineMs > 36e5 || !Number.isInteger(profile.budgets?.tokens) || profile.budgets.tokens <= 0 || profile.budgets.tokens > 1e6) {
+    throw new Error("invalid decision budget");
+  }
+  const adapter = resolveProviderAdapter(endpoint);
+  return {
+    endpoints,
+    endpoint,
+    adapter,
+    model: selectedModel || decisionCfg.model || profile.model,
+    maxDeadlineMs: profile.budgets.deadlineMs,
+    maxTokens: profile.budgets.tokens
+  };
+}
+function* models(binaryFingerprint) {
+  try {
+    const selected = resolveDecisionSelection();
+    return yield* listDecisionModels(selected.endpoints, {
+      endpointId: selected.endpoint.id,
+      timeoutMs: Math.min(3e4, selected.maxDeadlineMs),
+      binaryFingerprint
+    });
+  } catch {
+    return [];
+  }
+}
+var decisionModel = {
+  supportsCalibratedChoiceConfidence() {
+    try {
+      return resolveDecisionSelection().adapter.supportsCalibratedChoiceConfidence;
+    } catch {
+      return false;
+    }
+  },
+  supportsQuestionBatch() {
+    try {
+      return resolveDecisionSelection().adapter.supportsQuestionBatch;
+    } catch {
+      return true;
+    }
+  },
+  primitives() {
+    return { choice: true, noul: true, score: true };
+  },
+  models,
+  modelId() {
+    try {
+      return resolveDecisionSelection().model || null;
+    } catch {
+      return null;
+    }
+  },
+  selectModel(id) {
+    if (typeof id !== "string" || !id) return false;
+    selectedModel = id;
+    return true;
+  },
+  metadata() {
+    try {
+      const selected = resolveDecisionSelection();
+      return {
+        display_name: selected.endpoint.displayName || "Rotterdom",
+        server_address: selected.endpoint.baseUrl
+      };
+    } catch {
+      return { display_name: "Rotterdom" };
+    }
+  },
+  *decide(input, remainingMs) {
+    if (remainingMs !== void 0 && (!Number.isFinite(remainingMs) || remainingMs < 1)) {
+      return { error: "timeout" };
+    }
+    let selected;
+    let key;
+    try {
+      selected = resolveDecisionSelection();
+      key = yield* selected.adapter.endpointKey(selected.endpoint);
+    } catch {
+      return { error: "unavailable" };
+    }
+    if (!selected.model) return { error: "unavailable" };
+    return yield* selected.adapter.decide({
+      endpoint: selected.endpoint,
+      model: selected.model,
+      state: input.state,
+      questions: { single: { instructions: input.instructions, question: input.question } },
+      remainingMs,
+      maxDeadlineMs: selected.maxDeadlineMs,
+      maxTokens: selected.maxTokens,
+      key
+    });
+  },
+  *decideQuestions(input, remainingMs) {
+    if (remainingMs !== void 0 && (!Number.isFinite(remainingMs) || remainingMs < 1)) {
+      return { error: "timeout" };
+    }
+    let selected;
+    let key;
+    try {
+      selected = resolveDecisionSelection();
+      key = yield* selected.adapter.endpointKey(selected.endpoint);
+    } catch {
+      return { error: "unavailable" };
+    }
+    if (!selected.model) return { error: "unavailable" };
+    return yield* selected.adapter.decideQuestions({
+      endpoint: selected.endpoint,
+      model: selected.model,
+      state: input.state,
+      questions: input.questions,
+      remainingMs,
+      maxDeadlineMs: selected.maxDeadlineMs,
+      maxTokens: selected.maxTokens,
+      key
+    });
+  }
+};
+var decision_default = decisionModel;
+
+// rotterdom/src/history.ts
+var HISTORY_VERSION = 3;
+var HISTORY_STORAGE_LIMIT = 1024 * 1024;
+var HISTORY_SEGMENT_BYTES = 128 * 1024;
+var HISTORY_MAX_SEGMENTS = 64;
+var LOG_COMPACT_MIN_BYTES = 512 * 1024;
+var LEDGER_RECENT_LIMIT = 64;
+var LEDGER_RECENT_MAX_BYTES = 256 * 1024;
+var CALL_FINGERPRINT_LIMIT = 2048;
+var MAX_PERSISTED_EVENTS = 64;
+var EffectUnconfirmed = class extends Error {
+  constructor() {
+    super("tool effect outcome unconfirmed; never replayed");
+  }
+};
+var CallLedgerLimitError = class extends Error {
+  constructor() {
+    super("call ledger fingerprint limit reached; open a fresh session");
+  }
+};
+var SHA256_K = [
+  1116352408,
+  1899447441,
+  3049323471,
+  3921009573,
+  961987163,
+  1508970993,
+  2453635748,
+  2870763221,
+  3624381080,
+  310598401,
+  607225278,
+  1426881987,
+  1925078388,
+  2162078206,
+  2614888103,
+  3248222580,
+  3835390401,
+  4022224774,
+  264347078,
+  604807628,
+  770255983,
+  1249150122,
+  1555081692,
+  1996064986,
+  2554220882,
+  2821834349,
+  2952996808,
+  3210313671,
+  3336571891,
+  3584528711,
+  113926993,
+  338241895,
+  666307205,
+  773529912,
+  1294757372,
+  1396182291,
+  1695183700,
+  1986661051,
+  2177026350,
+  2456956037,
+  2730485921,
+  2820302411,
+  3259730800,
+  3345764771,
+  3516065817,
+  3600352804,
+  4094571909,
+  275423344,
+  430227734,
+  506948616,
+  659060556,
+  883997877,
+  958139571,
+  1322822218,
+  1537002063,
+  1747873779,
+  1955562222,
+  2024104815,
+  2227730452,
+  2361852424,
+  2428436474,
+  2756734187,
+  3204031479,
+  3329325298
+];
+function utf8Bytes(text) {
+  const encoded = unescape(encodeURIComponent(text));
+  const out = new Array(encoded.length);
+  for (let i = 0; i < encoded.length; i++) out[i] = encoded.charCodeAt(i);
+  return out;
+}
+function sha256Fallback(text) {
+  const bytes = utf8Bytes(text);
+  const bitLen = bytes.length * 8;
+  bytes.push(128);
+  while (bytes.length % 64 !== 56) bytes.push(0);
+  const hi = Math.floor(bitLen / 4294967296);
+  const lo = bitLen >>> 0;
+  bytes.push(hi >>> 24 & 255, hi >>> 16 & 255, hi >>> 8 & 255, hi & 255);
+  bytes.push(lo >>> 24 & 255, lo >>> 16 & 255, lo >>> 8 & 255, lo & 255);
+  let h0 = 1779033703, h1 = 3144134277, h2 = 1013904242, h3 = 2773480762;
+  let h4 = 1359893119, h5 = 2600822924, h6 = 528734635, h7 = 1541459225;
+  const w = new Array(64);
+  const rotr = (v, n) => v >>> n | v << 32 - n;
+  for (let offset = 0; offset < bytes.length; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      const j = offset + i * 4;
+      w[i] = (bytes[j] << 24 | bytes[j + 1] << 16 | bytes[j + 2] << 8 | bytes[j + 3]) >>> 0;
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ w[i - 15] >>> 3;
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ w[i - 2] >>> 10;
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1 >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = e & f ^ ~e & g;
+      const temp1 = h + s1 + ch + SHA256_K[i] + w[i] >>> 0;
+      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = a & b ^ a & c ^ b & c;
+      const temp2 = s0 + maj >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = d + temp1 >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = temp1 + temp2 >>> 0;
+    }
+    h0 = h0 + a >>> 0;
+    h1 = h1 + b >>> 0;
+    h2 = h2 + c >>> 0;
+    h3 = h3 + d >>> 0;
+    h4 = h4 + e >>> 0;
+    h5 = h5 + f >>> 0;
+    h6 = h6 + g >>> 0;
+    h7 = h7 + h >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
+}
+function digestCallSignature(signature) {
+  if (typeof host !== "undefined" && typeof host.sha256 === "function") {
+    const hash = host.sha256(signature);
+    if (typeof hash === "string" && /^[a-f0-9]{64}$/i.test(hash)) return hash.toLowerCase();
+  }
+  return sha256Fallback(signature);
+}
+function canonicalValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  if (value && typeof value === "object") {
+    const record = value;
+    return Object.fromEntries(
+      Object.keys(record).sort().map((key) => [key, canonicalValue(record[key])])
+    );
+  }
+  return value;
+}
+function callSignature(name, argumentsText, profile) {
+  try {
+    const parsed = JSON.parse(argumentsText);
+    if (isEffectful(name, profile)) {
+      if (parseExternalToolRef(name)?.kind === "plugin") {
+        return `${name}:${JSON.stringify(buildExternalPluginArgs(name, parsed))}`;
+      }
+      return `${name}:${JSON.stringify(canonicalToolArgs(name, parsed, profile?.ownTab?.id))}`;
+    }
+    return `${name}:${JSON.stringify(canonicalValue(parsed))}`;
+  } catch {
+    return `${name}:${argumentsText}`;
+  }
+}
+function createHistory(id, profile, turns = [], run = 0) {
+  return {
+    version: HISTORY_VERSION,
+    id,
+    profile,
+    turns,
+    ledger: {},
+    callFingerprints: [],
+    run
+  };
+}
+function ownRecord(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : void 0;
+}
+function byteLength3(text) {
+  return unescape(encodeURIComponent(text)).length;
+}
+function resolveBounds(bounds) {
+  return {
+    recentLimit: bounds?.recentLimit ?? LEDGER_RECENT_LIMIT,
+    recentMaxBytes: bounds?.recentMaxBytes ?? LEDGER_RECENT_MAX_BYTES,
+    fingerprintLimit: bounds?.fingerprintLimit ?? CALL_FINGERPRINT_LIMIT
+  };
+}
+function selectFoldCandidates(ledger, neededCount, recentMaxBytes, protectedIds) {
+  const keys = Object.keys(ledger);
+  const ordered = keys.filter((k) => !protectedIds?.has(k));
+  const toFold = [];
+  const foldedSet = /* @__PURE__ */ new Set();
+  for (const key of ordered) {
+    if (toFold.length >= neededCount) break;
+    toFold.push(key);
+    foldedSet.add(key);
+  }
+  let remainingBytes = 0;
+  for (const key of keys) {
+    if (foldedSet.has(key)) continue;
+    remainingBytes += byteLength3(JSON.stringify(ledger[key])) + byteLength3(key) + 4;
+  }
+  if (remainingBytes > recentMaxBytes) {
+    for (const key of ordered) {
+      if (foldedSet.has(key)) continue;
+      if (remainingBytes <= recentMaxBytes) break;
+      remainingBytes -= byteLength3(JSON.stringify(ledger[key])) + byteLength3(key) + 4;
+      toFold.push(key);
+      foldedSet.add(key);
+    }
+  }
+  return toFold;
+}
+function claim(history, id, signature, bounds, protectedIds) {
+  const old = ownRecord(history.ledger, id);
+  if (old) {
+    if (old.signature !== signature) return JSON.stringify({ error: "call id reused with different arguments" });
+    return old.state === "completed" ? old.result : JSON.stringify({ error: "call outcome unconfirmed; never replayed" });
+  }
+  const argsDigest = digestCallSignature(signature);
+  const fingerprints = history.callFingerprints ?? [];
+  const existingFp = fingerprints.find((fp) => fp.id === id);
+  if (existingFp) {
+    if (existingFp.argsDigest !== argsDigest) {
+      return JSON.stringify({ error: "call id reused with different arguments" });
+    }
+    return existingFp.state === "uncertain" ? JSON.stringify({ error: "call outcome unconfirmed; never replayed" }) : JSON.stringify({ error: "call already settled; never replayed" });
+  }
+  const toolName = signature.split(":", 1)[0];
+  const fullTool = signature.startsWith("plugin:") ? signature.split(":", 3).join(":") : toolName;
+  if (isEffectful(fullTool, history.profile)) {
+    const hasUncertainLedger = Object.values(history.ledger).some(
+      (record) => record.signature === signature && record.state === "claimed"
+    );
+    const hasUncertainFingerprint = fingerprints.some(
+      (fp) => fp.argsDigest === argsDigest && fp.state === "uncertain"
+    );
+    if (hasUncertainLedger || hasUncertainFingerprint) {
+      return JSON.stringify({ error: "same effect remains unconfirmed; never replayed" });
+    }
+  }
+  const { recentLimit, recentMaxBytes, fingerprintLimit } = resolveBounds(bounds);
+  const currentKeys = Object.keys(history.ledger);
+  const neededCount = Math.max(0, currentKeys.length - recentLimit + 1);
+  const toFold = selectFoldCandidates(history.ledger, neededCount, recentMaxBytes, protectedIds);
+  if (currentKeys.length - toFold.length >= recentLimit) {
+    throw new CallLedgerLimitError();
+  }
+  if (fingerprints.length + toFold.length > fingerprintLimit) {
+    throw new CallLedgerLimitError();
+  }
+  if (toFold.length > 0) {
+    if (!history.callFingerprints) history.callFingerprints = [];
+    for (const key of toFold) {
+      const rec = history.ledger[key];
+      history.callFingerprints.push({
+        id: key,
+        argsDigest: digestCallSignature(rec.signature),
+        state: rec.state === "completed" ? "settled" : "uncertain"
+      });
+      delete history.ledger[key];
+    }
+  }
+  history.ledger[id] = { signature, state: "claimed" };
+  return null;
+}
+function complete(history, id, result, unconfirmed = false) {
+  const existing = ownRecord(history.ledger, id);
+  if (existing) {
+    history.ledger[id] = { ...existing, state: unconfirmed ? "claimed" : "completed", result };
+    return;
+  }
+  const fp = history.callFingerprints?.find((entry) => entry.id === id);
+  if (fp) {
+    fp.state = unconfirmed ? "uncertain" : "settled";
+    return;
+  }
+  history.ledger[id] = { signature: "", state: unconfirmed ? "claimed" : "completed", result };
+}
+function appendPersistedEvent(history, event) {
+  const events = history.events ?? (history.events = []);
+  events.push(event);
+  if (events.length > MAX_PERSISTED_EVENTS) {
+    history.events = events.slice(-MAX_PERSISTED_EVENTS);
+  }
+}
+function recover(history) {
+  const answered = new Set(history.turns.filter((t) => t.role === "tool").map((t) => t.toolCallId));
+  const fingerprints = history.callFingerprints ?? [];
+  let nextSeq = history.nextRow ?? 0;
+  for (const turn of history.turns) {
+    if (turn.rowSeq !== void 0 && turn.rowSeq >= nextSeq) nextSeq = turn.rowSeq + 1;
+  }
+  for (const event of history.events ?? []) {
+    if (event.seq >= nextSeq) nextSeq = event.seq + 1;
+  }
+  let appended = false;
+  for (const turn of [...history.turns]) {
+    for (const call of turn.toolCalls || []) {
+      if (answered.has(call.id)) continue;
+      const result = ownRecord(history.ledger, call.id);
+      if (result) {
+        history.turns.push({
+          role: "tool",
+          toolCallId: call.id,
+          content: result.state === "completed" ? result.result : JSON.stringify({ error: "call outcome unconfirmed; never replayed" }),
+          rowSeq: nextSeq++
+        });
+      } else {
+        const fp = fingerprints.find((entry) => entry.id === call.id);
+        history.turns.push({
+          role: "tool",
+          toolCallId: call.id,
+          content: fp?.state === "settled" ? JSON.stringify({ error: "call already settled; never replayed" }) : JSON.stringify({ error: "call outcome unconfirmed; never replayed" }),
+          rowSeq: nextSeq++
+        });
+      }
+      answered.add(call.id);
+      appended = true;
+    }
+  }
+  if (appended) history.nextRow = Math.max(history.nextRow ?? 0, nextSeq);
+}
+function* basePath(id, create = true) {
+  if (!/^[A-Za-z0-9_-]{1,120}$/.test(id)) throw new Error("invalid session id");
+  const manifest = host.manifestJson();
+  const pluginId = manifest ? JSON.parse(manifest).id : null;
+  if (typeof pluginId !== "string") throw new Error("Host plugin identity is unavailable");
+  const dir = stateDir(host.dataDir(), pluginId);
+  if (!dir || create && !(yield* host.io.fs.makeDirs(dir))) throw new Error("history directory unavailable");
+  return `${dir}/session-${id}`;
+}
+function segmentPath(base, seg) {
+  return seg === 0 ? `${base}.jsonl` : `${base}.${seg}.jsonl`;
+}
+function validateFingerprints(raw) {
+  if (raw === void 0) return;
+  if (!Array.isArray(raw) || raw.length > CALL_FINGERPRINT_LIMIT) {
+    throw new Error("invalid persisted call fingerprints");
+  }
+  const seen = /* @__PURE__ */ new Set();
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || typeof item.id !== "string" || !item.id || typeof item.argsDigest !== "string" || !item.argsDigest || item.state !== "uncertain" && item.state !== "settled" || seen.has(item.id)) {
+      throw new Error("invalid persisted call fingerprints");
+    }
+    seen.add(item.id);
+  }
+}
+var STATE_KEYS = ["run", "nextRow", "occupancy", "taskResult", "inbound"];
+var cursors = /* @__PURE__ */ new Map();
+var generation = 0;
+function emptyState() {
+  return { turns: [], usage: [], events: [], ledger: /* @__PURE__ */ new Map(), fps: [] };
+}
+function line(record) {
+  return `${JSON.stringify(record)}
+`;
+}
+function headerLine(id, gen, seg) {
+  return line({ t: "header", v: HISTORY_VERSION, id, gen, seg });
+}
+function shallowFields(value) {
+  if (!value) return void 0;
+  const record = value;
+  return new Map(Object.keys(record).map((key) => [key, record[key]]));
+}
+function sameShallow(value, ref, fields) {
+  if (value !== ref) return false;
+  if (!value || !fields) return value === ref;
+  const record = value;
+  const keys = Object.keys(record);
+  return keys.length === fields.size && keys.every((key) => fields.has(key) && fields.get(key) === record[key]);
+}
+function listDelta(prev, cur) {
+  if (cur.length >= prev.length) {
+    let i = 0;
+    while (i < prev.length && cur[i] === prev[i]) i++;
+    if (i === prev.length) return { ranges: null, added: cur.slice(i) };
+  }
+  const index = /* @__PURE__ */ new Map();
+  prev.forEach((item, i) => {
+    if (!index.has(item)) index.set(item, i);
+  });
+  const ranges = [];
+  let last = -1;
+  let k = 0;
+  for (; k < cur.length; k++) {
+    const at = index.get(cur[k]);
+    if (at === void 0 || at <= last) break;
+    const range = ranges[ranges.length - 1];
+    if (range && range[1] === at) range[1] = at + 1;
+    else ranges.push([at, at + 1]);
+    last = at;
+  }
+  return { ranges, added: cur.slice(k) };
+}
+function diffList(name, record, prev, cur, out) {
+  const { ranges, added } = listDelta(prev, cur);
+  if (ranges) out.push(line({ t: "keep", list: name, ranges }));
+  for (const item of added) out.push(line({ t: record, [record]: item }));
+  if (ranges) return () => cur.slice();
+  if (!added.length) return () => prev;
+  return () => {
+    for (const item of added) prev.push(item);
+    return prev;
+  };
+}
+function diffLedger(prev, cur, out) {
+  const next = /* @__PURE__ */ new Map();
+  const order = /* @__PURE__ */ new Map();
+  let n = 0;
+  for (const key of prev.keys()) order.set(key, n++);
+  let last = -1;
+  let moved = false;
+  for (const key of Object.keys(cur)) {
+    const rec = cur[key];
+    next.set(key, rec);
+    const at = order.get(key);
+    if (at !== void 0 && !moved && at > last) {
+      last = at;
+      if (prev.get(key) !== rec) out.push(line({ t: "ledger", id: key, rec }));
+      continue;
+    }
+    moved = true;
+    if (at !== void 0) out.push(line({ t: "ledger", id: key, del: true }));
+    out.push(line({ t: "ledger", id: key, rec }));
+  }
+  for (const key of prev.keys()) {
+    if (!next.has(key)) out.push(line({ t: "ledger", id: key, del: true }));
+  }
+  return next;
+}
+function diffFingerprints(prev, cur, out) {
+  let prefix = cur.length >= prev.length;
+  for (let i = 0; prefix && i < prev.length; i++) {
+    if (cur[i].id !== prev[i].id || cur[i].argsDigest !== prev[i].argsDigest) prefix = false;
+  }
+  if (!prefix) out.push(line({ t: "keep", list: "fps", ranges: [] }));
+  let changed = !prefix;
+  for (let i = 0; i < cur.length; i++) {
+    if (prefix && i < prev.length && cur[i].state === prev[i].state) continue;
+    const { id, argsDigest, state } = cur[i];
+    out.push(line({ t: "fp", fp: { id, argsDigest, state } }));
+    changed = true;
+  }
+  return changed ? () => cur.map(({ id, argsDigest, state }) => ({ id, argsDigest, state })) : () => prev;
+}
+function diff(prev, h) {
+  const out = [];
+  const profileJson = JSON.stringify(h.profile);
+  if (profileJson !== prev.profileJson) out.push(`{"t":"profile","profile":${profileJson}}
+`);
+  const set = {};
+  const unset = [];
+  const assign = (key, value) => {
+    if (value === void 0) unset.push(key);
+    else set[key] = value;
+  };
+  if (h.run !== prev.run) assign("run", h.run);
+  if (h.nextRow !== prev.nextRow) assign("nextRow", h.nextRow);
+  const occupancyJson = JSON.stringify(h.occupancy);
+  if (occupancyJson !== prev.occupancyJson) assign("occupancy", h.occupancy);
+  const taskResultJson = JSON.stringify(h.taskResult);
+  if (taskResultJson !== prev.taskResultJson) assign("taskResult", h.taskResult);
+  const inboundSame = sameShallow(h.inbound, prev.inbound, prev.inboundFields);
+  if (!inboundSame) assign("inbound", h.inbound);
+  if (Object.keys(set).length || unset.length) out.push(line({ t: "state", ...set, ...unset.length ? { unset } : {} }));
+  const compactionJson = JSON.stringify(h.compaction);
+  if (compactionJson !== prev.compactionJson) out.push(`{"t":"compaction","compaction":${compactionJson ?? "null"}}
+`);
+  const turns = diffList("turns", "turn", prev.turns, h.turns, out);
+  const ledger = diffLedger(prev.ledger, h.ledger, out);
+  const fps = diffFingerprints(prev.fps, h.callFingerprints ?? [], out);
+  const usage = diffList("usage", "usage", prev.usage, h.usage ?? [], out);
+  const events = diffList("events", "event", prev.events, h.events ?? [], out);
+  return {
+    lines: out,
+    commit: () => ({
+      profileJson,
+      run: h.run,
+      nextRow: h.nextRow,
+      occupancyJson,
+      taskResultJson,
+      compactionJson,
+      inbound: h.inbound,
+      inboundFields: inboundSame ? prev.inboundFields : shallowFields(h.inbound),
+      turns: turns(),
+      ledger,
+      fps: fps(),
+      usage: usage(),
+      events: events()
+    })
+  };
+}
+function stateOf(h) {
+  return {
+    profileJson: JSON.stringify(h.profile),
+    run: h.run,
+    nextRow: h.nextRow,
+    occupancyJson: JSON.stringify(h.occupancy),
+    taskResultJson: JSON.stringify(h.taskResult),
+    compactionJson: JSON.stringify(h.compaction),
+    inbound: h.inbound,
+    inboundFields: shallowFields(h.inbound),
+    turns: h.turns.slice(),
+    usage: (h.usage ?? []).slice(),
+    events: (h.events ?? []).slice(),
+    ledger: new Map(Object.keys(h.ledger).map((key) => [key, h.ledger[key]])),
+    fps: (h.callFingerprints ?? []).map(({ id, argsDigest, state }) => ({ id, argsDigest, state }))
+  };
+}
+function newGeneration() {
+  generation = (generation + 1) % 2147483647;
+  return `${host.unixNowMs().toString(36)}-${generation.toString(36)}-${Math.floor(Math.random() * 2147483647).toString(36)}`;
+}
+function* writeSegment(id, target, contents) {
+  let written = false;
+  try {
+    written = yield* host.io.fs.writeFileAtomic(target, contents);
+  } finally {
+    if (!written) cursors.delete(id);
+  }
+  if (!written) throw new Error("history persistence failed; execution stopped");
+}
+function encodeHistoryLog(history, gen = newGeneration()) {
+  const delta = diff(emptyState(), history);
+  return { text: headerLine(history.id, gen, 0) + delta.lines.join(""), commit: delta.commit };
+}
+function* checkpoint(history, base) {
+  const gen = newGeneration();
+  const { text, commit } = encodeHistoryLog(history, gen);
+  const bytes = byteLength3(text);
+  if (bytes >= HISTORY_STORAGE_LIMIT) throw new Error("history exceeds storage limit");
+  yield* writeSegment(history.id, segmentPath(base, 0), text);
+  cursors.set(history.id, { gen, seg: 0, tail: text, tailBytes: bytes, logBytes: bytes, checkpointBytes: bytes, state: commit() });
+}
+function* save(history) {
+  const base = yield* basePath(history.id);
+  const cursor = cursors.get(history.id);
+  if (cursor) {
+    const delta = diff(cursor.state, history);
+    if (!delta.lines.length) return;
+    const text = delta.lines.join("");
+    const bytes = byteLength3(text);
+    const compactAt = Math.max(LOG_COMPACT_MIN_BYTES, 2 * cursor.checkpointBytes);
+    const roll = cursor.tailBytes + bytes > HISTORY_SEGMENT_BYTES;
+    const seg = roll ? cursor.seg + 1 : cursor.seg;
+    const head = roll ? headerLine(history.id, cursor.gen, seg) : "";
+    const headBytes = roll ? byteLength3(head) : 0;
+    const contentBytes = (roll ? headBytes : cursor.tailBytes) + bytes;
+    if (cursor.logBytes + headBytes + bytes <= compactAt && seg < HISTORY_MAX_SEGMENTS && contentBytes < HISTORY_STORAGE_LIMIT) {
+      const contents = (roll ? head : cursor.tail) + text;
+      yield* writeSegment(history.id, segmentPath(base, seg), contents);
+      cursors.set(history.id, {
+        ...cursor,
+        seg,
+        tail: contents,
+        tailBytes: contentBytes,
+        logBytes: cursor.logBytes + headBytes + bytes,
+        state: delta.commit()
+      });
+      return;
+    }
+  }
+  yield* checkpoint(history, base);
+}
+function forget(id) {
+  cursors.delete(id);
+}
+function segmentHeader(raw) {
+  const end = raw.indexOf("\n");
+  if (end < 0) return null;
+  try {
+    const record = JSON.parse(raw.slice(0, end));
+    return record && typeof record === "object" && record.t === "header" ? record : null;
+  } catch {
+    return null;
+  }
+}
+function isObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function keepRanges(list, ranges) {
+  if (!Array.isArray(ranges)) throw new Error("invalid persisted history");
+  const kept = [];
+  let last = 0;
+  for (const range of ranges) {
+    if (!Array.isArray(range) || range.length !== 2) throw new Error("invalid persisted history");
+    const [start, end] = range;
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < last || end <= start || end > list.length) {
+      throw new Error("invalid persisted history");
+    }
+    for (let i = start; i < end; i++) kept.push(list[i]);
+    last = end;
+  }
+  return kept;
+}
+function replay(id, segments) {
+  const h = { version: HISTORY_VERSION, id, turns: [], ledger: {}, callFingerprints: [], run: 0 };
+  let usage = [];
+  let events = [];
+  let fpIndex = /* @__PURE__ */ new Map();
+  let tail = "";
+  segments.forEach((raw, s) => {
+    const lines = raw.split("\n");
+    const complete2 = lines.length - 1;
+    for (let j = 1; j < complete2; j++) {
+      let r;
+      try {
+        r = JSON.parse(lines[j]);
+      } catch {
+        throw new Error("invalid persisted history");
+      }
+      if (!isObject(r)) throw new Error("invalid persisted history");
+      switch (r.t) {
+        case "profile":
+          if (!isObject(r.profile)) throw new Error("invalid persisted history");
+          h.profile = r.profile;
+          break;
+        case "state":
+          for (const key of STATE_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(r, key)) h[key] = r[key];
+          }
+          if (r.unset !== void 0) {
+            if (!Array.isArray(r.unset)) throw new Error("invalid persisted history");
+            for (const key of r.unset) {
+              if (!STATE_KEYS.some((allowed) => allowed === key)) throw new Error("invalid persisted history");
+              delete h[key];
+            }
+          }
+          break;
+        case "compaction":
+          if (r.compaction === null) delete h.compaction;
+          else if (isObject(r.compaction)) h.compaction = r.compaction;
+          else throw new Error("invalid persisted history");
+          break;
+        case "keep":
+          if (r.list === "turns") h.turns = keepRanges(h.turns, r.ranges);
+          else if (r.list === "usage") usage = keepRanges(usage, r.ranges);
+          else if (r.list === "events") events = keepRanges(events, r.ranges);
+          else if (r.list === "fps") {
+            h.callFingerprints = keepRanges(h.callFingerprints, r.ranges);
+            fpIndex = new Map(h.callFingerprints.map((fp, i) => [fp.id, i]));
+          } else throw new Error("invalid persisted history");
+          break;
+        case "turn":
+          if (!isObject(r.turn)) throw new Error("invalid persisted history");
+          h.turns.push(r.turn);
+          break;
+        case "usage":
+          if (!isObject(r.usage)) throw new Error("invalid persisted history");
+          usage.push(r.usage);
+          break;
+        case "event":
+          if (!isObject(r.event)) throw new Error("invalid persisted history");
+          events.push(r.event);
+          break;
+        case "ledger":
+          if (typeof r.id !== "string") throw new Error("invalid persisted history");
+          if (r.del === true) delete h.ledger[r.id];
+          else if (isObject(r.rec)) {
+            Object.defineProperty(h.ledger, r.id, { value: r.rec, enumerable: true, writable: true, configurable: true });
+          } else throw new Error("invalid persisted history");
+          break;
+        case "fp": {
+          const fp = r.fp;
+          if (!isObject(fp) || typeof fp.id !== "string") throw new Error("invalid persisted history");
+          const at = fpIndex.get(fp.id);
+          if (at === void 0) {
+            fpIndex.set(fp.id, h.callFingerprints.length);
+            h.callFingerprints.push(fp);
+          } else h.callFingerprints[at] = fp;
+          break;
+        }
+        default:
+          throw new Error("invalid persisted history");
+      }
+    }
+    if (s === segments.length - 1) tail = lines.slice(0, complete2).join("\n") + "\n";
+    else if (lines[complete2] !== "") throw new Error("invalid persisted history");
+  });
+  if (usage.length) h.usage = usage;
+  if (events.length) h.events = events;
+  return { history: h, tail };
+}
+function logSegments(id, raws) {
+  const first = raws[0];
+  if (first === null || first === void 0) return null;
+  const header = segmentHeader(first);
+  if (!header) throw new Error("invalid persisted history");
+  if (header.v !== HISTORY_VERSION) {
+    throw new Error(`unsupported persisted history version: ${String(header.v)} (expected ${HISTORY_VERSION})`);
+  }
+  if (header.id !== id || header.seg !== 0 || typeof header.gen !== "string") throw new Error("invalid persisted history");
+  const segments = [first];
+  for (let seg = 1; seg < raws.length; seg++) {
+    const raw = raws[seg];
+    const next = raw === null || raw === void 0 ? null : segmentHeader(raw);
+    if (!next || next.v !== HISTORY_VERSION || next.id !== id || next.gen !== header.gen || next.seg !== seg) break;
+    segments.push(raw);
+  }
+  return segments;
+}
+function decodeHistoryLog(id, raws) {
+  const segments = logSegments(id, raws);
+  return segments ? validated(id, replay(id, segments).history) : null;
+}
+function* readSegment(target) {
+  const raw = yield* host.io.fs.readFileHead(target, HISTORY_STORAGE_LIMIT);
+  if (raw !== null && byteLength3(raw) >= HISTORY_STORAGE_LIMIT) throw new Error("history exceeds storage limit");
+  return raw;
+}
+function* load(id) {
+  const base = yield* basePath(id, false);
+  cursors.delete(id);
+  const first = yield* readSegment(segmentPath(base, 0));
+  if (first === null) return null;
+  const raws = [first];
+  const gen = segmentHeader(first)?.gen;
+  for (let seg = 1; seg < HISTORY_MAX_SEGMENTS; seg++) {
+    const raw = yield* readSegment(segmentPath(base, seg));
+    if (raw === null || segmentHeader(raw)?.gen !== gen) break;
+    raws.push(raw);
+  }
+  const segments = logSegments(id, raws);
+  const { history: h, tail } = replay(id, segments);
+  validated(id, h);
+  const prior = segments.slice(0, -1).reduce((sum, raw) => sum + byteLength3(raw), 0);
+  const tailBytes = byteLength3(tail);
+  cursors.set(id, {
+    gen,
+    seg: segments.length - 1,
+    tail,
+    tailBytes,
+    logBytes: prior + tailBytes,
+    checkpointBytes: byteLength3(segments[0]),
+    state: stateOf(h)
+  });
+  recover(h);
+  return h;
+}
+function validated(id, h) {
+  if (h.id !== id || !Array.isArray(h.turns) || !h.ledger || typeof h.ledger !== "object" || Array.isArray(h.ledger) || !h.profile) {
+    throw new Error("invalid persisted history");
+  }
+  validateFingerprints(h.callFingerprints);
+  if (h.profile.context !== void 0) {
+    if (typeof h.profile.context === "string") {
+      if (h.profile.context.length > 16384) throw new Error("invalid persisted history context");
+    } else {
+      validateSpecializationContext(h.profile.context);
+    }
+  }
+  if (h.events !== void 0 && !Array.isArray(h.events)) {
+    throw new Error("invalid persisted history events");
+  }
+  return h;
 }
 
 // rotterdom/src/policy.ts
-var WRITERS = /* @__PURE__ */ new Set(["shell", "write_file", "edit_file", "tab_describe", "send", "plan_report", "report", "blueprint_input", "blueprint_stop"]);
 function permitted(profile, name, rootWritable = true) {
-  return TOOL_SPECS.some((t) => t.name === name) && profile.allow.includes(name) && !profile.deny.includes(name) && !profile.deny.includes("*") && !(profile.readOnly && WRITERS.has(name)) && (rootWritable || !["shell", "write_file", "edit_file"].includes(name));
+  if (profile.decisionOnly) return false;
+  if (!profile.allow.includes(name) || profile.deny.includes(name) || profile.deny.includes("*")) return false;
+  const spec = TOOL_SPECS.find((tool) => tool.name === name);
+  if (spec) {
+    if (spec.effect === "write" && profile.readOnly) return false;
+    if (!rootWritable && (name === "shell" || name === "write_file" || name === "edit_file")) return false;
+    if (spec.domios) {
+      if (!profile.ownTab?.bindingNonce) return false;
+      if (spec.target && !profile.targets?.[spec.target]?.length) return false;
+      if (spec.effect === "write" && (!rootWritable || profile.deny.includes("shell"))) return false;
+    }
+    return true;
+  }
+  const ref = parseExternalToolRef(name);
+  if (ref?.kind === "plugin") {
+    if (!profile.ownTab?.bindingNonce) return false;
+    const verb = indexPluginVerbs(profile.pluginVerbs).get(name);
+    if (!verb) return false;
+    if (profile.readOnly && !verb.readOnly) return false;
+    return true;
+  }
+  return false;
 }
 function offeredTools(profile, rootWritable = true) {
-  return TOOL_SPECS.map((t) => t.name).filter((name) => permitted(profile, name, rootWritable));
+  if (profile.decisionOnly) return [];
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  if (profile.toolPolicy === "exclusive") {
+    for (const name of profile.allow) {
+      if (seen.has(name)) continue;
+      if (permitted(profile, name, rootWritable)) {
+        seen.add(name);
+        out.push(name);
+      }
+    }
+    return out;
+  }
+  for (const spec of TOOL_SPECS) {
+    if (permitted(profile, spec.name, rootWritable)) {
+      seen.add(spec.name);
+      out.push(spec.name);
+    }
+  }
+  for (const name of profile.allow) {
+    if (seen.has(name)) continue;
+    if (parseExternalToolRef(name)?.kind === "plugin" && permitted(profile, name, rootWritable)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
 }
-function inside(root, path2, windows = false) {
+function inside(root, path, windows = false) {
   const norm = (s) => {
     const value = s.replace(/\\/g, "/").replace(/\/+$/, "");
     return windows ? value.toLowerCase() : value;
   };
-  const r = norm(root), p = norm(path2);
+  const r = norm(root), p = norm(path);
   return p === r || p.startsWith(`${r}/`);
 }
-function relativePath(root, path2) {
-  if (!path2 || /[\x00-\x1f]/.test(path2) || /^[\\/]|^[A-Za-z]:/.test(path2)) throw new Error("path must be root-relative");
-  const parts = path2.replace(/\\/g, "/").split("/");
+function relativePath(root, path) {
+  if (!path || /[\x00-\x1f]/.test(path) || /^[\\/]|^[A-Za-z]:/.test(path)) throw new Error("path must be root-relative");
+  const parts = path.replace(/\\/g, "/").split("/");
   if (parts.some((p) => !p || p === "." || p === ".." || /[:]/.test(p) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p) || /[. ]$/.test(p))) throw new Error("unsafe path");
   return `${root.replace(/[\\/]+$/, "")}/${parts.join("/")}`;
 }
@@ -230,6 +3364,28 @@ function edited(content, expected, old, replacement) {
   if (content !== expected) throw new Error("stale content");
   if (!old || content.indexOf(old) < 0 || content.indexOf(old) !== content.lastIndexOf(old)) throw new Error("edit requires one unique match");
   return content.replace(old, () => replacement);
+}
+function applyEdits(content, expected, ops) {
+  if (content !== expected) throw new Error("stale content");
+  let current = content;
+  let replacements = 0;
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (!op.old) throw new Error(`edit[${i}] requires non-empty old text`);
+    if (op.replace_all) {
+      const parts = current.split(op.old);
+      if (parts.length < 2) throw new Error(`edit[${i}] target not found`);
+      replacements += parts.length - 1;
+      current = parts.join(op.new);
+    } else {
+      const first = current.indexOf(op.old);
+      if (first < 0) throw new Error(`edit[${i}] target not found`);
+      if (first !== current.lastIndexOf(op.old)) throw new Error(`edit[${i}] requires one unique match (or set replace_all: true)`);
+      current = current.slice(0, first) + op.new + current.slice(first + op.old.length);
+      replacements += 1;
+    }
+  }
+  return { next: current, replacements };
 }
 function globPattern(pattern) {
   if (pattern.length > 256) throw new Error("glob too long");
@@ -243,260 +3399,688 @@ function globPattern(pattern) {
       } else out += ".*";
     } else if (pattern[i] === "*") out += "[^/]*";
     else if (pattern[i] === "?") out += "[^/]";
-    else out += pattern[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    else if (pattern[i] === "{") {
+      const close2 = pattern.indexOf("}", i + 1);
+      if (close2 > i + 1 && !pattern.slice(i + 1, close2).includes("{")) {
+        const alts = pattern.slice(i + 1, close2).split(",").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+        out += `(?:${alts.join("|")})`;
+        i = close2;
+        continue;
+      }
+      out += "\\{";
+    } else out += pattern[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
   return new RegExp(out + "$");
 }
 
-// rotterdom/src/adapters.ts
-function endpointRequest(endpoint, path2, key) {
-  if (!/^https?:\/\/[^\s?#]+$/.test(endpoint.baseUrl) || /\/\/[^/]*@/.test(endpoint.baseUrl)) throw new Error("invalid endpoint URL");
-  return {
-    url: `${endpoint.baseUrl.replace(/\/+$/, "")}${path2}`,
-    headers: { "content-type": "application/json", ...key ? { authorization: `Bearer ${key}` } : {} }
-  };
-}
-function* endpointKey(endpoint) {
-  const key = endpoint.secret ? yield* ioValue({ op: "secretGet", name: endpoint.secret }) : null;
-  if (endpoint.secret && !key) throw new Error("endpoint secret unavailable");
-  return key;
-}
-function* request(endpoint, profile, turns, key, remainingTokens, enableTools = true) {
-  const tools = enableTools ? openAiTools(offeredTools(profile, yield* ioValue({ op: "projectWriteAllowed", root: profile.root }))) : [];
-  return {
-    ...endpointRequest(endpoint, "/chat/completions", key),
-    method: "POST",
-    body: JSON.stringify({
-      temperature: profile.params?.temperature,
-      top_p: profile.params?.top_p,
-      seed: profile.params?.seed,
-      model: profile.model,
-      stream: false,
-      max_tokens: Math.min(4096, remainingTokens),
-      messages: [{ role: "system", content: profile.systemPrompt }, ...pairToolCalls(turns).map(openAiMessage)],
-      ...tools.length ? { tools, tool_choice: "auto" } : {}
-    }),
-    timeoutMs: profile.budgets.deadlineMs
-  };
-}
-function response(raw) {
-  const data = JSON.parse(raw);
-  if (data.error) throw new Error(String(data.error.message || "endpoint error"));
-  const message = data.choices?.[0]?.message;
-  if (!message || message.content != null && typeof message.content !== "string") throw new Error("invalid assistant response");
-  const calls = message.tool_calls;
-  if (calls !== void 0 && (!Array.isArray(calls) || calls.length > 16)) throw new Error("invalid tool calls");
-  const ids = /* @__PURE__ */ new Set();
-  const toolCalls = (calls || []).map((raw2) => {
-    if (!raw2 || typeof raw2 !== "object") throw new Error("invalid tool call");
-    const c = raw2;
-    if (typeof c.id !== "string" || !c.id || ids.has(c.id) || c.type !== "function" || typeof c.function?.name !== "string" || typeof c.function?.arguments !== "string") throw new Error("invalid tool call");
-    ids.add(c.id);
-    return { id: c.id, name: c.function.name, arguments: c.function.arguments };
-  });
-  const tokens = data.usage?.total_tokens;
-  if (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 0) throw new Error("endpoint must report token usage for the token budget");
-  return { turn: { role: "assistant", content: message.content || "", ...toolCalls.length ? { toolCalls } : {} }, tokens };
-}
-
-// rotterdom/src/decision.ts
-var selectedModel = "";
-var probability = { type: "number", minimum: 0, maximum: 1 };
-function object(properties) {
-  return { type: "object", properties, required: Object.keys(properties), additionalProperties: false };
-}
-function schema(question) {
-  const type = { type: "string", enum: [question.type] };
-  if (question.type === "noul") return object({ type, p: probability });
-  const labels = question.type === "choice" ? Object.keys(question.options) : question.levels.map((_, i) => String(i));
-  if (!labels.length) throw new Error("empty decision options");
-  return object({
-    type,
-    ...question.type === "choice" ? { choice: { type: "string", enum: labels } } : { score: { type: "number", minimum: 0, maximum: labels.length - 1 } },
-    probabilities: object(Object.fromEntries(labels.map((key) => [key, probability]))),
-    confidence: { type: ["number", "null"], minimum: 0, maximum: 1 }
-  });
-}
-function validProbability(value) {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
-}
-function answer(question, value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid decision answer");
-  const a = value;
-  if (a.type !== question.type) throw new Error("wrong decision primitive");
-  if (a.type === "noul") {
-    if (!validProbability(a.p)) throw new Error("invalid noul probability");
-    return a;
-  }
-  const labels = question.type === "choice" ? Object.keys(question.options) : question.type === "score" ? question.levels.map((_, i) => String(i)) : [];
-  const probs = a.probabilities;
-  if (!probs || typeof probs !== "object" || Array.isArray(probs) || Object.keys(probs).length !== labels.length || !labels.every((key) => Object.prototype.hasOwnProperty.call(probs, key) && validProbability(probs[key])) || Math.abs(Object.values(probs).reduce((sum, p) => sum + p, 0) - 1) > 1e-6 || a.confidence !== null && !validProbability(a.confidence)) throw new Error("invalid decision probabilities");
-  if (a.type === "choice" && !labels.includes(a.choice)) throw new Error("unknown decision choice");
-  if (a.type === "score" && (!Number.isFinite(a.score) || a.score < 0 || a.score > labels.length - 1)) throw new Error("invalid decision score");
-  return a;
-}
-function config() {
-  const s = settings();
-  const p = s.profiles.find((p2) => p2.id === (s.decision?.profile || s.defaultProfile));
-  const endpoint = s.endpoints.find((e) => e.id === p?.endpoint);
-  if (!p || !endpoint) throw new Error("decision profile unavailable");
-  if (!Number.isInteger(p.budgets?.deadlineMs) || p.budgets.deadlineMs <= 0 || p.budgets.deadlineMs > 36e5 || !Number.isInteger(p.budgets?.tokens) || p.budgets.tokens <= 0 || p.budgets.tokens > 1e6) throw new Error("invalid decision budget");
-  return { endpoint, profile: { ...p, model: selectedModel || p.model } };
-}
-function* models() {
-  try {
-    const { endpoint, profile } = config();
-    return yield* ioThen(host.io.fetch({ ...endpointRequest(endpoint, "/models", yield* endpointKey(endpoint)), method: "GET", timeoutMs: Math.min(3e4, profile.budgets.deadlineMs) }), (result2) => {
-      if (result2.error || !result2.status || result2.status < 200 || result2.status >= 300) return [];
-      try {
-        const data = JSON.parse(result2.body || "{}");
-        const seen = /* @__PURE__ */ new Set();
-        return Array.isArray(data.data) ? data.data.flatMap((item) => {
-          if (!item || typeof item.id !== "string" || !item.id || seen.has(item.id)) return [];
-          seen.add(item.id);
-          return [{ id: item.id, display_name: typeof item.name === "string" ? item.name : item.id }];
-        }) : [];
-      } catch {
-        return [];
-      }
-    });
-  } catch {
-    return [];
-  }
-}
-function* run(state, questions, remainingMs, batch, decode) {
-  if (remainingMs !== void 0 && (!Number.isFinite(remainingMs) || remainingMs < 1)) return { error: "timeout" };
-  let selected;
-  let key;
-  try {
-    selected = config();
-    key = yield* endpointKey(selected.endpoint);
-  } catch {
-    return { error: "unavailable" };
-  }
-  if (!selected.profile.model) return { error: "unavailable" };
-  const deadline = host.unixNowMs() + Math.min(remainingMs ?? 3e4, selected.profile.budgets.deadlineMs);
-  let responseSchema;
-  try {
-    const properties = Object.fromEntries(Object.entries(questions).map(([name, spec]) => [name, schema(spec.question)]));
-    if (!Object.keys(properties).length) throw new Error("empty questions");
-    responseSchema = batch ? object({ answers: object(properties) }) : properties.single;
-  } catch {
-    return { error: "invalid_response" };
-  }
-  try {
-    const profile = { ...selected.profile, params: { temperature: 0 }, systemPrompt: "Return only JSON matching the supplied schema. Evaluate each question using the shared state. Probabilities must sum to one; confidence is your estimated certainty, or null when unknown." };
-    const opts = yield* request(selected.endpoint, profile, [{ role: "user", content: JSON.stringify({ state, questions }) }], key, Math.min(4096, profile.budgets.tokens), false);
-    const body = JSON.parse(opts.body);
-    body.response_format = { type: "json_schema", json_schema: { name: "domios_decision", strict: true, schema: responseSchema } };
-    opts.body = JSON.stringify(body);
-    opts.timeoutMs = Math.floor(deadline - host.unixNowMs());
-    if (opts.timeoutMs < 1) return { error: "timeout" };
-    return yield* ioThen(host.io.fetch(opts), (result2) => {
-      if (host.unixNowMs() >= deadline || /timeout|timed out|deadline/i.test(result2.error || "")) return { error: "timeout" };
-      if (result2.error || !result2.status || result2.status < 200 || result2.status >= 300) return { error: "transport" };
-      try {
-        const completion = JSON.parse(result2.body || "{}");
-        const message = completion.choices?.[0]?.message;
-        if (completion.error || typeof message?.content !== "string" || message.tool_calls?.length || completion.choices?.[0]?.finish_reason === "length") throw new Error("invalid decision completion");
-        return decode(JSON.parse(message.content), completion);
-      } catch {
-        return { error: "invalid_response" };
-      }
-    });
-  } catch {
-    return { error: "transport" };
-  }
-}
-var decisionModel = {
-  supportsCalibratedChoiceConfidence: () => false,
-  supportsQuestionBatch: () => true,
-  primitives: () => ({ choice: true, noul: true, score: true }),
-  models,
-  modelId() {
-    try {
-      return config().profile.model || null;
-    } catch {
-      return null;
-    }
-  },
-  selectModel(id) {
-    if (!id) return false;
-    selectedModel = id;
-    return true;
-  },
-  metadata() {
-    try {
-      return { display_name: "Rotterdom", server_address: config().endpoint.baseUrl };
-    } catch {
-      return { display_name: "Rotterdom" };
-    }
-  },
-  *decide(input, remainingMs) {
-    return yield* run(input.state, { single: { instructions: input.instructions, question: input.question } }, remainingMs, false, (value) => answer(input.question, value));
-  },
-  *decideQuestions(input, remainingMs) {
-    return yield* run(input.state, input.questions, remainingMs, true, (value, completion) => {
-      const answers = value?.answers;
-      if (!answers || Object.keys(answers).length !== Object.keys(input.questions).length) throw new Error("invalid answer set");
-      const decoded = Object.fromEntries(Object.entries(input.questions).map(([name, spec]) => [name, answer(spec.question, answers[name])]));
-      const usage = completion.usage;
-      const tokens = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-      return { answers: decoded, usage: tokens(usage?.prompt_tokens) && tokens(usage?.completion_tokens) ? { input_tokens: usage.prompt_tokens, output_tokens: usage.completion_tokens } : null };
-    });
+// rotterdom/src/context.ts
+var DEFAULT_CONTEXT_MODE = "compact";
+var DEFAULT_COMPACT_THRESHOLD = 0.8;
+var DEFAULT_RESERVE_OUTPUT_TOKENS = 4096;
+var DEFAULT_KEEP_RECENT_TURNS = 4;
+var MAX_SUMMARY_CHARS = 16384;
+var MAX_COMPACTION_OUTPUT_TOKENS = 1024;
+var MAX_COMPACTION_TIMEOUT_MS = 3e4;
+var MAX_REPORTED_TOKENS = 1e7;
+var ContextWindowError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ContextWindowError";
   }
 };
-var decision_default = decisionModel;
-
-// shared/src/host-paths.ts
-function stateDir(dataDir, pluginId) {
-  if (!dataDir || !dataDir.trim()) throw new Error("Host data directory is unavailable");
-  if (!/^[a-z][a-z0-9-]*$/.test(pluginId)) throw new Error("Invalid plugin id");
-  return `${dataDir.replace(/[\\/]+$/, "")}/${pluginId}`;
-}
-
-// rotterdom/src/history.ts
-function claim(history, id, signature) {
-  const old = history.ledger[id];
-  if (old) {
-    if (old.signature !== signature) return JSON.stringify({ error: "call id reused with different arguments" });
-    return old.state === "completed" ? old.result : JSON.stringify({ error: "call outcome unconfirmed; never replayed" });
+var CompactionError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "CompactionError";
   }
-  history.ledger[id] = { signature, state: "claimed" };
+};
+var byteLength4 = (text) => unescape(encodeURIComponent(text)).length;
+function clampReportedTokens(value) {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return Math.min(MAX_REPORTED_TOKENS, Math.round(value));
+}
+function extractContextConfig(profile) {
+  if (profile.context && typeof profile.context === "object") {
+    return profile.context;
+  }
   return null;
 }
-function complete(history, id, result2) {
-  history.ledger[id] = { ...history.ledger[id], state: "completed", result: result2 };
+function resolveContextWindow(profile, endpoint, discoveredContextWindow = null) {
+  const cfg = extractContextConfig(profile);
+  if (cfg?.windowTokens !== void 0 && Number.isSafeInteger(cfg.windowTokens) && cfg.windowTokens > 0) {
+    return clampReportedTokens(cfg.windowTokens);
+  }
+  const declared = findDeclaredModel(endpoint, profile.model);
+  if (declared && declared.contextWindow !== void 0) {
+    return declared.contextWindow === null ? null : clampReportedTokens(declared.contextWindow);
+  }
+  if (discoveredContextWindow !== null && Number.isSafeInteger(discoveredContextWindow) && discoveredContextWindow > 0) {
+    return clampReportedTokens(discoveredContextWindow);
+  }
+  return null;
 }
-function recover(history) {
-  const answered = new Set(history.turns.filter((t) => t.role === "tool").map((t) => t.toolCallId));
-  for (const turn of [...history.turns]) for (const call of turn.toolCalls || []) {
-    if (answered.has(call.id)) continue;
-    const result2 = history.ledger[call.id];
-    history.turns.push({
-      role: "tool",
-      toolCallId: call.id,
-      content: result2?.state === "completed" ? result2.result : JSON.stringify({ error: "call outcome unconfirmed; never replayed" })
-    });
-    answered.add(call.id);
+function* resolveEffectiveContextWindow(profile, endpoint, allEndpoints) {
+  const cfg = extractContextConfig(profile);
+  if (cfg?.windowTokens !== void 0 && Number.isSafeInteger(cfg.windowTokens) && cfg.windowTokens > 0) {
+    return clampReportedTokens(cfg.windowTokens);
+  }
+  const found = yield* resolveCatalogContextWindow(endpoint, profile.model, allEndpoints);
+  return found === null ? null : clampReportedTokens(found);
+}
+function resolveContextSettings(profile, endpoint, discoveredContextWindow = null) {
+  const cfg = extractContextConfig(profile);
+  const mode = cfg?.mode ?? DEFAULT_CONTEXT_MODE;
+  const compactThreshold = cfg?.compactThreshold ?? DEFAULT_COMPACT_THRESHOLD;
+  const contextWindow = resolveContextWindow(profile, endpoint, discoveredContextWindow);
+  const explicitReserveOutputTokens = cfg?.reserveOutputTokens !== void 0;
+  let reserveOutputTokens;
+  if (cfg?.reserveOutputTokens !== void 0) {
+    reserveOutputTokens = cfg.reserveOutputTokens;
+  } else if (contextWindow !== null) {
+    reserveOutputTokens = Math.min(DEFAULT_RESERVE_OUTPUT_TOKENS, Math.max(1, Math.floor(contextWindow * 0.25)));
+  } else {
+    reserveOutputTokens = DEFAULT_RESERVE_OUTPUT_TOKENS;
+  }
+  let usableWindow = null;
+  let compactionThresholdTokens = null;
+  if (contextWindow !== null) {
+    usableWindow = contextWindow - reserveOutputTokens;
+    if (usableWindow <= 0) {
+      throw new ContextWindowError(
+        `context reserveOutputTokens (${reserveOutputTokens}) must be smaller than effective contextWindow (${contextWindow})`
+      );
+    }
+    if (mode === "compact") {
+      compactionThresholdTokens = Math.max(1, Math.min(contextWindow, Math.floor(usableWindow * compactThreshold)));
+    }
+  }
+  return {
+    mode,
+    contextWindow,
+    compactThreshold,
+    reserveOutputTokens,
+    explicitReserveOutputTokens,
+    usableWindow,
+    compactionThresholdTokens,
+    keepRecentTurns: cfg?.keepRecentTurns,
+    pinnedState: cfg?.pinnedState,
+    pinInitialUserTurn: cfg?.pinInitialUserTurn === true,
+    compactInstructions: cfg?.compactInstructions
+  };
+}
+function assertContextConfiguration(resolved) {
+  if (resolved.mode === "limited" && resolved.contextWindow === null) {
+    throw new ContextWindowError(
+      "limited context mode requires a known contextWindow (set profile.context.windowTokens or configure model contextWindow)"
+    );
+  }
+  if (resolved.contextWindow !== null && (resolved.usableWindow === null || resolved.usableWindow <= 0)) {
+    throw new ContextWindowError("usable context window must be positive");
   }
 }
-function* path(id) {
-  if (!/^[A-Za-z0-9_-]{1,120}$/.test(id)) throw new Error("invalid session id");
-  const dir = stateDir(host.dataDir(), "rotterdom");
-  if (!dir || !(yield* host.io.fs.makeDirs(dir))) throw new Error("history directory unavailable");
-  return `${dir}/session-${id}.json`;
+function buildTurnContext(occupancy, resolved, tokensPerSec) {
+  const speed = tokensPerSec !== void 0 && Number.isFinite(tokensPerSec) && tokensPerSec > 0 ? { tokens_per_sec: Math.round(tokensPerSec * 10) / 10 } : {};
+  if (resolved.contextWindow !== null) {
+    const windowTokens = clampReportedTokens(resolved.contextWindow);
+    const used = occupancy ? clampReportedTokens(occupancy.usedTokens) : 0;
+    const rawThreshold = resolved.mode === "compact" && resolved.compactionThresholdTokens !== null ? Math.min(clampReportedTokens(resolved.compactionThresholdTokens), windowTokens) : void 0;
+    const threshold = rawThreshold !== void 0 && rawThreshold > 0 ? rawThreshold : void 0;
+    return {
+      used_tokens: used,
+      window_tokens: windowTokens,
+      ...threshold !== void 0 ? { compaction_threshold_tokens: threshold } : {},
+      cost_usd: null,
+      ...speed,
+      source: "rotterdom"
+    };
+  }
+  if (occupancy !== void 0) {
+    return {
+      used_tokens: clampReportedTokens(occupancy.usedTokens),
+      window_tokens: 0,
+      cost_usd: null,
+      ...speed,
+      source: "rotterdom"
+    };
+  }
+  return void 0;
 }
-function* save(history) {
-  if (!(yield* host.io.fs.writeFileAtomic(yield* path(history.id), JSON.stringify(history)))) throw new Error("history persistence failed; execution stopped");
+function estimateTextTokens(text) {
+  if (!text) return 0;
+  return Math.ceil(byteLength4(text) / 3);
 }
-function* load(id) {
-  const raw = yield* host.io.fs.readFile(yield* path(id));
-  if (raw === null) return null;
-  const h = JSON.parse(raw);
-  if (h.version !== 1 || h.id !== id || !Array.isArray(h.turns) || !h.ledger || !h.profile) throw new Error("invalid persisted history");
-  recover(h);
-  return h;
+function estimateTurnTokens(turn) {
+  let tokens = 6 + estimateTextTokens(turn.content);
+  if (turn.toolCallId) tokens += estimateTextTokens(turn.toolCallId);
+  for (const call of turn.toolCalls ?? []) {
+    tokens += 8 + estimateTextTokens(call.id) + estimateTextTokens(call.name) + estimateTextTokens(call.arguments);
+  }
+  return tokens;
+}
+function estimateToolsTokens(tools) {
+  if (!tools.length) return 0;
+  return estimateTextTokens(JSON.stringify(tools));
+}
+function estimateGroupTokens(group) {
+  let total = 0;
+  for (const turn of group.turns) total += estimateTurnTokens(turn);
+  return total;
+}
+function groupAtomicTurns(turns) {
+  const groups = [];
+  let i = 0;
+  while (i < turns.length) {
+    const current = turns[i];
+    if (current.role === "assistant" && current.toolCalls?.length) {
+      const start = i;
+      const expectedIds = new Set(current.toolCalls.map((call) => call.id));
+      const answeredIds = /* @__PURE__ */ new Set();
+      const unit = [current];
+      i++;
+      while (i < turns.length && turns[i].role === "tool") {
+        const toolTurn = turns[i];
+        unit.push(toolTurn);
+        if (toolTurn.toolCallId && expectedIds.has(toolTurn.toolCallId)) {
+          answeredIds.add(toolTurn.toolCallId);
+        }
+        i++;
+      }
+      groups.push({
+        turns: unit,
+        hasUnresolvedToolCalls: answeredIds.size < expectedIds.size,
+        hasToolCalls: true,
+        startIndex: start,
+        endIndex: i
+      });
+      continue;
+    }
+    if (current.role === "tool" && groups.length > 0) {
+      const prev = groups[groups.length - 1];
+      prev.turns.push(current);
+      prev.endIndex = i + 1;
+      i++;
+      continue;
+    }
+    groups.push({
+      turns: [current],
+      hasUnresolvedToolCalls: false,
+      hasToolCalls: false,
+      startIndex: i,
+      endIndex: i + 1
+    });
+    i++;
+  }
+  return groups;
+}
+function buildWireTurns(turns, resolved, compaction) {
+  const out = [];
+  if (resolved.pinnedState) {
+    out.push({ role: "user", content: `[Pinned session state]
+${resolved.pinnedState}` });
+  }
+  const hasSummary = resolved.mode === "compact" && Boolean(compaction?.summary);
+  if (resolved.pinInitialUserTurn && turns.length > 0 && turns[0].role === "user") {
+    out.push(turns[0]);
+    if (hasSummary) {
+      out.push({ role: "user", content: `[Compacted conversation summary]
+${compaction.summary}` });
+    }
+    for (let i = 1; i < turns.length; i++) out.push(turns[i]);
+    return out;
+  }
+  if (hasSummary) {
+    out.push({ role: "user", content: `[Compacted conversation summary]
+${compaction.summary}` });
+  }
+  for (const turn of turns) out.push(turn);
+  return out;
+}
+function estimateFullPromptTokens(systemPrompt, wireTurns, tools) {
+  const systemPromptTokens = 8 + estimateTextTokens(systemPrompt) + estimateToolsTokens(tools);
+  let turnTokens = 0;
+  for (const turn of wireTurns) turnTokens += estimateTurnTokens(turn);
+  return { total: systemPromptTokens + turnTokens, systemPromptTokens };
+}
+function estimateRequestPromptTokens(systemPrompt, wireTurns, tools, history) {
+  const full = estimateFullPromptTokens(systemPrompt, wireTurns, tools);
+  const lastOcc = history.occupancy;
+  const epoch = history.compaction?.epoch ?? 0;
+  if (lastOcc && lastOcc.measured && lastOcc.compactionEpoch === epoch && lastOcc.atTurnCount <= history.turns.length) {
+    let deltaTokens = 0;
+    for (let i = lastOcc.atTurnCount; i < history.turns.length; i++) {
+      deltaTokens += estimateTurnTokens(history.turns[i]);
+    }
+    const sysDelta = lastOcc.systemPromptTokens !== void 0 ? Math.max(0, full.systemPromptTokens - lastOcc.systemPromptTokens) : 0;
+    return {
+      estimatedPromptTokens: lastOcc.usedTokens + deltaTokens + sysDelta,
+      systemPromptTokens: full.systemPromptTokens
+    };
+  }
+  return { estimatedPromptTokens: full.total, systemPromptTokens: full.systemPromptTokens };
+}
+function findMandatoryTailStart(groups) {
+  if (!groups.length) return 0;
+  let start = groups.length - 1;
+  if (groups[start].turns.length === 1 && groups[start].turns[0].role === "user" && start > 0 && groups[start - 1].hasToolCalls) {
+    start -= 1;
+  }
+  for (let i = 0; i < start; i++) {
+    if (groups[i].hasUnresolvedToolCalls) {
+      start = i;
+      break;
+    }
+  }
+  return start;
+}
+function planLimitedWindow(groups, resolved, fixedOverheadTokens) {
+  if (resolved.usableWindow === null) {
+    throw new ContextWindowError("limited context mode requires a known contextWindow");
+  }
+  const hasPinnedInitial = resolved.pinInitialUserTurn && groups.length > 0 && groups[0].turns.length === 1 && groups[0].turns[0].role === "user";
+  const pinnedInitial = hasPinnedInitial ? groups[0] : null;
+  const rest = hasPinnedInitial ? groups.slice(1) : [...groups];
+  const pinnedTokens = fixedOverheadTokens + (pinnedInitial ? estimateGroupTokens(pinnedInitial) : 0);
+  if (!rest.length) {
+    if (pinnedTokens > resolved.usableWindow) {
+      throw new ContextWindowError(
+        `context window exceeded: pinned prompt and state require ~${pinnedTokens} tokens, exceeding usable window ${resolved.usableWindow}`
+      );
+    }
+    return { pinnedInitial, droppedGroups: [], keptTail: [] };
+  }
+  const mandatoryStart = findMandatoryTailStart(rest);
+  const mandatoryTail = rest.slice(mandatoryStart);
+  let tailTokens = 0;
+  for (const g of mandatoryTail) tailTokens += estimateGroupTokens(g);
+  if (pinnedTokens + tailTokens > resolved.usableWindow) {
+    throw new ContextWindowError(
+      `context window exceeded: pinned prompt/state and indivisible active turn group require ~${pinnedTokens + tailTokens} tokens, exceeding usable window ${resolved.usableWindow}`
+    );
+  }
+  const maxGroups = resolved.keepRecentTurns !== void 0 ? Math.max(resolved.keepRecentTurns, mandatoryTail.length) : rest.length;
+  let keptStart = mandatoryStart;
+  for (let i = mandatoryStart - 1; i >= 0; i--) {
+    const keptCount = rest.length - keptStart;
+    if (keptCount >= maxGroups) break;
+    const cost = estimateGroupTokens(rest[i]);
+    if (pinnedTokens + tailTokens + cost > resolved.usableWindow) break;
+    tailTokens += cost;
+    keptStart = i;
+  }
+  return {
+    pinnedInitial,
+    droppedGroups: rest.slice(0, keptStart),
+    keptTail: rest.slice(keptStart)
+  };
+}
+function planCompactionPartition(groups, resolved, fixedOverheadTokens) {
+  if (resolved.usableWindow === null) {
+    throw new ContextWindowError("compaction requires a known contextWindow");
+  }
+  const hasPinnedInitial = resolved.pinInitialUserTurn && groups.length > 0 && groups[0].turns.length === 1 && groups[0].turns[0].role === "user";
+  const pinnedInitial = hasPinnedInitial ? groups[0] : null;
+  const rest = hasPinnedInitial ? groups.slice(1) : [...groups];
+  const pinnedTokens = fixedOverheadTokens + (pinnedInitial ? estimateGroupTokens(pinnedInitial) : 0);
+  if (!rest.length) {
+    return { pinnedInitial, droppedGroups: [], keptTail: [] };
+  }
+  const mandatoryStart = findMandatoryTailStart(rest);
+  const mandatoryTail = rest.slice(mandatoryStart);
+  let tailTokens = 0;
+  for (const g of mandatoryTail) tailTokens += estimateGroupTokens(g);
+  const keepTarget = Math.max(resolved.keepRecentTurns ?? DEFAULT_KEEP_RECENT_TURNS, mandatoryTail.length);
+  const tailBudget = Math.max(tailTokens, Math.floor(Math.max(0, resolved.usableWindow - pinnedTokens) * 0.6));
+  let keptStart = mandatoryStart;
+  for (let i = mandatoryStart - 1; i >= 0; i--) {
+    const keptCount = rest.length - keptStart;
+    if (keptCount >= keepTarget) break;
+    const cost = estimateGroupTokens(rest[i]);
+    if (tailTokens + cost > tailBudget) break;
+    tailTokens += cost;
+    keptStart = i;
+  }
+  return {
+    pinnedInitial,
+    droppedGroups: rest.slice(0, keptStart),
+    keptTail: rest.slice(keptStart)
+  };
+}
+function formatTurnsForSummary(priorSummary, groups) {
+  const parts = [];
+  if (priorSummary) {
+    parts.push("Prior summary:\n" + priorSummary);
+  }
+  parts.push("Conversation turns to fold into the updated summary:");
+  for (const group of groups) {
+    for (const turn of group.turns) {
+      if (turn.role === "assistant" && turn.toolCalls?.length) {
+        const calls = turn.toolCalls.map((c) => `${c.name}(${c.arguments})`).join("; ");
+        parts.push(`ASSISTANT: ${turn.content ? `${turn.content}
+` : ""}[tool_calls: ${calls}]`);
+      } else if (turn.role === "tool") {
+        parts.push(`TOOL(${turn.toolCallId ?? ""}): ${turn.content}`);
+      } else {
+        parts.push(`${turn.role.toUpperCase()}: ${turn.content}`);
+      }
+    }
+  }
+  return parts.join("\n\n");
+}
+function allocateEvent(history, spec) {
+  const seq = history.nextRow ?? 0;
+  history.nextRow = seq + 1;
+  const event = {
+    id: `row_${history.id}_${seq}`,
+    type: "system",
+    content: spec.content,
+    systemSubtype: spec.systemSubtype,
+    ...spec.timelineMarker ? { timelineMarker: spec.timelineMarker } : {},
+    seq
+  };
+  appendPersistedEvent(history, event);
+  return event;
+}
+var DEFAULT_COMPACTION_SYSTEM_PROMPT = "Produce one concise, factual continuation summary for this session. Preserve active goals, decisions, touched file paths and edits, command/Domios outcomes, and open items. Do not invent facts or call tools.";
+function buildCompactionSystemPrompt(compactInstructions) {
+  const custom = compactInstructions?.trim();
+  if (!custom) return DEFAULT_COMPACTION_SYSTEM_PROMPT;
+  return `${DEFAULT_COMPACTION_SYSTEM_PROMPT}
+
+Domain-specific compaction instructions:
+${custom}`;
+}
+function* runSummarizationRequest(endpoint, profile, key, priorSummary, groups, maxTokens, timeoutMs, compactInstructions) {
+  const adapter = assertChatCapableEndpoint(endpoint, profile.model);
+  const req = adapter.buildChatRequest({
+    endpoint,
+    model: profile.model,
+    systemPrompt: buildCompactionSystemPrompt(compactInstructions),
+    turns: [{ role: "user", content: formatTurnsForSummary(priorSummary, groups) }],
+    tools: [],
+    maxTokens: Math.max(1, Math.min(MAX_COMPACTION_OUTPUT_TOKENS, maxTokens)),
+    timeoutMs: Math.max(1, Math.min(MAX_COMPACTION_TIMEOUT_MS, timeoutMs)),
+    stream: false,
+    params: { temperature: 0 },
+    key
+  });
+  let result;
+  try {
+    result = yield* ioThen(host.io.fetch(req), (reply) => reply);
+  } catch (error) {
+    throw new CompactionError(`compaction request failed: ${String(error)}`);
+  }
+  if (result.error || !result.status || result.status < 200 || result.status >= 300) {
+    throw new CompactionError(
+      result.error ? `compaction failed: ${result.error}` : `compaction failed with HTTP ${result.status ?? "unknown"}`
+    );
+  }
+  let parsed;
+  try {
+    parsed = adapter.parseChatResponse(result.body || "");
+  } catch (error) {
+    throw new CompactionError(`compaction response invalid: ${String(error)}`);
+  }
+  if (parsed.turn.toolCalls?.length) {
+    throw new CompactionError("compaction response unexpectedly emitted tool calls");
+  }
+  const summary = parsed.turn.content.trim().slice(0, MAX_SUMMARY_CHARS);
+  if (!summary) {
+    throw new CompactionError("compaction response returned an empty summary");
+  }
+  return { summary, tokens: parsed.tokens, usage: parsed.usage };
+}
+function* prepareContextForRequest(input) {
+  const { endpoint, key, deadline, round, completedUsageLimit } = input;
+  let history = input.history;
+  let tokensUsed = input.tokensUsed;
+  const resolved = resolveContextSettings(history.profile, endpoint, input.contextWindow);
+  assertContextConfiguration(resolved);
+  const rootWritable = yield* ioValue({ op: "projectWriteAllowed", root: history.profile.root });
+  const offeredNames = offeredTools(history.profile, rootWritable);
+  const tools = openAiTools(offeredNames, history.profile);
+  const prompt = composedPrompt(history.profile, offeredNames);
+  const layerSummary = prompt.layers.map((layer) => `${layer.name}:${layer.bytes}B/${layer.chars}c`).join(",");
+  const baseOverheadTokens = 8 + estimateTextTokens(prompt.text) + estimateToolsTokens(tools) + (resolved.pinnedState ? estimateTurnTokens({ role: "user", content: `[Pinned session state]
+${resolved.pinnedState}` }) : 0);
+  let wireTurns = buildWireTurns(history.turns, resolved, history.compaction);
+  let estimate = estimateRequestPromptTokens(prompt.text, wireTurns, tools, history);
+  const groups = groupAtomicTurns(history.turns);
+  if (resolved.mode === "limited") {
+    const plan = planLimitedWindow(groups, resolved, baseOverheadTokens);
+    if (plan.droppedGroups.length > 0) {
+      const evictedCount = plan.droppedGroups.reduce((acc, g) => acc + g.turns.length, 0);
+      const nextTurns = [
+        ...plan.pinnedInitial ? plan.pinnedInitial.turns : [],
+        ...plan.keptTail.flatMap((g) => g.turns)
+      ];
+      const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
+      const now = host.unixNowMs();
+      const nextCompaction = {
+        mode: "limited",
+        epoch: nextEpoch,
+        compactedTurnCount: history.compaction?.compactedTurnCount ?? 0,
+        evictedTurnCount: (history.compaction?.evictedTurnCount ?? 0) + evictedCount,
+        evictedAt: now
+      };
+      const nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
+      const postFull = estimateFullPromptTokens(prompt.text, nextWireTurns, tools);
+      if (postFull.total > resolved.usableWindow) {
+        throw new ContextWindowError(
+          `context window exceeded after eviction (~${postFull.total} > ${resolved.usableWindow})`
+        );
+      }
+      const nextHistory = {
+        ...history,
+        turns: nextTurns,
+        compaction: nextCompaction,
+        occupancy: {
+          usedTokens: postFull.total,
+          windowTokens: resolved.contextWindow,
+          compactionThresholdTokens: null,
+          mode: "limited",
+          updatedAt: now,
+          atTurnCount: nextTurns.length,
+          compactionEpoch: nextEpoch,
+          measured: false,
+          systemPromptTokens: postFull.systemPromptTokens
+        },
+        events: [...history.events ?? []]
+      };
+      const event = allocateEvent(nextHistory, {
+        content: `Context window limit reached (${evictedCount} older turns evicted without summarization)`,
+        systemSubtype: "context_epoch_boundary"
+      });
+      yield* save(nextHistory);
+      history = nextHistory;
+      input.onHistoryCommit?.(nextHistory, [event]);
+      wireTurns = nextWireTurns;
+      estimate = { estimatedPromptTokens: postFull.total, systemPromptTokens: postFull.systemPromptTokens };
+    } else if (estimate.estimatedPromptTokens > resolved.usableWindow) {
+      const full = estimateFullPromptTokens(prompt.text, wireTurns, tools);
+      if (full.total > resolved.usableWindow) {
+        throw new ContextWindowError(
+          `context window exceeded: active prompt requires ~${full.total} tokens, exceeding usable window ${resolved.usableWindow}`
+        );
+      }
+    }
+  } else if (resolved.contextWindow !== null && resolved.compactionThresholdTokens !== null && !groups.some((g) => g.hasUnresolvedToolCalls) && estimate.estimatedPromptTokens >= resolved.compactionThresholdTokens) {
+    const plan = planCompactionPartition(groups, resolved, baseOverheadTokens);
+    if (plan.droppedGroups.length > 0) {
+      const remainingTokens = input.unlimitedBudgets ? resolved.reserveOutputTokens : history.profile.budgets.tokens - tokensUsed;
+      if (!input.unlimitedBudgets && remainingTokens <= 0) {
+        throw new CompactionError("token budget exhausted before compaction");
+      }
+      const remainingMs = input.unlimitedBudgets ? history.profile.budgets.deadlineMs : deadline - host.unixNowMs();
+      if (!input.unlimitedBudgets && remainingMs <= 0) {
+        throw new CompactionError("deadline budget exhausted before compaction");
+      }
+      const summarized = yield* runSummarizationRequest(
+        endpoint,
+        history.profile,
+        key,
+        history.compaction?.summary,
+        plan.droppedGroups,
+        Math.min(remainingTokens, resolved.reserveOutputTokens),
+        remainingMs,
+        resolved.compactInstructions
+      );
+      tokensUsed += summarized.tokens;
+      input.onTokensSpent?.(summarized.tokens);
+      const updatedUsage = [...history.usage ?? []];
+      if (summarized.usage) {
+        updatedUsage.push({
+          response_id: `${history.run}:${round}:compact`,
+          timestamp: Math.floor(host.unixNowMs() / 1e3),
+          model: history.profile.model,
+          tokens: summarized.usage
+        });
+      }
+      const boundedUsage = updatedUsage.slice(-completedUsageLimit);
+      if (!input.unlimitedBudgets && tokensUsed > history.profile.budgets.tokens) {
+        if (summarized.usage) {
+          const withUsage = { ...history, usage: boundedUsage };
+          yield* save(withUsage);
+          input.onHistoryCommit?.(withUsage, []);
+        }
+        throw new CompactionError("token budget exhausted during compaction");
+      }
+      const compactedCount = plan.droppedGroups.reduce((acc, g) => acc + g.turns.length, 0);
+      const nextTurns = [
+        ...plan.pinnedInitial ? plan.pinnedInitial.turns : [],
+        ...plan.keptTail.flatMap((g) => g.turns)
+      ];
+      const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
+      const now = host.unixNowMs();
+      const nextCompaction = {
+        mode: "compact",
+        epoch: nextEpoch,
+        summary: summarized.summary,
+        compactedTurnCount: (history.compaction?.compactedTurnCount ?? 0) + compactedCount,
+        compactedAt: now,
+        ...history.compaction?.evictedTurnCount !== void 0 ? { evictedTurnCount: history.compaction.evictedTurnCount, evictedAt: history.compaction.evictedAt } : {}
+      };
+      const nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
+      const postFull = estimateFullPromptTokens(prompt.text, nextWireTurns, tools);
+      if (postFull.total > resolved.usableWindow) {
+        if (summarized.usage) {
+          const withUsage = { ...history, usage: boundedUsage };
+          yield* save(withUsage);
+          input.onHistoryCommit?.(withUsage, []);
+        }
+        throw new ContextWindowError(
+          `context window exceeded after compaction (~${postFull.total} > ${resolved.usableWindow})`
+        );
+      }
+      const nextHistory = {
+        ...history,
+        turns: nextTurns,
+        compaction: nextCompaction,
+        occupancy: {
+          usedTokens: postFull.total,
+          windowTokens: resolved.contextWindow,
+          compactionThresholdTokens: resolved.compactionThresholdTokens,
+          mode: "compact",
+          updatedAt: now,
+          atTurnCount: nextTurns.length,
+          compactionEpoch: nextEpoch,
+          measured: false,
+          systemPromptTokens: postFull.systemPromptTokens
+        },
+        ...boundedUsage.length ? { usage: boundedUsage } : {},
+        events: [...history.events ?? []]
+      };
+      const dividerEvent = allocateEvent(nextHistory, {
+        content: `Context compacted (${compactedCount} turns summarized)`,
+        systemSubtype: "contextCompaction",
+        timelineMarker: { kind: "context_compaction" }
+      });
+      const summaryEvent = allocateEvent(nextHistory, {
+        content: summarized.summary,
+        systemSubtype: "compact_summary"
+      });
+      yield* save(nextHistory);
+      history = nextHistory;
+      input.onHistoryCommit?.(nextHistory, [dividerEvent, summaryEvent]);
+      wireTurns = nextWireTurns;
+      estimate = { estimatedPromptTokens: postFull.total, systemPromptTokens: postFull.systemPromptTokens };
+    } else if (estimate.estimatedPromptTokens > resolved.usableWindow) {
+      const full = estimateFullPromptTokens(prompt.text, wireTurns, tools);
+      if (full.total > resolved.usableWindow) {
+        throw new ContextWindowError(
+          `context window exceeded with no older completed turns to compact (~${full.total} > ${resolved.usableWindow})`
+        );
+      }
+    }
+  }
+  const remainingRunBudget = input.unlimitedBudgets ? Number.MAX_SAFE_INTEGER : history.profile.budgets.tokens - tokensUsed;
+  if (!input.unlimitedBudgets && remainingRunBudget <= 0) {
+    throw new Error("token budget exhausted");
+  }
+  const maxOutputTokens = resolved.contextWindow !== null ? Math.max(1, Math.min(remainingRunBudget, resolved.reserveOutputTokens)) : Math.max(1, Math.min(remainingRunBudget, DEFAULT_RESERVE_OUTPUT_TOKENS));
+  return {
+    resolved,
+    offeredNames,
+    tools,
+    systemPrompt: prompt.text,
+    systemPromptTokens: estimate.systemPromptTokens,
+    wireTurns,
+    estimatedPromptTokens: estimate.estimatedPromptTokens,
+    maxOutputTokens,
+    layerSummary
+  };
+}
+
+// rotterdom/src/adapters.ts
+function* endpointKey(endpoint) {
+  return yield* resolveEndpointKey(endpoint);
+}
+function buildPreparedRequest(endpoint, profile, key, prepared, stream = false) {
+  const adapter = assertChatCapableEndpoint(endpoint, profile.model);
+  assertModelChatCapable(endpoint, profile.model);
+  host.log(
+    "debug",
+    `[rotterdom.request] tools=${prepared.tools.length} tab_list=${Number(prepared.offeredNames.includes("tab_list"))}`
+  );
+  host.log("debug", `[rotterdom.prompt] layers=${prepared.layerSummary}`);
+  return adapter.buildChatRequest({
+    endpoint,
+    model: profile.model,
+    systemPrompt: prepared.systemPrompt,
+    turns: prepared.wireTurns,
+    tools: prepared.tools,
+    maxTokens: prepared.maxOutputTokens,
+    timeoutMs: profile.budgets.deadlineMs,
+    stream,
+    params: profile.params,
+    key
+  });
+}
+function* request(endpoint, profile, turns, key, remainingTokens, enableTools = true, stream = false) {
+  const adapter = assertChatCapableEndpoint(endpoint, profile.model);
+  assertModelChatCapable(endpoint, profile.model);
+  const names = enableTools ? offeredTools(profile, yield* ioValue({ op: "projectWriteAllowed", root: profile.root })) : [];
+  const tools = openAiTools(names, profile);
+  host.log("debug", `[rotterdom.request] tools=${tools.length} tab_list=${Number(names.includes("tab_list"))}`);
+  const prompt = composedPrompt(profile, names);
+  host.log(
+    "debug",
+    `[rotterdom.prompt] layers=${prompt.layers.map((layer) => `${layer.name}:${layer.bytes}B/${layer.chars}c`).join(",")}`
+  );
+  return adapter.buildChatRequest({
+    endpoint,
+    model: profile.model,
+    systemPrompt: prompt.text,
+    turns,
+    tools,
+    maxTokens: Math.min(4096, remainingTokens),
+    timeoutMs: profile.budgets.deadlineMs,
+    stream,
+    params: profile.params,
+    key
+  });
+}
+function response(raw, scope) {
+  return openaiChatAdapter.parseChatResponse(raw, scope);
 }
 
 // rotterdom/src/instanceCli.ts
@@ -511,9 +4095,26 @@ function instanceBinDir() {
 }
 
 // rotterdom/src/domios.ts
-function domiosCommand(profile, tool, a) {
+function domiosCommand(profile, tool, raw) {
+  const externalRef = parseExternalToolRef(tool);
+  if (externalRef?.kind === "plugin") {
+    if (!permitted(profile, tool)) throw new Error("external plugin action refused before acceptance");
+    return buildExternalPluginArgs(tool, raw);
+  }
+  const spec = TOOL_SPECS.find((entry) => entry.name === tool && entry.domios);
+  if (!spec) return null;
+  const a = canonicalToolArgs(tool, raw, profile.ownTab?.id);
+  if (!permitted(profile, tool)) throw new Error("native Domios action refused before acceptance");
   const scoped = (kind, value) => {
-    if (!value || value.startsWith("-") || !profile.targets?.[kind]?.includes(value)) throw new Error(`target outside profile ${kind} scope`);
+    if (!value || value.startsWith("-") || !(profile.targets?.[kind]?.includes(value) || kind === "tabs" && value === profile.ownTab?.id && profile.targets?.tabs?.includes("self"))) {
+      throw new Error(`target outside profile ${kind} scope`);
+    }
+    return value;
+  };
+  const id = (value) => {
+    if (!value || value.length > 256 || !/^[A-Za-z0-9_.:-]+$/.test(value) || value.startsWith("-")) {
+      throw new Error("invalid native identity");
+    }
     return value;
   };
   switch (tool) {
@@ -523,205 +4124,1081 @@ function domiosCommand(profile, tool, a) {
       return { args: ["tab", "list", "--json"] };
     case "plan_list":
       return { args: ["plan", "list", "--workspace", "--json"] };
+    case "plan_get":
+      return { args: ["plan", "get", id(scoped("plans", a.plan)), "--json"] };
     case "mem_search":
       return { args: ["mem", "search", "--json", "--", a.query] };
+    case "mem_get":
+      return { args: ["mem", "get", id(a.id), "--json"] };
+    case "mem_save":
+      return { args: ["mem", "save", "--kind", a.kind, "--area", scoped("memoryAreas", a.area), `--title=${a.title}`, "--json", "-"], stdin: a.text };
     case "blueprint_list":
       return { args: ["blueprint", "list", "--json"] };
     case "tab_read":
-      return { args: ["tab", "get-text", "--tab", scoped("tabs", a.tab)] };
+      return { args: ["tab", "get-text", "--tab", id(scoped("tabs", a.tab))] };
+    case "agent_list":
+      return { args: ["agent", "ledger", "--json"] };
+    case "agent_inspect":
+      return { args: ["tab", "inspect", "--tab", id(scoped("tabs", a.tab)), "--json"] };
+    case "agent_compact":
+      return { args: ["agent", "compact", "--tab", id(scoped("tabs", a.tab)), "--json"] };
+    case "agent_spawn":
+      return { args: ["agent", "spawn", id(scoped("providers", a.provider)), "--parent-tab", id(profile.ownTab.id), `--description=${a.description}`, "--task-file", "-", ...a.model ? [`--model=${a.model}`] : [], "--json"], stdin: a.task };
     case "tab_describe":
-      return { args: ["tab", "describe", "--tab", scoped("tabs", a.tab), "--", a.description] };
+      return { args: ["tab", "describe", "--tab", id(scoped("tabs", a.tab)), "--", a.description] };
     case "send":
-      return { args: ["send", "--tab", scoped("tabs", a.tab), "--require-agent", "--from-pad", "-"], stdin: a.text };
+      return { args: ["send", "--tab", id(scoped("tabs", a.tab)), "--require-agent", "--from-pad", "-", "--json"], stdin: a.text };
     case "report":
-      return { args: ["agent", "report", "--from-pad", "-"], stdin: a.text };
+      return { args: ["agent", "report", "--from-pad", "-", "--json"], stdin: a.text };
     case "plan_report":
-      return { args: ["agent", "report", "--plan", scoped("plans", a.plan), "--from-pad", "-"], stdin: a.text };
+      return { args: ["agent", "report", "--plan", id(scoped("plans", a.plan)), "--from-pad", "-", "--json"], stdin: a.text };
     case "blueprint_input":
-      return { args: ["blueprint", "input", scoped("blueprints", a.blueprint), "--from-pad", "-"], stdin: a.text };
+      return { args: ["blueprint", "input", id(scoped("blueprints", a.blueprint)), "--from-pad", "-", "--json"], stdin: a.text };
     case "blueprint_stop":
-      return { args: ["blueprint", "stop", scoped("blueprints", a.blueprint)] };
+      return { args: ["blueprint", "stop", id(scoped("blueprints", a.blueprint)), "--json"] };
+    case "notify":
+      return { args: ["notify", "send", "--from-pad", "-", "--level", a.level, "--severity", a.severity, "--json", "--", a.title], stdin: a.text };
     default:
       return null;
   }
 }
-function* startDomios(profile, name, args, deadline) {
-  const command = domiosCommand(profile, name, args);
+function* startDomios(profile, name, rawArgs, deadline) {
+  const command = domiosCommand(profile, name, rawArgs);
   if (!command) return null;
   const dir = instanceBinDir();
   if (!dir) throw new Error("instance CLI directory unavailable");
   const bin = `${dir.replace(/[\\/]+$/, "")}/${host.platform() === "windows" ? "codeterm.exe" : "codeterm"}`;
-  const result2 = yield* ioValue({ op: "execStart", options: { bin, ...command, timeoutMs: Math.max(1, Math.min(3e4, deadline - host.unixNowMs())) } });
-  if (!result2.jobId) throw new Error(result2.error || "Domios command start failed");
-  return { jobId: result2.jobId };
+  let result;
+  try {
+    result = yield* ioValue({
+      op: "execStart",
+      options: {
+        bin,
+        args: command.args,
+        ...command.stdin === void 0 ? {} : { stdin: command.stdin },
+        timeoutMs: Math.max(1, Math.min(3e4, deadline - host.unixNowMs()))
+      }
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const preStartRefusal = /not allowed|permission|denied|grant|blocked|disabled/i.test(msg);
+    if (!isEffectful(name, profile) || preStartRefusal) {
+      throw err instanceof Error ? err : new Error(msg);
+    }
+    throw new EffectUnconfirmed();
+  }
+  if (!result.jobId) throw new EffectUnconfirmed();
+  return { jobId: result.jobId, domios: true };
+}
+function nativeOutcome(name, raw) {
+  if (!raw || typeof raw !== "object") return "unconfirmed";
+  const result = raw;
+  if (result.code !== 0 || result.error) return "unconfirmed";
+  if (name !== "send") return "confirmed";
+  try {
+    const envelope = JSON.parse(result.stdout || "null");
+    const receipt2 = envelope?.result ?? envelope;
+    return receipt2?.ok === true && receipt2.bytes_written === true && receipt2.delivery === "sent" ? "confirmed" : "unconfirmed";
+  } catch {
+    return "unconfirmed";
+  }
 }
 
 // rotterdom/src/runtime.ts
 var MAX_FILE = 128 * 1024;
-function* confinedPath(profile, name, writing = false) {
-  const root = yield* host.io.fs.canonicalPath(profile.root);
-  if (!root) throw new Error("root unavailable or denied by host");
-  const path2 = relativePath(root, name);
+var IO_BUDGET = 160;
+var SEARCH_WALK_BUDGET = 64;
+var SEARCH_TIMEOUT_MS = 3e4;
+var MAX_MATCHES = 200;
+var SKIP_DIRS = ["node_modules", ".git", "target", "dist", ".next", ".turbo", ".venv", "__pycache__"];
+var IoBudget = class {
+  constructor(limit) {
+    this.limit = limit;
+    this.used = 0;
+  }
+  left() {
+    return this.limit - this.used;
+  }
+  *run(steps) {
+    let next = steps.next();
+    while (!next.done) {
+      this.used++;
+      let reply;
+      try {
+        reply = yield next.value;
+      } catch (error) {
+        next = steps.throw(error);
+        continue;
+      }
+      next = steps.next(reply);
+    }
+    return next.value;
+  }
+};
+function searchArgs(backend, q) {
+  const mode = q.regex ? [] : ["-F"];
+  const ci = q.ci ? ["-i"] : [];
+  const context = q.context ? ["-C", String(q.context)] : [];
+  if (backend === "rg") {
+    const globs = [
+      ...q.rawPattern === "**/*" ? [] : ["-g", q.rawPattern],
+      ...q.skipped.flatMap((dir) => ["-g", `!${dir}/`])
+    ];
+    return [
+      "--no-config",
+      "--null",
+      "--line-number",
+      "--column",
+      "--no-heading",
+      "--color",
+      "never",
+      "--hidden",
+      "--max-filesize",
+      `${MAX_FILE / 1024}K`,
+      "--max-columns",
+      "500",
+      "--max-columns-preview",
+      "--max-count",
+      String(MAX_MATCHES),
+      ...mode,
+      ...ci,
+      ...context,
+      ...globs,
+      "-e",
+      q.text,
+      "--",
+      q.normRoot
+    ];
+  }
+  return [
+    "-c",
+    "core.quotepath=off",
+    "-C",
+    q.normRoot,
+    "grep",
+    "-z",
+    "-n",
+    "--column",
+    "-I",
+    "--untracked",
+    "--no-color",
+    ...q.regex ? ["-E"] : mode,
+    ...ci,
+    ...context,
+    "-e",
+    q.text,
+    "--",
+    `:(glob)${q.rawPattern}`
+  ];
+}
+function* searchWith(backend, q) {
+  let res;
+  try {
+    res = yield* host.io.exec({ bin: backend, args: searchArgs(backend, q), timeoutMs: q.timeoutMs });
+  } catch {
+    return null;
+  }
+  if (!res || typeof res.code !== "number") return null;
+  const clipped = Boolean(res.outputTooLarge || res.truncated);
+  if (res.error && !clipped) return null;
+  const stdout = res.stdout || "";
+  if (backend === "git" && res.code !== 0 && res.code !== 1) return null;
+  if (backend === "rg" && res.code !== 0 && res.code !== 1 && !stdout.trim()) {
+    const detail = (res.stderr || "").trim().split(/\r?\n/)[0] || `exit ${res.code}`;
+    throw new Error(`search failed: ${detail.slice(0, 300)}`);
+  }
   const windows = host.platform() === "windows";
-  const parts = path2.slice(root.length + 1).split("/");
+  const prefix = `${q.normRoot}/`;
+  const files = /* @__PURE__ */ new Map();
+  const lines = stdout.split("\n");
+  if (clipped && !stdout.endsWith("\n")) lines.pop();
+  for (const raw of lines) {
+    const line2 = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    const cut = line2.indexOf("\0");
+    if (cut < 0) continue;
+    let path = line2.slice(0, cut);
+    const rest = line2.slice(cut + 1);
+    let no;
+    let text;
+    let hit;
+    if (backend === "rg") {
+      const m = /^(\d+):\d+:/.exec(rest) || /^(\d+)-/.exec(rest);
+      if (!m) continue;
+      no = Number(m[1]);
+      text = rest.slice(m[0].length);
+      hit = m[0].endsWith(":");
+      if (windows) path = path.replace(/\\/g, "/");
+      const head = path.slice(0, prefix.length);
+      if (!(windows ? head.toLowerCase() === prefix.toLowerCase() : head === prefix)) continue;
+      path = path.slice(prefix.length);
+    } else {
+      const parts = rest.split("\0");
+      if (parts.length < 2 || !/^\d+$/.test(parts[0])) continue;
+      no = Number(parts[0]);
+      hit = parts.length >= 3;
+      text = hit ? parts.slice(2).join("\0") : parts[1];
+    }
+    try {
+      relativePath(q.root, path);
+    } catch {
+      continue;
+    }
+    const segments = path.split("/");
+    if (!q.pattern.test(path) || segments.slice(0, -1).some((seg) => q.skipped.includes(seg))) continue;
+    let file = files.get(path);
+    if (!file) files.set(path, file = /* @__PURE__ */ new Map());
+    file.set(no, { text: text.slice(0, 500), hit });
+  }
+  const matches = [];
+  let truncated = clipped;
+  for (const path of [...files.keys()].sort()) {
+    const file = files.get(path);
+    for (const no of [...file.keys()].sort((x, y) => x - y)) {
+      if (!file.get(no).hit) continue;
+      if (matches.length >= MAX_MATCHES) {
+        truncated = true;
+        break;
+      }
+      const hit = { path, line: no, text: file.get(no).text };
+      if (q.context > 0) {
+        hit.before = [];
+        for (let n = Math.max(1, no - q.context); n < no; n++) if (file.has(n)) hit.before.push(file.get(n).text);
+        hit.after = [];
+        for (let n = no + 1; n <= no + q.context && file.has(n); n++) hit.after.push(file.get(n).text);
+      }
+      matches.push(hit);
+    }
+    if (truncated && matches.length >= MAX_MATCHES) break;
+  }
+  return { matches, truncated };
+}
+function ownPadDir(profile) {
+  const tabId = profile.ownTab?.id || profile.identity?.tabId;
+  if (!tabId || !/^[A-Za-z0-9_-]{4,64}$/.test(tabId)) return null;
+  const dataDir = typeof host.dataDir === "function" ? host.dataDir() : "";
+  if (!dataDir) return null;
+  return `${dataDir.replace(/[\\/]+$/, "")}/runtime/agent-pads/${tabId}`;
+}
+function matchOwnPadRelative(padRoot, name, windows) {
+  if (name.startsWith("pad:")) return name.slice(4).replace(/^[\\/]+/, "");
+  const norm = (s) => s.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const pNorm = windows ? norm(padRoot).toLowerCase() : norm(padRoot);
+  const nNorm = windows ? norm(name).toLowerCase() : norm(name);
+  if (nNorm.startsWith(`${pNorm}/`)) return norm(name).slice(norm(padRoot).length + 1);
+  return null;
+}
+function* confinedPath(profile, name, writing = false) {
+  const windows = host.platform() === "windows";
+  const padDir = ownPadDir(profile);
+  const padRel = padDir ? matchOwnPadRelative(padDir, name, windows) : null;
+  let root;
+  let relName;
+  if (padDir && padRel !== null) {
+    if (writing) yield* host.io.fs.makeDirs(padDir);
+    root = yield* host.io.fs.canonicalPath(padDir);
+    if (!root) throw new Error("agent pad unavailable or denied by host");
+    relName = padRel;
+  } else {
+    root = yield* host.io.fs.canonicalPath(profile.root);
+    if (!root) throw new Error("root unavailable or denied by host");
+    relName = name;
+  }
+  const path = relativePath(root, relName);
+  const parts = path.slice(root.length + 1).split("/");
   let current = root;
   for (let i = 0; i < parts.length; i++) {
     current += `/${parts[i]}`;
     const canonical = yield* host.io.fs.canonicalPath(current);
     if (!canonical) {
-      if (writing && i === parts.length - 1 && !(yield* host.io.fs.fileExists(current))) return current;
+      if (writing && !(yield* host.io.fs.fileExists(current))) {
+        if (i < parts.length - 1) {
+          yield* host.io.fs.makeDirs(current);
+          const created = yield* host.io.fs.canonicalPath(current);
+          if (!created || !inside(root, created, windows) || (yield* host.io.fs.isSymlink(current)) !== false) {
+            throw new Error("symlink or root escape refused");
+          }
+          continue;
+        }
+        return current;
+      }
       throw new Error("path unavailable or denied by host");
     }
-    if (!inside(root, canonical, windows) || (yield* host.io.fs.isSymlink(current)) !== false) throw new Error("symlink or root escape refused");
+    if (!inside(root, canonical, windows) || (yield* host.io.fs.isSymlink(current)) !== false) {
+      throw new Error("symlink or root escape refused");
+    }
   }
   return current;
 }
-function* read(path2) {
-  const content = yield* host.io.fs.readFileHead(path2, MAX_FILE + 1);
+function* read(path) {
+  const content = yield* host.io.fs.readFileHead(path, MAX_FILE + 1);
   if (content === null) throw new Error("read unavailable or denied by host");
-  if (content.length > MAX_FILE || unescape(encodeURIComponent(content)).length > MAX_FILE) throw new Error("file exceeds read limit");
+  if (content.length > MAX_FILE || unescape(encodeURIComponent(content)).length > MAX_FILE) {
+    throw new Error("file exceeds read limit");
+  }
   return content;
 }
 function* execute(profile, name, raw, deadline) {
-  if (!permitted(profile, name, yield* ioValue({ op: "projectWriteAllowed", root: profile.root }))) throw new Error(`tool refused: ${name}`);
+  if (!permitted(profile, name, yield* ioValue({ op: "projectWriteAllowed", root: profile.root }))) {
+    throw new Error(`tool refused: ${name}`);
+  }
+  if (parseExternalToolRef(name)?.kind === "plugin") {
+    const ext = yield* startDomios(profile, name, raw, deadline);
+    if (ext) return ext;
+  }
   const a = checkToolArgs(name, raw);
   const domios = yield* startDomios(profile, name, a, deadline);
   if (domios) return domios;
   if (name === "shell") {
     if (!a.command || a.command.length > 32768) throw new Error("invalid shell command");
-    const root = yield* host.io.fs.canonicalPath(profile.root);
-    if (!root) throw new Error("root unavailable or denied by host");
+    const workdir = a.cwd ? yield* confinedPath(profile, a.cwd) : yield* host.io.fs.canonicalPath(profile.root);
+    if (!workdir) throw new Error("root unavailable or denied by host");
     const windows = host.platform() === "windows";
-    const cmd = windows ? `Set-Location -LiteralPath ${host.shell.quoteFor(root, "windows")}; if (!$?) { exit 1 }; ${a.command}` : `cd ${host.shell.quoteFor(root, host.platform())} && ${a.command}`;
-    const result2 = yield* ioValue({ op: "execStart", options: {
-      bin: windows ? "powershell" : "sh",
-      args: windows ? ["-NoProfile", "-NonInteractive", "-Command", cmd] : ["-c", cmd],
-      timeoutMs: Math.max(1, Math.min(12e4, deadline - host.unixNowMs()))
-    } });
-    if (!result2.jobId) throw new Error(result2.error || "shell start failed");
-    return { jobId: result2.jobId };
-  }
-  if (name === "read_file") return { content: yield* read(yield* confinedPath(profile, a.path)) };
-  if (name === "write_file" || name === "edit_file") {
-    const path2 = yield* confinedPath(profile, a.path, name === "write_file");
-    const before = (yield* host.io.fs.fileExists(path2)) ? yield* read(path2) : "";
-    if (before !== a.expected) throw new Error("stale content");
-    const next = name === "edit_file" ? edited(before, a.expected, a.old, a.new) : a.content;
-    if (unescape(encodeURIComponent(next)).length > MAX_FILE) throw new Error("write exceeds limit");
-    const lock = yield* host.io.fs.lockFile(path2);
-    if (!lock) throw new Error("file lock unavailable or denied by host");
+    const cmd = windows ? `Set-Location -LiteralPath ${host.shell.quoteFor(workdir, "windows")}; if (!$?) { exit 1 }; ${a.command}` : `cd ${host.shell.quoteFor(workdir, host.platform())} && ${a.command}`;
+    const reqTimeout = typeof a.timeout_ms === "number" ? Math.max(1e3, Math.min(3e5, a.timeout_ms)) : 12e4;
+    let result;
     try {
-      const content = (yield* host.io.fs.fileExists(path2)) ? yield* read(path2) : "";
-      if (content !== a.expected) throw new Error("stale content");
-      if (!(yield* host.io.fs.writeFileAtomic(path2, next))) throw new Error("write failed or denied by host");
-      return { path: a.path, written: true };
+      result = yield* ioValue({
+        op: "execStart",
+        options: {
+          bin: windows ? "powershell" : "sh",
+          args: windows ? ["-NoProfile", "-NonInteractive", "-Command", cmd] : ["-c", cmd],
+          timeoutMs: Math.max(1, Math.min(reqTimeout, deadline - host.unixNowMs()))
+        }
+      });
+    } catch {
+      throw new EffectUnconfirmed();
+    }
+    if (!result.jobId) throw new EffectUnconfirmed();
+    return { jobId: result.jobId };
+  }
+  if (name === "read_file") {
+    const rawContent = yield* read(yield* confinedPath(profile, a.path));
+    const lines = rawContent.split(/\r?\n/);
+    const totalLines = lines.length;
+    const hasRange = a.offset !== void 0 || a.limit !== void 0 || a.numbered !== void 0;
+    if (!hasRange) return { content: rawContent, totalLines };
+    const startLine = Math.max(1, Math.min(totalLines, typeof a.offset === "number" ? a.offset : 1));
+    const maxLines = Math.max(1, Math.min(2e3, typeof a.limit === "number" ? a.limit : 400));
+    const endLine = Math.min(totalLines, startLine + maxLines - 1);
+    const slice = lines.slice(startLine - 1, endLine);
+    const numbered = a.numbered !== false;
+    const content = numbered ? slice.map((line2, idx) => `${startLine + idx}: ${line2}`).join("\n") : slice.join("\n");
+    return { content, startLine, endLine, totalLines, truncated: endLine < totalLines };
+  }
+  if (name === "write_file" || name === "edit_file") {
+    const path = yield* confinedPath(profile, a.path, name === "write_file");
+    const before = (yield* host.io.fs.fileExists(path)) ? yield* read(path) : "";
+    const expected = a.expected !== void 0 ? a.expected : before;
+    if (before !== expected) throw new Error("stale content");
+    let next;
+    let replacements = 0;
+    if (name === "edit_file") {
+      const ops = Array.isArray(a.edits) ? a.edits : [{ old: a.old, new: a.new, ...a.replace_all ? { replace_all: true } : {} }];
+      const applied = applyEdits(before, expected, ops);
+      next = applied.next;
+      replacements = applied.replacements;
+    } else {
+      next = a.content;
+    }
+    if (unescape(encodeURIComponent(next)).length > MAX_FILE) throw new Error("write exceeds limit");
+    const windows = host.platform() === "windows";
+    const lockPath = windows ? `${path}.rotterdom.lock` : path;
+    const lock = yield* host.io.fs.lockFile(lockPath);
+    if (!lock) throw new Error("file lock unavailable or denied by host");
+    let attempted = false;
+    try {
+      const content = (yield* host.io.fs.fileExists(path)) ? yield* read(path) : "";
+      if (content !== expected) throw new Error("stale content");
+      attempted = true;
+      if (!(yield* host.io.fs.writeFileAtomic(path, next))) throw new Error("write failed or denied by host");
+      return name === "edit_file" ? { path: a.path, written: true, replacements } : { path: a.path, written: true };
+    } catch (error) {
+      if (attempted) throw new EffectUnconfirmed();
+      throw error;
     } finally {
-      yield* host.io.fs.unlockFile(lock);
+      try {
+        yield* host.io.fs.unlockFile(lock);
+        if (windows) yield* host.io.fs.removeFile(lockPath);
+      } catch (error) {
+        if (attempted) throw new EffectUnconfirmed();
+        throw error;
+      }
     }
   }
   if (name === "glob" || name === "search") {
-    const pattern = globPattern(a.pattern || "**/*");
-    const root = yield* host.io.fs.canonicalPath(profile.root);
+    const rawPattern = a.pattern || "**/*";
+    const pattern = globPattern(rawPattern);
+    if (name === "search" && (!a.text || a.text.length > 4096)) throw new Error("invalid search text");
+    const budget = new IoBudget(IO_BUDGET);
+    const root = yield* budget.run(host.io.fs.canonicalPath(profile.root));
     if (!root) throw new Error("root unavailable or denied by host");
+    const normRoot = root.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").replace(/\/+$/, "");
+    const skipped = SKIP_DIRS.filter((dir) => !rawPattern.includes(dir));
+    if (name === "search") {
+      const query = {
+        text: a.text,
+        regex: a.regex === true,
+        ci: a.case_insensitive === true,
+        context: typeof a.context === "number" ? Math.max(0, Math.min(5, a.context)) : 0,
+        rawPattern,
+        pattern,
+        skipped,
+        root,
+        normRoot,
+        timeoutMs: Math.max(1e3, Math.min(SEARCH_TIMEOUT_MS, deadline - host.unixNowMs()))
+      };
+      for (const backend of ["rg", "git"]) {
+        const found = yield* budget.run(searchWith(backend, query));
+        if (found) return found;
+      }
+    }
+    const maxDepth = rawPattern.includes("**") ? 8 : Math.min(8, rawPattern.split("/").length - 1);
     const files = [];
     const queue = [{ path: root, depth: 0 }];
     let visited = 0;
-    while (queue.length) {
+    let budgetExceeded = false;
+    const walkLimit = name === "glob" ? IO_BUDGET : SEARCH_WALK_BUDGET;
+    while (queue.length && !budgetExceeded) {
+      if (budget.used >= walkLimit) {
+        budgetExceeded = true;
+        break;
+      }
       const dir = queue.shift();
-      const entries = yield* host.io.fs.readDir(dir.path);
-      for (const entry of entries.sort((a2, b) => a2.path.localeCompare(b.path))) {
-        if (++visited > 2e3) throw new Error("search exceeds entry budget");
-        const rel = entry.path.replace(/\\/g, "/").slice(root.replace(/\\/g, "/").length + 1);
+      const entries = yield* budget.run(host.io.fs.readDir(dir.path));
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries.sort((x, y) => x.path.localeCompare(y.path))) {
+        const normEntry = entry.path.replace(/^\\\\\?\\/, "").replace(/\\/g, "/");
+        const rel = normEntry.startsWith(`${normRoot}/`) ? normEntry.slice(normRoot.length + 1) : normEntry.slice(normRoot.length + 1);
+        const seg = entry.name || rel.split("/").pop() || "";
+        if (entry.isDir && skipped.includes(seg)) continue;
+        if (++visited > 2e3) {
+          budgetExceeded = true;
+          break;
+        }
         try {
-          yield* confinedPath(profile, rel);
+          relativePath(root, rel);
         } catch {
           continue;
         }
-        if (entry.isDir && dir.depth < 8) queue.push({ path: entry.path, depth: dir.depth + 1 });
+        if (entry.isDir && dir.depth < maxDepth) queue.push({ path: entry.path, depth: dir.depth + 1 });
         if (entry.isFile && pattern.test(rel)) files.push(rel);
       }
     }
-    if (name === "glob") return { files: files.sort().slice(0, 200), truncated: files.length > 200 };
-    if (!a.text || a.text.length > 4096) throw new Error("invalid search text");
+    if (name === "glob") return { files: files.sort().slice(0, 200), truncated: budgetExceeded || files.length > 200 };
+    const useRegex = a.regex === true;
+    const ci = a.case_insensitive === true;
+    const ctxLines = typeof a.context === "number" ? Math.max(0, Math.min(5, a.context)) : 0;
+    let matcher;
+    if (useRegex) {
+      let re;
+      try {
+        re = new RegExp(a.text, ci ? "i" : "");
+      } catch (err) {
+        throw new Error(`invalid regex: ${String(err)}`);
+      }
+      matcher = (line2) => re.test(line2);
+    } else if (ci) {
+      const needle = a.text.toLowerCase();
+      matcher = (line2) => line2.toLowerCase().includes(needle);
+    } else {
+      matcher = (line2) => line2.includes(a.text);
+    }
     const matches = [];
     for (const file of files.sort()) {
+      if (budget.left() < 2 * file.split("/").length + 2) return { matches, truncated: true };
       let content;
       try {
-        content = yield* read(yield* confinedPath(profile, file));
+        content = yield* budget.run(read(yield* budget.run(confinedPath(profile, file))));
       } catch {
         continue;
       }
-      const lines = content.split("\n");
-      for (let i = 0; i < lines.length; i++) if (lines[i].includes(a.text)) {
-        matches.push({ path: file, line: i + 1, text: lines[i].slice(0, 500) });
-        if (matches.length >= 200) return { matches, truncated: true };
+      const lines = content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        if (matcher(lines[i])) {
+          const hit = {
+            path: file,
+            line: i + 1,
+            text: lines[i].slice(0, 500)
+          };
+          if (ctxLines > 0) {
+            hit.before = lines.slice(Math.max(0, i - ctxLines), i).map((l) => l.slice(0, 500));
+            hit.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + ctxLines)).map((l) => l.slice(0, 500));
+          }
+          matches.push(hit);
+          if (matches.length >= 200) return { matches, truncated: true };
+        }
       }
     }
-    return { matches, truncated: false };
+    return { matches, truncated: budgetExceeded };
   }
   throw new Error(`unknown tool: ${name}`);
 }
 
-// rotterdom/src/transcript.ts
-function transcriptTurns(rows, skipUser) {
-  const turns = [];
-  let reply = null;
-  for (const m of rows) {
-    if (m.type === "user") {
-      if (skipUser(m.content)) continue;
-      turns.push({ role: "user", content: m.content });
-      reply = null;
-    } else if (m.type === "assistant") {
-      const turn = { role: "assistant", content: m.content };
-      turns.push(turn);
-      reply = { id: m.id, turn };
-    } else if (m.type === "tool_call" && typeof m.callId === "string" && typeof m.toolName === "string") {
-      const call = { id: m.callId, name: m.toolName, arguments: typeof m.toolArgs === "string" ? m.toolArgs : "{}" };
-      const replyId = typeof m.replyId === "string" ? m.replyId : "";
-      if (!reply || reply.id !== replyId) {
-        const turn = { role: "assistant", content: "" };
-        turns.push(turn);
-        reply = { id: replyId, turn };
-      }
-      reply.turn.toolCalls = [...reply.turn.toolCalls || [], call];
-    } else if (m.type === "tool_result") {
-      if (typeof m.callId === "string") turns.push({ role: "tool", content: m.content, toolCallId: m.callId });
-      else {
-        turns.push({ role: "user", content: `tool_result:
-${m.content}` });
-        reply = null;
+// rotterdom/src/loop.ts
+var COMPLETED_USAGE_LIMIT = 1024;
+function* prepareModelRequest(state, stream) {
+  if (host.unixNowMs() >= state.deadline) throw new Error("deadline budget exhausted");
+  if (!state.unlimitedBudgets) {
+    if (++state.rounds > state.history.profile.budgets.turns) throw new Error("turn budget exhausted");
+    if (state.history.profile.budgets.tokens - state.tokens <= 0) throw new Error("token budget exhausted");
+  } else {
+    state.rounds++;
+  }
+  assertChatCapableEndpoint(state.endpoint, state.history.profile.model);
+  assertModelChatCapable(state.endpoint, state.history.profile.model);
+  const key = yield* endpointKey(state.endpoint);
+  const prepared = yield* prepareContextForRequest({
+    history: state.history,
+    endpoint: state.endpoint,
+    key,
+    contextWindow: state.contextWindow,
+    deadline: state.deadline,
+    tokensUsed: state.tokens,
+    round: state.rounds,
+    completedUsageLimit: COMPLETED_USAGE_LIMIT,
+    unlimitedBudgets: state.unlimitedBudgets,
+    onHistoryCommit: (next, events) => {
+      state.history = next;
+      state.onHistoryCommit?.(next, events);
+    },
+    onTokensSpent: (spent) => {
+      state.tokens += spent;
+    }
+  });
+  state.lastSystemPromptTokens = prepared.systemPromptTokens;
+  if (!state.unlimitedBudgets && state.history.profile.budgets.tokens - state.tokens <= 0) {
+    throw new Error("token budget exhausted");
+  }
+  const opts = buildPreparedRequest(state.endpoint, state.history.profile, key, prepared, stream);
+  opts.timeoutMs = Math.max(1, Math.min(opts.timeoutMs, state.deadline - host.unixNowMs()));
+  const scope = toolCallScope(state.history.id, state.history.run, state.rounds);
+  return { opts, scope };
+}
+function* recordAssistantCompletion(state, completed) {
+  var _a;
+  state.tokens += completed.tokens;
+  if (completed.usage) {
+    ((_a = state.history).usage ?? (_a.usage = [])).push({
+      response_id: `${state.history.run}:${state.rounds}`,
+      timestamp: Math.floor(host.unixNowMs() / 1e3),
+      model: state.history.profile.model,
+      tokens: completed.usage
+    });
+    state.history.usage = state.history.usage.slice(-COMPLETED_USAGE_LIMIT);
+    const resolved = resolveContextSettings(state.history.profile, state.endpoint, state.contextWindow);
+    state.history.occupancy = {
+      usedTokens: completed.usage.input,
+      windowTokens: resolved.contextWindow,
+      compactionThresholdTokens: resolved.compactionThresholdTokens,
+      mode: resolved.mode,
+      updatedAt: host.unixNowMs(),
+      atTurnCount: state.history.turns.length,
+      compactionEpoch: state.history.compaction?.epoch ?? 0,
+      measured: true,
+      ...state.lastSystemPromptTokens !== void 0 ? { systemPromptTokens: state.lastSystemPromptTokens } : {}
+    };
+  }
+  if (!state.unlimitedBudgets && state.tokens > state.history.profile.budgets.tokens) {
+    if (completed.usage) yield* save(state.history);
+    throw new Error("token budget exhausted");
+  }
+}
+function* claimAndExecuteTool(state, call, protectedIds) {
+  const previous = claim(
+    state.history,
+    call.id,
+    callSignature(call.name, call.arguments, state.history.profile),
+    void 0,
+    protectedIds
+  );
+  if (previous !== null) return { kind: "cached", raw: previous };
+  yield* save(state.history);
+  let value;
+  let effectUnconfirmed = false;
+  try {
+    value = yield* execute(state.history.profile, call.name, JSON.parse(call.arguments), state.deadline);
+  } catch (error) {
+    effectUnconfirmed = error instanceof EffectUnconfirmed;
+    value = { error: String(error) };
+  }
+  if (value && typeof value === "object" && "jobId" in value) {
+    return {
+      kind: "pending",
+      jobId: String(value.jobId),
+      domios: "domios" in value && value.domios === true
+    };
+  }
+  return { kind: "immediate", value, effectUnconfirmed };
+}
+function* finalizeToolOutcome(state, call, value, opts) {
+  const outcome = value && typeof value === "object" ? value : {};
+  host.log(
+    "debug",
+    `[rotterdom.executor] result=${outcome.error || typeof outcome.code === "number" && outcome.code !== 0 ? "failed" : "returned"}`
+  );
+  const raw = JSON.stringify(value).slice(0, 32768);
+  const confirmedNative = opts.domios && nativeOutcome(call.name, value) === "confirmed";
+  const unconfirmed = isEffectful(call.name, state.history.profile) && (opts.effectUnconfirmed || opts.process && (opts.domios ? !confirmedNative : outcome.code !== 0 || Boolean(outcome.error)));
+  complete(state.history, call.id, raw, unconfirmed);
+  const rowMeta = opts.onRow ? opts.onRow(raw, unconfirmed) : void 0;
+  state.history.turns.push({
+    role: "tool",
+    toolCallId: call.id,
+    content: raw,
+    ...rowMeta ? { sourceId: rowMeta.id, rowSeq: rowMeta.seq } : {}
+  });
+  yield* save(state.history);
+  return { raw, confirmedNative, unconfirmed };
+}
+function recoverLoopHistory(history) {
+  recover(history);
+}
+
+// rotterdom/src/inbound.ts
+var identityKeys = ["sessionId", "bindingNonce", "boundaryId", "run", "round", "kind", "callId", "resultId"];
+function sameIdentity(a, b) {
+  return identityKeys.every((key) => a[key] === b[key]);
+}
+function own(record, key) {
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : void 0;
+}
+function receipt(identity, sendIds, state) {
+  const { sessionId, bindingNonce, boundaryId, run, round, kind, callId, resultId } = identity;
+  return { sessionId, bindingNonce, boundaryId, run, round, kind, ...callId ? { callId } : {}, ...resultId ? { resultId } : {}, sendIds, state };
+}
+function inboundBoundary(s) {
+  const caller = s.history.profile.ownTab;
+  if (!caller || s.frozen) return null;
+  if (s.boundary) return s.boundary;
+  if (!s.done) return null;
+  return { sessionId: s.history.id, bindingNonce: caller.bindingNonce, boundaryId: `${s.history.id}:idle:${s.history.run + 1}`, run: s.history.run + 1, round: 0, kind: "idle", state: "ready" };
+}
+function* pauseForResult(s, callId, resultId) {
+  const caller = s.history.profile.ownTab;
+  if (!caller) return;
+  const ready = { sessionId: s.history.id, bindingNonce: caller.bindingNonce, boundaryId: `${s.history.id}:result:${s.history.run}:${s.rounds}:${callId}`, run: s.history.run, round: s.rounds, kind: "domios_result", callId, resultId, state: "ready" };
+  const inbound = s.history.inbound ?? { receipts: /* @__PURE__ */ Object.create(null), claims: /* @__PURE__ */ Object.create(null) };
+  if (Object.keys(inbound.receipts).length >= 2048) throw new Error("inbound receipt limit reached");
+  const next = { ...s.history, inbound: { ...inbound, ready, continuation: { round: s.rounds, tokens: s.tokens, deadline: s.deadline } } };
+  yield* save(next);
+  s.history = next;
+  s.boundary = ready;
+}
+function hashes(claims) {
+  if (!Array.isArray(claims) || claims.length > 32 || claims.length > 0 && !host.sha256) throw new Error("invalid inbound batch");
+  const values = /* @__PURE__ */ new Map();
+  let bytes = 0;
+  for (const claim2 of claims) {
+    if (!claim2 || Object.keys(claim2).some((key) => key !== "sendId" && key !== "text") || typeof claim2.sendId !== "string" || !claim2.sendId || claim2.sendId.length > 256 || typeof claim2.text !== "string" || !claim2.text || claim2.text.length > 32768 || values.has(claim2.sendId)) throw new Error("invalid inbound claim");
+    bytes += unescape(encodeURIComponent(claim2.text)).length;
+    if (bytes > 32 * 1024) throw new Error("inbound batch exceeds limit");
+    const hash = host.sha256(claim2.text);
+    if (!/^[a-f0-9]{64}$/i.test(hash)) throw new Error("claim identity unavailable");
+    values.set(claim2.sendId, hash);
+  }
+  return values;
+}
+function* consumeInboundBoundary(s, request2) {
+  const sendIds = Array.isArray(request2?.claims) ? request2.claims.map((claim2) => claim2?.sendId).filter((id) => typeof id === "string") : [];
+  const ready = inboundBoundary(s);
+  const identity = { ...request2, sessionId: s.history.id };
+  const reject = () => receipt(identity, sendIds, "refused_before_acceptance");
+  if (s.frozen) return s.frozen;
+  if (!request2 || Object.keys(request2).some((key) => key !== "claims" && !identityKeys.some((allowed) => allowed === key)) || request2.sessionId !== void 0 && request2.sessionId !== s.history.id || request2.bindingNonce !== s.history.profile.ownTab?.bindingNonce) return reject();
+  let digests;
+  try {
+    digests = hashes(request2.claims);
+  } catch {
+    return reject();
+  }
+  const inbound = s.history.inbound ?? { receipts: /* @__PURE__ */ Object.create(null), claims: /* @__PURE__ */ Object.create(null) };
+  const previous = own(inbound.receipts, request2.boundaryId);
+  if (previous) {
+    if (!sameIdentity(previous, identity) || previous.sendIds.length !== sendIds.length || previous.sendIds.some((id, i) => id !== sendIds[i] || own(inbound.claims, id)?.hash !== digests.get(id))) return reject();
+    return previous;
+  }
+  if (!ready || !sameIdentity(ready, identity) || Object.keys(inbound.receipts).length >= 2048 || Object.keys(inbound.claims).length + sendIds.length > 1024) return reject();
+  if (sendIds.some((id) => own(inbound.claims, id) || s.history.turns.some((turn) => turn.sourceId === id || turn.toolCalls?.some((call) => call.sourceId === id)))) return reject();
+  if (ready.kind === "idle" && !sendIds.length) return receipt(ready, [], "released");
+  const accepted = receipt(ready, sendIds, sendIds.length ? "consumed" : "released");
+  const nextInbound = { ...inbound, ready: void 0, claims: { ...inbound.claims }, receipts: { ...inbound.receipts, [ready.boundaryId]: accepted } };
+  for (const [id, hash] of digests) Object.defineProperty(nextInbound.claims, id, { value: { hash, boundaryId: ready.boundaryId }, enumerable: true, writable: true, configurable: true });
+  let nextRowSeq = s.history.nextRow ?? 0;
+  const appendedTurns = request2.claims.map((claim2) => ({ role: "user", content: claim2.text, sourceId: claim2.sendId, rowSeq: nextRowSeq++ }));
+  const next = { ...s.history, run: ready.kind === "idle" ? ready.run : s.history.run, nextRow: nextRowSeq, turns: [...s.history.turns, ...appendedTurns], inbound: nextInbound };
+  try {
+    yield* save(next);
+  } catch {
+    s.frozen = receipt(ready, sendIds, "unknown");
+    return s.frozen;
+  }
+  s.history = next;
+  s.boundary = void 0;
+  if (ready.kind === "idle") {
+    s.rounds = 0;
+    s.tokens = 0;
+    s.deadline = host.unixNowMs() + next.profile.budgets.deadlineMs;
+  }
+  s.done = false;
+  return accepted;
+}
+function* inboundBoundaryStatus(s, boundaryId) {
+  const persisted = yield* load(s.history.id);
+  const held = persisted?.inbound && own(persisted.inbound.receipts, boundaryId);
+  if (held) {
+    if (s.frozen?.boundaryId === boundaryId && sameIdentity(s.frozen, held)) {
+      s.history = persisted;
+      s.frozen = void 0;
+      s.boundary = void 0;
+      s.done = false;
+      if (held.kind === "idle") {
+        s.rounds = 0;
+        s.tokens = 0;
+        s.deadline = host.unixNowMs() + s.history.profile.budgets.deadlineMs;
       }
     }
+    return held;
   }
-  return turns;
+  if (s.frozen?.boundaryId === boundaryId) return s.frozen;
+  const ready = inboundBoundary(s);
+  if (ready?.boundaryId === boundaryId) return receipt(ready, [], "ready");
+  throw new Error("boundary status unknown");
 }
 
 // rotterdom/src/harness.ts
 var sessions = /* @__PURE__ */ new Map();
+function makeEditFileDiff(path, pairs, isAdd = false) {
+  const hunks = [];
+  let additions = 0;
+  let deletions = 0;
+  let cursor = 1;
+  for (const { oldText, newText } of pairs) {
+    const oldLinesArr = oldText ? oldText.split(/\r?\n/) : [];
+    const newLinesArr = newText ? newText.split(/\r?\n/) : [];
+    if (!oldLinesArr.length && !newLinesArr.length) continue;
+    const lines = [
+      ...oldLinesArr.map((l) => `-${l}`),
+      ...newLinesArr.map((l) => `+${l}`)
+    ];
+    deletions += oldLinesArr.length;
+    additions += newLinesArr.length;
+    hunks.push({
+      oldStart: oldLinesArr.length ? cursor : 0,
+      oldLines: oldLinesArr.length,
+      newStart: newLinesArr.length ? cursor : 0,
+      newLines: newLinesArr.length,
+      lines
+    });
+    cursor += Math.max(oldLinesArr.length, newLinesArr.length) + 1;
+  }
+  if (!hunks.length) return void 0;
+  return { path, kind: isAdd ? "add" : "modify", additions, deletions, hunks };
+}
+function toolPresentation(name, input) {
+  const obj = input && typeof input === "object" && !Array.isArray(input) ? input : null;
+  if (name === "shell") {
+    const desc = typeof obj?.description === "string" && obj.description.trim() ? obj.description.trim() : typeof obj?.command === "string" && obj.command.trim() ? obj.command.trim().slice(0, 120) : void 0;
+    return { toolKind: "command", ...desc ? { toolDescription: desc, toolTitle: desc } : {} };
+  }
+  const path = typeof obj?.path === "string" && obj.path.trim() ? obj.path.trim() : void 0;
+  if (name === "read_file") {
+    const start = typeof obj?.offset === "number" ? obj.offset : void 0;
+    const limit = typeof obj?.limit === "number" ? obj.limit : void 0;
+    const range = start !== void 0 ? `:${start}${limit !== void 0 ? `-${start + limit - 1}` : ""}` : "";
+    return {
+      toolKind: "read",
+      ...path ? { toolTitle: `Read ${path}${range}`, toolLocations: [{ path }] } : {}
+    };
+  }
+  if (name === "edit_file") {
+    const pairs = [];
+    if (Array.isArray(obj?.edits) && obj.edits.length > 0) {
+      for (const item of obj.edits) {
+        if (typeof item?.old === "string" && typeof item?.new === "string") {
+          pairs.push({ oldText: item.old, newText: item.new });
+        }
+      }
+    } else if (typeof obj?.old === "string" && typeof obj?.new === "string") {
+      pairs.push({ oldText: obj.old, newText: obj.new });
+    }
+    const diff2 = path ? makeEditFileDiff(path, pairs, false) : void 0;
+    return {
+      toolKind: "edit",
+      ...path ? {
+        toolTitle: `Edited ${path}`,
+        toolLocations: [{ path }],
+        ...diff2 ? { fileDiffs: [diff2] } : {}
+      } : {}
+    };
+  }
+  if (name === "write_file") {
+    const oldText = typeof obj?.expected === "string" ? obj.expected : "";
+    const newText = typeof obj?.content === "string" ? obj.content : "";
+    const diff2 = path ? makeEditFileDiff(path, [{ oldText, newText }], !oldText) : void 0;
+    return {
+      toolKind: "edit",
+      ...path ? {
+        toolTitle: `Edited ${path}`,
+        toolLocations: [{ path }],
+        ...diff2 ? { fileDiffs: [diff2] } : {}
+      } : {}
+    };
+  }
+  if (name === "glob" || name === "search") {
+    const pattern = typeof obj?.pattern === "string" && obj.pattern.trim() ? obj.pattern.trim() : void 0;
+    const text = typeof obj?.text === "string" && obj.text.trim() ? obj.text.trim() : void 0;
+    const detail = text || pattern;
+    return { toolKind: "search", ...detail ? { toolTitle: detail, toolDescription: detail } : {} };
+  }
+  return {};
+}
+function formatShellDisplayResult(value, raw) {
+  if (!value || typeof value !== "object") return raw;
+  const v = value;
+  if (typeof v.stdout !== "string" && typeof v.stderr !== "string") return raw;
+  const parts = [];
+  if (typeof v.stdout === "string" && v.stdout.trim()) parts.push(v.stdout.trimEnd());
+  if (typeof v.stderr === "string" && v.stderr.trim()) parts.push(v.stderr.trimEnd());
+  if (typeof v.error === "string" && v.error.trim()) parts.push(`error: ${v.error.trim()}`);
+  return parts.length ? parts.join("\n") : "";
+}
+function resolveToolCallStatus(s, toolId, status) {
+  for (let i = s.rows.length - 1; i >= 0; i--) {
+    const entry = s.rows[i];
+    if (entry.type === "tool_call" && entry.toolId === toolId) {
+      if (entry.toolStatus !== status) {
+        entry.toolStatus = status;
+        s.revisions[i] = ++s.revision;
+      }
+      return;
+    }
+  }
+}
+var LIVE_OUTPUT_CHARS = 4096;
+function liveOutput(s, pending, polled, clear = false) {
+  const chunk = `${polled.stdout ?? ""}${polled.stderr ?? ""}`;
+  if (!chunk && !clear) return;
+  const before = pending.live ?? "";
+  const grown = chunk.startsWith(before) ? chunk : before + chunk;
+  pending.live = grown.length > LIVE_OUTPUT_CHARS ? grown.slice(-LIVE_OUTPUT_CHARS) : grown;
+  if (pending.live === before && !clear) return;
+  for (let i = s.rows.length - 1; i >= 0; i--) {
+    const entry = s.rows[i];
+    if (entry.type === "tool_call" && entry.toolId === pending.call.id) {
+      if (clear) delete entry.toolResult;
+      else entry.toolResult = pending.live;
+      s.revisions[i] = ++s.revision;
+      return;
+    }
+  }
+}
+var MAX_IN_MEMORY_ROWS = 2e3;
+function trimRowsInMemory(s) {
+  if (s.rows.length <= MAX_IN_MEMORY_ROWS) return;
+  const drop = s.rows.length - MAX_IN_MEMORY_ROWS;
+  s.rows.splice(0, drop);
+  s.revisions.splice(0, drop);
+  if (s.request?.row !== void 0) {
+    s.request.row = s.request.row >= drop ? s.request.row - drop : void 0;
+  }
+}
+function addRow(s, type, content, extra = {}) {
+  const seq = extra.seq ?? (s.history.nextRow ?? 0);
+  if (extra.seq === void 0) {
+    s.history.nextRow = Math.max(s.history.nextRow ?? 0, seq + 1);
+  }
+  const { seq: _ignoredSeq, ...rest } = extra;
+  const id = rest.id ?? `row_${s.history.id}_${seq}`;
+  if (s.rows.some((entry) => entry.id === id)) throw new Error("source row identity already exists");
+  const timestamp = rest.timestamp ?? new Date(host.unixNowMs()).toISOString();
+  s.rows.push({ id, type, content, timestamp, ...rest });
+  s.revisions.push(++s.revision);
+  trimRowsInMemory(s);
+  if (type === "tool_call" || type === "tool_result") host.log("debug", `[rotterdom.projection] ${type}=1`);
+  return { id, seq };
+}
 function row(s, type, content, extra = {}) {
-  s.rows.push({ id: `${s.history.id}-${s.rows.length}`, type, content, ...extra });
+  return addRow(s, type, content, extra).id;
+}
+function emitCommittedEvents(s, events) {
+  for (const event of events) {
+    if (s.rows.some((entry) => entry.id === event.id)) continue;
+    addRow(s, event.type, event.content, {
+      id: event.id,
+      seq: event.seq,
+      systemSubtype: event.systemSubtype,
+      ...event.timelineMarker ? { timelineMarker: event.timelineMarker } : {}
+    });
+  }
 }
 function restoredRows(s) {
+  const items = [];
+  let maxSeq = (s.history.nextRow ?? 0) - 1;
+  const events = s.history.events ?? [];
   for (const turn of s.history.turns) {
-    row(s, turn.role === "tool" ? "tool_result" : turn.role, turn.content, { callId: turn.toolCallId });
-    const replyId = s.rows[s.rows.length - 1].id;
-    for (const c of turn.toolCalls || []) row(s, "tool_call", c.arguments, { callId: c.id, toolName: c.name, toolArgs: c.arguments, replyId });
+    if (turn.rowSeq !== void 0 && turn.rowSeq > maxSeq) maxSeq = turn.rowSeq;
   }
+  for (const event of events) {
+    if (event.seq > maxSeq) maxSeq = event.seq;
+  }
+  for (let i = 0; i < s.history.turns.length; i++) {
+    const turn = s.history.turns[i];
+    const seq = turn.rowSeq !== void 0 ? turn.rowSeq : ++maxSeq;
+    items.push({ kind: "turn", seq, order: i, turn });
+  }
+  for (let j = 0; j < events.length; j++) {
+    const event = events[j];
+    items.push({ kind: "event", seq: event.seq, order: s.history.turns.length + j, event });
+  }
+  items.sort((a, b) => a.seq - b.seq || a.order - b.order);
+  for (const item of items) {
+    if (item.kind === "event") {
+      const event = item.event;
+      addRow(s, event.type, event.content, {
+        id: event.id,
+        seq: event.seq,
+        systemSubtype: event.systemSubtype,
+        ...event.timelineMarker ? { timelineMarker: event.timelineMarker } : {}
+      });
+      continue;
+    }
+    const turn = item.turn;
+    const replyId = row(s, turn.role === "tool" ? "tool_result" : turn.role, turn.content, {
+      id: turn.sourceId ?? `${s.history.id}-${s.rows.length}`,
+      seq: item.seq,
+      toolId: turn.toolCallId,
+      ...turn.role === "tool" ? { toolResult: turn.content } : {}
+    });
+    for (const c of turn.toolCalls || []) {
+      const parsedInput = JSON.parse(c.arguments);
+      row(s, "tool_call", c.arguments, {
+        id: c.sourceId ?? `${s.history.id}-${s.rows.length}`,
+        seq: item.seq,
+        toolId: c.id,
+        toolName: c.name,
+        toolArgs: c.arguments,
+        toolInput: parsedInput,
+        ...toolPresentation(c.name, parsedInput),
+        replyId
+      });
+    }
+  }
+  s.history.nextRow = Math.max(s.history.nextRow ?? 0, maxSeq + 1);
 }
 function session(id) {
   const s = sessions.get(id);
   if (!s) throw new Error("session is not open");
   return s;
 }
-function* open(id, profile, endpoint, resume = false) {
+function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = {}, allEndpoints) {
   if (sessions.has(id)) throw new Error("session already open");
+  assertChatCapableEndpoint(endpoint, profile.model);
+  assertModelChatCapable(endpoint, profile.model);
   const old = resume ? yield* load(id) : null;
   if (resume === true && !old) throw new Error("persisted session not found");
-  const history = old || { version: 1, id, profile, turns: [], ledger: {}, run: 0 };
-  if (old && (old.profile.id !== profile.id || old.profile.root !== profile.root)) throw new Error("resume profile or root changed");
-  history.profile = profile;
-  const s = { history, rows: [], endpoint, deadline: 0, tokens: 0, rounds: 0, done: true, calls: [] };
+  if (old && (old.profile.id !== profile.id || old.profile.root !== profile.root)) {
+    throw new Error("resume profile or root changed");
+  }
+  const hasFreshSpec = Boolean(profile.specializationId);
+  const currentAllowSet = new Set(profile.allow);
+  const currentVerifiedVerbs = indexPluginVerbs(profile.pluginVerbs);
+  let validatedOldContext;
+  if (old && old.profile.context !== void 0) {
+    if (typeof old.profile.context === "string") {
+      if (old.profile.context.length > 16384) throw new Error("persisted project context exceeds limit");
+      validatedOldContext = old.profile.context;
+    } else {
+      validatedOldContext = { ...validateSpecializationContext(old.profile.context) };
+    }
+  }
+  let restoredSpec = {};
+  if (old && old.profile.specializationId && !hasFreshSpec) {
+    const narrowedAllow = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const name of Array.isArray(old.profile.allow) ? old.profile.allow : []) {
+      if (seen.has(name)) continue;
+      const ext = parseExternalToolRef(name);
+      const allowed = ext ? ext.kind === "plugin" && currentAllowSet.has(name) && currentVerifiedVerbs.has(name) : currentAllowSet.has(name);
+      if (allowed) {
+        seen.add(name);
+        narrowedAllow.push(name);
+      }
+    }
+    const mergedDeny = [
+      .../* @__PURE__ */ new Set([
+        ...profile.deny,
+        ...Array.isArray(old.profile.deny) ? old.profile.deny : []
+      ])
+    ];
+    const narrowedPolicy = profile.toolPolicy === "exclusive" || old.profile.toolPolicy === "exclusive" ? "exclusive" : "default";
+    const narrowedReadOnly = Boolean(profile.readOnly || old.profile.readOnly);
+    restoredSpec = {
+      name: old.profile.name,
+      summary: old.profile.summary,
+      source: old.profile.source,
+      revision: old.profile.revision,
+      specializationId: old.profile.specializationId,
+      ...old.profile.basePrompt !== void 0 ? { basePrompt: old.profile.basePrompt } : {},
+      toolPolicy: narrowedPolicy,
+      allow: narrowedAllow,
+      deny: mergedDeny,
+      ...narrowedReadOnly ? { readOnly: true } : {},
+      // Never trust persisted pluginVerbs from disk; only host-verified verbs supplied on open apply.
+      pluginVerbs: profile.pluginVerbs ? [...profile.pluginVerbs] : void 0
+    };
+  }
+  const shouldRestoreContext = old !== null && !hasFreshSpec && validatedOldContext !== void 0 && (Boolean(old.profile.specializationId) || profile.context === void 0);
+  const effectiveProfile = withPromptSettings(
+    {
+      ...profile,
+      ...restoredSpec,
+      ...shouldRestoreContext ? { context: validatedOldContext } : {},
+      ...old && !hasFreshSpec ? {
+        ...old.profile.basePrompt !== void 0 ? { basePrompt: old.profile.basePrompt } : {},
+        ...old.profile.customPrompt !== void 0 ? { customPrompt: old.profile.customPrompt } : {},
+        ...old.profile.promptMode !== void 0 ? { promptMode: old.profile.promptMode } : {}
+      } : {},
+      ownTab
+    },
+    promptOverrides
+  );
+  const contextWindow = yield* resolveEffectiveContextWindow(effectiveProfile, endpoint, allEndpoints);
+  const resolved = resolveContextSettings(effectiveProfile, endpoint, contextWindow);
+  assertContextConfiguration(resolved);
+  const history = old || createHistory(id, effectiveProfile);
+  history.profile = effectiveProfile;
+  if (history.usage) history.usage = history.usage.slice(-COMPLETED_USAGE_LIMIT);
+  const s = {
+    history,
+    allEndpoints,
+    rows: [],
+    revisions: [],
+    revision: 0,
+    endpoint,
+    contextWindow,
+    deadline: 0,
+    tokens: 0,
+    rounds: 0,
+    unlimitedBudgets: true,
+    done: true,
+    calls: [],
+    onHistoryCommit: (next, events) => {
+      s.history = next;
+      emitCommittedEvents(s, events);
+    }
+  };
   restoredRows(s);
+  if (ownTab && history.inbound?.ready) {
+    const ready = { ...history.inbound.ready, bindingNonce: ownTab.bindingNonce };
+    history.inbound.ready = ready;
+    s.boundary = ready;
+    s.done = false;
+    const saved = history.inbound.continuation;
+    if (!saved) throw new Error("native boundary continuation unavailable");
+    s.rounds = saved.round;
+    s.tokens = saved.tokens;
+    s.deadline = saved.deadline;
+  }
   yield* save(history);
   sessions.set(id, s);
   return id;
@@ -733,34 +5210,83 @@ function* cancel(s) {
   s.execution = void 0;
   s.calls = [];
 }
-function* stop(s, reason) {
+function abandonProvisional(s, provisional) {
+  for (const rowId of Object.values(provisional ?? {})) {
+    const at = s.rows.findIndex((entry) => entry.id === rowId);
+    if (at >= 0 && s.rows[at].toolStatus === "running") {
+      s.rows[at].toolStatus = "abandoned";
+      s.revisions[at] = ++s.revision;
+    }
+  }
+}
+function* stop(s, reason, systemRow = false) {
+  abandonProvisional(s, s.request?.provisional);
   yield* cancel(s);
-  recover(s.history);
-  row(s, "assistant", reason);
+  recoverLoopHistory(s.history);
+  s.boundary = void 0;
+  s.candidate = void 0;
+  if (s.history.inbound) s.history.inbound = { ...s.history.inbound, ready: void 0, continuation: void 0 };
+  row(s, systemRow ? "system" : "assistant", reason, systemRow ? { systemSubtype: "turn_stop_reason" } : {});
   s.done = true;
   yield* save(s.history);
 }
+var StreamInterrupted = class extends Error {
+  constructor(classification, message = "Response interrupted") {
+    super(message);
+    this.classification = classification;
+  }
+};
+function partial(s, current) {
+  if (current.firstTokenAt === void 0 && (current.stream.reasoning || current.stream.content || current.stream.inflightCalls().length > 0)) {
+    current.firstTokenAt = host.unixNowMs();
+  }
+  const reasoning = current.stream.reasoning.trim();
+  if (reasoning && current.thinkingRow === void 0 && current.row === void 0) {
+    addRow(s, "thinking", reasoning);
+    current.thinkingRow = s.rows.length - 1;
+  } else if (reasoning && current.thinkingRow !== void 0 && s.rows[current.thinkingRow]?.content !== reasoning) {
+    s.rows[current.thinkingRow].content = reasoning;
+    s.revisions[current.thinkingRow] = ++s.revision;
+  }
+  if (current.stream.content && current.row === void 0) {
+    const meta = addRow(s, "assistant", current.stream.content);
+    current.row = s.rows.length - 1;
+    current.rowSeq = meta.seq;
+  } else if (current.row !== void 0 && s.rows[current.row].content !== current.stream.content) {
+    s.rows[current.row].content = current.stream.content;
+    s.revisions[current.row] = ++s.revision;
+  }
+  for (const part of current.stream.inflightCalls()) {
+    const input = partialJsonObject(part.args);
+    const fields = { toolName: part.name, toolArgs: part.args, ...input ? { toolInput: input, ...toolPresentation(part.name, input) } : {} };
+    const rowId = current.provisional?.[part.index];
+    if (!rowId) {
+      const meta = addRow(s, "tool_call", part.args, { toolId: part.id || `rotterdom_pending_${part.index}`, ...fields, toolStatus: "running" });
+      (current.provisional ?? (current.provisional = {}))[part.index] = meta.id;
+      continue;
+    }
+    const at = s.rows.findIndex((entry) => entry.id === rowId);
+    if (at >= 0 && s.rows[at].toolArgs !== part.args) {
+      Object.assign(s.rows[at], { content: part.args, ...fields });
+      s.revisions[at] = ++s.revision;
+    }
+  }
+}
 function* startRequest(s) {
-  if (host.unixNowMs() >= s.deadline) throw new Error("deadline budget exhausted");
-  if (++s.rounds > s.history.profile.budgets.turns) throw new Error("turn budget exhausted");
-  const remaining = s.history.profile.budgets.tokens - s.tokens;
-  if (remaining <= 0) throw new Error("token budget exhausted");
-  const key = yield* endpointKey(s.endpoint);
-  const opts = yield* request(s.endpoint, s.history.profile, s.history.turns, key, remaining);
-  opts.timeoutMs = Math.max(1, Math.min(opts.timeoutMs, s.deadline - host.unixNowMs()));
+  const { opts, scope } = yield* prepareModelRequest(s, true);
   const job = yield* ioValue({ op: "fetchStreamStart", options: opts });
   if (!job.jobId) throw new Error(job.error || "request start failed");
-  s.request = { job: job.jobId, body: "" };
+  s.request = { job: job.jobId, stream: new CompletionStream(scope), startedAt: host.unixNowMs() };
 }
 function* send(id, text) {
   const s = session(id);
-  if (!s.done) throw new Error("session is busy");
+  if (!s.done || s.boundary || s.frozen) throw new Error("session is busy");
   if (!text || text.length > 32768) throw new Error("invalid message size");
-  if (s.history.turns.length > 1e3) throw new Error("history limit reached; open a new session");
   s.history.run++;
-  s.history.turns.push({ role: "user", content: text });
-  row(s, "user", text);
+  const meta = addRow(s, "user", text);
+  s.history.turns.push({ role: "user", content: text, sourceId: meta.id, rowSeq: meta.seq });
   s.deadline = host.unixNowMs() + s.history.profile.budgets.deadlineMs;
+  s.candidate = void 0;
   s.rounds = 0;
   s.tokens = 0;
   s.done = false;
@@ -768,38 +5294,141 @@ function* send(id, text) {
   try {
     yield* startRequest(s);
   } catch (e) {
-    yield* stop(s, String(e));
+    const isSystemError = e instanceof CompactionError || e instanceof ContextWindowError || e instanceof CallLedgerLimitError;
+    yield* stop(s, isSystemError || e instanceof Error ? e.message : String(e), true);
   }
 }
-function* result(s, call, value) {
-  const raw = JSON.stringify(value).slice(0, 32768);
-  complete(s.history, call.id, raw);
-  s.history.turns.push({ role: "tool", toolCallId: call.id, content: raw });
-  row(s, "tool_result", raw, { callId: call.id });
-  yield* save(s.history);
+function* recordResult(s, call, value, domios = false, effectUnconfirmed = false, process = false) {
+  const observed = value && typeof value === "object" ? value : {};
+  let resultRowId = "";
+  const finalized = yield* finalizeToolOutcome(s, call, value, {
+    domios,
+    effectUnconfirmed,
+    process,
+    onRow: (raw, unconfirmed) => {
+      const displayResult = call.name === "shell" ? formatShellDisplayResult(value, raw) : raw;
+      const actuallyInterrupted = Boolean(
+        effectUnconfirmed || domios && unconfirmed || process && typeof observed.code !== "number"
+      );
+      const isError = Boolean(observed.error || actuallyInterrupted || typeof observed.code === "number" && observed.code !== 0);
+      const finalStatus = actuallyInterrupted ? "unknown" : isError ? "failed" : "completed";
+      resolveToolCallStatus(s, call.id, finalStatus);
+      const meta = addRow(s, "tool_result", displayResult, {
+        toolId: call.id,
+        toolResult: displayResult,
+        ...typeof observed.code === "number" ? { toolExitCode: observed.code } : {},
+        toolError: isError,
+        ...actuallyInterrupted ? { toolInterrupted: true } : {},
+        toolStatus: finalStatus
+      });
+      resultRowId = meta.id;
+      return meta;
+    }
+  });
+  if (finalized.confirmedNative) s.candidate = { callId: call.id, resultId: resultRowId };
+}
+function recordRefusedCalls(s, calls, reason) {
+  const raw = JSON.stringify({ error: reason });
+  for (const call of calls) {
+    resolveToolCallStatus(s, call.id, "failed");
+    const meta = addRow(s, "tool_result", raw, {
+      toolId: call.id,
+      toolResult: raw,
+      toolError: true,
+      toolStatus: "failed"
+    });
+    s.history.turns.push({ role: "tool", toolCallId: call.id, content: raw, sourceId: meta.id, rowSeq: meta.seq });
+  }
 }
 function* pump(id) {
   const s = session(id);
-  if (s.done) return;
+  if (s.done || s.frozen) return;
+  if (s.boundary) {
+    if (host.unixNowMs() >= s.deadline) yield* stop(s, "turn deadline exceeded", true);
+    return;
+  }
   try {
     if (host.unixNowMs() >= s.deadline) throw new Error("deadline budget exhausted");
     if (s.request) {
       const current = s.request;
-      const poll2 = yield* ioValue({ op: "fetchStreamPoll", job: current.job });
-      current.body += (poll2.chunks || []).join("");
-      if (current.body.length > 2 * 1024 * 1024) throw new Error("response exceeds limit");
-      if (!poll2.done) return;
+      const pollResult = yield* ioValue({ op: "fetchStreamPoll", job: current.job });
+      if (pollResult.status && (pollResult.status < 200 || pollResult.status >= 300)) {
+        throw new StreamInterrupted(`http_${pollResult.status}`);
+      }
+      try {
+        for (const chunk of pollResult.chunks || []) current.stream.push(chunk);
+      } catch {
+        throw new StreamInterrupted("invalid_sse");
+      } finally {
+        partial(s, current);
+      }
+      if (pollResult.error) {
+        throw new StreamInterrupted(
+          pollResult.error.startsWith("stream failed") ? "body_read_failed" : "transport_failed"
+        );
+      }
+      if (!pollResult.done) return;
+      if (!pollResult.status) throw new StreamInterrupted("http_status_unavailable");
+      let completed;
+      try {
+        completed = current.stream.result();
+      } catch {
+        const summary2 = current.stream.summary();
+        host.log("debug", `[rotterdom.response] parser=refused finish=${summary2.finish} calls=${summary2.calls}`);
+        if (summary2.finish === "length") {
+          throw new StreamInterrupted(
+            "output_token_limit",
+            "Response hit output token limit while generating a tool call; split large edits into smaller steps"
+          );
+        }
+        throw new StreamInterrupted("incomplete_response");
+      }
+      const summary = current.stream.summary();
+      host.log("debug", `[rotterdom.response] parser=accepted finish=${summary.finish} calls=${summary.calls}`);
       yield* ioValue({ op: "fetchStreamClose", job: current.job });
       s.request = void 0;
-      if (poll2.error || !poll2.status || poll2.status < 200 || poll2.status >= 300) throw new Error(poll2.error || `endpoint HTTP ${poll2.status || "unknown"}`);
-      const { turn, tokens } = response(current.body);
-      s.tokens += tokens;
-      if (s.tokens > s.history.profile.budgets.tokens) throw new Error("token budget exhausted");
+      yield* recordAssistantCompletion(s, completed);
+      const outTokens = completed.usage?.output ?? 0;
+      const elapsedMs = host.unixNowMs() - (current.firstTokenAt ?? current.startedAt);
+      if (outTokens > 0 && elapsedMs >= 20) {
+        s.genTokens = (s.genTokens ?? 0) + outTokens;
+        s.genMs = (s.genMs ?? 0) + elapsedMs;
+      }
+      const { turn } = completed;
+      if (current.row === void 0) {
+        const meta = addRow(s, "assistant", turn.content);
+        current.row = s.rows.length - 1;
+        current.rowSeq = meta.seq;
+      }
+      const replyId = s.rows[current.row].id;
+      turn.sourceId = replyId;
+      turn.rowSeq = current.rowSeq;
       s.history.turns.push(turn);
-      row(s, "assistant", turn.content);
-      const replyId = s.rows[s.rows.length - 1].id;
       s.calls = [...turn.toolCalls || []];
-      for (const call2 of s.calls) row(s, "tool_call", call2.arguments, { callId: call2.id, toolName: call2.name, toolArgs: call2.arguments, replyId });
+      const provisional = current.provisional ?? {};
+      const slots = Object.keys(provisional).map(Number).sort((a, b) => a - b);
+      const reuse = slots.length === s.calls.length;
+      s.calls.forEach((call2, index) => {
+        const parsedInput = JSON.parse(call2.arguments);
+        const fields = {
+          toolId: call2.id,
+          toolName: call2.name,
+          toolArgs: call2.arguments,
+          toolInput: parsedInput,
+          ...toolPresentation(call2.name, parsedInput),
+          toolStatus: "pending",
+          replyId
+        };
+        const at = reuse ? s.rows.findIndex((entry) => entry.id === provisional[slots[index]]) : -1;
+        if (at >= 0) {
+          Object.assign(s.rows[at], { content: call2.arguments, ...fields });
+          s.revisions[at] = ++s.revision;
+          call2.sourceId = s.rows[at].id;
+        } else {
+          call2.sourceId = row(s, "tool_call", call2.arguments, fields);
+        }
+      });
+      if (!reuse) abandonProvisional(s, provisional);
       yield* save(s.history);
       if (!s.calls.length) {
         s.done = true;
@@ -809,224 +5438,905 @@ function* pump(id) {
     if (s.execution) {
       const pending = s.execution;
       const polled = yield* ioValue({ op: "execPoll", job: pending.job });
-      if (!polled.done) return;
+      if (!polled.done) {
+        liveOutput(s, pending, polled);
+        return;
+      }
       yield* ioValue({ op: "execClose", job: pending.job });
       s.execution = void 0;
-      yield* result(s, pending.call, polled);
+      if (pending.live !== void 0) liveOutput(s, { ...pending, live: void 0 }, {}, true);
+      yield* recordResult(s, pending.call, polled, pending.domios, false, true);
     }
     const call = s.calls.shift();
     if (call) {
-      const previous = claim(s.history, call.id, `${call.name}:${call.arguments}`);
-      if (previous !== null) {
-        s.history.turns.push({ role: "tool", toolCallId: call.id, content: previous });
-        row(s, "tool_result", previous, { callId: call.id });
-        yield* save(s.history);
-      } else {
-        yield* save(s.history);
-        let value;
-        try {
-          value = yield* execute(s.history.profile, call.name, JSON.parse(call.arguments), s.deadline);
-        } catch (e) {
-          value = { error: String(e) };
+      const protectedIds = new Set(s.calls.map((queued) => queued.id));
+      let step;
+      try {
+        step = yield* claimAndExecuteTool(s, call, protectedIds);
+      } catch (error) {
+        if (error instanceof CallLedgerLimitError) {
+          recordRefusedCalls(s, [call, ...s.calls], error.message);
+          s.calls = [];
+          yield* stop(s, error.message, true);
+          return;
         }
-        if (value && typeof value === "object" && "jobId" in value) s.execution = { job: String(value.jobId), call };
-        else yield* result(s, call, value);
+        throw error;
+      }
+      if (step.kind === "cached") {
+        let isError = false;
+        try {
+          const parsed = JSON.parse(step.raw);
+          isError = Boolean(parsed && typeof parsed === "object" && (parsed.error || typeof parsed.code === "number" && parsed.code !== 0));
+        } catch {
+        }
+        const finalStatus = isError ? "failed" : "completed";
+        resolveToolCallStatus(s, call.id, finalStatus);
+        const meta = addRow(s, "tool_result", step.raw, {
+          toolId: call.id,
+          toolResult: step.raw,
+          toolError: isError,
+          toolStatus: finalStatus
+        });
+        s.history.turns.push({ role: "tool", toolCallId: call.id, content: step.raw, sourceId: meta.id, rowSeq: meta.seq });
+        yield* save(s.history);
+      } else if (step.kind === "pending") {
+        host.log("debug", "[rotterdom.executor] process_started=1");
+        s.execution = { job: step.jobId, call, domios: step.domios };
+        resolveToolCallStatus(s, call.id, "running");
+      } else {
+        yield* recordResult(s, call, step.value, false, step.effectUnconfirmed, false);
       }
       return;
     }
-    if (!s.execution) yield* startRequest(s);
+    if (!s.execution && s.candidate && s.history.profile.ownTab) {
+      yield* pauseForResult(s, s.candidate.callId, s.candidate.resultId);
+      s.candidate = void 0;
+      return;
+    }
+    if (!s.execution) {
+      s.candidate = void 0;
+      yield* startRequest(s);
+    }
   } catch (e) {
-    yield* stop(s, String(e));
+    if (e instanceof StreamInterrupted) {
+      if (e.classification === "invalid_sse") host.log("debug", "[rotterdom.response] parser=error");
+      host.log("debug", `[rotterdom.stream] ${e.classification}`);
+      yield* stop(s, e.message, true);
+    } else if (e instanceof CompactionError || e instanceof ContextWindowError || e instanceof CallLedgerLimitError) {
+      yield* stop(s, e.message, true);
+    } else {
+      yield* stop(s, e instanceof Error ? e.message : String(e), true);
+    }
   }
 }
 function poll(id, cursor) {
   const s = session(id);
   const index = cursor == null ? 0 : Number(cursor);
-  if (!Number.isInteger(index) || index < 0 || index > s.rows.length) throw new Error("invalid cursor");
-  return { messages: s.rows.slice(index), cursor: String(s.rows.length), done: s.done };
+  if (!Number.isInteger(index) || index < 0 || index > s.revision) throw new Error("invalid cursor");
+  return { messages: s.rows.filter((_, i) => s.revisions[i] > index), cursor: String(s.revision), done: s.done };
+}
+function* cancelTurn(id) {
+  const s = session(id);
+  if (s.frozen) return { cancelled: false };
+  if (s.done && !s.execution && !s.request) return { cancelled: false };
+  if (s.execution) resolveToolCallStatus(s, s.execution.call.id, "unknown");
+  for (const queued of s.calls) resolveToolCallStatus(s, queued.id, "abandoned");
+  yield* stop(s, "Turn cancelled by owner.", true);
+  return { cancelled: true };
 }
 function* close(id) {
   const s = session(id);
-  if (!s.done) yield* stop(s, "Turn cancelled; uncertain calls will not replay.");
+  if (s.frozen) yield* cancel(s);
+  else if (!s.done) yield* stop(s, "Turn cancelled; uncertain calls will not replay.");
   sessions.delete(id);
+  forget(id);
 }
 function info(id) {
-  return { model: session(id).history.profile.model };
-}
-function* setModel(id, model) {
   const s = session(id);
-  if (!s.done) throw new Error("session is busy");
-  if (!s.endpoint.models.includes(model)) throw new Error("model is not configured on this endpoint");
-  s.history.profile = { ...s.history.profile, model };
+  const resolved = resolveContextSettings(s.history.profile, s.endpoint, s.contextWindow);
+  const tokensPerSec = s.genTokens && s.genMs && s.genMs >= 20 ? s.genTokens / (s.genMs / 1e3) : void 0;
+  const context = buildTurnContext(s.history.occupancy, resolved, tokensPerSec);
+  const sharedCount = s.allEndpoints.filter(
+    (e) => e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, s.history.profile.model)
+  ).length;
+  const reportedModel = sharedCount > 1 ? `${s.endpoint.id}/${s.history.profile.model}` : s.history.profile.model;
+  return {
+    model: reportedModel,
+    ...context ? { context } : {}
+  };
+}
+function completedUsage(id) {
+  return (session(id).history.usage ?? []).slice(-COMPLETED_USAGE_LIMIT);
+}
+function* setModel(id, rawModel) {
+  const s = session(id);
+  if (!s.done || s.boundary || s.frozen) throw new Error("session is busy");
+  let model = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
+  let targetEndpoint = s.endpoint;
+  if (typeof model === "string") {
+    const slash = model.indexOf("/");
+    if (slash > 0) {
+      const candidateEndpoint = model.slice(0, slash);
+      const restModel = model.slice(slash + 1);
+      const matched = restModel ? s.allEndpoints.find((e) => e.id === candidateEndpoint) : void 0;
+      if (matched) {
+        targetEndpoint = matched;
+        model = restModel;
+      }
+    }
+  }
+  if (!isModelDeclaredOnEndpoint(targetEndpoint, model)) {
+    const owner = s.allEndpoints.find(
+      (e) => typeof e.baseUrl === "string" && Array.isArray(e.models) && e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, model)
+    );
+    if (owner) targetEndpoint = owner;
+  }
+  assertChatCapableEndpoint(targetEndpoint, model);
+  if (!isModelDeclaredOnEndpoint(targetEndpoint, model)) {
+    throw new Error("model is not configured on this endpoint");
+  }
+  assertModelChatCapable(targetEndpoint, model);
+  const nextProfile = { ...s.history.profile, model, endpoint: targetEndpoint.id };
+  const nextWindow = yield* resolveEffectiveContextWindow(nextProfile, targetEndpoint, s.allEndpoints);
+  const nextResolved = resolveContextSettings(nextProfile, targetEndpoint, nextWindow);
+  assertContextConfiguration(nextResolved);
+  s.endpoint = targetEndpoint;
+  s.history.profile = nextProfile;
+  s.contextWindow = nextWindow;
+  if (s.history.occupancy) {
+    s.history.occupancy = {
+      ...s.history.occupancy,
+      windowTokens: nextResolved.contextWindow,
+      compactionThresholdTokens: nextResolved.compactionThresholdTokens,
+      mode: nextResolved.mode
+    };
+  }
   yield* save(s.history);
 }
-function historyTurns(id) {
-  return transcriptTurns(session(id).rows, () => false);
+function inboundBoundary2(id) {
+  return inboundBoundary(session(id));
+}
+function publishConsumed(s, receipt2) {
+  if (receipt2.state !== "consumed") return;
+  for (const id of receipt2.sendIds) {
+    if (s.rows.some((entry) => entry.id === id)) continue;
+    const turn = s.history.turns.find((t) => t.role === "user" && t.sourceId === id);
+    if (!turn) throw new Error("persisted consumed source row unavailable");
+    row(s, "user", turn.content, { id, ...turn.rowSeq !== void 0 ? { seq: turn.rowSeq } : {} });
+  }
+}
+function* consumeInboundBoundary2(id, request2) {
+  const s = session(id);
+  const receipt2 = yield* consumeInboundBoundary(s, request2);
+  publishConsumed(s, receipt2);
+  return receipt2;
+}
+function* inboundBoundaryStatus2(id, boundaryId) {
+  const s = session(id);
+  const receipt2 = yield* inboundBoundaryStatus(s, boundaryId);
+  publishConsumed(s, receipt2);
+  return receipt2;
+}
+function* setSessionPrompt(id, promptSettings) {
+  const s = session(id);
+  if (!s.done || s.boundary || s.frozen) throw new Error("prompt changes require an idle session");
+  if (Object.keys(promptSettings).some((key) => !["customPrompt", "promptMode"].includes(key))) {
+    throw new Error("only the custom prompt layer is replaceable");
+  }
+  const next = { ...s.history, profile: withPromptSettings(s.history.profile, promptSettings) };
+  yield* save(next);
+  s.history = next;
 }
 
 // rotterdom/src/agent.ts
 var runs = /* @__PURE__ */ new Map();
-function* finish(runId, result2) {
-  const run2 = runs.get(runId);
-  run2.history.taskResult = result2;
+function* finish(runId, result) {
+  const run = runs.get(runId);
+  run.history.taskResult = result;
   try {
-    yield* save(run2.history);
+    yield* save(run.history);
   } finally {
     runs.delete(runId);
+    forget(run.history.id);
   }
-  return result2;
+  return result;
 }
 function* abortAgentTask(runId) {
-  const run2 = runs.get(runId);
-  if (!run2) return;
-  run2.cancelled = true;
-  for (const job of run2.jobs) yield* ioValue({ op: "execClose", job });
-  recover(run2.history);
+  const run = runs.get(runId);
+  if (!run) return;
+  run.cancelled = true;
+  for (const job of run.jobs) {
+    yield* ioValue({ op: "execClose", job });
+  }
+  recoverLoopHistory(run.history);
   yield* finish(runId, { status: "cancelled", output: null, error: "unfinished tool effects are unconfirmed" });
 }
 function* runAgentTask(input) {
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(input.runId) || !input.task || input.task.length > 32768 || input.input.length > 32768) throw new Error("invalid agent task");
-  const selected = resolve(input.profile);
-  const profile = { ...selected.profile, deny: [...selected.profile.deny, "report"], budgets: {
-    tokens: Math.min(selected.profile.budgets.tokens, input.maxTokens),
-    turns: Math.min(selected.profile.budgets.turns, input.maxTurns),
-    deadlineMs: Math.min(selected.profile.budgets.deadlineMs, input.timeoutMs)
-  } };
-  for (const budget of Object.values(profile.budgets)) if (!Number.isInteger(budget) || budget <= 0) throw new Error("invalid task budget");
+  if (!/^[A-Za-z0-9_-]{1,100}$/.test(input.runId) || !input.task || input.task.length > 32768 || input.input.length > 32768) {
+    throw new Error("invalid agent task");
+  }
+  let revisions = {};
+  try {
+    revisions = yield* loadProfileRevisions();
+  } catch {
+    revisions = {};
+  }
+  const selected = resolve({ id: input.profile, revisions });
+  assertChatCapableEndpoint(selected.endpoint, selected.profile.model);
+  assertModelChatCapable(selected.endpoint, selected.profile.model);
+  const profile = {
+    ...selected.profile,
+    ownTab: void 0,
+    deny: [...selected.profile.deny, "report"],
+    budgets: {
+      tokens: Math.min(selected.profile.budgets.tokens, input.maxTokens),
+      turns: Math.min(selected.profile.budgets.turns, input.maxTurns),
+      deadlineMs: Math.min(selected.profile.budgets.deadlineMs, input.timeoutMs)
+    }
+  };
+  for (const budget of Object.values(profile.budgets)) {
+    if (!Number.isInteger(budget) || budget <= 0) throw new Error("invalid task budget");
+  }
+  const allEndpoints = settings().endpoints;
+  const contextWindow = yield* resolveEffectiveContextWindow(profile, selected.endpoint, allEndpoints);
+  const resolved = resolveContextSettings(profile, selected.endpoint, contextWindow);
+  assertContextConfiguration(resolved);
   const id = `task_${input.runId}`;
   const previous = yield* load(id);
-  if (previous) return previous.taskResult || { status: "failed", output: null, error: "existing task outcome unconfirmed; never replayed" };
-  const history = { version: 1, id, profile, turns: [
-    { role: "user", content: input.task },
-    ...input.input ? [{ role: "user", content: input.input }] : []
-  ], ledger: {}, run: 1 };
-  const run2 = { history, deadline: host.unixNowMs() + profile.budgets.deadlineMs, jobs: /* @__PURE__ */ new Set(), tokens: 0, turns: 0, cancelled: false };
+  if (previous) {
+    return previous.taskResult || {
+      status: "failed",
+      output: null,
+      error: "existing task outcome unconfirmed; never replayed"
+    };
+  }
+  const history = createHistory(
+    id,
+    profile,
+    [
+      { role: "user", content: input.task },
+      ...input.input ? [{ role: "user", content: input.input }] : []
+    ],
+    1
+  );
+  const run = {
+    history,
+    endpoint: selected.endpoint,
+    contextWindow,
+    deadline: host.unixNowMs() + profile.budgets.deadlineMs,
+    jobs: /* @__PURE__ */ new Set(),
+    tokens: 0,
+    rounds: 0,
+    cancelled: false
+  };
   yield* save(history);
-  runs.set(input.runId, run2);
+  runs.set(input.runId, run);
   const fail = function* (e) {
     return yield* finish(input.runId, { status: "failed", output: null, error: String(e) });
   };
-  function* result2(call, raw) {
-    complete(history, call.id, raw);
-    history.turns.push({ role: "tool", toolCallId: call.id, content: raw });
-    yield* save(history);
-  }
   function* calls(queue) {
-    if (run2.cancelled) return { status: "cancelled", output: null };
-    if (host.unixNowMs() >= run2.deadline) return yield* finish(input.runId, { status: "deadline_exceeded", output: null, error: "task deadline exceeded" });
+    if (run.cancelled) return { status: "cancelled", output: null };
+    if (host.unixNowMs() >= run.deadline) {
+      return yield* finish(input.runId, { status: "deadline_exceeded", output: null, error: "task deadline exceeded" });
+    }
     const call = queue.shift();
     if (!call) return yield* next();
     try {
-      const old = claim(history, call.id, `${call.name}:${call.arguments}`);
-      if (old !== null) {
-        history.turns.push({ role: "tool", toolCallId: call.id, content: old });
-        yield* save(history);
+      const protectedIds = new Set(queue.map((queued) => queued.id));
+      const step = yield* claimAndExecuteTool(run, call, protectedIds);
+      if (step.kind === "cached") {
+        run.history.turns.push({ role: "tool", toolCallId: call.id, content: step.raw });
+        yield* save(run.history);
         return yield* calls(queue);
       }
-      yield* save(history);
-      let value;
-      try {
-        value = yield* execute(profile, call.name, JSON.parse(call.arguments), run2.deadline);
-      } catch (e) {
-        value = { error: String(e) };
-      }
-      if (value && typeof value === "object" && "jobId" in value) {
-        const job = String(value.jobId);
-        run2.jobs.add(job);
-        return yield* ioThen(ioValue({ op: "awaitJob", job }), function* (value2) {
-          run2.jobs.delete(job);
-          if (run2.cancelled) return { status: "cancelled", output: null };
-          try {
-            yield* result2(call, JSON.stringify(value2).slice(0, 32768));
-            return yield* calls(queue);
-          } catch (e) {
-            return yield* fail(e);
+      if (step.kind === "pending") {
+        const job = step.jobId;
+        run.jobs.add(job);
+        return yield* ioThen(
+          ioValue({ op: "awaitJob", job }),
+          function* (value) {
+            run.jobs.delete(job);
+            if (run.cancelled) return { status: "cancelled", output: null };
+            try {
+              yield* finalizeToolOutcome(run, call, value, {
+                domios: step.domios,
+                effectUnconfirmed: false,
+                process: true
+              });
+              return yield* calls(queue);
+            } catch (e) {
+              return yield* fail(e);
+            }
           }
-        });
+        );
       }
-      yield* result2(call, JSON.stringify(value).slice(0, 32768));
+      yield* finalizeToolOutcome(run, call, step.value, {
+        domios: false,
+        effectUnconfirmed: step.effectUnconfirmed,
+        process: false
+      });
       return yield* calls(queue);
     } catch (e) {
+      if (e instanceof CallLedgerLimitError) {
+        return yield* fail(e.message);
+      }
       return yield* fail(e);
     }
   }
   function* next() {
-    if (run2.cancelled) return { status: "cancelled", output: null };
-    if (host.unixNowMs() >= run2.deadline) return yield* finish(input.runId, { status: "deadline_exceeded", output: null, error: "task deadline exceeded" });
-    if (++run2.turns > profile.budgets.turns || run2.tokens >= profile.budgets.tokens) return yield* fail("task budget exhausted");
+    if (run.cancelled) return { status: "cancelled", output: null };
+    if (host.unixNowMs() >= run.deadline) {
+      return yield* finish(input.runId, { status: "deadline_exceeded", output: null, error: "task deadline exceeded" });
+    }
     try {
-      const key = yield* endpointKey(selected.endpoint);
-      const opts = yield* request(selected.endpoint, profile, history.turns, key, profile.budgets.tokens - run2.tokens);
-      opts.timeoutMs = Math.max(1, Math.min(opts.timeoutMs, run2.deadline - host.unixNowMs()));
-      const started = JSON.parse(yield* ioEncoded(ioValue({ op: "fetchStart", options: opts })));
+      const { opts, scope } = yield* prepareModelRequest(run, false);
+      const started = JSON.parse(
+        yield* ioEncoded(ioValue({ op: "fetchStart", options: opts }))
+      );
       if (!started.jobId) throw new Error(started.error || "request start failed");
       const job = started.jobId;
-      run2.jobs.add(job);
-      return yield* ioThen(ioValue({ op: "awaitJob", job }), function* (value) {
-        run2.jobs.delete(job);
-        if (run2.cancelled) return { status: "cancelled", output: null };
-        try {
-          if (host.unixNowMs() >= run2.deadline) return yield* finish(input.runId, { status: "deadline_exceeded", output: null, error: "task deadline exceeded" });
-          if (value.error || !value.status || value.status < 200 || value.status >= 300) throw new Error(value.error || `endpoint HTTP ${value.status}`);
-          const { turn, tokens } = response(value.body || "");
-          run2.tokens += tokens;
-          if (run2.tokens > profile.budgets.tokens) throw new Error("task token budget exhausted");
-          history.turns.push(turn);
-          yield* save(history);
-          if (turn.toolCalls?.length) return yield* calls([...turn.toolCalls]);
-          let output = turn.content;
+      run.jobs.add(job);
+      return yield* ioThen(
+        ioValue({ op: "awaitJob", job }),
+        function* (value) {
+          run.jobs.delete(job);
+          if (run.cancelled) return { status: "cancelled", output: null };
           try {
-            output = JSON.parse(turn.content);
-          } catch {
+            if (host.unixNowMs() >= run.deadline) {
+              return yield* finish(input.runId, {
+                status: "deadline_exceeded",
+                output: null,
+                error: "task deadline exceeded"
+              });
+            }
+            if (value.error || !value.status || value.status < 200 || value.status >= 300) {
+              throw new Error(value.error || `endpoint HTTP ${value.status}`);
+            }
+            const completed = response(value.body || "", scope);
+            yield* recordAssistantCompletion(run, completed);
+            const { turn } = completed;
+            run.history.turns.push(turn);
+            yield* save(run.history);
+            if (turn.toolCalls?.length) return yield* calls([...turn.toolCalls]);
+            let output = turn.content;
+            try {
+              output = JSON.parse(turn.content);
+            } catch {
+            }
+            if (JSON.stringify(output).length > 6e4) throw new Error("task output exceeds limit");
+            return yield* finish(input.runId, { status: "done", output });
+          } catch (e) {
+            return yield* fail(e);
           }
-          if (JSON.stringify(output).length > 6e4) throw new Error("task output exceeds limit");
-          return yield* finish(input.runId, { status: "done", output });
-        } catch (e) {
-          return yield* fail(e);
         }
-      });
+      );
     } catch (e) {
+      if (e instanceof CallLedgerLimitError) {
+        return yield* fail(e.message);
+      }
       return yield* fail(e);
     }
   }
   return yield* next();
 }
 
+// rotterdom/src/balance.ts
+var DEEPSEEK_HOST = "api.deepseek.com";
+var DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance";
+var BALANCE_TTL_MS = 6e4;
+var BALANCE_TIMEOUT_MS = 4e3;
+var balanceCache = /* @__PURE__ */ new Map();
+var balanceGeneration = 0;
+function clearBalanceCache() {
+  balanceCache.clear();
+  balanceGeneration++;
+}
+function isDeepseekEndpoint(endpoint) {
+  const raw = String(endpoint.baseUrl || "").trim();
+  if (!raw) return false;
+  const match = raw.match(/^https?:\/\/([^/:?#]+)/i);
+  return match ? match[1].toLowerCase() === DEEPSEEK_HOST : false;
+}
+function parseDeepseekBalanceCents(response2) {
+  if (!response2 || response2.status !== 200 || typeof response2.body !== "string") return null;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(response2.body);
+  } catch {
+    return null;
+  }
+  const infos = parsed && Array.isArray(parsed.balance_infos) ? parsed.balance_infos : [];
+  const total = infos.find((info2) => info2?.currency === "USD")?.total_balance;
+  if (typeof total !== "string" || !/^-?\d+(?:\.\d+)?$/.test(total)) return null;
+  const cents = Math.round(Number(total) * 100);
+  return Number.isSafeInteger(cents) ? cents : null;
+}
+function* readDeepseekEndpointBalance(endpoint) {
+  const cacheKey = `${endpoint.id}|${endpoint.secret ?? ""}`;
+  const now = host.unixNowMs();
+  const cached = balanceCache.get(cacheKey);
+  if (cached && now - cached.atMs < BALANCE_TTL_MS) return cached.cents;
+  let key = null;
+  try {
+    key = yield* resolveEndpointKey(endpoint);
+  } catch {
+    return null;
+  }
+  if (!key) return null;
+  const gen = balanceGeneration;
+  let result = null;
+  try {
+    result = yield* ioThen(
+      host.io.fetch({
+        url: DEEPSEEK_BALANCE_URL,
+        method: "GET",
+        headers: { authorization: `Bearer ${key}` },
+        timeoutMs: BALANCE_TIMEOUT_MS
+      }),
+      (reply) => reply
+    );
+  } catch {
+  }
+  const cents = parseDeepseekBalanceCents(result);
+  if (gen === balanceGeneration) {
+    balanceCache.set(cacheKey, { atMs: host.unixNowMs(), cents });
+  }
+  return cents;
+}
+function modelIdsOf(endpoint) {
+  if (!Array.isArray(endpoint.models)) return [];
+  const ids = [];
+  for (const entry of endpoint.models) {
+    const raw = typeof entry === "string" ? entry : entry && typeof entry === "object" ? entry.id : "";
+    const trimmed = String(raw || "").trim();
+    if (trimmed && !ids.includes(trimmed)) ids.push(trimmed);
+  }
+  return ids;
+}
+function* listModelGroupUsage(endpoints) {
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  const push = (group, cents) => {
+    if (!group || seen.has(group)) return;
+    seen.add(group);
+    out.push({
+      group,
+      messages: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      cost_micros: 0,
+      spend_remaining_cents: cents
+    });
+  };
+  for (const endpoint of endpoints) {
+    if (!isDeepseekEndpoint(endpoint)) continue;
+    const cents = yield* readDeepseekEndpointBalance(endpoint);
+    if (cents == null) continue;
+    push(endpoint.id, cents);
+    for (const modelId of modelIdsOf(endpoint)) push(modelId, cents);
+  }
+  return out;
+}
+
+// rotterdom/src/profileCommands.ts
+var byteLength5 = (text) => unescape(encodeURIComponent(text)).length;
+function applyRevisionPatch(base, stored) {
+  const p = stored.patch;
+  return {
+    ...base,
+    revision: stored.revision,
+    ...p.displayName !== void 0 ? { displayName: p.displayName } : {},
+    ...p.summary !== void 0 ? { summary: p.summary } : {},
+    ...p.basePrompt !== void 0 ? { basePrompt: p.basePrompt } : {},
+    ...p.systemPrompt !== void 0 ? { systemPrompt: p.systemPrompt } : {},
+    ...p.customPrompt !== void 0 ? { customPrompt: p.customPrompt } : {},
+    ...p.promptMode !== void 0 ? { promptMode: p.promptMode } : {},
+    ...p.readOnly !== void 0 ? { readOnly: p.readOnly } : {},
+    ...p.toolPolicy !== void 0 ? { toolPolicy: p.toolPolicy } : {},
+    ...p.allow !== void 0 ? { allow: [...p.allow] } : {},
+    ...p.deny !== void 0 ? { deny: [...p.deny] } : {},
+    ...p.model !== void 0 ? { model: p.model } : {},
+    ...p.context !== void 0 ? { context: { ...p.context } } : {},
+    ...p.params !== void 0 ? { params: { ...base.params ?? {}, ...p.params } } : {},
+    ...p.budgets !== void 0 ? { budgets: { ...base.budgets, ...p.budgets } } : {},
+    ...p.targets !== void 0 ? { targets: { ...base.targets ?? {}, ...p.targets } } : {}
+  };
+}
+function sanitizeProfileView(profile) {
+  return {
+    id: profile.id,
+    displayName: profile.displayName,
+    summary: profile.summary,
+    source: profile.source,
+    revision: profile.revision,
+    endpoint: profile.endpoint,
+    model: profile.model,
+    root: profile.root,
+    promptMode: profile.promptMode,
+    toolPolicy: profile.toolPolicy,
+    readOnly: Boolean(profile.readOnly),
+    basePrompt: profile.basePrompt ?? bundledHarnessBase().defaultBasePrompt,
+    systemPrompt: profile.systemPrompt,
+    ...profile.customPrompt !== void 0 ? { customPrompt: profile.customPrompt } : {},
+    ...profile.context !== void 0 ? { context: profile.context } : {},
+    allow: [...profile.allow],
+    deny: [...profile.deny],
+    ...profile.params ? { params: { ...profile.params } } : {},
+    budgets: { ...profile.budgets },
+    ...profile.targets ? { targets: { ...profile.targets } } : {}
+  };
+}
+function* loadMergedProfiles(deps) {
+  let revisions = {};
+  try {
+    revisions = yield* loadProfileRevisions();
+  } catch {
+    revisions = {};
+  }
+  const configured = deps.configuredProfiles();
+  const byId = /* @__PURE__ */ new Map();
+  const endpoints = deps.endpoints();
+  const fallbackEndpoint = endpoints[0]?.id ?? "";
+  const firstModel = endpoints[0]?.models?.[0];
+  const fallbackModel = typeof firstModel === "string" ? firstModel : firstModel?.id ?? "";
+  for (const b of bundledProfileDefinitions()) {
+    byId.set(b.id, {
+      id: b.id,
+      displayName: b.displayName,
+      summary: b.summary,
+      source: "bundled",
+      revision: b.revision,
+      endpoint: fallbackEndpoint,
+      model: fallbackModel,
+      root: "",
+      ...b.basePrompt !== void 0 ? { basePrompt: b.basePrompt } : {},
+      systemPrompt: b.systemPrompt,
+      promptMode: b.promptMode,
+      ...b.context !== void 0 ? { context: { ...b.context } } : {},
+      toolPolicy: b.tools.policy,
+      allow: [...b.tools.allow],
+      deny: [...b.tools.deny ?? []],
+      ...b.readOnly !== void 0 ? { readOnly: b.readOnly } : {},
+      budgets: { ...b.budgets },
+      ...b.targets ? { targets: { ...b.targets } } : {}
+    });
+  }
+  for (const item of configured) {
+    const rev = item.source === "user" ? revisions[item.id] : void 0;
+    byId.set(item.id, rev ? applyRevisionPatch(item, rev) : item);
+  }
+  return [...byId.values()];
+}
+function buildToolSchemas(offered, deps, pluginVerbs) {
+  const builtInNames = offered.filter((n) => deps.knownBuiltIns.has(n));
+  const schemas = [...deps.builtInToolSpecs(builtInNames)];
+  for (const name of offered) {
+    if (deps.knownBuiltIns.has(name)) continue;
+    const ref = parseExternalToolRef(name);
+    if (ref?.kind === "plugin") {
+      schemas.push(externalToolOpenAiSpec(name, pluginVerbs.get(name)));
+    }
+  }
+  return schemas;
+}
+function* handleProfileCommand(ctx, deps) {
+  if (ctx.verb !== "profile") return { error: `unknown command verb: ${ctx.verb}` };
+  const sub = ctx.args[0];
+  try {
+    const profiles = yield* loadMergedProfiles(deps);
+    if (sub === "list") {
+      if (ctx.args.length !== 1) return { error: "usage: profile list" };
+      const items = profiles.map((p) => ({
+        id: p.id,
+        displayName: p.displayName,
+        summary: p.summary,
+        source: p.source,
+        revision: p.revision,
+        editable: p.source === "user",
+        promptMode: p.promptMode,
+        contextMode: p.context?.mode ?? "compact",
+        toolPolicy: p.toolPolicy,
+        readOnly: Boolean(p.readOnly),
+        endpoint: p.endpoint,
+        model: p.model
+      }));
+      return { result: JSON.stringify({ profiles: items }) };
+    }
+    if (sub === "show") {
+      const id = ctx.args[1];
+      if (!id || ctx.args.length !== 2) return { error: "usage: profile show <id>" };
+      const profile = profiles.find((p) => p.id === id);
+      if (!profile) return { error: `unknown profile: ${id}` };
+      const endpoint = deps.endpoints().find((e) => e.id === profile.endpoint);
+      const decisionOnly = endpoint ? isDecisionOnlyModel(endpoint, profile.model) : false;
+      let rootWritable = false;
+      if (profile.root && !decisionOnly) {
+        try {
+          rootWritable = yield* ioValue({ op: "projectWriteAllowed", root: profile.root });
+        } catch {
+          rootWritable = false;
+        }
+      }
+      const verbMap = indexPluginVerbs(profile.pluginVerbs);
+      const offered = resolveEffectiveTools({
+        allow: profile.allow,
+        deny: profile.deny,
+        toolPolicy: profile.toolPolicy,
+        readOnly: profile.readOnly,
+        rootWritable,
+        decisionOnly,
+        knownBuiltIns: deps.knownBuiltIns,
+        builtInWriters: deps.builtInWriters,
+        domiosMeta: deps.domiosMeta,
+        targets: profile.targets,
+        pluginVerbs: verbMap
+      });
+      const preview = deps.composePreview(profile, offered, {
+        tabId: ctx.sessionId || "inspect",
+        cwd: profile.root || "(unconfigured)"
+      });
+      const offeredTools2 = buildToolSchemas(offered, deps, verbMap);
+      return {
+        result: JSON.stringify({
+          profile: sanitizeProfileView(profile),
+          provenance: {
+            source: profile.source,
+            revision: profile.revision,
+            editable: profile.source === "user"
+          },
+          prompt: {
+            mode: resolvePromptMode(void 0, void 0, profile.promptMode),
+            basePrompt: profile.basePrompt ?? bundledHarnessBase().defaultBasePrompt,
+            layers: preview.layers
+          },
+          offeredToolNames: offered,
+          offeredTools: offeredTools2
+        })
+      };
+    }
+    if (sub === "set") {
+      const id = ctx.args[1];
+      if (!id || ctx.args.length > 3) return { error: "usage: profile set <id> --from-pad -" };
+      const rawBody = ctx.body ?? ctx.args[2];
+      if (typeof rawBody !== "string" || !rawBody.trim() || byteLength5(rawBody) > 32768) {
+        return { error: "profile set requires a JSON update body (<= 32 KiB)" };
+      }
+      const profile = profiles.find((p) => p.id === id);
+      if (!profile) return { error: `unknown profile: ${id}` };
+      let parsedPatch;
+      try {
+        parsedPatch = JSON.parse(rawBody);
+      } catch {
+        return { error: "invalid JSON body for profile set" };
+      }
+      const patch = validateProfileRevisionPatch(profile, parsedPatch, deps.knownBuiltIns);
+      if (patch.model !== void 0) {
+        const endpoint = deps.endpoints().find((e) => e.id === profile.endpoint);
+        if (!endpoint || !isModelDeclaredOnEndpoint(endpoint, patch.model)) {
+          return { error: "model is not configured on the profile endpoint" };
+        }
+        if (isDecisionOnlyModel(endpoint, patch.model)) {
+          return { error: "cannot assign decision_only model to a chat profile" };
+        }
+      }
+      const nextRevision = (profile.revision || 1) + 1;
+      const updatedAtMs = host.unixNowMs();
+      const record = {
+        id: profile.id,
+        source: "user",
+        revision: nextRevision,
+        updatedAtMs,
+        patch
+      };
+      yield* saveProfileRevision(record);
+      return {
+        result: JSON.stringify({
+          ok: true,
+          id: profile.id,
+          source: "user",
+          revision: nextRevision,
+          updatedAtMs
+        })
+      };
+    }
+    return { error: "usage: profile <list|show|set>" };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 // rotterdom/src/plugin.ts
+var FORBIDDEN_CONFIG_KEYS = /* @__PURE__ */ new Set(["systemPrompt", "customPrompt", "promptMode", "specialization", "identity"]);
+var DOMIOS_TOOL_META = new Map(
+  TOOL_SPECS.filter((t) => t.domios).map((t) => [t.name, { effect: t.effect, ...t.target ? { target: t.target } : {} }])
+);
+function toInspectable(p) {
+  return {
+    id: p.id,
+    displayName: p.name,
+    summary: p.summary ?? "",
+    source: p.source ?? "user",
+    revision: p.revision ?? 1,
+    endpoint: p.endpoint,
+    model: p.model,
+    root: p.root,
+    ...p.basePrompt !== void 0 ? { basePrompt: p.basePrompt } : {},
+    systemPrompt: p.systemPrompt,
+    ...p.customPrompt !== void 0 ? { customPrompt: p.customPrompt } : {},
+    promptMode: p.promptMode ?? "normal",
+    toolPolicy: p.toolPolicy ?? "default",
+    allow: [...p.allow],
+    deny: [...p.deny],
+    ...p.readOnly !== void 0 ? { readOnly: p.readOnly } : {},
+    ...p.context && typeof p.context === "object" ? { context: p.context } : {},
+    ...p.pluginVerbs ? { pluginVerbs: [...p.pluginVerbs] } : {},
+    ...p.params ? { params: { ...p.params } } : {},
+    budgets: { ...p.budgets },
+    ...p.targets ? { targets: { ...p.targets } } : {}
+  };
+}
 var plugin_default = defineProviderIo({
   ...decision_default,
   runAgentTask,
   abortAgentTask,
   *openSession(ctx) {
-    const config2 = ctx.config || {};
+    const config = ctx.config || {};
+    if ("systemPrompt" in config) throw new Error("session custom text must use customPrompt");
+    for (const key of FORBIDDEN_CONFIG_KEYS) {
+      if (key in config) throw new Error(`openSession field '${key}' must be passed at top level, not under config`);
+    }
+    const opening = ctx;
     if (ctx.mode === "watcher") throw new Error("watcher mode is unsupported");
-    const selected = resolve(
-      config2.profile || ctx.preset || config2.preset,
-      ctx.model || config2.model,
-      ctx.systemPrompt === void 0 ? config2.systemPrompt : ctx.systemPrompt
-    );
-    return { sessionId: yield* open(ctx.tabId, selected.profile, selected.endpoint, "auto") };
+    if (opening.bindingNonce !== void 0 && (typeof opening.bindingNonce !== "string" || !opening.bindingNonce || opening.bindingNonce.length > 256)) {
+      throw new Error("invalid host session binding");
+    }
+    let revisions = {};
+    try {
+      revisions = yield* loadProfileRevisions();
+    } catch {
+      revisions = {};
+    }
+    const selected = resolve({
+      id: config.profile || ctx.preset || config.preset,
+      model: ctx.model || config.model,
+      customPrompt: opening.customPrompt,
+      hostContext: ctx.systemPrompt,
+      promptMode: opening.promptMode,
+      specialization: opening.specialization,
+      identity: opening.identity,
+      revisions
+    });
+    const ownTab = opening.bindingNonce ? { id: opening.identity?.tabId ?? ctx.tabId, bindingNonce: opening.bindingNonce } : void 0;
+    const allEndpoints = settings().endpoints;
+    return {
+      sessionId: yield* open(
+        ctx.tabId,
+        selected.profile,
+        selected.endpoint,
+        "auto",
+        ownTab,
+        {
+          ...opening.customPrompt !== void 0 ? { customPrompt: opening.customPrompt } : {},
+          ...opening.promptMode !== void 0 ? { promptMode: opening.promptMode } : {}
+        },
+        allEndpoints
+      )
+    };
   },
   sendMessage: send,
   pump,
   poll,
+  cancelTurn,
   closeSession: close,
   sessionInfo: info,
+  completedUsage,
+  inboundBoundary: inboundBoundary2,
+  consumeInboundBoundary: consumeInboundBoundary2,
+  inboundBoundaryStatus: inboundBoundaryStatus2,
+  setSessionPrompt,
   setModel,
-  listModels() {
+  *listModels() {
     const s = settings();
-    return [...new Set(s.endpoints.flatMap((e) => e.models))].map((id) => ({ id, displayName: id }));
+    return yield* listPluginModels(s.endpoints);
+  },
+  *modelGroupUsage() {
+    const s = settings();
+    return yield* listModelGroupUsage(s.endpoints);
   },
   listPresets() {
-    return settings().profiles.map((p) => ({ id: p.id, name: p.name }));
+    return settings().profiles.map((p) => ({
+      id: p.id,
+      name: p.name,
+      ...p.summary ? { description: p.summary } : {}
+    }));
   },
-  __test: defineProviderIo({ permitted, offeredTools, relativePath, inside, edited, globPattern, request, response, claim, complete, recover, finishToolCalls, mergeToolParts, predefinedProfiles, domiosCommand, historyTurns }, () => host.io),
-  *profileOpen(id, profile, resume = false) {
-    const selected = resolve(profile);
-    return { sessionId: yield* open(id, selected.profile, selected.endpoint, resume) };
+  *onAgentCommand(ctx) {
+    return yield* handleProfileCommand(ctx, {
+      endpoints: () => settings().endpoints,
+      configuredProfiles: () => settings().profiles.map(toInspectable),
+      knownBuiltIns: BUILTIN_TOOL_NAMES,
+      builtInWriters: BUILTIN_WRITER_NAMES,
+      domiosMeta: DOMIOS_TOOL_META,
+      builtInToolSpecs: (names) => openAiTools(names),
+      composePreview: (inspectable, offered, identity) => {
+        const previewProfile = {
+          id: inspectable.id,
+          name: inspectable.displayName,
+          summary: inspectable.summary,
+          source: inspectable.source,
+          revision: inspectable.revision,
+          endpoint: inspectable.endpoint,
+          model: inspectable.model,
+          root: inspectable.root,
+          ...inspectable.basePrompt !== void 0 ? { basePrompt: inspectable.basePrompt } : {},
+          systemPrompt: inspectable.systemPrompt,
+          ...inspectable.customPrompt !== void 0 ? { customPrompt: inspectable.customPrompt } : {},
+          promptMode: inspectable.promptMode,
+          toolPolicy: inspectable.toolPolicy,
+          allow: inspectable.allow,
+          deny: inspectable.deny,
+          ...inspectable.readOnly !== void 0 ? { readOnly: inspectable.readOnly } : {},
+          ...inspectable.context !== void 0 ? { context: inspectable.context } : {},
+          ...inspectable.pluginVerbs ? { pluginVerbs: [...inspectable.pluginVerbs] } : {},
+          ...inspectable.params ? { params: inspectable.params } : {},
+          budgets: inspectable.budgets,
+          ...inspectable.targets ? { targets: inspectable.targets } : {},
+          identity
+        };
+        const composed = composedPrompt(previewProfile, offered);
+        return {
+          mode: previewProfile.promptMode ?? "normal",
+          text: composed.text,
+          layers: composed.layers
+        };
+      }
+    });
   },
-  profileSend: send,
-  profilePump: pump,
-  profilePoll: poll,
-  profileClose: close
+  __test: defineProviderIo(
+    {
+      permitted,
+      offeredTools,
+      relativePath,
+      inside,
+      edited,
+      globPattern,
+      request,
+      response,
+      callSignature,
+      claim,
+      complete,
+      createHistory,
+      digestCallSignature,
+      recover,
+      decodeHistoryLog,
+      encodeHistoryLog: (history) => encodeHistoryLog(history).text,
+      HISTORY_VERSION,
+      LEDGER_RECENT_LIMIT,
+      CALL_FINGERPRINT_LIMIT,
+      resolveContextWindow,
+      resolveContextSettings,
+      buildTurnContext,
+      buildWireTurns,
+      estimateRequestPromptTokens,
+      groupAtomicTurns,
+      planCompactionPartition,
+      planLimitedWindow,
+      finishToolCalls,
+      toolCallScope,
+      composedPrompt,
+      TOOL_SPECS,
+      predefinedProfiles,
+      domiosCommand,
+      nativeOutcome,
+      listCatalog,
+      clearCatalogCache,
+      isDeepseekEndpoint,
+      parseDeepseekBalanceCents,
+      listModelGroupUsage,
+      clearBalanceCache
+    },
+    () => host.io
+  )
 }, () => host.io);

@@ -1,169 +1,994 @@
-import { ioValue, type HostIoSteps, type HostIoResult } from "@codeterm/plugin-sdk";
-import type { NormalizedChatMessage } from "@codeterm/plugin-sdk";
-import type { Endpoint, NativeToolCall, Profile } from "./types";
-import { endpointKey, request, response } from "./adapters";
-import { claim, complete, load, recover, save, type History } from "./history";
-import { execute } from "./runtime";
-import { transcriptTurns, type TranscriptRow } from "./transcript";
-interface Session {
-  history: History;
-  rows: (NormalizedChatMessage & TranscriptRow)[];
-  endpoint: Endpoint;
-  deadline: number;
-  tokens: number;
-  rounds: number;
+import { ioValue, type ChatSessionInfo, type ChatTimelineMarker, type HostIoResult, type HostIoSteps, type NormalizedChatMessage } from "@codeterm/plugin-sdk";
+import type { ChatTurn, Endpoint, NativeToolCall, Profile } from "./types";
+import { CompletionStream } from "./stream";
+import { partialJsonObject } from "./toolwire";
+import {
+  CallLedgerLimitError,
+  createHistory,
+  forget,
+  load,
+  save,
+  type History,
+  type PersistedTimelineEvent,
+} from "./history";
+import { withPromptSettings, type PromptSettings } from "./prompt";
+import { assertModelChatCapable, isModelDeclaredOnEndpoint } from "./catalog";
+import {
+  indexPluginVerbs,
+  parseExternalToolRef,
+  validateSpecializationContext,
+} from "./specializations";
+import { assertChatCapableEndpoint } from "./providers";
+import {
+  CompactionError,
+  ContextWindowError,
+  assertContextConfiguration,
+  buildTurnContext,
+  resolveContextSettings,
+  resolveEffectiveContextWindow,
+} from "./context";
+import {
+  COMPLETED_USAGE_LIMIT,
+  claimAndExecuteTool,
+  finalizeToolOutcome,
+  prepareModelRequest,
+  recordAssistantCompletion,
+  recoverLoopHistory,
+  type LoopState,
+  type ToolStepOutcome,
+} from "./loop";
+import * as inbound from "./inbound";
+
+interface Session extends LoopState, inbound.BoundarySession {
+  allEndpoints?: Endpoint[];
+  rows: NormalizedChatMessage[];
+  revisions: number[];
+  revision: number;
   done: boolean;
-  request?: { job: string; body: string };
+  request?: { job: string; stream: CompletionStream; startedAt: number; firstTokenAt?: number; row?: number; rowSeq?: number; thinkingRow?: number; provisional?: Record<number, string> };
+  genTokens?: number;
+  genMs?: number;
   calls: NativeToolCall[];
-  execution?: { job: string; call: NativeToolCall };
+  execution?: { job: string; call: NativeToolCall; domios: boolean; live?: string };
+  candidate?: { callId: string; resultId: string };
 }
+
 const sessions = new Map<string, Session>();
-function row(s: Session, type: string, content: string, extra: { callId?: string; replyId?: string; toolName?: string; toolArgs?: string } = {}): void {
-  s.rows.push({ id: `${s.history.id}-${s.rows.length}`, type, content, ...extra });
+
+interface ChatFileDiffHunk {
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: string[];
 }
-function restoredRows(s: Session): void {
-  for (const turn of s.history.turns) {
-    row(s, turn.role === "tool" ? "tool_result" : turn.role, turn.content, { callId: turn.toolCallId });
-    const replyId = s.rows[s.rows.length - 1].id;
-    for (const c of turn.toolCalls || []) row(s, "tool_call", c.arguments, { callId: c.id, toolName: c.name, toolArgs: c.arguments, replyId });
+interface ChatFileDiff {
+  path: string;
+  kind: "add" | "modify";
+  additions: number;
+  deletions: number;
+  hunks: ChatFileDiffHunk[];
+}
+
+function makeEditFileDiff(path: string, pairs: { oldText: string; newText: string }[], isAdd = false): ChatFileDiff | undefined {
+  const hunks: ChatFileDiffHunk[] = [];
+  let additions = 0;
+  let deletions = 0;
+  let cursor = 1;
+  for (const { oldText, newText } of pairs) {
+    const oldLinesArr = oldText ? oldText.split(/\r?\n/) : [];
+    const newLinesArr = newText ? newText.split(/\r?\n/) : [];
+    if (!oldLinesArr.length && !newLinesArr.length) continue;
+    const lines = [
+      ...oldLinesArr.map((l) => `-${l}`),
+      ...newLinesArr.map((l) => `+${l}`),
+    ];
+    deletions += oldLinesArr.length;
+    additions += newLinesArr.length;
+    hunks.push({
+      oldStart: oldLinesArr.length ? cursor : 0,
+      oldLines: oldLinesArr.length,
+      newStart: newLinesArr.length ? cursor : 0,
+      newLines: newLinesArr.length,
+      lines,
+    });
+    cursor += Math.max(oldLinesArr.length, newLinesArr.length) + 1;
+  }
+  if (!hunks.length) return undefined;
+  return { path, kind: isAdd ? "add" : "modify", additions, deletions, hunks };
+}
+
+function toolPresentation(
+  name: string,
+  input: unknown,
+): {
+  toolKind?: string;
+  toolTitle?: string;
+  toolDescription?: string;
+  toolLocations?: { path: string }[];
+  fileDiffs?: ChatFileDiff[];
+} {
+  const obj = input && typeof input === "object" && !Array.isArray(input)
+    ? (input as Record<string, unknown>)
+    : null;
+  if (name === "shell") {
+    const desc = typeof obj?.description === "string" && obj.description.trim()
+      ? obj.description.trim()
+      : typeof obj?.command === "string" && obj.command.trim()
+        ? obj.command.trim().slice(0, 120)
+        : undefined;
+    return { toolKind: "command", ...(desc ? { toolDescription: desc, toolTitle: desc } : {}) };
+  }
+  const path = typeof obj?.path === "string" && obj.path.trim() ? obj.path.trim() : undefined;
+  if (name === "read_file") {
+    const start = typeof obj?.offset === "number" ? obj.offset : undefined;
+    const limit = typeof obj?.limit === "number" ? obj.limit : undefined;
+    const range = start !== undefined ? `:${start}${limit !== undefined ? `-${start + limit - 1}` : ""}` : "";
+    return {
+      toolKind: "read",
+      ...(path ? { toolTitle: `Read ${path}${range}`, toolLocations: [{ path }] } : {}),
+    };
+  }
+  if (name === "edit_file") {
+    const pairs: { oldText: string; newText: string }[] = [];
+    if (Array.isArray(obj?.edits) && obj.edits.length > 0) {
+      for (const item of obj.edits as Record<string, unknown>[]) {
+        if (typeof item?.old === "string" && typeof item?.new === "string") {
+          pairs.push({ oldText: item.old, newText: item.new });
+        }
+      }
+    } else if (typeof obj?.old === "string" && typeof obj?.new === "string") {
+      pairs.push({ oldText: obj.old, newText: obj.new });
+    }
+    const diff = path ? makeEditFileDiff(path, pairs, false) : undefined;
+    return {
+      toolKind: "edit",
+      ...(path
+        ? {
+            toolTitle: `Edited ${path}`,
+            toolLocations: [{ path }],
+            ...(diff ? { fileDiffs: [diff] } : {}),
+          }
+        : {}),
+    };
+  }
+  if (name === "write_file") {
+    const oldText = typeof obj?.expected === "string" ? obj.expected : "";
+    const newText = typeof obj?.content === "string" ? obj.content : "";
+    const diff = path ? makeEditFileDiff(path, [{ oldText, newText }], !oldText) : undefined;
+    return {
+      toolKind: "edit",
+      ...(path
+        ? {
+            toolTitle: `Edited ${path}`,
+            toolLocations: [{ path }],
+            ...(diff ? { fileDiffs: [diff] } : {}),
+          }
+        : {}),
+    };
+  }
+  if (name === "glob" || name === "search") {
+    const pattern = typeof obj?.pattern === "string" && obj.pattern.trim() ? obj.pattern.trim() : undefined;
+    const text = typeof obj?.text === "string" && obj.text.trim() ? obj.text.trim() : undefined;
+    const detail = text || pattern;
+    return { toolKind: "search", ...(detail ? { toolTitle: detail, toolDescription: detail } : {}) };
+  }
+  return {};
+}
+
+function formatShellDisplayResult(value: unknown, raw: string): string {
+  if (!value || typeof value !== "object") return raw;
+  const v = value as { stdout?: unknown; stderr?: unknown; error?: unknown };
+  if (typeof v.stdout !== "string" && typeof v.stderr !== "string") return raw;
+  const parts: string[] = [];
+  if (typeof v.stdout === "string" && v.stdout.trim()) parts.push(v.stdout.trimEnd());
+  if (typeof v.stderr === "string" && v.stderr.trim()) parts.push(v.stderr.trimEnd());
+  if (typeof v.error === "string" && v.error.trim()) parts.push(`error: ${v.error.trim()}`);
+  return parts.length ? parts.join("\n") : "";
+}
+
+function resolveToolCallStatus(s: Session, toolId: string, status: string): void {
+  for (let i = s.rows.length - 1; i >= 0; i--) {
+    const entry = s.rows[i];
+    if (entry.type === "tool_call" && entry.toolId === toolId) {
+      if (entry.toolStatus !== status) {
+        entry.toolStatus = status;
+        s.revisions[i] = ++s.revision;
+      }
+      return;
+    }
   }
 }
+
+const LIVE_OUTPUT_CHARS = 4096;
+
+/** Output a command has produced so far, shown on its running row. Hosts that stream output return it while the
+ *  job runs, either whole so far or only what is new since the last poll; both read as one growing text. */
+function liveOutput(s: Session, pending: NonNullable<Session["execution"]>, polled: { stdout?: string; stderr?: string }, clear = false): void {
+  const chunk = `${polled.stdout ?? ""}${polled.stderr ?? ""}`;
+  if (!chunk && !clear) return;
+  const before = pending.live ?? "";
+  const grown = chunk.startsWith(before) ? chunk : before + chunk;
+  pending.live = grown.length > LIVE_OUTPUT_CHARS ? grown.slice(-LIVE_OUTPUT_CHARS) : grown;
+  if (pending.live === before && !clear) return;
+  for (let i = s.rows.length - 1; i >= 0; i--) {
+    const entry = s.rows[i];
+    if (entry.type === "tool_call" && entry.toolId === pending.call.id) {
+      if (clear) delete entry.toolResult;
+      else entry.toolResult = pending.live;
+      s.revisions[i] = ++s.revision;
+      return;
+    }
+  }
+}
+
+const MAX_IN_MEMORY_ROWS = 2000;
+
+function trimRowsInMemory(s: Session): void {
+  if (s.rows.length <= MAX_IN_MEMORY_ROWS) return;
+  const drop = s.rows.length - MAX_IN_MEMORY_ROWS;
+  s.rows.splice(0, drop);
+  s.revisions.splice(0, drop);
+  if (s.request?.row !== undefined) {
+    s.request.row = s.request.row >= drop ? s.request.row - drop : undefined;
+  }
+}
+
+function addRow(
+  s: Session,
+  type: string,
+  content: string,
+  extra: {
+    id?: string;
+    seq?: number;
+    timestamp?: string;
+    toolId?: string;
+    replyId?: string;
+    toolName?: string;
+    toolKind?: string;
+    toolTitle?: string;
+    toolDescription?: string;
+    toolLocations?: { path: string }[];
+    fileDiffs?: ChatFileDiff[];
+    toolArgs?: string;
+    systemSubtype?: string;
+    timelineMarker?: ChatTimelineMarker;
+    toolInput?: unknown;
+    toolResult?: string;
+    toolError?: boolean;
+    toolExitCode?: number;
+    toolStatus?: string;
+    toolInterrupted?: boolean;
+  } = {},
+): { id: string; seq: number } {
+  const seq = extra.seq ?? (s.history.nextRow ?? 0);
+  if (extra.seq === undefined) {
+    s.history.nextRow = Math.max(s.history.nextRow ?? 0, seq + 1);
+  }
+  const { seq: _ignoredSeq, ...rest } = extra;
+  const id = rest.id ?? `row_${s.history.id}_${seq}`;
+  if (s.rows.some((entry) => entry.id === id)) throw new Error("source row identity already exists");
+  const timestamp = rest.timestamp ?? new Date(host.unixNowMs()).toISOString();
+  s.rows.push({ id, type, content, timestamp, ...rest });
+  s.revisions.push(++s.revision);
+  trimRowsInMemory(s);
+  if (type === "tool_call" || type === "tool_result") host.log("debug", `[rotterdom.projection] ${type}=1`);
+  return { id, seq };
+}
+
+function row(
+  s: Session,
+  type: string,
+  content: string,
+  extra: Parameters<typeof addRow>[3] = {},
+): string {
+  return addRow(s, type, content, extra).id;
+}
+
+function emitCommittedEvents(s: Session, events: PersistedTimelineEvent[]): void {
+  for (const event of events) {
+    if (s.rows.some((entry) => entry.id === event.id)) continue;
+    addRow(s, event.type, event.content, {
+      id: event.id,
+      seq: event.seq,
+      systemSubtype: event.systemSubtype,
+      ...(event.timelineMarker ? { timelineMarker: event.timelineMarker } : {}),
+    });
+  }
+}
+
+function restoredRows(s: Session): void {
+  type RestoreItem =
+    | { kind: "turn"; seq: number; order: number; turn: ChatTurn }
+    | { kind: "event"; seq: number; order: number; event: PersistedTimelineEvent };
+
+  const items: RestoreItem[] = [];
+  let maxSeq = (s.history.nextRow ?? 0) - 1;
+  const events = s.history.events ?? [];
+
+  for (const turn of s.history.turns) {
+    if (turn.rowSeq !== undefined && turn.rowSeq > maxSeq) maxSeq = turn.rowSeq;
+  }
+  for (const event of events) {
+    if (event.seq > maxSeq) maxSeq = event.seq;
+  }
+
+  for (let i = 0; i < s.history.turns.length; i++) {
+    const turn = s.history.turns[i];
+    const seq = turn.rowSeq !== undefined ? turn.rowSeq : ++maxSeq;
+    items.push({ kind: "turn", seq, order: i, turn });
+  }
+  for (let j = 0; j < events.length; j++) {
+    const event = events[j];
+    items.push({ kind: "event", seq: event.seq, order: s.history.turns.length + j, event });
+  }
+
+  items.sort((a, b) => a.seq - b.seq || a.order - b.order);
+
+  for (const item of items) {
+    if (item.kind === "event") {
+      const event = item.event;
+      addRow(s, event.type, event.content, {
+        id: event.id,
+        seq: event.seq,
+        systemSubtype: event.systemSubtype,
+        ...(event.timelineMarker ? { timelineMarker: event.timelineMarker } : {}),
+      });
+      continue;
+    }
+    const turn = item.turn;
+    const replyId = row(s, turn.role === "tool" ? "tool_result" : turn.role, turn.content, {
+      id: turn.sourceId ?? `${s.history.id}-${s.rows.length}`,
+      seq: item.seq,
+      toolId: turn.toolCallId,
+      ...(turn.role === "tool" ? { toolResult: turn.content } : {}),
+    });
+    for (const c of turn.toolCalls || []) {
+      const parsedInput = JSON.parse(c.arguments);
+      row(s, "tool_call", c.arguments, {
+        id: c.sourceId ?? `${s.history.id}-${s.rows.length}`,
+        seq: item.seq,
+        toolId: c.id,
+        toolName: c.name,
+        toolArgs: c.arguments,
+        toolInput: parsedInput,
+        ...toolPresentation(c.name, parsedInput),
+        replyId,
+      });
+    }
+  }
+
+  s.history.nextRow = Math.max(s.history.nextRow ?? 0, maxSeq + 1);
+}
+
 function session(id: string): Session {
   const s = sessions.get(id);
   if (!s) throw new Error("session is not open");
   return s;
 }
-export function* open(id: string, profile: Profile, endpoint: Endpoint, resume: boolean | "auto" = false): HostIoSteps<string> {
+
+export function* open(
+  id: string,
+  profile: Profile,
+  endpoint: Endpoint,
+  resume: boolean | "auto" = false,
+  ownTab?: Profile["ownTab"],
+  promptOverrides: PromptSettings = {},
+  allEndpoints?: Endpoint[],
+): HostIoSteps<string> {
   if (sessions.has(id)) throw new Error("session already open");
+  assertChatCapableEndpoint(endpoint, profile.model);
+  assertModelChatCapable(endpoint, profile.model);
+
   const old = resume ? (yield* load(id)) : null;
   if (resume === true && !old) throw new Error("persisted session not found");
-  const history: History = old || { version: 1, id, profile, turns: [], ledger: {}, run: 0 };
-  if (old && (old.profile.id !== profile.id || old.profile.root !== profile.root)) throw new Error("resume profile or root changed");
-  history.profile = profile;
-  const s: Session = { history, rows: [], endpoint, deadline: 0, tokens: 0, rounds: 0, done: true, calls: [] };
+  if (old && (old.profile.id !== profile.id || old.profile.root !== profile.root)) {
+    throw new Error("resume profile or root changed");
+  }
+
+  const hasFreshSpec = Boolean(profile.specializationId);
+  const currentAllowSet = new Set(profile.allow);
+  const currentVerifiedVerbs = indexPluginVerbs(profile.pluginVerbs);
+
+  let validatedOldContext: Profile["context"] | undefined;
+  if (old && old.profile.context !== undefined) {
+    if (typeof old.profile.context === "string") {
+      if (old.profile.context.length > 16384) throw new Error("persisted project context exceeds limit");
+      validatedOldContext = old.profile.context;
+    } else {
+      validatedOldContext = { ...validateSpecializationContext(old.profile.context) };
+    }
+  }
+
+  let restoredSpec: Partial<Profile> = {};
+  if (old && old.profile.specializationId && !hasFreshSpec) {
+    const narrowedAllow: string[] = [];
+    const seen = new Set<string>();
+    for (const name of Array.isArray(old.profile.allow) ? old.profile.allow : []) {
+      if (seen.has(name)) continue;
+      const ext = parseExternalToolRef(name);
+      const allowed = ext
+        ? ext.kind === "plugin" && currentAllowSet.has(name) && currentVerifiedVerbs.has(name)
+        : currentAllowSet.has(name);
+      if (allowed) {
+        seen.add(name);
+        narrowedAllow.push(name);
+      }
+    }
+    const mergedDeny = [
+      ...new Set([
+        ...profile.deny,
+        ...(Array.isArray(old.profile.deny) ? old.profile.deny : []),
+      ]),
+    ];
+    const narrowedPolicy =
+      profile.toolPolicy === "exclusive" || old.profile.toolPolicy === "exclusive"
+        ? "exclusive"
+        : "default";
+    const narrowedReadOnly = Boolean(profile.readOnly || old.profile.readOnly);
+
+    restoredSpec = {
+      name: old.profile.name,
+      summary: old.profile.summary,
+      source: old.profile.source,
+      revision: old.profile.revision,
+      specializationId: old.profile.specializationId,
+      ...(old.profile.basePrompt !== undefined ? { basePrompt: old.profile.basePrompt } : {}),
+      toolPolicy: narrowedPolicy,
+      allow: narrowedAllow,
+      deny: mergedDeny,
+      ...(narrowedReadOnly ? { readOnly: true } : {}),
+      // Never trust persisted pluginVerbs from disk; only host-verified verbs supplied on open apply.
+      pluginVerbs: profile.pluginVerbs ? [...profile.pluginVerbs] : undefined,
+    };
+  }
+
+  const shouldRestoreContext =
+    old !== null &&
+    !hasFreshSpec &&
+    validatedOldContext !== undefined &&
+    (Boolean(old.profile.specializationId) || profile.context === undefined);
+
+  const effectiveProfile = withPromptSettings(
+    {
+      ...profile,
+      ...restoredSpec,
+      ...(shouldRestoreContext ? { context: validatedOldContext } : {}),
+      ...(old && !hasFreshSpec
+        ? {
+            ...(old.profile.basePrompt !== undefined ? { basePrompt: old.profile.basePrompt } : {}),
+            ...(old.profile.customPrompt !== undefined ? { customPrompt: old.profile.customPrompt } : {}),
+            ...(old.profile.promptMode !== undefined ? { promptMode: old.profile.promptMode } : {}),
+          }
+        : {}),
+      ownTab,
+    },
+    promptOverrides,
+  );
+  const contextWindow = yield* resolveEffectiveContextWindow(effectiveProfile, endpoint, allEndpoints);
+  const resolved = resolveContextSettings(effectiveProfile, endpoint, contextWindow);
+  assertContextConfiguration(resolved);
+
+  const history: History = old || createHistory(id, effectiveProfile);
+  history.profile = effectiveProfile;
+  if (history.usage) history.usage = history.usage.slice(-COMPLETED_USAGE_LIMIT);
+
+  const s: Session = {
+    history,
+    allEndpoints,
+    rows: [],
+    revisions: [],
+    revision: 0,
+    endpoint,
+    contextWindow,
+    deadline: 0,
+    tokens: 0,
+    rounds: 0,
+    unlimitedBudgets: true,
+    done: true,
+    calls: [],
+    onHistoryCommit: (next, events) => {
+      s.history = next;
+      emitCommittedEvents(s, events);
+    },
+  };
   restoredRows(s);
-  (yield* save(history));
+  if (ownTab && history.inbound?.ready) {
+    const ready = { ...history.inbound.ready, bindingNonce: ownTab.bindingNonce };
+    history.inbound.ready = ready;
+    s.boundary = ready;
+    s.done = false;
+    const saved = history.inbound.continuation;
+    if (!saved) throw new Error("native boundary continuation unavailable");
+    s.rounds = saved.round;
+    s.tokens = saved.tokens;
+    s.deadline = saved.deadline;
+  }
+  yield* save(history);
   sessions.set(id, s);
   return id;
 }
+
 function* cancel(s: Session): HostIoSteps<void> {
-  if (s.request) (yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: s.request.job }));
-  if (s.execution) (yield* ioValue<HostIoResult<"execClose">>({ op: "execClose", job: s.execution.job }));
+  if (s.request) yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: s.request.job });
+  if (s.execution) yield* ioValue<HostIoResult<"execClose">>({ op: "execClose", job: s.execution.job });
   s.request = undefined;
   s.execution = undefined;
   s.calls = [];
 }
-function* stop(s: Session, reason: string): HostIoSteps<void> {
-  (yield* cancel(s));
-  recover(s.history);
-  row(s, "assistant", reason);
+
+/** Provisional call rows of a response that never completed did not run: mark them abandoned. */
+function abandonProvisional(s: Session, provisional: Record<number, string> | undefined): void {
+  for (const rowId of Object.values(provisional ?? {})) {
+    const at = s.rows.findIndex((entry) => entry.id === rowId);
+    if (at >= 0 && s.rows[at].toolStatus === "running") {
+      s.rows[at].toolStatus = "abandoned";
+      s.revisions[at] = ++s.revision;
+    }
+  }
+}
+
+function* stop(s: Session, reason: string, systemRow = false): HostIoSteps<void> {
+  abandonProvisional(s, s.request?.provisional);
+  yield* cancel(s);
+  recoverLoopHistory(s.history);
+  s.boundary = undefined;
+  s.candidate = undefined;
+  if (s.history.inbound) s.history.inbound = { ...s.history.inbound, ready: undefined, continuation: undefined };
+  row(s, systemRow ? "system" : "assistant", reason, systemRow ? { systemSubtype: "turn_stop_reason" } : {});
   s.done = true;
-  (yield* save(s.history));
+  yield* save(s.history);
 }
+
+class StreamInterrupted extends Error {
+  constructor(readonly classification: string, message = "Response interrupted") {
+    super(message);
+  }
+}
+
+function partial(s: Session, current: NonNullable<Session["request"]>): void {
+  if (
+    current.firstTokenAt === undefined &&
+    (current.stream.reasoning || current.stream.content || current.stream.inflightCalls().length > 0)
+  ) {
+    current.firstTokenAt = host.unixNowMs();
+  }
+  // The model's reasoning shows as a live thinking row ahead of its answer, growing in place.
+  const reasoning = current.stream.reasoning.trim();
+  if (reasoning && current.thinkingRow === undefined && current.row === undefined) {
+    addRow(s, "thinking", reasoning);
+    current.thinkingRow = s.rows.length - 1;
+  } else if (reasoning && current.thinkingRow !== undefined && s.rows[current.thinkingRow]?.content !== reasoning) {
+    s.rows[current.thinkingRow].content = reasoning;
+    s.revisions[current.thinkingRow] = ++s.revision;
+  }
+  if (current.stream.content && current.row === undefined) {
+    const meta = addRow(s, "assistant", current.stream.content);
+    current.row = s.rows.length - 1;
+    current.rowSeq = meta.seq;
+  } else if (current.row !== undefined && s.rows[current.row].content !== current.stream.content) {
+    s.rows[current.row].content = current.stream.content;
+    s.revisions[current.row] = ++s.revision;
+  }
+  // Tool calls show up while the model is still writing their arguments: a provisional row per call that grows
+  // with the arguments (an edit's diff is visible before the response ends) and becomes the real call row.
+  for (const part of current.stream.inflightCalls()) {
+    const input = partialJsonObject(part.args);
+    const fields = { toolName: part.name, toolArgs: part.args, ...(input ? { toolInput: input, ...toolPresentation(part.name, input) } : {}) };
+    const rowId = current.provisional?.[part.index];
+    if (!rowId) {
+      const meta = addRow(s, "tool_call", part.args, { toolId: part.id || `rotterdom_pending_${part.index}`, ...fields, toolStatus: "running" });
+      (current.provisional ??= {})[part.index] = meta.id;
+      continue;
+    }
+    const at = s.rows.findIndex((entry) => entry.id === rowId);
+    if (at >= 0 && s.rows[at].toolArgs !== part.args) {
+      Object.assign(s.rows[at], { content: part.args, ...fields });
+      s.revisions[at] = ++s.revision;
+    }
+  }
+}
+
 function* startRequest(s: Session): HostIoSteps<void> {
-  if (host.unixNowMs() >= s.deadline) throw new Error("deadline budget exhausted");
-  if (++s.rounds > s.history.profile.budgets.turns) throw new Error("turn budget exhausted");
-  const remaining = s.history.profile.budgets.tokens - s.tokens;
-  if (remaining <= 0) throw new Error("token budget exhausted");
-  const key = (yield* endpointKey(s.endpoint));
-  const opts = (yield* request(s.endpoint, s.history.profile, s.history.turns, key, remaining));
-  opts.timeoutMs = Math.max(1, Math.min(opts.timeoutMs, s.deadline - host.unixNowMs()));
-  const job = (yield* ioValue<HostIoResult<"fetchStreamStart">>({ op: "fetchStreamStart", options: opts }));
+  const { opts, scope } = yield* prepareModelRequest(s, true);
+  const job = yield* ioValue<HostIoResult<"fetchStreamStart">>({ op: "fetchStreamStart", options: opts });
   if (!job.jobId) throw new Error(job.error || "request start failed");
-  s.request = { job: job.jobId, body: "" };
+  s.request = { job: job.jobId, stream: new CompletionStream(scope), startedAt: host.unixNowMs() };
 }
+
 export function* send(id: string, text: string): HostIoSteps<void> {
   const s = session(id);
-  if (!s.done) throw new Error("session is busy");
+  if (!s.done || s.boundary || s.frozen) throw new Error("session is busy");
   if (!text || text.length > 32768) throw new Error("invalid message size");
-  if (s.history.turns.length > 1000) throw new Error("history limit reached; open a new session");
   s.history.run++;
-  s.history.turns.push({ role: "user", content: text });
-  row(s, "user", text);
+  const meta = addRow(s, "user", text);
+  s.history.turns.push({ role: "user", content: text, sourceId: meta.id, rowSeq: meta.seq });
   s.deadline = host.unixNowMs() + s.history.profile.budgets.deadlineMs;
+  s.candidate = undefined;
   s.rounds = 0;
   s.tokens = 0;
   s.done = false;
-  (yield* save(s.history));
-  try { (yield* startRequest(s)); } catch (e) { (yield* stop(s, String(e))); }
+  yield* save(s.history);
+  try {
+    yield* startRequest(s);
+  } catch (e) {
+    const isSystemError =
+      e instanceof CompactionError || e instanceof ContextWindowError || e instanceof CallLedgerLimitError;
+    yield* stop(s, isSystemError || e instanceof Error ? (e as Error).message : String(e), true);
+  }
 }
-function* result(s: Session, call: NativeToolCall, value: unknown): HostIoSteps<void> {
-  const raw = JSON.stringify(value).slice(0, 32768);
-  complete(s.history, call.id, raw);
-  s.history.turns.push({ role: "tool", toolCallId: call.id, content: raw });
-  row(s, "tool_result", raw, { callId: call.id });
-  (yield* save(s.history));
+
+function* recordResult(
+  s: Session,
+  call: NativeToolCall,
+  value: unknown,
+  domios = false,
+  effectUnconfirmed = false,
+  process = false,
+): HostIoSteps<void> {
+  const observed = value && typeof value === "object" ? (value as { code?: number; error?: unknown }) : {};
+  let resultRowId = "";
+  const finalized = yield* finalizeToolOutcome(s, call, value, {
+    domios,
+    effectUnconfirmed,
+    process,
+    onRow: (raw, unconfirmed) => {
+      const displayResult = call.name === "shell" ? formatShellDisplayResult(value, raw) : raw;
+      const actuallyInterrupted = Boolean(
+        effectUnconfirmed ||
+        (domios && unconfirmed) ||
+        (process && typeof observed.code !== "number"),
+      );
+      const isError = Boolean(observed.error || actuallyInterrupted || (typeof observed.code === "number" && observed.code !== 0));
+      const finalStatus = actuallyInterrupted ? "unknown" : isError ? "failed" : "completed";
+      resolveToolCallStatus(s, call.id, finalStatus);
+      const meta = addRow(s, "tool_result", displayResult, {
+        toolId: call.id,
+        toolResult: displayResult,
+        ...(typeof observed.code === "number" ? { toolExitCode: observed.code } : {}),
+        toolError: isError,
+        ...(actuallyInterrupted ? { toolInterrupted: true } : {}),
+        toolStatus: finalStatus,
+      });
+      resultRowId = meta.id;
+      return meta;
+    },
+  });
+  if (finalized.confirmedNative) s.candidate = { callId: call.id, resultId: resultRowId };
 }
+
+function recordRefusedCalls(s: Session, calls: NativeToolCall[], reason: string): void {
+  const raw = JSON.stringify({ error: reason });
+  for (const call of calls) {
+    resolveToolCallStatus(s, call.id, "failed");
+    const meta = addRow(s, "tool_result", raw, {
+      toolId: call.id,
+      toolResult: raw,
+      toolError: true,
+      toolStatus: "failed",
+    });
+    s.history.turns.push({ role: "tool", toolCallId: call.id, content: raw, sourceId: meta.id, rowSeq: meta.seq });
+  }
+}
+
 export function* pump(id: string): HostIoSteps<void> {
   const s = session(id);
-  if (s.done) return;
+  if (s.done || s.frozen) return;
+  if (s.boundary) {
+    if (host.unixNowMs() >= s.deadline) yield* stop(s, "turn deadline exceeded", true);
+    return;
+  }
   try {
     if (host.unixNowMs() >= s.deadline) throw new Error("deadline budget exhausted");
     if (s.request) {
       const current = s.request;
-      const poll = (yield* ioValue<HostIoResult<"fetchStreamPoll">>({ op: "fetchStreamPoll", job: current.job }));
-      current.body += (poll.chunks || []).join("");
-      if (current.body.length > 2 * 1024 * 1024) throw new Error("response exceeds limit");
-      if (!poll.done) return;
-      (yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job }));
+      const pollResult = yield* ioValue<HostIoResult<"fetchStreamPoll">>({ op: "fetchStreamPoll", job: current.job });
+      if (pollResult.status && (pollResult.status < 200 || pollResult.status >= 300)) {
+        throw new StreamInterrupted(`http_${pollResult.status}`);
+      }
+      try {
+        for (const chunk of pollResult.chunks || []) current.stream.push(chunk);
+      } catch {
+        throw new StreamInterrupted("invalid_sse");
+      } finally {
+        partial(s, current);
+      }
+      if (pollResult.error) {
+        throw new StreamInterrupted(
+          pollResult.error.startsWith("stream failed") ? "body_read_failed" : "transport_failed",
+        );
+      }
+      if (!pollResult.done) return;
+      if (!pollResult.status) throw new StreamInterrupted("http_status_unavailable");
+
+      let completed: ReturnType<CompletionStream["result"]>;
+      try {
+        completed = current.stream.result();
+      } catch {
+        const summary = current.stream.summary();
+        host.log("debug", `[rotterdom.response] parser=refused finish=${summary.finish} calls=${summary.calls}`);
+        if (summary.finish === "length") {
+          throw new StreamInterrupted(
+            "output_token_limit",
+            "Response hit output token limit while generating a tool call; split large edits into smaller steps",
+          );
+        }
+        throw new StreamInterrupted("incomplete_response");
+      }
+      const summary = current.stream.summary();
+      host.log("debug", `[rotterdom.response] parser=accepted finish=${summary.finish} calls=${summary.calls}`);
+      yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
       s.request = undefined;
-      if (poll.error || !poll.status || poll.status < 200 || poll.status >= 300) throw new Error(poll.error || `endpoint HTTP ${poll.status || "unknown"}`);
-      const { turn, tokens } = response(current.body);
-      s.tokens += tokens;
-      if (s.tokens > s.history.profile.budgets.tokens) throw new Error("token budget exhausted");
+
+      yield* recordAssistantCompletion(s, completed);
+      const outTokens = completed.usage?.output ?? 0;
+      const elapsedMs = host.unixNowMs() - (current.firstTokenAt ?? current.startedAt);
+      if (outTokens > 0 && elapsedMs >= 20) {
+        s.genTokens = (s.genTokens ?? 0) + outTokens;
+        s.genMs = (s.genMs ?? 0) + elapsedMs;
+      }
+      const { turn } = completed;
+      if (current.row === undefined) {
+        const meta = addRow(s, "assistant", turn.content);
+        current.row = s.rows.length - 1;
+        current.rowSeq = meta.seq;
+      }
+      const replyId = s.rows[current.row].id;
+      turn.sourceId = replyId;
+      turn.rowSeq = current.rowSeq;
       s.history.turns.push(turn);
-      row(s, "assistant", turn.content);
-      const replyId = s.rows[s.rows.length - 1].id;
       s.calls = [...(turn.toolCalls || [])];
-      for (const call of s.calls) row(s, "tool_call", call.arguments, { callId: call.id, toolName: call.name, toolArgs: call.arguments, replyId });
-      (yield* save(s.history));
-      if (!s.calls.length) { s.done = true; return; }
+      const provisional = current.provisional ?? {};
+      const slots = Object.keys(provisional).map(Number).sort((a, b) => a - b);
+      const reuse = slots.length === s.calls.length;
+      s.calls.forEach((call, index) => {
+        const parsedInput = JSON.parse(call.arguments);
+        const fields = {
+          toolId: call.id,
+          toolName: call.name,
+          toolArgs: call.arguments,
+          toolInput: parsedInput,
+          ...toolPresentation(call.name, parsedInput),
+          toolStatus: "pending",
+          replyId,
+        };
+        const at = reuse ? s.rows.findIndex((entry) => entry.id === provisional[slots[index]]) : -1;
+        if (at >= 0) {
+          Object.assign(s.rows[at], { content: call.arguments, ...fields });
+          s.revisions[at] = ++s.revision;
+          call.sourceId = s.rows[at].id;
+        } else {
+          call.sourceId = row(s, "tool_call", call.arguments, fields);
+        }
+      });
+      if (!reuse) abandonProvisional(s, provisional);
+      yield* save(s.history);
+      if (!s.calls.length) {
+        s.done = true;
+        return;
+      }
     }
+
     if (s.execution) {
       const pending = s.execution;
-      const polled = (yield* ioValue<HostIoResult<"execPoll">>({ op: "execPoll", job: pending.job }));
-      if (!polled.done) return;
-      (yield* ioValue<HostIoResult<"execClose">>({ op: "execClose", job: pending.job }));
+      const polled = yield* ioValue<HostIoResult<"execPoll">>({ op: "execPoll", job: pending.job });
+      if (!polled.done) {
+        liveOutput(s, pending, polled);
+        return;
+      }
+      yield* ioValue<HostIoResult<"execClose">>({ op: "execClose", job: pending.job });
       s.execution = undefined;
-      (yield* result(s, pending.call, polled));
+      // The live tail gives way to the real result row, so the finished card never shows the output twice.
+      if (pending.live !== undefined) liveOutput(s, { ...pending, live: undefined }, {}, true);
+      yield* recordResult(s, pending.call, polled, pending.domios, false, true);
     }
+
     const call = s.calls.shift();
     if (call) {
-      const previous = claim(s.history, call.id, `${call.name}:${call.arguments}`);
-      if (previous !== null) {
-        s.history.turns.push({ role: "tool", toolCallId: call.id, content: previous });
-        row(s, "tool_result", previous, { callId: call.id });
-        (yield* save(s.history));
+      const protectedIds = new Set<string>(s.calls.map((queued) => queued.id));
+      let step: ToolStepOutcome;
+      try {
+        step = yield* claimAndExecuteTool(s, call, protectedIds);
+      } catch (error) {
+        if (error instanceof CallLedgerLimitError) {
+          recordRefusedCalls(s, [call, ...s.calls], error.message);
+          s.calls = [];
+          yield* stop(s, error.message, true);
+          return;
+        }
+        throw error;
+      }
+      if (step.kind === "cached") {
+        let isError = false;
+        try {
+          const parsed = JSON.parse(step.raw);
+          isError = Boolean(parsed && typeof parsed === "object" && (parsed.error || (typeof parsed.code === "number" && parsed.code !== 0)));
+        } catch { /* raw string */ }
+        const finalStatus = isError ? "failed" : "completed";
+        resolveToolCallStatus(s, call.id, finalStatus);
+        const meta = addRow(s, "tool_result", step.raw, {
+          toolId: call.id,
+          toolResult: step.raw,
+          toolError: isError,
+          toolStatus: finalStatus,
+        });
+        s.history.turns.push({ role: "tool", toolCallId: call.id, content: step.raw, sourceId: meta.id, rowSeq: meta.seq });
+        yield* save(s.history);
+      } else if (step.kind === "pending") {
+        host.log("debug", "[rotterdom.executor] process_started=1");
+        s.execution = { job: step.jobId, call, domios: step.domios };
+        // The call is now actually running: the chat shows it live until its result lands.
+        resolveToolCallStatus(s, call.id, "running");
       } else {
-        (yield* save(s.history));
-        let value: unknown;
-        try { value = (yield* execute(s.history.profile, call.name, JSON.parse(call.arguments), s.deadline)); }
-        catch (e) { value = { error: String(e) }; }
-        if (value && typeof value === "object" && "jobId" in value) s.execution = { job: String(value.jobId), call };
-        else (yield* result(s, call, value));
+        yield* recordResult(s, call, step.value, false, step.effectUnconfirmed, false);
       }
       return;
     }
-    if (!s.execution) (yield* startRequest(s));
-  } catch (e) { (yield* stop(s, String(e))); }
+
+    if (!s.execution && s.candidate && s.history.profile.ownTab) {
+      yield* inbound.pauseForResult(s, s.candidate.callId, s.candidate.resultId);
+      s.candidate = undefined;
+      return;
+    }
+    if (!s.execution) {
+      s.candidate = undefined;
+      yield* startRequest(s);
+    }
+  } catch (e) {
+    if (e instanceof StreamInterrupted) {
+      if (e.classification === "invalid_sse") host.log("debug", "[rotterdom.response] parser=error");
+      host.log("debug", `[rotterdom.stream] ${e.classification}`);
+      yield* stop(s, e.message, true);
+    } else if (e instanceof CompactionError || e instanceof ContextWindowError || e instanceof CallLedgerLimitError) {
+      yield* stop(s, e.message, true);
+    } else {
+      yield* stop(s, e instanceof Error ? e.message : String(e), true);
+    }
+  }
 }
+
 export function poll(id: string, cursor?: string | null) {
   const s = session(id);
   const index = cursor == null ? 0 : Number(cursor);
-  if (!Number.isInteger(index) || index < 0 || index > s.rows.length) throw new Error("invalid cursor");
-  return { messages: s.rows.slice(index), cursor: String(s.rows.length), done: s.done };
+  if (!Number.isInteger(index) || index < 0 || index > s.revision) throw new Error("invalid cursor");
+  return { messages: s.rows.filter((_, i) => s.revisions[i] > index), cursor: String(s.revision), done: s.done };
 }
+
+/**
+ * The owner's Stop: closes an in-flight model stream or running process, marks the turn stopped and
+ * persists it, leaving the session open and idle. A turn whose boundary consume has an unknown durable
+ * outcome (frozen) is not rewritten: only `inboundBoundaryStatus` may settle it.
+ */
+export function* cancelTurn(id: string): HostIoSteps<{ cancelled: boolean }> {
+  const s = session(id);
+  if (s.frozen) return { cancelled: false };
+  if (s.done && !s.execution && !s.request) return { cancelled: false };
+  // No row stays live: the killed process's outcome is unknown, queued calls never ran.
+  if (s.execution) resolveToolCallStatus(s, s.execution.call.id, "unknown");
+  for (const queued of s.calls) resolveToolCallStatus(s, queued.id, "abandoned");
+  yield* stop(s, "Turn cancelled by owner.", true);
+  return { cancelled: true };
+}
+
 export function* close(id: string): HostIoSteps<void> {
   const s = session(id);
-  if (!s.done) (yield* stop(s, "Turn cancelled; uncertain calls will not replay."));
+  if (s.frozen) yield* cancel(s);
+  else if (!s.done) yield* stop(s, "Turn cancelled; uncertain calls will not replay.");
   sessions.delete(id);
+  forget(id);
 }
-export function info(id: string) { return { model: session(id).history.profile.model }; }
-export function* setModel(id: string, model: string): HostIoSteps<void> {
+
+export function info(id: string): ChatSessionInfo {
   const s = session(id);
-  if (!s.done) throw new Error("session is busy");
-  if (!s.endpoint.models.includes(model)) throw new Error("model is not configured on this endpoint");
-  s.history.profile = { ...s.history.profile, model };
-  (yield* save(s.history));
+  const resolved = resolveContextSettings(s.history.profile, s.endpoint, s.contextWindow);
+  const tokensPerSec =
+    s.genTokens && s.genMs && s.genMs >= 20 ? s.genTokens / (s.genMs / 1000) : undefined;
+  const context = buildTurnContext(s.history.occupancy, resolved, tokensPerSec);
+  const sharedCount = s.allEndpoints.filter(
+    (e) => e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, s.history.profile.model),
+  ).length;
+  const reportedModel = sharedCount > 1
+    ? `${s.endpoint.id}/${s.history.profile.model}`
+    : s.history.profile.model;
+  return {
+    model: reportedModel,
+    ...(context ? { context } : {}),
+  };
 }
-export function historyTurns(id: string) { return transcriptTurns(session(id).rows, () => false); }
+
+export function completedUsage(id: string) {
+  return (session(id).history.usage ?? []).slice(-COMPLETED_USAGE_LIMIT);
+}
+
+export function* setModel(id: string, rawModel: string): HostIoSteps<void> {
+  const s = session(id);
+  if (!s.done || s.boundary || s.frozen) throw new Error("session is busy");
+  let model = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
+  let targetEndpoint = s.endpoint;
+  if (typeof model === "string") {
+    const slash = model.indexOf("/");
+    if (slash > 0) {
+      const candidateEndpoint = model.slice(0, slash);
+      const restModel = model.slice(slash + 1);
+      const matched = restModel ? s.allEndpoints.find((e) => e.id === candidateEndpoint) : undefined;
+      if (matched) {
+        targetEndpoint = matched;
+        model = restModel;
+      }
+    }
+  }
+  if (!isModelDeclaredOnEndpoint(targetEndpoint, model)) {
+    const owner = s.allEndpoints.find(
+      (e) =>
+        typeof e.baseUrl === "string" &&
+        Array.isArray(e.models) &&
+        e.kind !== "decision_only" &&
+        isModelDeclaredOnEndpoint(e, model),
+    );
+    if (owner) targetEndpoint = owner;
+  }
+  assertChatCapableEndpoint(targetEndpoint, model);
+  if (!isModelDeclaredOnEndpoint(targetEndpoint, model)) {
+    throw new Error("model is not configured on this endpoint");
+  }
+  assertModelChatCapable(targetEndpoint, model);
+  const nextProfile: Profile = { ...s.history.profile, model, endpoint: targetEndpoint.id };
+  const nextWindow = yield* resolveEffectiveContextWindow(nextProfile, targetEndpoint, s.allEndpoints);
+  const nextResolved = resolveContextSettings(nextProfile, targetEndpoint, nextWindow);
+  assertContextConfiguration(nextResolved);
+
+  s.endpoint = targetEndpoint;
+  s.history.profile = nextProfile;
+  s.contextWindow = nextWindow;
+  if (s.history.occupancy) {
+    s.history.occupancy = {
+      ...s.history.occupancy,
+      windowTokens: nextResolved.contextWindow,
+      compactionThresholdTokens: nextResolved.compactionThresholdTokens,
+      mode: nextResolved.mode,
+    };
+  }
+  yield* save(s.history);
+}
+
+export function inboundBoundary(id: string) {
+  return inbound.inboundBoundary(session(id));
+}
+
+function publishConsumed(s: Session, receipt: inbound.BoundaryReceipt): void {
+  if (receipt.state !== "consumed") return;
+  for (const id of receipt.sendIds) {
+    if (s.rows.some((entry) => entry.id === id)) continue;
+    const turn = s.history.turns.find((t) => t.role === "user" && t.sourceId === id);
+    if (!turn) throw new Error("persisted consumed source row unavailable");
+    row(s, "user", turn.content, { id, ...(turn.rowSeq !== undefined ? { seq: turn.rowSeq } : {}) });
+  }
+}
+
+export function* consumeInboundBoundary(
+  id: string,
+  request: inbound.ConsumeRequest,
+): HostIoSteps<inbound.BoundaryReceipt> {
+  const s = session(id);
+  const receipt = yield* inbound.consumeInboundBoundary(s, request);
+  publishConsumed(s, receipt);
+  return receipt;
+}
+
+export function* inboundBoundaryStatus(id: string, boundaryId: string): HostIoSteps<inbound.BoundaryReceipt> {
+  const s = session(id);
+  const receipt = yield* inbound.inboundBoundaryStatus(s, boundaryId);
+  publishConsumed(s, receipt);
+  return receipt;
+}
+
+export function* setSessionPrompt(id: string, promptSettings: PromptSettings): HostIoSteps<void> {
+  const s = session(id);
+  if (!s.done || s.boundary || s.frozen) throw new Error("prompt changes require an idle session");
+  if (Object.keys(promptSettings).some((key) => !["customPrompt", "promptMode"].includes(key))) {
+    throw new Error("only the custom prompt layer is replaceable");
+  }
+  const next = { ...s.history, profile: withPromptSettings(s.history.profile, promptSettings) };
+  yield* save(next);
+  s.history = next;
+}

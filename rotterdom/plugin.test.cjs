@@ -2,17 +2,18 @@ require("../scripts/host-io-fixture.cjs").installTestHostIo();
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const {createHash}=require('node:crypto');
 const { test } = require('node:test');
 const profile = { id:'coding',name:'Coding',endpoint:'local',model:'fixture',systemPrompt:'  exact\n',root:'/project',allow:['read_file','write_file','edit_file','shell','glob','search'],deny:[],budgets:{tokens:10000,turns:8,deadlineMs:10000} };
 function fixture(replies = []) {
  const files = new Map(); const requests=[]; const writes=[]; let clock=100; let job=0;
  const config={endpoints:[{id:'local',baseUrl:'http://localhost:1234/v1',models:['fixture']}],profiles:[profile],defaultProfile:'coding'};
- const host={settingsJson:()=>JSON.stringify(config),unixNowMs:()=>clock,platform:()=> 'linux',secretGet:()=>null,
+ const host={manifestJson:()=>JSON.stringify({id:'rotterdom'}),settingsJson:()=>JSON.stringify(config),unixNowMs:()=>clock,platform:()=> 'linux',secretGet:()=>null,sha256:text=>createHash('sha256').update(text).digest('hex'),log:()=>{},
   projectWriteAllowed:()=>true,canonicalPath:p => p==='/project'||files.has(p) ? p : null,isSymlink:()=>false,fileExists:p=>files.has(p),
-  readFile:p=>files.get(p)??null,readFileHead:(p,n)=>(files.get(p)??null)?.slice(0,n),
+  readFile:p=>files.get(p)??null,readFileHead:(p,n)=>files.has(p)?files.get(p).slice(0,n):null,
   writeFileAtomic:(p,s)=>{files.set(p,s);writes.push(p);return true},makeDirs:()=>true,lockFile:()=> 'lock',unlockFile:()=>true,
   dataDir:()=>'/instance',fs:{expandHome:()=>{throw new Error('home alias must not be used')},readDir:()=>[]},shell:{quoteFor:s=>`'${s}'`},
-  fetch:{stream:opts=>{requests.push(JSON.parse(opts.body));return {jobId:String(job++)}},streamPoll:()=>({done:true,status:200,chunks:[JSON.stringify(replies.shift())]}),streamClose:()=>{}},
+  fetch:{stream:opts=>{requests.push(JSON.parse(opts.body));return {jobId:String(job++)}},streamPoll:()=>({done:true,status:200,chunks:[sseReply(replies.shift())]}),streamClose:()=>{}},
   exec:{start:()=>({jobId:'exec'}),poll:()=>({done:true,code:0,stdout:'ok'}),close:()=>{}} };
  require("../scripts/host-io-fixture.cjs").attachHostIo(host);
  const context={host,module:{exports:{}},exports:{}};
@@ -20,8 +21,84 @@ function fixture(replies = []) {
  vm.runInNewContext(fs.readFileSync(__dirname+'/plugin.js','utf8'),context);
  return {host,plugin:context.module.exports.default,files,requests,writes,config,advance:()=>clock+=20000};
 }
-function reply(content, calls) {return {choices:[{message:{content,tool_calls:calls}}],usage:{total_tokens:10}}}
+function sseReply(value) {
+ const m=value.choices[0].message;
+ const delta={content:m.content, ...(m.tool_calls ? {tool_calls:m.tool_calls.map((c,index)=>({...c,index}))} : {})};
+ return `data: ${JSON.stringify({choices:[{index:0,delta,finish_reason:m.tool_calls?.length?'tool_calls':'stop'}]})}\n\ndata: ${JSON.stringify({choices:[],usage:value.usage})}\n\ndata: [DONE]\n\n`;
+}
+function reply(content, calls) {return {choices:[{message:{content,tool_calls:calls},finish_reason:calls?.length?'tool_calls':'stop'}],usage:{total_tokens:10}}}
 function call(id,name,args) {return {id,type:'function',function:{name,arguments:JSON.stringify(args)}}}
+function historySegments(f,id,dir='/instance/rotterdom') {
+ const base=`${dir}/session-${id}`,raws=[];
+ for(let n=0;n<64;n++){const raw=f.files.get(n?`${base}.${n}.jsonl`:`${base}.jsonl`);if(raw===undefined)break;raws.push(raw)}
+ return raws;
+}
+function storedHistory(f,id,dir) {return f.plugin.__test.decodeHistoryLog(id,historySegments(f,id,dir))}
+function storeHistory(f,history,dir='/instance/rotterdom') {f.files.set(`${dir}/session-${history.id}.jsonl`,f.plugin.__test.encodeHistoryLog(history))}
+function openBound(f,id,opts={}) {
+ const {profile:prof,customPrompt,promptMode,specialization,identity,...rest}=opts;
+ return f.plugin.openSession({tabId:id,bindingNonce:`nonce-${id}`,systemPrompt:`opaque-host-${id}`,
+  ...(customPrompt!==undefined?{customPrompt}:{}),...(promptMode!==undefined?{promptMode}:{}),
+  ...(specialization!==undefined?{specialization}:{}),...(identity!==undefined?{identity}:{}),
+  config:{profile:prof||'coding',...rest}});
+}
+function openChat(p,id,profileId='coding') {return p.openSession({tabId:id,config:{profile:profileId}})}
+function consume(p,id,ready,claims=[]) {const {state,sessionId,...identity}=ready;return p.consumeInboundBoundary(id,{...identity,claims})}
+function advance(p,id) {p.pump(id);const ready=p.inboundBoundary(id);if(ready?.kind==='domios_result')consume(p,id,ready)}
+
+
+test('completed usage keeps response identity and response model across reload',()=>{
+ const a=reply('first'),b=reply('second');
+ a.usage={total_tokens:10,prompt_tokens:7,completion_tokens:3,prompt_tokens_details:{cached_tokens:2}};
+ b.usage={total_tokens:10,prompt_tokens:8,completion_tokens:2};
+ const f=fixture([a,b,reply('total only')]);
+ f.config.endpoints[0].models.push('changed');
+ const p=f.plugin;
+ openChat(p,'usage','coding');
+ assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage('usage'))),[]);
+ p.sendMessage('usage','one');
+ assert.equal(p.completedUsage('usage').length,0);
+ p.pump('usage');
+ p.setModel('usage','changed');
+ p.sendMessage('usage','two');p.pump('usage');
+ p.sendMessage('usage','three');p.pump('usage');
+ const expected=[
+  {response_id:'1:1',timestamp:0,model:'fixture',tokens:{input:7,uncached_input:5,output:3}},
+  {response_id:'2:1',timestamp:0,model:'changed',tokens:{input:8,uncached_input:8,output:2}},
+ ];
+ assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage('usage'))),expected);
+ p.closeSession('usage');openChat(p,'usage','coding');
+ assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage('usage'))),expected);
+ assert.throws(()=>p.completedUsage('foreign'),/not open/);
+});
+
+test('completed usage bounds restored history and new responses to the most recent 1024',()=>{
+ const f=fixture([{...reply('next'),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}}]);
+ const p=f.plugin;openChat(p,'bounded-usage','coding');p.closeSession('bounded-usage');
+ const history=storedHistory(f,'bounded-usage');
+ history.usage=Array.from({length:1100},(_,i)=>({response_id:`old-${i}`,timestamp:0,model:'fixture',tokens:{input:7,uncached_input:7,output:3}}));
+ storeHistory(f,history);openChat(p,'bounded-usage','coding');
+ assert.equal(p.completedUsage('bounded-usage').length,1024);
+ assert.equal(p.completedUsage('bounded-usage')[0].response_id,'old-76');
+ p.sendMessage('bounded-usage','new');p.pump('bounded-usage');
+ assert.equal(p.completedUsage('bounded-usage').length,1024);
+ assert.equal(p.completedUsage('bounded-usage')[0].response_id,'old-77');
+ assert.equal(p.completedUsage('bounded-usage').at(-1).response_id,'1:1');
+ assert.equal(storedHistory(f,'bounded-usage').usage.length,1024);
+});
+
+test('history follows validated host plugin identity without crossing namespaces',()=>{
+ const f=fixture();
+ f.host.manifestJson=()=>JSON.stringify({id:'rotterdom-qa'});
+ f.plugin.openSession({tabId:'isolated',config:{profile:'coding'}});
+ assert.ok(f.files.has('/instance/rotterdom-qa/session-isolated.jsonl'));
+ assert.equal([...f.files.keys()].some(p=>p.startsWith('/instance/rotterdom/')),false);
+ for(const manifest of [null, '{}', '{"id":"../rotterdom"}']) {
+  const invalid=fixture(); invalid.host.manifestJson=()=>manifest;
+  assert.throws(()=>invalid.plugin.openSession({tabId:'invalid',config:{profile:'coding'}}));
+  assert.equal(invalid.writes.length,0);
+ }
+});
 test('deny wins, reader gets no shell, unknown tools are refused',()=>{
  const t=fixture().plugin.__test;
  assert.equal(t.permitted({...profile,deny:['read_file']},'read_file'),false);
@@ -41,12 +118,16 @@ test('path and stale edit decisions',()=>{
 });
 test('native wire preserves exact prompt and policy',()=>{
  const t=fixture().plugin.__test;
- const r=t.request({baseUrl:'http://localhost:1234/v1'}, {...profile,readOnly:true},[],null,123);
+ const r=t.request({baseUrl:'http://localhost:1234/v1'}, {...profile,readOnly:true,params:{enable_thinking:false}},[],null,123);
  const b=JSON.parse(r.body);
- assert.equal(b.messages[0].content,profile.systemPrompt);
+ assert.ok(b.messages[0].content.includes(profile.systemPrompt));
  assert.equal(b.max_tokens,123);
+ assert.equal(b.stream,false);
+ assert.deepEqual(b.chat_template_kwargs,{enable_thinking:false});
  assert.equal(b.tools.some(t=>t.function.name==='shell'),false);
  assert.throws(()=>t.response(JSON.stringify({choices:[{message:{content:'x'}}]})),/usage/);
+ const f=fixture();f.config.profiles=[{...profile,params:{enable_thinking:'false'}}];
+ assert.throws(()=>f.plugin.openSession({tabId:'invalid-thinking',config:{profile:'coding'}}),/thinking/);
 });
 test('completed and unconfirmed ledger calls never replay',()=>{
  const t=fixture().plugin.__test, h={ledger:{},turns:[]};
@@ -59,35 +140,35 @@ test('completed and unconfirmed ledger calls never replay',()=>{
 });
 test('tool loop writes, edits, persists history and returns final response',()=>{
  const f=fixture([reply('',[call('write','write_file',{path:'a.txt',content:'one',expected:''})]),reply('',[call('edit','edit_file',{path:'a.txt',expected:'one',old:'one',new:'two'})]),reply('finished')]);
- const p=f.plugin;p.profileOpen('session','coding');p.profileSend('session','create then edit');
- for(let i=0;i<5;i++) p.profilePump('session');
+ const p=f.plugin;openChat(p,'session','coding');p.sendMessage('session','create then edit');
+ for(let i=0;i<5;i++) p.pump('session');
  assert.equal(f.files.get('/project/a.txt'),'two');
- assert.equal(p.profilePoll('session').done,true);
- assert.equal(p.profilePoll('session').messages.at(-1).content,'finished');
- const h=JSON.parse(f.files.get('/instance/rotterdom/session-session.json'));
+ assert.equal(p.poll('session').done,true);
+ assert.equal(p.poll('session').messages.at(-1).content,'finished');
+ const h=storedHistory(f,'session');
  assert.equal(h.ledger.write.state,'completed');assert.equal(h.ledger.edit.state,'completed');
  assert.equal(f.requests[1].messages.at(-1).role,'tool');
- p.profileClose('session');p.profileOpen('session','coding',true);
- assert.equal(p.profilePoll('session').messages.at(-1).content,'finished');
+ p.closeSession('session');openChat(p,'session','coding');
+ assert.equal(p.poll('session').messages.at(-1).content,'finished');
 });
 test('dispatch refuses denied writes even if endpoint emits them',()=>{
  const f=fixture([reply('',[call('bad','write_file',{path:'a.txt',expected:'',content:'bad'})]),reply('refused')]);
  f.config.profiles=[{...profile,readOnly:true}];
- const p=f.plugin;p.profileOpen('reader','coding');p.profileSend('reader','write');
- for(let i=0;i<3;i++)p.profilePump('reader');
+ const p=f.plugin;openChat(p,'reader','coding');p.sendMessage('reader','write');
+ for(let i=0;i<3;i++)p.pump('reader');
  assert.equal(f.files.has('/project/a.txt'),false);
- assert.match(JSON.stringify(p.profilePoll('reader').messages),/tool refused/);
+ assert.match(JSON.stringify(p.poll('reader').messages),/tool refused/);
 });
 test('deadline cancels before tool execution',()=>{
  const f=fixture([reply('',[call('bad','write_file',{path:'a.txt',expected:'',content:'bad'})])]);
- const p=f.plugin;p.profileOpen('deadline','coding');p.profileSend('deadline','write');f.advance();p.profilePump('deadline');
- assert.equal(f.files.has('/project/a.txt'),false);assert.equal(p.profilePoll('deadline').done,true);
+ const p=f.plugin;openChat(p,'deadline','coding');p.sendMessage('deadline','write');f.advance();p.pump('deadline');
+ assert.equal(f.files.has('/project/a.txt'),false);assert.equal(p.poll('deadline').done,true);
 });
 test('chat_backend preserves session config, cursor, model and recovered history',()=>{
  const f=fixture([reply('answer')]);f.config.endpoints[0].models.push('other');
- const p=f.plugin;p.openSession({tabId:'chat',config:{profile:'coding',systemPrompt:''}});p.sendMessage('chat','hello');
+ const p=f.plugin;p.openSession({tabId:'chat',systemPrompt:'opaque-host',customPrompt:'opaque-custom',config:{profile:'coding'}});p.sendMessage('chat','hello');
  assert.throws(()=>p.sendMessage('chat','second'),/busy/);p.pump('chat');
- assert.equal(f.requests[0].messages[0].content,'');
+ assert.ok(f.requests[0].messages[0].content.includes('opaque-host'));assert.ok(f.requests[0].messages[0].content.includes('opaque-custom'));
  const first=p.poll('chat');assert.equal(first.done,true);assert.equal(p.poll('chat',first.cursor).messages.length,0);
  p.setModel('chat','other');assert.equal(p.sessionInfo('chat').model,'other');assert.throws(()=>p.setModel('chat','unknown'),/configured/);
  p.closeSession('chat');p.openSession({tabId:'chat',config:{profile:'coding'}});
@@ -96,19 +177,19 @@ test('chat_backend preserves session config, cursor, model and recovered history
 });
 test('predefined profiles separate read and operator capabilities',()=>{
  const t=fixture().plugin.__test, profiles=t.predefinedProfiles('local','fixture','/project');
- assert.equal(profiles.length,4);
+ assert.equal(profiles.length,5);
  for(const p of profiles.filter(p=>p.readOnly)) for(const name of ['shell','write_file','send','report']) assert.equal(t.permitted(p,name),false);
- const operator=profiles[3];assert.throws(()=>t.domiosCommand(operator,'send',{tab:'outside',text:'hello'}),/scope/);
+ const operator={...profiles[3],ownTab:{id:"owner",bindingNonce:"nonce"}};assert.throws(()=>t.domiosCommand(operator,'send',{tab:'outside',text:'hello'}),/refused|scope/);
  const scoped={...operator,targets:{tabs:['inside']}};
  assert.equal(t.domiosCommand(scoped,'send',{tab:'inside',text:'$(unsafe)'}).stdin,'$(unsafe)');
  assert.equal(t.domiosCommand(scoped,'send',{tab:'inside',text:'hello'}).args.includes('sh'),false);
- assert.equal(t.domiosCommand(profiles[2],'tab_list',{}).args.join(' '),'tab list --json');
+ assert.equal(t.domiosCommand({...profiles[2],ownTab:{id:'owner',bindingNonce:'nonce'}},'tab_list',{}).args.join(' '),'tab list --json');
 });
 test('Inspector native tool runs the instance CLI without a shell',()=>{
  const f=fixture([reply('',[call('tabs','tab_list',{})]),reply('listed')]);
  delete f.config.profiles;f.config.model='fixture';f.config.root='/project';
- const p=f.plugin;p.openSession({tabId:'inspector',config:{profile:'domios-inspector'}});p.sendMessage('inspector','list tabs');
- for(let i=0;i<4;i++)p.pump('inspector');
+ const p=f.plugin;openBound(f,'inspector',{profile:'domios-inspector'});p.sendMessage('inspector','list tabs');
+ for(let i=0;i<6;i++)advance(p,'inspector');
  assert.equal(p.poll('inspector').done,true);
  assert.match(JSON.stringify(p.poll('inspector').messages),/stdout/);
 });
@@ -119,9 +200,9 @@ test('Blueprint Agent entry returns structured output, executes native tools and
  // The fixture drives the same continuation bridge that QuickJS resumes on job completion.
  const context={host:{},module:{exports:{}},exports:{}};
  const files=f.files;
- Object.assign(context.host,{settingsJson:()=>JSON.stringify(f.config),unixNowMs:()=>100,platform:()=> 'linux',secretGet:()=>null,
+ Object.assign(context.host,{manifestJson:()=>JSON.stringify({id:'rotterdom'}),settingsJson:()=>JSON.stringify(f.config),unixNowMs:()=>100,platform:()=> 'linux',secretGet:()=>null,log:()=>{},
   projectWriteAllowed:()=>true,canonicalPath:path=>path==='/project'||files.has(path)?path:null,isSymlink:()=>false,fileExists:path=>files.has(path),
-  readFile:path=>files.get(path)??null,readFileHead:(path,n)=>(files.get(path)??null)?.slice(0,n),
+  readFile:path=>files.get(path)??null,readFileHead:(path,n)=>files.has(path)?files.get(path).slice(0,n):null,
   writeFileAtomic:(path,text)=>{files.set(path,text);return true},makeDirs:()=>true,lockFile:()=> 'lock',unlockFile:()=>true,
   dataDir:()=>'/instance',fs:{expandHome:()=>{throw new Error('home alias must not be used')}},fetchStart:()=>JSON.stringify({jobId:'fetch'}),
   awaitJob:(job,then)=>then({status:200,body:JSON.stringify(replies.shift())}),exec:{close:()=>{}}});
@@ -136,22 +217,22 @@ test('Blueprint Agent entry returns structured output, executes native tools and
 test('ungranted project omits and refuses writers and shell even for Coding',()=>{
  const f=fixture([reply('',[call('bad','write_file',{path:'a.txt',expected:'',content:'bad'})]),reply('refused')]);
  f.host.projectWriteAllowed=()=>false;
- const p=f.plugin;p.profileOpen('ungranted','coding');p.profileSend('ungranted','write');
- for(let i=0;i<3;i++)p.profilePump('ungranted');
+ const p=f.plugin;openChat(p,'ungranted','coding');p.sendMessage('ungranted','write');
+ for(let i=0;i<3;i++)p.pump('ungranted');
  assert.equal(f.files.has('/project/a.txt'),false);
  for(const name of ['shell','write_file','edit_file']) assert.equal(f.requests[0].tools.some(t=>t.function.name===name),false);
- assert.match(JSON.stringify(p.profilePoll('ungranted').messages),/tool refused/);
+ assert.match(JSON.stringify(p.poll('ungranted').messages),/tool refused/);
 });
 test('failed history persistence prevents endpoint and tool effects',()=>{
  const f=fixture();f.host.writeFileAtomic=()=>false;
- assert.throws(()=>f.plugin.profileOpen('unpersisted','coding'),/persistence/);
+ assert.throws(()=>openChat(f.plugin,'unpersisted','coding'),/persistence/);
  assert.equal(f.requests.length,0);assert.equal(f.files.size,0);
 });
 test('symlink paths and stale create are refused before lock mutation',()=>{
  const f=fixture([reply('',[call('bad','write_file',{path:'link/a.txt',expected:'',content:'bad'})]),reply('refused')]);
  f.host.isSymlink=p=>p==='/project/link';f.host.canonicalPath=p=>p==='/project'?p:null;
- const p=f.plugin;p.profileOpen('symlink','coding');p.profileSend('symlink','write');
- for(let i=0;i<3;i++)p.profilePump('symlink');
+ const p=f.plugin;openChat(p,'symlink','coding');p.sendMessage('symlink','write');
+ for(let i=0;i<3;i++)p.pump('symlink');
  assert.equal(f.files.has('/project/link/a.txt'),false);
 });
 test('aborting an awaiting Agent task persists cancellation and refuses late tool effects',()=>{
@@ -187,16 +268,28 @@ test('decision capability and independently released metadata agree',()=>{
  const f=decisionFixture();assert.deepEqual(JSON.parse(JSON.stringify(f.plugin.primitives())),{choice:true,noul:true,score:true});
  assert.equal(f.plugin.supportsQuestionBatch(),true);assert.equal(f.plugin.supportsCalibratedChoiceConfidence(),false);
 });
-test('decision models come from the selected endpoint and secrets stay in headers',()=>{
+test('decision models share the unified catalogue with secrets in headers and fail-safe discovery',()=>{
  const f=decisionFixture();
  f.config.endpoints.push({id:'remote',baseUrl:'https://fixture.test/api/v1/',models:['configured-only'],secret:'key'});
  f.config.profiles.push({...profile,id:'decision',endpoint:'remote',model:'remote-configured'});
  f.config.decision={profile:'decision'};f.host.secretGet=id=>id==='key'?'opaque-secret':null;
- assert.deepEqual(JSON.parse(JSON.stringify(f.plugin.models())),[{id:'live',display_name:'Live endpoint model'}]);
+ assert.deepEqual(JSON.parse(JSON.stringify(f.plugin.models())),[
+  {id:'configured-only',display_name:'configured-only'},
+  {id:'live',display_name:'Live endpoint model'},
+ ]);
  assert.equal(f.fetches[0].url,'https://fixture.test/api/v1/models');assert.equal(f.fetches[0].headers.authorization,'Bearer opaque-secret');
+ // Calling listModels reuses the same cached discovery for remote without a duplicate probe.
+ const remoteProbesBefore=f.fetches.filter(req=>req.url==='https://fixture.test/api/v1/models').length;
+ const listed=f.plugin.listModels();
+ assert.equal(f.fetches.filter(req=>req.url==='https://fixture.test/api/v1/models').length,remoteProbesBefore);
+ assert.equal(listed.some(m=>m.id==='live'&&m.available===true),true);
  assert.equal(f.plugin.selectModel('live'),true);assert.equal(f.plugin.modelId(),'live');assert.equal(f.plugin.selectModel(''),false);
  assert.equal(f.plugin.metadata().server_address,'https://fixture.test/api/v1/');
- f.result({status:500,body:'private error'});assert.equal(f.plugin.models().length,0);
+ // Failed discovery preserves configured declarations without poisoning them.
+ f.plugin.__test.clearCatalogCache();
+ f.result({status:500,body:'private error'});
+ assert.deepEqual(JSON.parse(JSON.stringify(f.plugin.models())),[{id:'configured-only',display_name:'configured-only'}]);
+ // Missing secret makes endpoint unavailable.
  f.host.secretGet=()=>null;assert.equal(f.plugin.models().length,0);
  assert.equal(f.plugin.decide(decisionFixtures[0].request,1000).error,'unavailable');
 });
@@ -252,4 +345,728 @@ test('decision malformed and transport failures fail closed',()=>{
  }
  f.result(completion({type:'noul',p:1.1}));assert.equal(f.plugin.decide(decisionFixtures[0].request,500).error,'invalid_response');
  assert.equal(f.plugin.decide({...input,question:{type:'choice',options:{}}},500).error,'invalid_response');
+});
+
+test('chat streams snapshots with stable ids before EOF and rejects endpoint mismatch',()=>{
+ const f=fixture(); const polls=[
+  {done:false,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"content":"hel"},"finish_reason":null}]}\n\n']},
+  {done:true,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":{"total_tokens":10}}\n\ndata: [DONE]\n\n']}
+ ];
+ f.host.fetch.streamPoll=()=>polls.shift();
+ const p=f.plugin;p.openSession({tabId:'stream',config:{profile:'coding'}});p.sendMessage('stream','hello');
+ assert.equal(f.requests[0].stream,true);assert.equal(f.requests[0].stream_options.include_usage,true);
+ p.pump('stream'); const first=p.poll('stream'); const partial=first.messages.at(-1);
+ assert.equal(first.done,false);assert.equal(partial.content,'hel');
+ p.pump('stream');const last=p.poll('stream',first.cursor);
+ assert.equal(last.done,true);assert.equal(last.messages.length,1);assert.equal(last.messages[0].id,partial.id);assert.equal(last.messages[0].content,'hello');
+ const h=storedHistory(f,'stream');
+ assert.equal(h.turns.filter(t=>t.role==='assistant').length,1);assert.equal(h.turns.at(-1).content,'hello');
+ f.config.endpoints.push({id:'other',baseUrl:'http://localhost:1235/v1',models:['other-model']});
+ assert.throws(()=>p.openSession({tabId:'mismatch',model:'other-model',config:{profile:'coding'}}),/selected profile endpoint/);
+});
+
+test('reasoning streams as a live thinking row ahead of the answer and grows in place',()=>{
+ const f=fixture(); const polls=[
+  {done:false,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"reasoning_content":"Check the "},"finish_reason":null}]}\n\n']},
+  {done:false,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"reasoning_content":"tests first."},"finish_reason":null}]}\n\n']},
+  {done:true,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"content":"Done."},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":{"total_tokens":10}}\n\ndata: [DONE]\n\n']}
+ ];
+ f.host.fetch.streamPoll=()=>polls.shift();
+ const p=f.plugin;p.openSession({tabId:'think',config:{profile:'coding'}});p.sendMessage('think','hi');
+ p.pump('think');const first=p.poll('think');const thought=first.messages.at(-1);
+ assert.equal(thought.type,'thinking');assert.equal(thought.content,'Check the');
+ p.pump('think');const second=p.poll('think',first.cursor);
+ assert.equal(second.messages.at(-1).id,thought.id);assert.equal(second.messages.at(-1).content,'Check the tests first.');
+ p.pump('think');const last=p.poll('think',second.cursor);
+ assert.equal(last.messages.at(-1).type,'assistant');assert.equal(last.messages.at(-1).content,'Done.');
+});
+
+test('a tool call shows as a running row while its arguments stream and becomes the real call in place',()=>{
+ const f=fixture(); const d=(args,extra='')=>'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0'+extra+',"function":{'+(extra?'"name":"write_file",':'')+'"arguments":'+JSON.stringify(args)+'}}]},"finish_reason":null}]}\n\n';
+ const polls=[
+  {done:false,status:200,chunks:[d('{"path":"a.txt","content":"one\\n',',"id":"w1","type":"function"')]},
+  {done:false,status:200,chunks:[d('two\\n')]},
+  {done:true,status:200,chunks:[d('three"}'),'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n']}
+ ];
+ f.host.fetch.streamPoll=()=>polls.shift()||{done:true,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n']};
+ const p=f.plugin;openChat(p,'live','coding');p.sendMessage('live','write');
+ p.pump('live');const first=p.poll('live');const call=first.messages.find(m=>m.type==='tool_call');
+ assert.ok(call);assert.equal(call.toolStatus,'running');assert.equal(call.toolKind,'edit');assert.equal(call.toolInput.path,'a.txt');assert.equal(call.toolInput.content,'one\n');
+ p.pump('live');const second=p.poll('live',first.cursor);const grown=second.messages.find(m=>m.id===call.id);
+ assert.ok(grown);assert.equal(grown.toolInput.content,'one\ntwo\n');
+ p.pump('live');const all=p.poll('live').messages.filter(m=>m.type==='tool_call');
+ assert.equal(all.length,1);assert.equal(all[0].id,call.id);assert.equal(all[0].toolId,'w1');assert.equal(all[0].toolInput.content,'one\ntwo\nthree');
+});
+
+test('a provisional call row is marked abandoned when the response breaks before it completes',()=>{
+ const f=fixture();
+ f.host.fetch.streamPoll=()=>({done:false,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"late","type":"function","function":{"name":"write_file","arguments":"{\\"path\\":\\"a.txt\\""}}]},"finish_reason":null}]}\n\n']});
+ const p=f.plugin;openChat(p,'broken','coding');p.sendMessage('broken','write');p.pump('broken');
+ assert.equal(p.poll('broken').messages.find(m=>m.type==='tool_call').toolStatus,'running');
+ f.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[],error:'connection lost'});p.pump('broken');
+ assert.equal(p.poll('broken').messages.find(m=>m.type==='tool_call').toolStatus,'abandoned');
+});
+
+test('stream failure and cancellation close the job without executing partial tool calls',()=>{
+ for(const cancel of [false,true]) {
+  const f=fixture();let closed=0;
+  f.host.fetch.streamClose=()=>{closed++};
+  f.host.fetch.streamPoll=()=>({done:false,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"late","type":"function","function":{"name":"write_file","arguments":"{}"}}]},"finish_reason":null}]}\n\n']});
+  const p=f.plugin;openChat(p,'interrupted','coding');p.sendMessage('interrupted','test');p.pump('interrupted');
+  if(cancel) p.closeSession('interrupted');
+  else { f.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[],error:'connection lost'});p.pump('interrupted');assert.equal(p.poll('interrupted').messages.at(-1).systemSubtype,'turn_stop_reason'); }
+  assert.equal(closed,1);assert.equal(f.files.has('/project/a.txt'),false);
+  const h=storedHistory(f,'interrupted');
+  assert.equal(h.turns.filter(t=>t.role==='assistant').length,0);
+ }
+});
+
+test('body read failure retains final partial chunks, ends quietly and permits the next prompt',()=>{
+ const f=fixture();let closed=0;const diagnostics=[];
+ f.host.log=(level,message)=>diagnostics.push({level,message});
+ f.host.fetch.streamClose=()=>{closed++};
+ const delta=text=>`data: ${JSON.stringify({choices:[{index:0,delta:{content:text},finish_reason:null}]})}\n\n`;
+ const polls=[
+  {done:false,status:200,chunks:[delta('partial ')]},
+  {done:true,status:200,chunks:[delta('tail')],error:'stream failed: error decoding response body http://private.invalid/path'},
+ ];
+ f.host.fetch.streamPoll=()=>polls.shift();
+ const p=f.plugin;openChat(p,'truncated','coding');p.sendMessage('truncated','first');p.pump('truncated');
+ const first=p.poll('truncated');const partial=first.messages.at(-1);
+ p.pump('truncated');const stopped=p.poll('truncated',first.cursor);
+ assert.equal(stopped.done,true);
+ assert.deepEqual(JSON.parse(JSON.stringify(stopped.messages.map(m=>({id:m.id,type:m.type,content:m.content,systemSubtype:m.systemSubtype})))),[
+  {id:partial.id,type:'assistant',content:'partial tail'},
+  {id:stopped.messages[1].id,type:'system',content:'Response interrupted',systemSubtype:'turn_stop_reason'},
+ ]);
+ assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage('truncated'))),[]);
+ p.pump('truncated');assert.equal(p.poll('truncated',stopped.cursor).messages.length,0);
+ assert.equal(f.requests.length,1);assert.equal(closed,1);
+ assert.deepEqual(diagnostics.filter(entry=>entry.message.startsWith('[rotterdom.stream]')),[{level:'debug',message:'[rotterdom.stream] body_read_failed'}]);
+ assert.equal(diagnostics.some(entry=>entry.message.includes('private.invalid')),false);
+ f.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[sseReply({...reply('recovered'),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}})]});
+ p.sendMessage('truncated','second');p.pump('truncated');
+ assert.equal(p.poll('truncated').messages.at(-1).content,'recovered');
+ assert.equal(p.completedUsage('truncated').length,1);assert.equal(p.completedUsage('truncated')[0].response_id,'2:1');
+ assert.equal(f.requests.length,2);
+ const late=fixture();
+ late.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[sseReply({...reply('complete text'),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}})],error:'stream failed: error decoding response body'});
+ openChat(late.plugin,'late-error','coding');late.plugin.sendMessage('late-error','one');late.plugin.pump('late-error');
+ assert.deepEqual(JSON.parse(JSON.stringify(late.plugin.completedUsage('late-error'))),[]);
+ assert.equal(late.plugin.poll('late-error').messages.at(-1).systemSubtype,'turn_stop_reason');
+});
+
+
+test('ordered prompt layers preserve opaque host context and replace only idle custom text',()=>{
+ const f=fixture([reply('one'),reply('two'),reply('three')]);const p=f.plugin;
+ f.config.profiles[0]={...profile,systemPrompt:'opaque-profile-931',context:'opaque-project-381'};
+ openBound(f,'layered');p.sendMessage('layered','one');
+ const first=f.requests[0].messages[0].content;
+ for(const fragment of ['opaque-profile-931','opaque-project-381','opaque-host-layered','layered','/project','fixture'])assert.ok(first.includes(fragment));
+ assert.ok(first.indexOf('opaque-host-layered')<first.indexOf('opaque-profile-931'));
+ assert.throws(()=>p.setSessionPrompt('layered',{customPrompt:'opaque-next-729'}),/idle/);
+ p.pump('layered');p.setSessionPrompt('layered',{customPrompt:'opaque-next-729'});p.sendMessage('layered','two');
+ const second=f.requests[1].messages[0].content;
+ assert.ok(second.includes('opaque-host-layered'));assert.ok(second.includes('opaque-next-729'));assert.equal(second.includes('opaque-profile-931'),false);
+ p.pump('layered');p.setSessionPrompt('layered',{customPrompt:'opaque-full-271',promptMode:'full_custom'});p.sendMessage('layered','three');
+ assert.equal(f.requests[2].messages[0].content,'opaque-full-271');assert.deepEqual(f.requests[2].tools,f.requests[1].tools);
+ p.pump('layered');assert.throws(()=>p.setSessionPrompt('layered',{hostContext:'forged'}),/replaceable/);
+ assert.throws(()=>p.setSessionPrompt('layered',{promptMode:'guessed'}),/mode/);
+ assert.throws(()=>p.openSession({tabId:'ambiguous',config:{profile:'coding',systemPrompt:'old'}}),/customPrompt/);
+ const composed=p.__test.composedPrompt({...profile,hostContext:'opaque-host-529',customPrompt:'opaque-custom-865'},['read_file']);
+ assert.deepEqual(JSON.parse(JSON.stringify(composed.layers.map(layer=>layer.name))),['base','host','custom']);
+ assert.equal(composed.text.includes('write_file'),false);assert.equal(composed.text.includes('shell:'),false);
+ assert.throws(()=>p.__test.composedPrompt({...profile,customPrompt:'x'.repeat(262145)},[]),/limit/);
+});
+
+test('effective native catalog requires own context, per-tool permission and host grant',()=>{
+ const t=fixture().plugin.__test;
+ const owned={...profile,allow:['shell','tab_list','send','notify','agent_spawn','mem_save'],ownTab:{id:'actual-caller',bindingNonce:'nonce'},targets:{tabs:['inside'],providers:['codex'],memoryAreas:['project']}};
+ assert.equal(t.offeredTools(owned).includes('send'),true);assert.equal(t.offeredTools({...owned,allow:['send']}).includes('send'),true);
+ for(const denied of [{...owned,ownTab:undefined},{...owned,readOnly:true},{...owned,deny:['shell']}])assert.equal(t.offeredTools(denied).includes('send'),false);
+ assert.equal(t.offeredTools(owned,false).includes('send'),false);
+ assert.equal(t.offeredTools({...owned,targets:{}}).includes('send'),false);
+ assert.equal(t.offeredTools({...owned,readOnly:true}).includes('tab_list'),true);
+ assert.throws(()=>t.domiosCommand(owned,'send',{tab:'foreign',text:'opaque'}),/scope/);
+ assert.throws(()=>t.domiosCommand(owned,'send',{tab:'inside',text:'opaque',env:'forged'}),/argument/);
+ assert.throws(()=>t.domiosCommand(owned,'notify',{title:'x',text:'y',caller:'forged'}),/argument/);
+ const read=fixture([reply('plain')]);read.config.profiles[0]={...profile,allow:['tab_list'],ownTab:owned.ownTab};
+ openChat(read.plugin,'unbound-native','coding');read.plugin.sendMessage('unbound-native','inspect');
+ assert.equal(read.requests[0].tools,undefined);
+});
+
+test('fallback call identity changes by run and round and malformed batches execute nothing',()=>{
+ const f=fixture([reply('',[call(undefined,'write_file',{path:'fallback.txt',expected:'',content:'one'})]),reply('',[call(undefined,'edit_file',{path:'fallback.txt',expected:'one',old:'one',new:'two'})]),reply('done')]);
+ const p=f.plugin;openChat(p,'fallback','coding');p.sendMessage('fallback','update');for(let i=0;i<6;i++)p.pump('fallback');
+ assert.equal(f.files.get('/project/fallback.txt'),'two');
+ const history=storedHistory(f,'fallback');
+ const keys=Object.keys(history.ledger);assert.equal(keys.length,2);assert.notEqual(keys[0],keys[1]);
+ assert.ok(keys[0].includes('run_1_round_1'));assert.ok(keys[1].includes('run_1_round_2'));
+ const bad=fixture([reply('',[call('good','write_file',{path:'bad.txt',expected:'',content:'bad'}),{id:'bad',type:'function',function:{name:'write_file',arguments:'{"path":'}}])]);
+ openChat(bad.plugin,'malformed-batch','coding');bad.plugin.sendMessage('malformed-batch','x');bad.plugin.pump('malformed-batch');
+ assert.equal(bad.files.has('/project/bad.txt'),false);assert.equal(bad.plugin.poll('malformed-batch').messages.at(-1).systemSubtype,'turn_stop_reason');
+ assert.throws(()=>p.__test.finishToolCalls([{index:0,name:'read_file',args:'{}'}]),/identity/);
+});
+
+test('native result boundary waits for sibling results and consumes one original follow-up',()=>{
+ const f=fixture([reply('',[call('native','tab_list',{}),call('sibling','read_file',{path:'read.txt'})]),reply('finished'),reply('fresh')]);
+ f.config.profiles[0]={...profile,allow:['tab_list','read_file'],readOnly:true};f.files.set('/project/read.txt','opaque-file');
+ const p=f.plugin;openBound(f,'boundary');
+ const initial=p.inboundBoundary('boundary');assert.equal(initial.kind,'idle');assert.equal(initial.run,1);assert.equal(initial.round,0);
+ const accepted=consume(p,'boundary',initial,[{sendId:'initial-original',text:'opaque-initial'}]);assert.equal(accepted.state,'consumed');
+ assert.equal(p.poll('boundary').messages.at(-1).id,'initial-original');
+ p.pump('boundary');p.pump('boundary');assert.equal(p.inboundBoundary('boundary'),null);
+ p.pump('boundary');assert.equal(p.inboundBoundary('boundary'),null);p.pump('boundary');const ready=p.inboundBoundary('boundary');assert.equal(ready.kind,'domios_result');assert.equal(ready.callId,'native');
+ const rows=p.poll('boundary').messages;
+ assert.equal(rows.find(row=>row.id===ready.resultId).toolId,'native');
+ assert.equal(rows.filter(row=>row.type==='tool_result').length,2);
+ const claim={sendId:'followup-original',text:'opaque-followup'};
+ const consumed=consume(p,'boundary',ready,[claim]);assert.equal(consumed.state,'consumed');assert.deepEqual(JSON.parse(JSON.stringify(consumed.sendIds)),['followup-original']);
+ assert.equal(p.poll('boundary').messages.at(-1).id,'followup-original');
+ assert.equal(consume(p,'boundary',ready,[claim]).state,'consumed');
+ assert.equal(consume(p,'boundary',ready,[{...claim,text:'changed'}]).state,'refused_before_acceptance');
+ assert.equal(p.poll('boundary').messages.filter(row=>row.id==='followup-original').length,1);
+ p.pump('boundary');const request=f.requests[1].messages;
+ assert.deepEqual(request.slice(-3).map(turn=>turn.role),['tool','tool','user']);assert.equal(request.at(-1).content,'opaque-followup');
+ p.pump('boundary');const idle=p.inboundBoundary('boundary');assert.equal(idle.run,2);assert.equal(idle.round,0);
+ consume(p,'boundary',idle,[{sendId:'fresh-original',text:'opaque-fresh'}]);p.pump('boundary');p.pump('boundary');
+ assert.equal(p.inboundBoundaryStatus('boundary',ready.boundaryId).state,'consumed');
+ assert.equal(f.requests.length,3);assert.equal(p.poll('boundary').done,true);
+});
+
+test('uncertain context persistence freezes then reconciles without replaying payload',()=>{
+ for(const persisted of [false,true]) {
+  const f=fixture([reply('answer')]);const p=f.plugin,id=persisted?'uncertain-written':'uncertain-absent';openBound(f,id);
+  const ready=p.inboundBoundary(id),write=f.host.writeFileAtomic;
+  f.host.writeFileAtomic=(path,body)=>{if(persisted)write(path,body);return false};
+  const outcome=consume(p,id,ready,[{sendId:`original-${id}`,text:'opaque'}]);assert.equal(outcome.state,'unknown');
+  assert.equal(p.inboundBoundary(id),null);assert.throws(()=>p.sendMessage(id,'retry'),/busy/);assert.equal(f.requests.length,0);
+  f.host.writeFileAtomic=write;const status=p.inboundBoundaryStatus(id,ready.boundaryId);
+  assert.equal(status.state,persisted?'consumed':'unknown');
+  if(persisted){assert.equal(p.poll(id).messages.at(-1).id,`original-${id}`);p.pump(id);p.pump(id);assert.equal(f.requests.length,1)}
+ }
+});
+
+test('native stdin tools never repeat uncertain defaults or self aliases under new ids',()=>{
+ const calls=[call('send-once','send',{tab:'self',text:'$(opaque)'}),call('notify-once','notify',{title:'opaque-title',text:'opaque-notice'})];
+ const again=[call('send-again','send',{text:'$(opaque)',tab:'no-replay'}),call('notify-again','notify',{severity:'info',level:'verbose',text:'opaque-notice',title:'opaque-title'}),call('send-once','send',{tab:'self',text:'changed'})];
+ const f=fixture([reply('',calls),reply('',again),reply('finished')]);f.config.profiles[0]={...profile,allow:['send','notify'],targets:{tabs:['self']}};
+ const starts=[];f.host.exec.start=opts=>{starts.push(opts);return {jobId:`native-${starts.length}`}};
+ f.host.exec.poll=job=>job==='native-1'?{done:true,code:0,stdout:JSON.stringify({result:{ok:true,bytes_written:true,delivery:'pending',send_id:'retained'}})}:{done:true,error:'outcome unconfirmed'};
+ const p=f.plugin;openBound(f,'no-replay');p.sendMessage('no-replay','one');for(let i=0;i<12;i++)advance(p,'no-replay');
+ assert.equal(starts.length,2);assert.equal(p.poll('no-replay').done,true);
+ for(const start of starts){assert.equal(start.env,undefined);assert.ok(['$(opaque)','opaque-notice'].includes(start.stdin));assert.equal(start.bin,'/instance/bin/codeterm');assert.equal(start.args.some(arg=>arg==='$(opaque)'||arg==='opaque-notice'),false);assert.ok(start.args.includes('--from-pad'))}
+ assert.equal([...f.files.keys()].some(path=>path.startsWith('/pad/')),false);
+ const history=storedHistory(f,'no-replay');
+ assert.equal(history.ledger['send-once'].state,'claimed');
+ assert.equal(history.ledger['notify-once'].state,'claimed');
+});
+
+
+test('native process start uncertainty prevents a second identical effect',()=>{
+ const f=fixture([reply('',[call('first','notify',{title:'opaque',text:'notice'})]),reply('',[call('second','notify',{title:'opaque',text:'notice'})]),reply('done')]);
+ f.config.profiles[0]={...profile,allow:['shell','notify']};let starts=0;
+ f.host.exec.start=()=>{starts++;throw new Error('injected start failure')};
+ const p=f.plugin;openBound(f,'uncertain-start');p.sendMessage('uncertain-start','one');for(let i=0;i<8;i++)advance(p,'uncertain-start');
+ assert.equal(starts,1);assert.equal(p.poll('uncertain-start').done,true);
+ assert.equal(storedHistory(f,'uncertain-start').ledger.first.state,'claimed');
+});
+
+test('session prompt replacement survives reload and explicit opening input replaces it',()=>{
+ const f=fixture([reply('one'),reply('two')]),p=f.plugin;
+ openBound(f,'prompt-reload');p.setSessionPrompt('prompt-reload',{customPrompt:'opaque-persisted',promptMode:'full_custom'});p.closeSession('prompt-reload');
+ openBound(f,'prompt-reload');p.sendMessage('prompt-reload','one');p.pump('prompt-reload');
+ assert.equal(f.requests[0].messages[0].content,'opaque-persisted');p.closeSession('prompt-reload');
+ openBound(f,'prompt-reload',{customPrompt:'opaque-explicit',promptMode:'normal'});p.sendMessage('prompt-reload','two');p.pump('prompt-reload');
+ assert.ok(f.requests[1].messages[0].content.includes('opaque-host-prompt-reload'));assert.ok(f.requests[1].messages[0].content.includes('opaque-explicit'));assert.equal(f.requests[1].messages[0].content.includes('opaque-persisted'),false);
+});
+
+
+test('paused native boundary reload retains exact result identity and releases without tool replay',()=>{
+ const first=fixture([reply('',[call('persisted-native','tab_list',{})])]);first.config.profiles[0]={...profile,allow:['tab_list'],readOnly:true};
+ openBound(first,'boundary-reload');first.plugin.sendMessage('boundary-reload','one');first.plugin.pump('boundary-reload');first.plugin.pump('boundary-reload');
+ const ready=first.plugin.inboundBoundary('boundary-reload'),snapshot=new Map(first.files);assert.equal(ready.kind,'domios_result');
+ const resumed=fixture([reply('resumed')]);resumed.config.profiles[0]={...profile,allow:['tab_list'],readOnly:true};for(const [path,body] of snapshot)resumed.files.set(path,body);
+ let executions=0;resumed.host.exec.start=()=>{executions++;return {jobId:'unexpected'}};openBound(resumed,'boundary-reload');
+ const restored=resumed.plugin.inboundBoundary('boundary-reload');assert.equal(restored.callId,ready.callId);assert.equal(restored.resultId,ready.resultId);
+ assert.equal(resumed.plugin.poll('boundary-reload').messages.find(row=>row.id===restored.resultId).toolId,'persisted-native');
+ assert.equal(consume(resumed.plugin,'boundary-reload',restored).state,'released');assert.equal(consume(resumed.plugin,'boundary-reload',restored).state,'released');
+ resumed.plugin.pump('boundary-reload');resumed.plugin.pump('boundary-reload');assert.equal(executions,0);assert.equal(resumed.requests.length,1);assert.equal(resumed.plugin.poll('boundary-reload').done,true);
+});
+
+test('history uses the host bounded-read ceiling and refuses oversized stored data',()=>{
+ const f=fixture(),p=f.plugin;let reads=0;
+ const read=f.host.readFileHead;f.host.readFileHead=(path,n)=>{assert.ok(n<=1024*1024);reads++;return read(path,n)};
+ openBound(f,'storage-bound');p.closeSession('storage-bound');openBound(f,'storage-bound');assert.ok(reads>0);
+ const path='/instance/rotterdom/session-storage-bound.jsonl';p.closeSession('storage-bound');
+ const oversized='x'.repeat(1024*1024);f.files.set(path,oversized);assert.throws(()=>openBound(f,'storage-bound'),/history exceeds/);assert.equal(f.files.get(path),oversized);
+});
+
+
+test('positional session binding admits 32 claims and refusal preserves requested identity',()=>{
+ const f=fixture(),p=f.plugin;openBound(f,'positional');const ready=p.inboundBoundary('positional');
+ const wrong={...ready,boundaryId:'requested-foreign',run:17,bindingNonce:'foreign'};const refused=consume(p,'positional',wrong,[{sendId:'refused',text:'opaque'}]);
+ assert.equal(refused.state,'refused_before_acceptance');assert.equal(refused.sessionId,'positional');assert.equal(refused.boundaryId,'requested-foreign');assert.equal(refused.run,17);assert.equal(refused.bindingNonce,'foreign');
+ const claims=Array.from({length:32},(_,i)=>({sendId:`batch-${i}`,text:'x'.repeat(1024)}));
+ assert.equal(consume(p,'positional',ready,[...claims,{sendId:'too-many',text:'x'}]).state,'refused_before_acceptance');
+ assert.equal(consume(p,'positional',ready,claims.map((claim,i)=>i?claim:{...claim,text:claim.text+'x'})).state,'refused_before_acceptance');
+ assert.equal(consume(p,'positional',ready,claims).state,'consumed');assert.equal(p.poll('positional').messages.length,32);
+ const busy=consume(p,'positional',{...ready,boundaryId:'busy-request'},[]);assert.equal(busy.state,'refused_before_acceptance');assert.equal(busy.sessionId,'positional');assert.equal(busy.boundaryId,'busy-request');
+ const {state,...identity}=ready;assert.equal(p.consumeInboundBoundary('positional',{...identity,sessionId:'foreign',claims:[]}).state,'refused_before_acceptance');
+});
+
+test('native argv keeps option-looking labels literal and sends payloads only through stdin',()=>{
+ const f=fixture(),t=f.plugin.__test,owned={...profile,allow:['send','notify','agent_spawn','mem_save'],ownTab:{id:'own',bindingNonce:'nonce'},targets:{tabs:['self'],providers:['codex'],memoryAreas:['project']}};
+ const spawn=t.domiosCommand(owned,'agent_spawn',{provider:'codex',description:'--task-file',model:'--json',task:'opaque-task'});
+ assert.ok(spawn.args.includes('--description=--task-file'));assert.ok(spawn.args.includes('--model=--json'));assert.equal(spawn.args[spawn.args.indexOf('--task-file')+1],'-');assert.equal(spawn.stdin,'opaque-task');
+ const mem=t.domiosCommand(owned,'mem_save',{kind:'note',area:'project',title:'--body-file',text:'opaque-note'});assert.ok(mem.args.includes('--title=--body-file'));assert.equal(mem.args.at(-1),'-');assert.equal(mem.args.includes('--body-file'),false);assert.equal(mem.stdin,'opaque-note');
+ const send=t.domiosCommand(owned,'send',{tab:'self',text:'opaque-send'});assert.equal(send.args[send.args.indexOf('--tab')+1],'own');assert.equal(send.args[send.args.indexOf('--from-pad')+1],'-');assert.equal(send.stdin,'opaque-send');
+});
+
+test('only a sent CLI receipt opens a native send boundary; pending continues without a pause',()=>{
+ for(const delivery of ['sent','pending']){
+  const f=fixture([reply('',[call('send-call','send',{tab:'self',text:'opaque'})]),reply('done')]),p=f.plugin,id=`receipt-${delivery}`;
+  f.config.profiles[0]={...profile,allow:['send'],targets:{tabs:['self']}};
+  f.host.exec.poll=()=>({done:true,code:0,stdout:JSON.stringify({result:{ok:true,bytes_written:true,delivery}})});
+  f.host.writeFileAtomic=(path,body)=>{assert.equal(path.startsWith('/pad/'),false);f.files.set(path,body);return true};
+  openBound(f,id);p.sendMessage(id,'one');p.pump(id);p.pump(id);
+  const ready=p.inboundBoundary(id);
+  if(delivery==='sent'){assert.equal(ready.kind,'domios_result');consume(p,id,ready);p.pump(id)}else{assert.equal(ready,null);assert.equal(p.poll(id).messages.at(-1).toolInterrupted,true)}
+  p.pump(id);assert.equal(p.poll(id).done,true);assert.equal(f.requests.length,2);
+  const record=storedHistory(f,id).ledger['send-call'];assert.equal(record.state,delivery==='sent'?'completed':'claimed');
+ }
+ const t=fixture().plugin.__test;
+ for(const receipt of [{ok:false,bytes_written:true,delivery:'sent'},{ok:true,bytes_written:false,delivery:'sent'},{bytes_written:true,delivery:'sent'}])assert.equal(t.nativeOutcome('send',{code:0,stdout:JSON.stringify({result:receipt})}),'unconfirmed');
+});
+
+test('shell and file effects retain canonical cross-id claims after uncertain execution',()=>{
+ for(const tool of ['shell','write_file']){
+  const args=tool==='shell'?{command:'opaque-command'}:{path:'uncertain.txt',content:'opaque',expected:''};
+  const f=fixture([reply('',[call('original',tool,args)]),reply('',[call('new-id',tool,Object.fromEntries(Object.entries(args).reverse()))]),reply('done')]);let effects=0;
+  if(tool==='shell'){f.host.exec.start=()=>{effects++;return {jobId:'shell'}};f.host.exec.poll=()=>({done:true,code:1,stdout:'partial'})}
+  else{const write=f.host.writeFileAtomic;f.host.writeFileAtomic=(path,body)=>{if(path==='/project/uncertain.txt'){effects++;return false}return write(path,body)}}
+  const p=f.plugin,id=`uncertain-${tool.replace('_','-')}`;openChat(p,id,'coding');p.sendMessage(id,'one');for(let i=0;i<8;i++)p.pump(id);
+  assert.equal(effects,1);assert.equal(p.poll(id).done,true);assert.equal(storedHistory(f,id).ledger.original.state,'claimed');
+ }
+});
+
+
+test('schema-invalid effectful calls produce recoverable results and keep siblings in both loops',()=>{
+ for(const mode of ['chat','task']){
+  const replies=[reply('',[
+   call('missing','write_file',{path:'missing.txt'}),
+   call('extra','write_file',{path:'extra.txt',content:'must-not-write',expected:'',surprise:'refuse'}),
+   call('sibling','write_file',{path:'sibling.txt',content:'written-once',expected:''}),
+  ]),reply('{"finished":true}')];
+  const f=fixture(replies),p=f.plugin;let historyId;
+  if(mode==='chat'){
+   historyId='invalid-effect-chat';openChat(p,historyId,'coding');p.sendMessage(historyId,'one');
+   for(let i=0;i<8&&!p.poll(historyId).done;i++)p.pump(historyId);
+   assert.equal(p.poll(historyId).done,true);assert.equal(p.poll(historyId).messages.at(-1).content,'{"finished":true}');
+  }else{
+   f.host.fetchStart=()=>JSON.stringify({jobId:'fetch'});f.host.awaitJob=(job,then)=>then({status:200,body:JSON.stringify(replies.shift())});
+   const result=p.runAgentTask({runId:'invalid-effect-task',tabId:'owner',workspaceId:'workspace',profile:'coding',task:'write',input:'',timeoutMs:10000,maxTokens:1000,maxTurns:4});
+   assert.equal(result.status,'done');assert.equal(result.output.finished,true);historyId='task_invalid-effect-task';
+  }
+  assert.equal(f.files.has('/project/missing.txt'),false);assert.equal(f.files.has('/project/extra.txt'),false);
+  assert.equal(f.files.get('/project/sibling.txt'),'written-once');assert.equal(f.writes.filter(path=>path==='/project/sibling.txt').length,1);
+  const history=storedHistory(f,historyId);
+  assert.deepEqual(Object.keys(history.ledger),['missing','extra','sibling']);
+  for(const id of ['missing','extra','sibling'])assert.equal(history.ledger[id].state,'completed');
+  const results=history.turns.filter(turn=>turn.role==='tool');assert.equal(results.length,3);
+  for(const result of results.slice(0,2)){assert.ok(JSON.parse(result.content).error);assert.equal(result.content.includes('unconfirmed'),false)}
+  assert.equal(JSON.parse(results[2].content).written,true);
+ }
+});
+
+test('decision_only Jev slot fails closed on tools/chat/setModel/runAgentTask and passes System One fixtures',()=>{
+ const f=decisionFixture();
+ f.config.endpoints.push({id:'typesafe',kind:'decision_only',adapter:'jev',baseUrl:'https://api.typesafe.ai/v1/systemone',secret:'jev-key',models:['jev-latest']});
+ f.config.profiles.push({...profile,id:'jev-profile',endpoint:'typesafe',model:'jev-latest'});
+ f.config.decision={endpoint:'typesafe',model:'jev-latest',deadlineMs:10000,tokens:4096};
+ f.host.secretGet=id=>id==='jev-key'?'opaque-jev-secret':null;
+ const p=f.plugin;
+ assert.equal(p.supportsCalibratedChoiceConfidence(),true);
+ assert.deepEqual(JSON.parse(JSON.stringify(p.models())),[{id:'jev-latest',display_name:'jev-latest'}]);
+ // Hard no-tools enforcement across openSession, setModel, runAgentTask, offeredTools.
+ assert.throws(()=>p.openSession({tabId:'jev-chat',config:{profile:'jev-profile'}}),/decision_only/);
+ assert.throws(()=>p.runAgentTask({runId:'jev-task',tabId:'owner',workspaceId:'ws',profile:'jev-profile',task:'t',input:'',timeoutMs:5000,maxTokens:1000,maxTurns:2}),/decision_only/);
+ f.config.endpoints[0].models.push({id:'dec-only',capabilities:{decisionOnly:true}});
+ openChat(p,'chat-dec','coding');
+ assert.throws(()=>p.setModel('chat-dec','dec-only'),/decision_only/);
+ assert.deepEqual(JSON.parse(JSON.stringify(p.__test.offeredTools({...profile,decisionOnly:true}))),[]);
+ // Jev System One execution across all shared fixtures.
+ for(const item of decisionFixtures){
+  const wire=item.answer.type==='noul'?{type:'noul',noul:item.answer.p}:item.answer;
+  f.result({status:200,body:JSON.stringify({answers:{q:wire}})});
+  assert.deepEqual(JSON.parse(JSON.stringify(p.decide(item.request,500))),item.answer);
+ }
+});
+
+test('specialization exclusive allowlist, external plugin CLI dispatch, mandatory identity, and profile verbs',()=>{
+ const starts=[];const diagnostics=[];
+ const f=fixture([reply('',[call('ext-1','plugin:elevenlabs:voices',{args:['--limit','5'],body:'opaque-body'})]),reply('done')]);
+ f.host.log=(level,message)=>diagnostics.push({level,message});
+ f.host.exec.start=opts=>{starts.push(opts);return {jobId:'ext-job'}};
+ f.host.exec.poll=()=>({done:true,code:0,stdout:'{"result":"ok"}'});
+ f.config.endpoints[0].secret='ep-secret';
+ f.host.secretGet=id=>id==='ep-secret'?'super-secret-value':null;
+ const p=f.plugin;
+ const spec={
+  id:'media-only',harness:'rotterdom',source:'plugin:elevenlabs',revision:3,displayName:'Media Only',summary:'Exclusive media verbs',
+  basePrompt:'OPAQUE_SPEC_BASE_901',promptMode:'normal',
+  tools:{policy:'exclusive',allow:['plugin:elevenlabs:voices']},
+  pluginVerbs:[{plugin:'elevenlabs',verb:'voices',usage:'voices',readOnly:true}],
+ };
+ openBound(f,'spec-tab',{specialization:spec,identity:{tabId:'spec-tab',teamId:'team-alpha',cwd:'/project',role:'specialist'}});
+ p.sendMessage('spec-tab','list voices');
+ for(let i=0;i<6;i++)advance(p,'spec-tab');
+ assert.equal(p.poll('spec-tab').done,true);
+ // Exclusive allowlist excludes all coding and unlisted Domios tools.
+ assert.deepEqual(f.requests[0].tools.map(t=>t.function.name),['plugin:elevenlabs:voices']);
+ // Mandatory host identity facts retained alongside specialization basePrompt.
+ const sys=f.requests[0].messages[0].content;
+ for(const frag of ['OPAQUE_SPEC_BASE_901','Rotterdom','spec-tab','team-alpha','specialist','/project','fixture','opaque-host-spec-tab'])assert.ok(sys.includes(frag));
+ // Prompt debug logs record layer names and lengths only, never prompt text.
+ const promptLogs=diagnostics.filter(d=>d.message.startsWith('[rotterdom.prompt]'));
+ assert.ok(promptLogs.length>0);
+ for(const log of promptLogs){assert.equal(log.message.includes('OPAQUE_SPEC_BASE_901'),false);assert.equal(log.message.includes('opaque-host-spec-tab'),false)}
+ // External plugin tool executes through single Domios instance CLI with --from-pad - stdin, never a shell.
+ assert.equal(starts.length,1);
+ assert.equal(starts[0].bin,'/instance/bin/codeterm');
+ assert.deepEqual(JSON.parse(JSON.stringify(starts[0].args)),['--json','plugin','elevenlabs','voices','--limit','5','--from-pad','-']);
+ assert.equal(starts[0].stdin,'opaque-body');
+ // onAgentCommand profile list/show/set expose open data with zero secrets.
+ const shown=p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['show','coding']});
+ assert.ok('result' in shown);
+ assert.equal(shown.result.includes('super-secret-value'),false);
+ assert.equal(shown.result.includes('ep-secret'),false);
+ const updated=p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['set','coding'],body:JSON.stringify({summary:'Tightened',allow:['read_file'],budgets:{tokens:4096}})});
+ assert.ok('result' in updated);
+ assert.equal(JSON.parse(updated.result).revision,2);
+ // Consecutive profile set merges cumulatively and preserves revision 2 narrowing.
+ const updated2=p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['set','coding'],body:JSON.stringify({summary:'Step 3'})});
+ assert.ok('result' in updated2);
+ assert.equal(JSON.parse(updated2.result).revision,3);
+ const shown3=JSON.parse(p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['show','coding']}).result);
+ assert.deepEqual(shown3.offeredToolNames,['read_file']);
+ assert.equal(shown3.profile.budgets.tokens,4096);
+ // Adding targets when undefined fails closed as privilege broadening.
+ const badTargets=p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['set','coding'],body:JSON.stringify({targets:{tabs:['injected']}})});
+ assert.ok('error' in badTargets);
+});
+
+test('a shell call is marked running while its process runs, then completed',()=>{
+ const f=fixture([reply('',[call('sh1','shell',{command:'npm test'})]),reply('ok')]);
+ let finished=false;
+ f.host.exec.start=()=>({jobId:'sh-live'});
+ f.host.exec.poll=()=>finished?{done:true,code:0,stdout:'passed\n',stderr:''}:{done:false};
+ const p=f.plugin;const {sessionId:sid}=p.openSession({config:{profile:'coding'}});
+ p.sendMessage(sid,'run tests');
+ let shell;
+ for(let i=0;i<8&&!shell;i++){advance(p,sid);shell=p.poll(sid).messages.find(m=>m.type==='tool_call'&&m.toolId==='sh1'&&m.toolStatus==='running');}
+ assert.ok(shell,'the call shows as running before it finishes');
+ finished=true;
+ for(let i=0;i<8;i++)advance(p,sid);
+ assert.equal(p.poll(sid).messages.find(m=>m.type==='tool_call'&&m.toolId==='sh1').toolStatus,'completed');
+});
+
+test('output a running command has produced so far shows on its running row, whole or incremental',()=>{
+ for(const incremental of [false,true]){
+  const f=fixture([reply('',[call('sh2','shell',{command:'npm test'})]),reply('ok')]);
+  const outs=incremental?['a\n','b\n']:['a\n','a\nb\n'];let finished=false;
+  f.host.exec.start=()=>({jobId:'sh-tail'});
+  f.host.exec.poll=()=>finished?{done:true,code:0,stdout:'a\nb\nc\n',stderr:''}:outs.length?{done:false,stdout:outs.shift()}:{done:false};
+  const p=f.plugin;const {sessionId:sid}=p.openSession({config:{profile:'coding'}});p.sendMessage(sid,'run tests');
+  let row;for(let i=0;i<12;i++){advance(p,sid);row=p.poll(sid).messages.find(m=>m.type==='tool_call'&&m.toolId==='sh2');if(row&&row.toolResult==='a\nb\n')break;}
+  assert.equal(row.toolStatus,'running');assert.equal(row.toolResult,'a\nb\n');
+  finished=true;for(let i=0;i<8;i++)advance(p,sid);
+  const done=p.poll(sid).messages.find(m=>m.type==='tool_call'&&m.toolId==='sh2');assert.equal(done.toolStatus,'completed');assert.equal(done.toolResult,undefined);
+ }
+});
+
+test('Claude-grade tools: line-range read_file, multi-edit/replace_all edit_file, regex/context search, and shell cwd/timeout',()=>{
+ const execCalls=[];
+ const f=fixture([
+  reply('',[
+   call('r1','read_file',{path:'src/app.ts',offset:2,limit:2}),
+   call('e1','edit_file',{path:'src/app.ts',edits:[{old:'alpha',new:'ALPHA',replace_all:true},{old:'beta',new:'BETA'}]}),
+   call('s1','search',{text:'AL.HA',pattern:'src/**',regex:true,case_insensitive:false,context:1}),
+   call('sh1','shell',{command:'echo hi',description:'run in src',cwd:'src',timeout_ms:15000}),
+  ]),
+  reply('all tools verified'),
+ ]);
+ f.files.set('/project/src','');
+ f.files.set('/project/src/app.ts','line1 alpha\nline2 beta\nline3 alpha\nline4 end');
+ f.host.fs.readDir=p=>{
+  if(p==='/project')return [{name:'src',path:'/project/src',isDir:true,isFile:false}];
+  if(p==='/project/src')return [{name:'app.ts',path:'/project/src/app.ts',isDir:false,isFile:true}];
+  return [];
+ };
+ f.host.exec.start=opts=>{execCalls.push(opts);return {jobId:'sh-job-1'}};
+ f.host.exec.poll=()=>({done:true,code:0,stdout:'hi\n',stderr:''});
+ const p=f.plugin;
+ const {sessionId:sid}=p.openSession({config:{profile:'coding'}});
+ p.sendMessage(sid,'verify new tools');
+ for(let i=0;i<16;i++)advance(p,sid);
+ const polled=p.poll(sid);
+ assert.equal(polled.done,true);
+ const rCall=polled.messages.find(m=>m.type==='tool_call'&&m.toolId==='r1');
+ const rRes=JSON.parse(polled.messages.find(m=>m.type==='tool_result'&&m.toolId==='r1').toolResult);
+ assert.equal(rCall.toolTitle,'Read src/app.ts:2-3');
+ assert.equal(rCall.toolStatus,'completed');
+ assert.equal(rRes.content,'2: line2 beta\n3: line3 alpha');
+ assert.equal(rRes.startLine,2);
+ assert.equal(rRes.endLine,3);
+ assert.equal(rRes.totalLines,4);
+ assert.equal(rRes.truncated,true);
+ const eCall=polled.messages.find(m=>m.type==='tool_call'&&m.toolId==='e1');
+ const eRes=JSON.parse(polled.messages.find(m=>m.type==='tool_result'&&m.toolId==='e1').toolResult);
+ assert.equal(eRes.written,true);
+ assert.equal(eRes.replacements,3);
+ assert.equal(f.files.get('/project/src/app.ts'),'line1 ALPHA\nline2 BETA\nline3 ALPHA\nline4 end');
+ assert.ok(Array.isArray(eCall.fileDiffs)&&eCall.fileDiffs.length===1&&eCall.fileDiffs[0].additions===2&&eCall.fileDiffs[0].deletions===2);
+ assert.equal(f.plugin.__test.globPattern('src/**/*.{ts,css}').test('src/a/b.ts'),true);
+ assert.equal(f.plugin.__test.globPattern('src/**/*.{ts,css}').test('src/a/b.css'),true);
+ assert.equal(f.plugin.__test.globPattern('src/**/*.{ts,css}').test('src/a/b.md'),false);
+ const sRes=JSON.parse(polled.messages.find(m=>m.type==='tool_result'&&m.toolId==='s1').toolResult);
+ assert.equal(sRes.matches.length,2);
+ assert.equal(sRes.matches[0].line,1);
+ assert.deepEqual(sRes.matches[0].after,['line2 BETA']);
+ assert.equal(sRes.matches[1].line,3);
+ assert.deepEqual(sRes.matches[1].before,['line2 BETA']);
+ assert.deepEqual(sRes.matches[1].after,['line4 end']);
+ assert.equal(execCalls.length,1);
+ assert.ok(execCalls[0].args.join(' ').includes('/project/src'));
+ assert.ok(execCalls[0].timeoutMs<=15000);
+});
+
+test('own agent pad allows write_file/read_file via pad: prefix or absolute path while refusing foreign pads',()=>{
+ const f=fixture([
+  reply('',[
+   call('p1','write_file',{path:'pad:report.md',content:'hello pad'}),
+   call('p2','read_file',{path:'/instance/runtime/agent-pads/pad-tab/report.md'}),
+   call('p3','write_file',{path:'/instance/runtime/agent-pads/other-tab/evil.md',content:'nope'}),
+   call('p4','write_file',{path:'pad:../other-tab/evil.md',content:'nope'}),
+  ]),
+  reply('pad verified'),
+ ]);
+ f.files.set('/instance/runtime/agent-pads/pad-tab','');
+ f.files.set('/instance/runtime/agent-pads/other-tab','');
+ const p=f.plugin;
+ openBound(f,'pad-tab');
+ p.sendMessage('pad-tab','test pad');
+ for(let i=0;i<16;i++)advance(p,'pad-tab');
+ const polled=p.poll('pad-tab');
+ assert.equal(polled.done,true);
+ const p1=JSON.parse(polled.messages.find(m=>m.type==='tool_result'&&m.toolId==='p1').toolResult);
+ const p2=JSON.parse(polled.messages.find(m=>m.type==='tool_result'&&m.toolId==='p2').toolResult);
+ const p3=JSON.parse(polled.messages.find(m=>m.type==='tool_result'&&m.toolId==='p3').toolResult);
+ const p4=JSON.parse(polled.messages.find(m=>m.type==='tool_result'&&m.toolId==='p4').toolResult);
+ assert.equal(p1.written,true);
+ assert.equal(p2.content,'hello pad');
+ assert.ok(p3.error&&p3.error.includes('root-relative'));
+ assert.ok(p4.error&&p4.error.includes('unsafe path'));
+ assert.equal(f.files.has('/instance/runtime/agent-pads/other-tab/evil.md'),false);
+});
+
+test('history persists as an append-only JSONL log: saves append delta lines and load replays the exact session',()=>{
+ const t0=fixture().plugin.__test,SEG=128*1024;
+ const big=i=>`answer ${i} `+'r'.repeat(2500);
+ const f=fixture(Array.from({length:260},(_,i)=>({...reply(big(i)),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}}))),p=f.plugin,t=p.__test,id='jsonl';
+ const base='/instance/rotterdom/session-jsonl',writes=[],write=f.host.writeFileAtomic;
+ f.host.writeFileAtomic=(path,body)=>{if(path.startsWith(base))writes.push({path,bytes:Buffer.byteLength(body),before:f.files.get(path),body});return write(path,body)};
+ const records=raw=>raw.split('\n').filter(Boolean).map(l=>JSON.parse(l));
+ openChat(p,id,'coding');p.sendMessage(id,'first');p.pump(id);
+ const types=new Set(records(f.files.get(`${base}.jsonl`)).map(r=>r.t));
+ for(const kind of ['header','profile','state','turn','usage']) assert.ok(types.has(kind),kind);
+ assert.equal(records(f.files.get(`${base}.jsonl`))[0].v,t0.HISTORY_VERSION);
+ // An incremental save appends only its delta: the earlier bytes are untouched and nothing is re-serialized.
+ const before=f.files.get(`${base}.jsonl`);p.sendMessage(id,'second');const after=f.files.get(`${base}.jsonl`);
+ assert.ok(after.startsWith(before));
+ const delta=records(after.slice(before.length));
+ assert.deepEqual(delta.filter(r=>r.t==='turn').map(r=>r.turn.content),['second']);
+ assert.equal(delta.some(r=>r.t==='header'||r.t==='profile'||r.t==='usage'),false);
+ p.pump(id);
+ for(let i=0;i<240;i++){p.sendMessage(id,`message ${i}`);p.pump(id)}
+ // Long sessions roll bounded tail segments; only checkpoints (log twice its live size) rewrite the whole state.
+ const live=storedHistory(f,id);
+ assert.equal(live.turns.length,2*242);
+ assert.ok(f.files.has(`${base}.1.jsonl`));
+ const tails=writes.filter(w=>w.before!==undefined&&w.body.startsWith(w.before));
+ assert.ok(tails.length>writes.length*0.8,`${tails.length}/${writes.length} writes appended`);
+ assert.ok(writes.every(w=>w.bytes<SEG+8192||records(w.body)[0].seg===0),'only segment-0 checkpoints exceed the tail bound');
+ assert.ok(writes.filter(w=>w.bytes>=SEG+8192).length<=2);
+ const gens=new Set(writes.map(w=>records(w.body)[0].gen));
+ assert.ok(gens.size>=2,'the log was checkpointed into a new generation');
+ const chain=historySegments(f,id).length;
+ f.files.set(`${base}.${chain}.jsonl`,`{"t":"header","v":${t0.HISTORY_VERSION},"id":"${id}","gen":"stale","seg":${chain}}\n{"t":"turn","turn":{"role":"user","content":"stale"}}\n`);
+ assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage(id))),JSON.parse(JSON.stringify(live.usage)));
+ // A checkpoint leaves stale segments of the old generation; replay ignores them and reproduces the same state.
+ const encoded=t.decodeHistoryLog(id,[t.encodeHistoryLog(live)]);
+ assert.deepEqual(encoded,live);
+ p.closeSession(id);openChat(p,id,'coding');
+ const reopened=storedHistory(f,id);
+ assert.deepEqual(reopened.turns,live.turns);assert.deepEqual(reopened.ledger,live.ledger);assert.deepEqual(reopened.usage,live.usage);
+ // A write torn mid-line leaves an unterminated tail that load ignores and the next save drops.
+ p.closeSession(id);
+ const segs=historySegments(f,id),last=segs.length-1,lastPath=last?`${base}.${last}.jsonl`:`${base}.jsonl`;
+ f.files.set(lastPath,f.files.get(lastPath)+'{"t":"turn","turn":{"role":"user","con');
+ openChat(p,id,'coding');p.sendMessage(id,'after crash');
+ const recovered=storedHistory(f,id);
+ assert.equal(recovered.turns.length,live.turns.length+1);
+ assert.equal(recovered.turns.at(-1).content,'after crash');
+ assert.equal(historySegments(f,id).some(raw=>raw.includes('"con\n')||raw.includes('"con{')),false);
+});
+function countContinuations(f) {
+ const io=f.host.io,run=io.run,counts=[];
+ io.run=steps=>{let n=0;const counted=(function*(){let r=steps.next();while(!r.done){n++;let v;try{v=yield r.value}catch(e){r=steps.throw(e);continue}r=steps.next(v)}return r.value})();try{return run(counted)}finally{counts.push(n)}};
+ return counts;
+}
+function withExec(f,handler) {
+ const old=f.host.exec,calls=[];
+ const exec=json=>{const opts=JSON.parse(json);calls.push(opts);return handler(opts)};
+ f.host.exec=Object.assign(exec,{start:old.start,poll:old.poll,close:old.close});
+ return calls;
+}
+function toolResult(p,id,toolId) {return JSON.parse(p.poll(id).messages.find(m=>m.type==='tool_result'&&m.toolId===toolId).toolResult)}
+function runSearch(f,id,args) {
+ f.config.profiles[0]; const p=f.plugin;openChat(p,id,'coding');p.sendMessage(id,'find it');
+ for(let i=0;i<6&&!p.poll(id).done;i++)p.pump(id);
+ assert.equal(p.poll(id).done,true);
+ return toolResult(p,id,'s');
+}
+test('cancelTurn stops an in-flight stream or running process cleanly and is a no-op when idle',()=>{
+ const f=fixture([reply('',[call('sh','shell',{command:'sleep 100',description:'wait'}),call('q','read_file',{path:'a.txt'})]),reply('after')]);
+ const closedStreams=[],closedJobs=[];
+ f.host.fetch.streamClose=j=>closedStreams.push(j);
+ f.host.exec.start=()=>({jobId:'long'});f.host.exec.poll=()=>({done:false});f.host.exec.close=j=>closedJobs.push(j);
+ const p=f.plugin;openChat(p,'stop','coding');
+ assert.deepEqual({...p.cancelTurn('stop')},{cancelled:false});
+ assert.throws(()=>p.cancelTurn('foreign'),/not open/);
+ // An in-flight model stream is closed and the turn ends with a stop-reason row.
+ p.sendMessage('stop','first');
+ assert.deepEqual({...p.cancelTurn('stop')},{cancelled:true});
+ assert.deepEqual(closedStreams,['0']);
+ let polled=p.poll('stop');
+ assert.equal(polled.done,true);
+ assert.deepEqual({type:polled.messages.at(-1).type,content:polled.messages.at(-1).content,systemSubtype:polled.messages.at(-1).systemSubtype},
+  {type:'system',content:'Turn cancelled by owner.',systemSubtype:'turn_stop_reason'});
+ assert.deepEqual({...p.cancelTurn('stop')},{cancelled:false});
+ // A running process is killed; its row's outcome is unknown and the queued call never ran.
+ p.sendMessage('stop','second');
+ for(let i=0;i<3;i++)p.pump('stop');
+ assert.equal(p.poll('stop').messages.find(m=>m.type==='tool_call'&&m.toolId==='sh').toolStatus,'running');
+ assert.deepEqual({...p.cancelTurn('stop')},{cancelled:true});
+ assert.deepEqual(closedJobs,['long']);
+ polled=p.poll('stop');
+ assert.equal(polled.done,true);
+ assert.equal(polled.messages.find(m=>m.type==='tool_call'&&m.toolId==='sh').toolStatus,'unknown');
+ assert.equal(polled.messages.find(m=>m.type==='tool_call'&&m.toolId==='q').toolStatus,'abandoned');
+ assert.equal(polled.messages.at(-1).content,'Turn cancelled by owner.');
+ // The stop is persisted: both calls are answered as unconfirmed and never replay; the session stays usable.
+ const stored=storedHistory(f,'stop');
+ for(const id of ['sh','q'])assert.match(stored.turns.find(t=>t.role==='tool'&&t.toolCallId===id).content,/never replayed/);
+ p.pump('stop');
+ assert.deepEqual(closedJobs,['long']);
+ p.sendMessage('stop','third');p.pump('stop');
+ assert.equal(p.poll('stop').messages.at(-1).content,'after');
+ p.closeSession('stop');openChat(p,'stop','coding');
+ assert.equal(p.poll('stop').done,true);
+});
+test('search runs rg once over the root: glob, skip dirs, context, case and literal flags, 200-match cap',()=>{
+ const f=fixture([reply('',[call('s','search',{text:'Alpha',pattern:'src/**',case_insensitive:true,context:1})]),reply('done')]);
+ const counts=countContinuations(f);let readDirs=0;f.host.fs.readDir=()=>{readDirs++;return []};
+ const many=Array.from({length:230},(_,i)=>`/project/src/many.ts\u0000${i+1}:1:alpha ${i}`).join('\n');
+ const calls=withExec(f,opts=>opts.bin==='rg'?{code:0,stdout:[
+  '/project/src/b.ts\u00002-before','/project/src/b.ts\u00003:6:beta alpha','/project/src/b.ts\u00004:1:alpha again','/project/src/b.ts\u00005-after','--',
+  '/project/src/a.ts\u00001:3:x Alpha','/project/node_modules/m.js\u00001:1:alpha','/project/docs/c.md\u00001:1:alpha',many,''].join('\n'),stderr:''}:{error:'unexpected'});
+ const out=runSearch(f,'rg','s');
+ assert.equal(calls.length,1);
+ assert.equal(calls[0].bin,'rg');
+ const args=calls[0].args;
+ assert.deepEqual(args.slice(-4),['-e','Alpha','--','/project']);
+ for(const flag of ['-F','-i','--null','--hidden','--no-config'])assert.ok(args.includes(flag),flag);
+ assert.deepEqual(args.slice(args.indexOf('-C'),args.indexOf('-C')+2),['-C','1']);
+ assert.deepEqual(args.slice(args.indexOf('-g'),args.indexOf('-g')+2),['-g','src/**']);
+ assert.ok(args.includes('!node_modules/'));
+ assert.equal(readDirs,0);
+ assert.equal(out.truncated,true);
+ assert.equal(out.matches.length,200);
+ assert.deepEqual(out.matches.slice(0,3),[
+  {path:'src/a.ts',line:1,text:'x Alpha',before:[],after:[]},
+  {path:'src/b.ts',line:3,text:'beta alpha',before:['before'],after:['alpha again']},
+  {path:'src/b.ts',line:4,text:'alpha again',before:['beta alpha'],after:['after']},
+ ]);
+ assert.equal(out.matches.some(m=>m.path.includes('node_modules')||m.path.startsWith('docs/')),false);
+ assert.ok(Math.max(...counts)<40,`max continuations ${Math.max(...counts)}`);
+});
+test('search falls back to git grep, keeps clipped output whole, and surfaces real rg errors',()=>{
+ const f=fixture([reply('',[call('s','search',{text:'a+',regex:true,context:1})]),reply('done')]);
+ const calls=withExec(f,opts=>opts.bin==='rg'?{error:'program not found'}:{code:0,stdout:'src/a.ts\u00001\u00003\u0000x aa\nsrc/a.ts\u00002\u0000next\nsrc/b.ts\u00007\u00001\u0000aa\nsrc/b.ts\u00008\u00001\u0000par',truncated:true,outputTooLarge:{stream:'stdout',limitBytes:131072,actualBytes:200000},error:'output_too_large'});
+ const out=runSearch(f,'git','s');
+ assert.deepEqual(calls.map(c=>c.bin),['rg','git']);
+ assert.deepEqual(calls[1].args.slice(0,5),['-c','core.quotepath=off','-C','/project','grep']);
+ assert.ok(calls[1].args.includes('-E')&&!calls[1].args.includes('-F'));
+ assert.equal(calls[1].args.at(-1),':(glob)**/*');
+ assert.equal(out.truncated,true);
+ assert.deepEqual(out.matches,[{path:'src/a.ts',line:1,text:'x aa',before:[],after:['next']},{path:'src/b.ts',line:7,text:'aa',before:[],after:[]}]);
+ const bad=fixture([reply('',[call('s','search',{text:'(',regex:true})]),reply('done')]);
+ withExec(bad,()=>({code:2,stdout:'',stderr:'regex parse error:\n    (\n    ^'}));
+ assert.deepEqual(runSearch(bad,'bad','s'),{error:'Error: search failed: regex parse error:'});
+});
+test('without rg or git, search and glob walk a bounded I/O budget and stay far below 256 continuations',()=>{
+ const f=fixture([reply('',[call('s','search',{text:'needle'})]),reply('',[call('g','glob',{pattern:'**/*.ts'})]),reply('done')]);
+ const counts=countContinuations(f);let reads=0;
+ withExec(f,()=>({error:'program not found'}));
+ const dirs=Array.from({length:300},(_,i)=>`d${String(i).padStart(3,'0')}`);
+ for(const d of dirs){f.files.set(`/project/${d}`,'');for(let j=0;j<30;j++)f.files.set(`/project/${d}/f${j}.ts`,d==='d000'&&j===0?'a\nneedle here\n':'nothing\n')}
+ f.host.fs.readDir=p=>{
+  if(p==='/project')return dirs.map(d=>({name:d,path:`/project/${d}`,isDir:true,isFile:false}));
+  const d=p.slice('/project/'.length);
+  return Array.from({length:30},(_,j)=>({name:`f${j}.ts`,path:`${p}/f${j}.ts`,isDir:false,isFile:true}));
+ };
+ const head=f.host.readFileHead;f.host.readFileHead=(p,n)=>{if(p.endsWith('.ts'))reads++;return head(p,n)};
+ const p=f.plugin;openChat(p,'walk','coding');p.sendMessage('walk','find');
+ for(let i=0;i<8&&!p.poll('walk').done;i++)p.pump('walk');
+ assert.equal(p.poll('walk').done,true);
+ const searched=toolResult(p,'walk','s');
+ assert.equal(searched.truncated,true);
+ assert.deepEqual(searched.matches,[{path:'d000/f0.ts',line:2,text:'needle here'}]);
+ assert.ok(reads>0&&reads<40,`${reads} file reads`);
+ const globbed=toolResult(p,'walk','g');
+ assert.equal(globbed.truncated,true);
+ assert.equal(globbed.files.length,200);
+ assert.ok(Math.max(...counts)<256,`max continuations ${Math.max(...counts)}`);
+ assert.ok(Math.max(...counts)<=160+60,`max continuations ${Math.max(...counts)}`);
+});
+test('modelGroupUsage reads DeepSeek USD balance, caches within TTL, and skips non-DeepSeek endpoints',()=>{
+ const f=fixture();
+ f.config.endpoints=[
+  {id:'local',baseUrl:'http://127.0.0.1:8080/v1',models:['m']},
+  {id:'deepseek',baseUrl:'https://api.deepseek.com/v1',secret:'deepseek_api_key',models:['deepseek-chat']},
+ ];
+ f.host.secretGet=(name)=>name==='deepseek_api_key'?'ds-test-token':null;
+ let fetches=0;
+ f.host.fetch.async=(opts,then)=>{
+  if(opts.url==='https://api.deepseek.com/user/balance'){
+   fetches++;
+   assert.equal(opts.headers.authorization,'Bearer ds-test-token');
+   return then({status:200,body:JSON.stringify({is_available:true,balance_infos:[{currency:'CNY',total_balance:'0.00'},{currency:'USD',total_balance:'14.82'}]})});
+  }
+  return then({status:404,body:''});
+ };
+ f.plugin.__test.clearBalanceCache();
+ const first=JSON.parse(JSON.stringify(f.plugin.modelGroupUsage()));
+ assert.equal(fetches,1);
+ assert.deepEqual(first,[
+  {group:'deepseek',messages:0,input_tokens:0,output_tokens:0,cache_read_tokens:0,cache_write_tokens:0,cost_micros:0,spend_remaining_cents:1482},
+  {group:'deepseek-chat',messages:0,input_tokens:0,output_tokens:0,cache_read_tokens:0,cache_write_tokens:0,cost_micros:0,spend_remaining_cents:1482},
+ ]);
+ const second=JSON.parse(JSON.stringify(f.plugin.modelGroupUsage()));
+ assert.equal(fetches,1,'cached within TTL');
+ assert.deepEqual(second,first);
+ assert.equal(f.plugin.__test.parseDeepseekBalanceCents({status:500,body:'err'}),null);
+ assert.equal(f.plugin.__test.isDeepseekEndpoint({id:'x',baseUrl:'https://api.deepseek.com/v1',models:[]}),true);
+ assert.equal(f.plugin.__test.isDeepseekEndpoint({id:'y',baseUrl:'http://127.0.0.1:8080/v1',models:[]}),false);
 });

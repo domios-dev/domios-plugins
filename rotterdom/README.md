@@ -1,43 +1,75 @@
 # Rotterdom
 
-A lightweight harness for any OpenAI-compatible `/chat/completions` endpoint: LM Studio, Ollama, OpenRouter and compatible hosted services. Includes the Supporter decision adapter; watcher mode remains unsupported.
+A lightweight, open, modular harness for OpenAI-compatible `/chat/completions` endpoints (LM Studio, Ollama, OpenRouter, hosted services) and built-in decision-only endpoints (TypeSafe Jev / System One). Watcher mode remains unsupported.
 
-Version 0.2.0 requires Domios 1.14.2. Build with `node scripts/build-plugin.mjs rotterdom`; test the built QuickJS-compatible bundle with `node rotterdom/plugin.test.cjs`.
+Version 0.2.5 requires Domios 1.24.0. Build with `node scripts/build-plugin.mjs rotterdom`; test the built QuickJS-compatible bundle with `node rotterdom/plugin.test.cjs` and source fixtures with `npx tsx --test rotterdom/stream.test.mjs rotterdom/architecture.test.mjs rotterdom/context.test.mjs`.
 
-Configure `endpoints: [{id, baseUrl, models, secret?}]`, `profiles: [{id, name, endpoint, model, systemPrompt, root, allow, deny, readOnly?, params?, budgets}]` and `defaultProfile`. `baseUrl` includes the API prefix (usually `/v1`). Optional `secret` names a plugin-scoped stored secret; secrets never belong in config or history. Remote endpoints require `codeterm plugin settings rotterdom --allow-host host:port`.
+## Architecture
 
-The exact system prompt is preserved, including whitespace and an empty string. Sampling accepts temperature, top_p and seed. Budgets require positive integers: tokens (up to 1,000,000), turns (up to 100 model responses), deadlineMs (up to one hour). Endpoints must report token usage; unreported usage fails closed. Token usage includes input and output across every request. A response can consume the remaining budget before the host can refuse its tool calls.
+`rotterdom/src/` is organized into single-responsibility QuickJS-compatible modules (`hostIoJobs: true`):
 
-Tools: shell, read_file, write_file, edit_file, glob, search. Only allowed tools are offered; dispatch enforces the same policy. Deny wins, `deny: ["*"]` refuses everything, and readOnly disables shell and file mutations. Unknown tools and undeclared arguments are refused. An arbitrary shell can write outside the root: granting shell cannot enforce path or command restrictions. File tools reject traversal, symlinks, Windows device names and stale content. Writes use a lock and atomic replacement. The confinement check does not protect against another process racing filesystem symlink changes.
+- `providers/` (`types.ts`, `decisionValidation.ts`, `openai.ts`, `jev.ts`, `registry.ts`): one typed `ProviderAdapter` interface and registry with explicit discriminated `kind` (`openai_chat` | `decision_only`).
+- `catalog.ts`: single authoritative `ModelSpec` catalogue combining shorthand/structured config declarations with bounded, config-fingerprint-cached `/models` discovery (`context_length`, `max_context_length`, `max_model_len`, `n_ctx`, `meta.n_ctx_train`; `null` when unreported, never fabricated). Failed discovery never poisons configured declarations or caches stale errors as fresh. Feeds both `listModels()` (`PluginModel`) and `decisionModel.models()` (`DecisionModelInfo`) without duplicate probes.
+- `profiles.data.json`, `profiles.ts`, `specializations.ts`, `profileCommands.ts`: open data-driven Layer-1 base prompt and predefined profiles, strict `deny_unknown_fields` validation for host-delivered `ctx.specialization` and `ctx.identity`, exclusive tool allowlists, verified `plugin:<id>:<verb>` external tool support, and `onAgentCommand` `profile list|show|set` verbs (never exposing secrets).
+- `prompt.ts`: the single 4-layer system-prompt composer boundary.
+- `loop.ts`: shared turn/budget/claim/execute/complete/recover execution core backing both `harness.ts` (interactive `ChatBackend` with streaming and Relay tool-boundary handshake) and `agent.ts` (isolated Blueprint `runAgentTask` / `abortAgentTask`).
+- `context.ts`: context window resolution (`profile.context.windowTokens` → model catalogue `contextWindow` → `null`), Gauge-aligned `TurnContext` reporting (`sessionInfo`), atomic turn grouping, pre-request threshold compaction (`mode: "compact"`) with truthful UI markers, and zero-summarization sliding-window mode (`mode: "limited"`) with Layer-1 identity pinned.
+- `policy.ts`, `toolspec.ts`, `toolwire.ts`, `domios.ts`, `runtime.ts`, `history.ts`, `inbound.ts`, `stream.ts`, `config.ts`, `adapters.ts`, `decision.ts`, `plugin.ts`.
 
-History is saved atomically under the running instance's `rotterdom/session-<id>.json`. Each tool call is claimed durably before execution and completed durably after execution. A crash after claiming produces an unconfirmed result on recovery; it never re-executes the call. Reusing a call id with changed arguments is refused. Persistence failure stops execution. Closing a busy session cancels pending jobs; its uncertain tool effects remain in the ledger.
+## Configuration & endpoints
 
-Host filesystem and subprocess grants remain the outer ceiling. Project roots are read-only until the owner explicitly grants `project_write` through Domios. This also applies in DEV; a denied file operation reports failure. Search caps entries, depth, file size and returned matches; file read/write limits are 128 KiB. Shell timeout is at most 120 seconds and also bounded by the remaining deadline.
+Configure `endpoints: [{id, kind?, adapter?, baseUrl, models, secret?, group?, displayName?}]`, optional `profiles`, `defaultProfile`, and optional `decision: { profile? | endpoint?, model?, deadlineMs?, tokens? }`.
 
-The native wire, tool specification, transcript and instance CLI helpers derive from the retired LM Studio router at cc011d8. Endpoint request construction retains its OpenAI wire approach, with profile policy and budgets replacing the original unrestricted tool set.
+- `kind` defaults to `openai_chat`. `models` accepts shorthand model ids or structured declarations `{ id, displayName?, contextWindow?, capabilities?, group?, description?, available? }`.
+- Optional `secret` names a plugin-scoped stored secret; secrets never enter config, history, logs, or `profile show` output. Remote endpoints require `codeterm plugin settings rotterdom --allow-host host:port`.
+- Sampling accepts `temperature`, `top_p`, `seed`, and `enable_thinking` (`chat_template_kwargs.enable_thinking`). Budgets require positive integers: `tokens` (<= 1,000,000), `turns` (<= 100), `deadlineMs` (<= 3,600,000). Endpoints must report token usage; unreported usage fails closed.
 
-## Domios chat
+## Prompt layers & open inspection
 
-Open with `codeterm tab new --chat-backend rotterdom --config '{"profile":"coding"}'`. The provider picker exposes configured models and profiles as presets. Routed sends use the native loop and poll the resulting Chat UI transcript. Busy sessions refuse overlapping turns and model switches. Session ids equal tab ids; reopening the same tab recovers the saved history, without replaying pending calls. `systemPrompt` in session config overrides the profile verbatim, including an empty string. Model changes retain the profile policy and require a model configured for its endpoint.
+Normal sessions compose ordered layers through `prompt.ts` (the sole prompt boundary):
 
-## Predefined profiles
+1. **Layer 1 — Harness base**: open data-driven base prompt (`profiles.data.json`, or `specialization.basePrompt` when supplied) plus mandatory host-supplied identity facts (`ctx.identity`: `Rotterdom`, `tabId`, `teamId` when bound, `role` when present, `cwd`, `model`), offered tool catalogue with compact guidance, and effective policy limits.
+2. **Layer 2 — Host context**: Domios-owned opaque `ctx.systemPrompt`, never rewritten.
+3. **Layer 3 — Task/session custom section**: top-level `ctx.customPrompt` (or profile default `systemPrompt`), replaceable while idle via `setSessionPrompt(sessionId, { customPrompt, promptMode? })`, taking effect on the next request.
+4. **Layer 4 — Full custom mode**: explicit typed opt-in via `promptMode: "full_custom"` (`ctx.promptMode > specialization.promptMode > profile default`). Replaces layers 1–3 without broadening offered tools or policy.
 
-Omit `profiles`, configure `root`, `model`, and `endpoints`, and choose Coding, Reader, Domios Inspector or Domios Operator. Custom profiles replace these definitions and preserve their system prompts exactly. Coding has shell, files, search and a native report tool. Reader has file read and search only. Inspector exposes structured identify, tab, plan, memory and Blueprint reads, without arbitrary CLI or shell. Operator adds scoped describe, send, report, Blueprint input and stop actions. Its `targets: {tabs: [], plans: [], blueprints: []}` starts empty; configure exact ids before these actions can run.
+Debug logs (`[rotterdom.prompt]`) record layer names and byte/char lengths only — never prompt content. Ambiguous fields under `ctx.config` (`systemPrompt`, `customPrompt`, `promptMode`, `specialization`, `identity`) are rejected.
 
-Domios commands use argv and stdin, never model-authored shell strings. They resolve the running instance's CLI and inherit the session's host-owned tab/API identity. A target must pass both the profile's target list and the CLI's own authorization. Messages and reports go through `--from-pad -` with stdin. Read-only profiles exclude all mutating Domios commands.
+Inspect and manage open profiles via `domios plugin rotterdom`:
 
-## Project approval
+- `domios plugin rotterdom profile list` — lists available profiles with id, source provenance, revision, promptMode, toolPolicy, and editability.
+- `domios plugin rotterdom profile show <id>` — returns open profile data, provenance, rendered 4-layer preview, and exact offered tool schemas with zero secrets.
+- `domios plugin rotterdom profile set <id> --from-pad -` — validates and persists an owner-visible incremented revision for editable `user` profiles; refuses `bundled`/read-only sources, secret fields, and any privilege-broadening edit.
 
-After configuring an existing absolute root, the owner approves `codeterm plugin config rotterdom --grant project_write` and reloads the plugin. The host snapshots the canonical configured roots in `grants.yaml`. A new root requires a new approval; `--revoke project_write` clears write grants. Never edit grants from a model tool. The plugin declares generic `projectFiles` setting selectors, not an unrestricted filesystem permission. Arbitrary shell remains a separate broad subprocess grant and is excluded from read-only profiles.
+## Specializations, exclusive allowlists & external plugin tools
 
-## Blueprint Agent stage
+Host-validated specializations arrive at top-level `openSession(ctx.specialization)` (strict `deny_unknown_fields`, camelCase wire shape matching `@codeterm/plugin-sdk` `SessionSpecialization`), carrying `id`, `harness: "rotterdom"`, `source`, optional `revision`, `displayName`, `summary`, `basePrompt`, `promptMode`, Sieve-aligned `context`, `tools: { policy: "default" | "exclusive", allow, deny? }`, and host-verified `pluginVerbs`.
 
-The host exposes an `agent` step for providers declaring `chatBackend.agentTasks`. Use `provider: rotterdom`, a configured `profile`, `task`, `deadline_ms`, `max_tokens` and `max_turns`; its input and output are text. The output is structured JSON: `{status, output, error?}`. Status is `done`, `failed`, `cancelled` or `deadline_exceeded`; the pipeline routes `done` or `failed`. The final assistant response is parsed as JSON when possible, otherwise returned as a string.
+- When `tools.policy === "exclusive"`, `offeredTools` exposes strictly `allow` minus `deny` minus readOnly/host restrictions — zero generic coding tools and zero unlisted Domios tools.
+- Verified `plugin:<plugin-id>:<verb>` tools execute through the single authenticated Domios instance-CLI path (`domios.ts`: `--json plugin <id> <verb> ...` with `--from-pad -` stdin, never shell strings) under the owning plugin's own grants and policy. Reserved `plugin` management subcommands and smuggled body-source flags (`--from-file`, `--from-pad`, `--stdin`) are rejected.
 
-The stage shrinks the profile budgets to the requested limits. The exact profile prompt remains unchanged; the task and preceding stage output are user inputs. Task history and a completion ledger persist independently under `task_<runId>`. Repeating an already claimed task returns its saved result or an unconfirmed refusal, never reruns it. Stage results route through Blueprint; the native `report` tool is disabled for stage tasks. Deadline and graph abort interrupt the host wait and cancel subprocess jobs; an unfinished write stays unconfirmed. No timer or poll loop advances an Agent stage.
+## Context management, History v2 & bounded call ledger
 
-## Supporter decision mode
+Profiles configure context handling under `context: { mode: "compact" | "limited", windowTokens?, compactThreshold?, reserveOutputTokens?, keepRecentTurns?, pinnedState?, pinInitialUserTurn?, compactInstructions? }` (default `mode: "compact"`, `compactThreshold: 0.80`; a predefined `"limited"` profile is bundled in `profiles.data.json`). Optional `compactInstructions` (<= 4 KiB) appends domain-specific preservation focus to the strictly tool-less compaction call and is persisted in the session history alongside `promptMode`, `customPrompt`, `basePrompt`/specialization metadata, and `pinnedState` so session reload restores them intact.
 
-Rotterdom supplies choice, noul and score through the configured endpoint's `/chat/completions`. It discovers the decision catalogue from that endpoint's `/models`, independently of the configured chat model list. Configure `decision: {profile: reader}` to choose a profile; otherwise `defaultProfile` supplies the endpoint, model and request budgets. Decision mode requires no project root or tool grants. It never runs profile tools, uses profile endpoint secrets when configured, and accepts no separate Supporter token (`tokenMode: none`).
+- **Window resolution & chip telemetry**: effective `contextWindow` resolves `profile.context.windowTokens` → model catalogue `contextWindow` → `null` (never fabricated), separate from per-run cumulative `budgets.tokens`. `sessionInfo(sessionId)` reports Gauge's shared `TurnContext` (`{ used_tokens, window_tokens, compaction_threshold_tokens?, cost_usd: null, source: "rotterdom" }`): `compaction_threshold_tokens` is emitted only in `compact` mode with a known window, omitted in `limited` mode or when `window_tokens` is `0` (unknown), and `used_tokens` drops immediately after compaction.
+- **Compaction mode (`mode: "compact"`)**: before the next model request (never mid-tool or with unresolved tool calls), when estimated prompt tokens reach `floor((contextWindow - reserveOutputTokens) * compactThreshold)`, older completed atomic turn groups are summarized via a bounded tool-less call while preserving freshly composed 4-layer prompt layers, optional `pinnedState`/`pinInitialUserTurn`, recent atomic call/result groups, and pending tool results. Persists atomically before the next completion request and emits reload-safe `timelineMarker: { kind: "context_compaction" }` + `systemSubtype: "compact_summary"` rows.
+- **Limited-context mode (`mode: "limited"`)**: requires a known `contextWindow`, makes zero summarization calls, always keeps Layer-1 harness identity pinned (or explicit `full_custom`), preserves `pinnedState`, `pinInitialUserTurn`, and pending tool results, evicts older atomic groups with a non-summary `systemSubtype: "context_epoch_boundary"` notice, and fails closed on indivisible overflow.
+- **History v3 append-only log & bounded call ledger**: each session persists as an append-only JSONL log under `<dataDir>/<pluginId>/session-<id>.jsonl` (header, profile, state, compaction, keep, turn, usage, event, ledger and fp records); older log versions are rejected cleanly without migration. A save appends only its delta, rewriting just the bounded tail segment (`session-<id>.<n>.jsonl`, ~128 KiB) because the host offers no append primitive; once the log outgrows twice its last checkpoint the full state is rewritten into segment 0 under a new generation (< 1 MiB) and stale segments are ignored. Load replays the log and drops an unterminated trailing line. Completed usage retains the most recent 1024 records. Full `CallRecord`s stay bounded to a recent window (`LEDGER_RECENT_LIMIT = 64`, byte-bounded), while older settled/uncertain calls fold into bounded compact fingerprints (`{ id, argsDigest, state }`, capped at `CALL_FINGERPRINT_LIMIT = 2048`) preserving at-most-once and altered-argument collision refusal across compaction, eviction, and reload; hitting the fingerprint cap refuses new tool admission truthfully (requiring a fresh session, never silently evicting).
 
-Run `codeterm supporter models`, then `codeterm supporter use rotterdom --model <listed-id>`. Model selection is kept separate from chat sessions. The endpoint must support OpenAI structured JSON output (`response_format: json_schema`). Model probabilities and confidence are estimates, not calibrated authorization evidence. Named questions share one request and return endpoint token usage when available. Each request is bounded by the caller's remaining deadline and profile deadline budget; invalid JSON, missing answers, invalid probabilities, HTTP failures and expired deadlines fail closed. No retry or watcher is involved.
+## Native tools & follow-up boundaries
+
+Native Domios tools require a real opening `bindingNonce` and host-injected own-tab execution environment (`runAgentTask` remains isolated with no own-tab binding). Fallback tool call IDs are scoped per `(session, run, round)` via `finishToolCalls(parts, scope)`.
+
+Optional `inboundBoundary`, `consumeInboundBoundary`, and `inboundBoundaryStatus` enforce exact session/nonce/run/round/boundary identity, pausing only after confirmed native Domios results and completed sibling tools.
+
+## Supporter decision mode & built-in `decision_only` slot
+
+Rotterdom supports both:
+
+- `kind: "openai_chat"` endpoints via strict OpenAI JSON-schema `/chat/completions` (probabilities are uncalibrated model estimates).
+- `kind: "decision_only"` endpoints (`adapter: "jev"` / `"typesafe_system_one"`) via the TypeSafe System One wire protocol (`{ model, state, questions }` -> `{ answers, usage? }` across `choice`, `noul`, and `score`, reusing `@codeterm/plugin-sdk` `Decision*` types exclusively with calibrated choice confidence).
+
+Both read from the shared `catalog.ts` model catalogue without duplicate probes and fail closed (`timeout`, `transport`, `unavailable`, `invalid_response`) with zero retries. Any `decision_only` provider/model declares `{ toolCalls: false, streaming: false, reasoning: false, decisionOnly: true }`, always offers `[]` tools, and is refused for `openSession`, `setModel`, and `runAgentTask`.
+
+<!-- revision: 4 -->
