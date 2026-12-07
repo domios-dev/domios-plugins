@@ -45,7 +45,9 @@ interface Session extends LoopState, inbound.BoundarySession {
   revisions: number[];
   revision: number;
   done: boolean;
-  request?: { job: string; stream: CompletionStream; row?: number; rowSeq?: number; thinkingRow?: number; provisional?: Record<number, string> };
+  request?: { job: string; stream: CompletionStream; startedAt: number; firstTokenAt?: number; row?: number; rowSeq?: number; thinkingRow?: number; provisional?: Record<number, string> };
+  genTokens?: number;
+  genMs?: number;
   calls: NativeToolCall[];
   execution?: { job: string; call: NativeToolCall; domios: boolean; live?: string };
   candidate?: { callId: string; resultId: string };
@@ -545,6 +547,12 @@ class StreamInterrupted extends Error {
 }
 
 function partial(s: Session, current: NonNullable<Session["request"]>): void {
+  if (
+    current.firstTokenAt === undefined &&
+    (current.stream.reasoning || current.stream.content || current.stream.inflightCalls().length > 0)
+  ) {
+    current.firstTokenAt = host.unixNowMs();
+  }
   // The model's reasoning shows as a live thinking row ahead of its answer, growing in place.
   const reasoning = current.stream.reasoning.trim();
   if (reasoning && current.thinkingRow === undefined && current.row === undefined) {
@@ -585,7 +593,7 @@ function* startRequest(s: Session): HostIoSteps<void> {
   const { opts, scope } = yield* prepareModelRequest(s, true);
   const job = yield* ioValue<HostIoResult<"fetchStreamStart">>({ op: "fetchStreamStart", options: opts });
   if (!job.jobId) throw new Error(job.error || "request start failed");
-  s.request = { job: job.jobId, stream: new CompletionStream(scope) };
+  s.request = { job: job.jobId, stream: new CompletionStream(scope), startedAt: host.unixNowMs() };
 }
 
 export function* send(id: string, text: string): HostIoSteps<void> {
@@ -707,6 +715,12 @@ export function* pump(id: string): HostIoSteps<void> {
       s.request = undefined;
 
       yield* recordAssistantCompletion(s, completed);
+      const outTokens = completed.usage?.outputTokens ?? 0;
+      const elapsedMs = host.unixNowMs() - (current.firstTokenAt ?? current.startedAt);
+      if (outTokens > 0 && elapsedMs >= 20) {
+        s.genTokens = (s.genTokens ?? 0) + outTokens;
+        s.genMs = (s.genMs ?? 0) + elapsedMs;
+      }
       const { turn } = completed;
       if (current.row === undefined) {
         const meta = addRow(s, "assistant", turn.content);
@@ -861,7 +875,9 @@ export function* close(id: string): HostIoSteps<void> {
 export function info(id: string): ChatSessionInfo {
   const s = session(id);
   const resolved = resolveContextSettings(s.history.profile, s.endpoint, s.contextWindow);
-  const context = buildTurnContext(s.history.occupancy, resolved);
+  const tokensPerSec =
+    s.genTokens && s.genMs && s.genMs >= 20 ? s.genTokens / (s.genMs / 1000) : undefined;
+  const context = buildTurnContext(s.history.occupancy, resolved, tokensPerSec);
   const sharedCount = s.allEndpoints.filter(
     (e) => e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, s.history.profile.model),
   ).length;

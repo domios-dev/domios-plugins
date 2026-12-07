@@ -201,7 +201,12 @@ export function assertContextConfiguration(resolved: ResolvedContextSettings): v
 export function buildTurnContext(
   occupancy: ContextOccupancy | undefined,
   resolved: ResolvedContextSettings,
+  tokensPerSec?: number,
 ): TurnContext | undefined {
+  const speed =
+    tokensPerSec !== undefined && Number.isFinite(tokensPerSec) && tokensPerSec > 0
+      ? { tokens_per_sec: Math.round(tokensPerSec * 10) / 10 }
+      : {};
   if (resolved.contextWindow !== null) {
     const windowTokens = clampReportedTokens(resolved.contextWindow);
     const used = occupancy ? clampReportedTokens(occupancy.usedTokens) : 0;
@@ -215,6 +220,7 @@ export function buildTurnContext(
       window_tokens: windowTokens,
       ...(threshold !== undefined ? { compaction_threshold_tokens: threshold } : {}),
       cost_usd: null,
+      ...speed,
       source: "rotterdom",
     };
   }
@@ -223,6 +229,7 @@ export function buildTurnContext(
       used_tokens: clampReportedTokens(occupancy.usedTokens),
       window_tokens: 0,
       cost_usd: null,
+      ...speed,
       source: "rotterdom",
     };
   }

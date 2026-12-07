@@ -3518,7 +3518,8 @@ function assertContextConfiguration(resolved) {
     throw new ContextWindowError("usable context window must be positive");
   }
 }
-function buildTurnContext(occupancy, resolved) {
+function buildTurnContext(occupancy, resolved, tokensPerSec) {
+  const speed = tokensPerSec !== void 0 && Number.isFinite(tokensPerSec) && tokensPerSec > 0 ? { tokens_per_sec: Math.round(tokensPerSec * 10) / 10 } : {};
   if (resolved.contextWindow !== null) {
     const windowTokens = clampReportedTokens(resolved.contextWindow);
     const used = occupancy ? clampReportedTokens(occupancy.usedTokens) : 0;
@@ -3529,6 +3530,7 @@ function buildTurnContext(occupancy, resolved) {
       window_tokens: windowTokens,
       ...threshold !== void 0 ? { compaction_threshold_tokens: threshold } : {},
       cost_usd: null,
+      ...speed,
       source: "rotterdom"
     };
   }
@@ -3537,6 +3539,7 @@ function buildTurnContext(occupancy, resolved) {
       used_tokens: clampReportedTokens(occupancy.usedTokens),
       window_tokens: 0,
       cost_usd: null,
+      ...speed,
       source: "rotterdom"
     };
   }
@@ -5234,6 +5237,9 @@ var StreamInterrupted = class extends Error {
   }
 };
 function partial(s, current) {
+  if (current.firstTokenAt === void 0 && (current.stream.reasoning || current.stream.content || current.stream.inflightCalls().length > 0)) {
+    current.firstTokenAt = host.unixNowMs();
+  }
   const reasoning = current.stream.reasoning.trim();
   if (reasoning && current.thinkingRow === void 0 && current.row === void 0) {
     addRow(s, "thinking", reasoning);
@@ -5270,7 +5276,7 @@ function* startRequest(s) {
   const { opts, scope } = yield* prepareModelRequest(s, true);
   const job = yield* ioValue({ op: "fetchStreamStart", options: opts });
   if (!job.jobId) throw new Error(job.error || "request start failed");
-  s.request = { job: job.jobId, stream: new CompletionStream(scope) };
+  s.request = { job: job.jobId, stream: new CompletionStream(scope), startedAt: host.unixNowMs() };
 }
 function* send(id, text) {
   const s = session(id);
@@ -5376,6 +5382,12 @@ function* pump(id) {
       yield* ioValue({ op: "fetchStreamClose", job: current.job });
       s.request = void 0;
       yield* recordAssistantCompletion(s, completed);
+      const outTokens = completed.usage?.outputTokens ?? 0;
+      const elapsedMs = host.unixNowMs() - (current.firstTokenAt ?? current.startedAt);
+      if (outTokens > 0 && elapsedMs >= 20) {
+        s.genTokens = (s.genTokens ?? 0) + outTokens;
+        s.genMs = (s.genMs ?? 0) + elapsedMs;
+      }
       const { turn } = completed;
       if (current.row === void 0) {
         const meta = addRow(s, "assistant", turn.content);
@@ -5516,7 +5528,8 @@ function* close(id) {
 function info(id) {
   const s = session(id);
   const resolved = resolveContextSettings(s.history.profile, s.endpoint, s.contextWindow);
-  const context = buildTurnContext(s.history.occupancy, resolved);
+  const tokensPerSec = s.genTokens && s.genMs && s.genMs >= 20 ? s.genTokens / (s.genMs / 1e3) : void 0;
+  const context = buildTurnContext(s.history.occupancy, resolved, tokensPerSec);
   const sharedCount = s.allEndpoints.filter(
     (e) => e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, s.history.profile.model)
   ).length;
