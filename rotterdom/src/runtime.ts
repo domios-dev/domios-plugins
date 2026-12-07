@@ -8,6 +8,159 @@ import { parseExternalToolRef } from "./specializations";
 
 export type Pending = { jobId: string; domios?: true };
 const MAX_FILE = 128 * 1024;
+/** The host refuses a pump past 256 continuations; a file tool keeps well clear of it. */
+const IO_BUDGET = 160;
+const SEARCH_WALK_BUDGET = 64;
+const SEARCH_TIMEOUT_MS = 30000;
+const MAX_MATCHES = 200;
+const SKIP_DIRS = ["node_modules", ".git", "target", "dist", ".next", ".turbo", ".venv", "__pycache__"];
+
+/** Counts the host continuations of the steps it runs. */
+class IoBudget {
+  used = 0;
+  constructor(readonly limit: number) {}
+  left(): number {
+    return this.limit - this.used;
+  }
+  *run<T>(steps: HostIoSteps<T>): HostIoSteps<T> {
+    let next = steps.next();
+    while (!next.done) {
+      this.used++;
+      let reply: unknown;
+      try {
+        reply = yield next.value;
+      } catch (error) {
+        next = steps.throw(error);
+        continue;
+      }
+      next = steps.next(reply);
+    }
+    return next.value;
+  }
+}
+
+type SearchMatch = { path: string; line: number; text: string; before?: string[]; after?: string[] };
+interface SearchQuery {
+  text: string;
+  regex: boolean;
+  ci: boolean;
+  context: number;
+  rawPattern: string;
+  pattern: RegExp;
+  skipped: string[];
+  root: string;
+  normRoot: string;
+  timeoutMs: number;
+}
+
+function searchArgs(backend: "rg" | "git", q: SearchQuery): string[] {
+  const mode = q.regex ? [] : ["-F"];
+  const ci = q.ci ? ["-i"] : [];
+  const context = q.context ? ["-C", String(q.context)] : [];
+  if (backend === "rg") {
+    const globs = [
+      ...(q.rawPattern === "**/*" ? [] : ["-g", q.rawPattern]),
+      ...q.skipped.flatMap((dir) => ["-g", `!${dir}/`]),
+    ];
+    return [
+      "--no-config", "--null", "--line-number", "--column", "--no-heading", "--color", "never", "--hidden",
+      "--max-filesize", `${MAX_FILE / 1024}K`, "--max-columns", "500", "--max-columns-preview",
+      "--max-count", String(MAX_MATCHES), ...mode, ...ci, ...context, ...globs, "-e", q.text, "--", q.normRoot,
+    ];
+  }
+  return [
+    "-c", "core.quotepath=off", "-C", q.normRoot, "grep", "-z", "-n", "--column", "-I", "--untracked", "--no-color",
+    ...(q.regex ? ["-E"] : mode), ...ci, ...context, "-e", q.text, "--", `:(glob)${q.rawPattern}`,
+  ];
+}
+
+/**
+ * Runs `rg` (or `git grep`) once over the root. Returns null when the tool is unavailable or refused, so the
+ * caller falls back; a real search error (a bad regex) is the tool result. Output past the host's capture
+ * limit is kept as far as it is whole and the result is marked truncated.
+ */
+function* searchWith(backend: "rg" | "git", q: SearchQuery): HostIoSteps<{ matches: SearchMatch[]; truncated: boolean } | null> {
+  let res: HostIoResult<"execPoll"> | null;
+  try {
+    res = yield* host.io.exec({ bin: backend, args: searchArgs(backend, q), timeoutMs: q.timeoutMs });
+  } catch {
+    return null;
+  }
+  if (!res || typeof res.code !== "number") return null;
+  const clipped = Boolean(res.outputTooLarge || res.truncated);
+  if (res.error && !clipped) return null;
+  const stdout = res.stdout || "";
+  // rg: 0 found, 1 none, 2 error (possibly with partial results). git grep: 0, 1, 128 not a repository.
+  if (backend === "git" && res.code !== 0 && res.code !== 1) return null;
+  if (backend === "rg" && res.code !== 0 && res.code !== 1 && !stdout.trim()) {
+    const detail = (res.stderr || "").trim().split(/\r?\n/)[0] || `exit ${res.code}`;
+    throw new Error(`search failed: ${detail.slice(0, 300)}`);
+  }
+  const windows = host.platform() === "windows";
+  const prefix = `${q.normRoot}/`;
+  const files = new Map<string, Map<number, { text: string; hit: boolean }>>();
+  const lines = stdout.split("\n");
+  if (clipped && !stdout.endsWith("\n")) lines.pop();
+  for (const raw of lines) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    const cut = line.indexOf("\0");
+    if (cut < 0) continue;
+    let path = line.slice(0, cut);
+    const rest = line.slice(cut + 1);
+    let no: number;
+    let text: string;
+    let hit: boolean;
+    if (backend === "rg") {
+      const m = /^(\d+):\d+:/.exec(rest) || /^(\d+)-/.exec(rest);
+      if (!m) continue;
+      no = Number(m[1]);
+      text = rest.slice(m[0].length);
+      hit = m[0].endsWith(":");
+      if (windows) path = path.replace(/\\/g, "/");
+      const head = path.slice(0, prefix.length);
+      if (!(windows ? head.toLowerCase() === prefix.toLowerCase() : head === prefix)) continue;
+      path = path.slice(prefix.length);
+    } else {
+      const parts = rest.split("\0");
+      if (parts.length < 2 || !/^\d+$/.test(parts[0])) continue;
+      no = Number(parts[0]);
+      hit = parts.length >= 3;
+      text = hit ? parts.slice(2).join("\0") : parts[1];
+    }
+    try {
+      relativePath(q.root, path);
+    } catch {
+      continue;
+    }
+    const segments = path.split("/");
+    if (!q.pattern.test(path) || segments.slice(0, -1).some((seg) => q.skipped.includes(seg))) continue;
+    let file = files.get(path);
+    if (!file) files.set(path, (file = new Map()));
+    file.set(no, { text: text.slice(0, 500), hit });
+  }
+  const matches: SearchMatch[] = [];
+  let truncated = clipped;
+  for (const path of [...files.keys()].sort()) {
+    const file = files.get(path)!;
+    for (const no of [...file.keys()].sort((x, y) => x - y)) {
+      if (!file.get(no)!.hit) continue;
+      if (matches.length >= MAX_MATCHES) {
+        truncated = true;
+        break;
+      }
+      const hit: SearchMatch = { path, line: no, text: file.get(no)!.text };
+      if (q.context > 0) {
+        hit.before = [];
+        for (let n = Math.max(1, no - q.context); n < no; n++) if (file.has(n)) hit.before.push(file.get(n)!.text);
+        hit.after = [];
+        for (let n = no + 1; n <= no + q.context && file.has(n); n++) hit.after.push(file.get(n)!.text);
+      }
+      matches.push(hit);
+    }
+    if (truncated && matches.length >= MAX_MATCHES) break;
+  }
+  return { matches, truncated };
+}
 
 function ownPadDir(profile: Profile): string | null {
   const tabId = profile.ownTab?.id || profile.identity?.tabId;
@@ -175,24 +328,51 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
   if (name === "glob" || name === "search") {
     const rawPattern = a.pattern || "**/*";
     const pattern = globPattern(rawPattern);
-    const root = yield* host.io.fs.canonicalPath(profile.root);
+    if (name === "search" && (!a.text || a.text.length > 4096)) throw new Error("invalid search text");
+    const budget = new IoBudget(IO_BUDGET);
+    const root = yield* budget.run(host.io.fs.canonicalPath(profile.root));
     if (!root) throw new Error("root unavailable or denied by host");
     const normRoot = root.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").replace(/\/+$/, "");
-    const SKIP_DIRS = new Set(["node_modules", ".git", "target", "dist", ".next", ".turbo", ".venv", "__pycache__"]);
+    const skipped = SKIP_DIRS.filter((dir) => !rawPattern.includes(dir));
+    if (name === "search") {
+      // One subprocess continuation instead of a directory walk plus a read per file.
+      const query: SearchQuery = {
+        text: a.text,
+        regex: a.regex === true,
+        ci: a.case_insensitive === true,
+        context: typeof a.context === "number" ? Math.max(0, Math.min(5, a.context)) : 0,
+        rawPattern,
+        pattern,
+        skipped,
+        root,
+        normRoot,
+        timeoutMs: Math.max(1000, Math.min(SEARCH_TIMEOUT_MS, deadline - host.unixNowMs())),
+      };
+      for (const backend of ["rg", "git"] as const) {
+        const found = yield* budget.run(searchWith(backend, query));
+        if (found) return found;
+      }
+    }
     const maxDepth = rawPattern.includes("**") ? 8 : Math.min(8, rawPattern.split("/").length - 1);
     const files: string[] = [];
     const queue = [{ path: root, depth: 0 }];
     let visited = 0;
     let budgetExceeded = false;
+    // A search walk leaves most of the budget for confined reads; a glob walk may spend all of it.
+    const walkLimit = name === "glob" ? IO_BUDGET : SEARCH_WALK_BUDGET;
     while (queue.length && !budgetExceeded) {
+      if (budget.used >= walkLimit) {
+        budgetExceeded = true;
+        break;
+      }
       const dir = queue.shift()!;
-      const entries = yield* host.io.fs.readDir(dir.path);
+      const entries = yield* budget.run(host.io.fs.readDir(dir.path));
       if (!Array.isArray(entries)) continue;
       for (const entry of entries.sort((x, y) => x.path.localeCompare(y.path))) {
         const normEntry = entry.path.replace(/^\\\\\?\\/, "").replace(/\\/g, "/");
         const rel = normEntry.startsWith(`${normRoot}/`) ? normEntry.slice(normRoot.length + 1) : normEntry.slice(normRoot.length + 1);
         const seg = entry.name || rel.split("/").pop() || "";
-        if (entry.isDir && SKIP_DIRS.has(seg) && !rawPattern.includes(seg)) continue;
+        if (entry.isDir && skipped.includes(seg)) continue;
         if (++visited > 2000) {
           budgetExceeded = true;
           break;
@@ -207,7 +387,6 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
       }
     }
     if (name === "glob") return { files: files.sort().slice(0, 200), truncated: budgetExceeded || files.length > 200 };
-    if (!a.text || a.text.length > 4096) throw new Error("invalid search text");
     const useRegex = a.regex === true;
     const ci = a.case_insensitive === true;
     const ctxLines = typeof a.context === "number" ? Math.max(0, Math.min(5, a.context)) : 0;
@@ -228,9 +407,11 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
     }
     const matches: { path: string; line: number; text: string; before?: string[]; after?: string[] }[] = [];
     for (const file of files.sort()) {
+      // Worst case for one confined read: root, a canonical + symlink check per segment, the read itself.
+      if (budget.left() < 2 * file.split("/").length + 2) return { matches, truncated: true };
       let content: string;
       try {
-        content = yield* read(yield* confinedPath(profile, file));
+        content = yield* budget.run(read(yield* budget.run(confinedPath(profile, file))));
       } catch {
         continue;
       }
@@ -251,7 +432,7 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
         }
       }
     }
-    return { matches, truncated: false };
+    return { matches, truncated: budgetExceeded };
   }
   throw new Error(`unknown tool: ${name}`);
 }
