@@ -24,7 +24,7 @@ __export(plugin_exports, {
 });
 module.exports = __toCommonJS(plugin_exports);
 
-// ../../../codeterm-plugins/node_modules/@codeterm/plugin-sdk/src/ioPrograms.ts
+// ../../../codeterm/codeterm/packages/plugin-sdk/src/ioPrograms.ts
 function* ioValue(request2) {
   return yield request2;
 }
@@ -4195,6 +4195,172 @@ function nativeOutcome(name, raw) {
 
 // src/runtime.ts
 var MAX_FILE = 128 * 1024;
+var IO_BUDGET = 160;
+var SEARCH_WALK_BUDGET = 64;
+var SEARCH_TIMEOUT_MS = 3e4;
+var MAX_MATCHES = 200;
+var SKIP_DIRS = ["node_modules", ".git", "target", "dist", ".next", ".turbo", ".venv", "__pycache__"];
+var IoBudget = class {
+  constructor(limit) {
+    this.limit = limit;
+    this.used = 0;
+  }
+  left() {
+    return this.limit - this.used;
+  }
+  *run(steps) {
+    let next = steps.next();
+    while (!next.done) {
+      this.used++;
+      let reply;
+      try {
+        reply = yield next.value;
+      } catch (error) {
+        next = steps.throw(error);
+        continue;
+      }
+      next = steps.next(reply);
+    }
+    return next.value;
+  }
+};
+function searchArgs(backend, q) {
+  const mode = q.regex ? [] : ["-F"];
+  const ci = q.ci ? ["-i"] : [];
+  const context = q.context ? ["-C", String(q.context)] : [];
+  if (backend === "rg") {
+    const globs = [
+      ...q.rawPattern === "**/*" ? [] : ["-g", q.rawPattern],
+      ...q.skipped.flatMap((dir) => ["-g", `!${dir}/`])
+    ];
+    return [
+      "--no-config",
+      "--null",
+      "--line-number",
+      "--column",
+      "--no-heading",
+      "--color",
+      "never",
+      "--hidden",
+      "--max-filesize",
+      `${MAX_FILE / 1024}K`,
+      "--max-columns",
+      "500",
+      "--max-columns-preview",
+      "--max-count",
+      String(MAX_MATCHES),
+      ...mode,
+      ...ci,
+      ...context,
+      ...globs,
+      "-e",
+      q.text,
+      "--",
+      q.normRoot
+    ];
+  }
+  return [
+    "-c",
+    "core.quotepath=off",
+    "-C",
+    q.normRoot,
+    "grep",
+    "-z",
+    "-n",
+    "--column",
+    "-I",
+    "--untracked",
+    "--no-color",
+    ...q.regex ? ["-E"] : mode,
+    ...ci,
+    ...context,
+    "-e",
+    q.text,
+    "--",
+    `:(glob)${q.rawPattern}`
+  ];
+}
+function* searchWith(backend, q) {
+  let res;
+  try {
+    res = yield* host.io.exec({ bin: backend, args: searchArgs(backend, q), timeoutMs: q.timeoutMs });
+  } catch {
+    return null;
+  }
+  if (!res || typeof res.code !== "number") return null;
+  const clipped = Boolean(res.outputTooLarge || res.truncated);
+  if (res.error && !clipped) return null;
+  const stdout = res.stdout || "";
+  if (backend === "git" && res.code !== 0 && res.code !== 1) return null;
+  if (backend === "rg" && res.code !== 0 && res.code !== 1 && !stdout.trim()) {
+    const detail = (res.stderr || "").trim().split(/\r?\n/)[0] || `exit ${res.code}`;
+    throw new Error(`search failed: ${detail.slice(0, 300)}`);
+  }
+  const windows = host.platform() === "windows";
+  const prefix = `${q.normRoot}/`;
+  const files = /* @__PURE__ */ new Map();
+  const lines = stdout.split("\n");
+  if (clipped && !stdout.endsWith("\n")) lines.pop();
+  for (const raw of lines) {
+    const line2 = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    const cut = line2.indexOf("\0");
+    if (cut < 0) continue;
+    let path = line2.slice(0, cut);
+    const rest = line2.slice(cut + 1);
+    let no;
+    let text;
+    let hit;
+    if (backend === "rg") {
+      const m = /^(\d+):\d+:/.exec(rest) || /^(\d+)-/.exec(rest);
+      if (!m) continue;
+      no = Number(m[1]);
+      text = rest.slice(m[0].length);
+      hit = m[0].endsWith(":");
+      if (windows) path = path.replace(/\\/g, "/");
+      const head = path.slice(0, prefix.length);
+      if (!(windows ? head.toLowerCase() === prefix.toLowerCase() : head === prefix)) continue;
+      path = path.slice(prefix.length);
+    } else {
+      const parts = rest.split("\0");
+      if (parts.length < 2 || !/^\d+$/.test(parts[0])) continue;
+      no = Number(parts[0]);
+      hit = parts.length >= 3;
+      text = hit ? parts.slice(2).join("\0") : parts[1];
+    }
+    try {
+      relativePath(q.root, path);
+    } catch {
+      continue;
+    }
+    const segments = path.split("/");
+    if (!q.pattern.test(path) || segments.slice(0, -1).some((seg) => q.skipped.includes(seg))) continue;
+    let file = files.get(path);
+    if (!file) files.set(path, file = /* @__PURE__ */ new Map());
+    file.set(no, { text: text.slice(0, 500), hit });
+  }
+  const matches = [];
+  let truncated = clipped;
+  for (const path of [...files.keys()].sort()) {
+    const file = files.get(path);
+    for (const no of [...file.keys()].sort((x, y) => x - y)) {
+      if (!file.get(no).hit) continue;
+      if (matches.length >= MAX_MATCHES) {
+        truncated = true;
+        break;
+      }
+      const hit = { path, line: no, text: file.get(no).text };
+      if (q.context > 0) {
+        hit.before = [];
+        for (let n = Math.max(1, no - q.context); n < no; n++) if (file.has(n)) hit.before.push(file.get(n).text);
+        hit.after = [];
+        for (let n = no + 1; n <= no + q.context && file.has(n); n++) hit.after.push(file.get(n).text);
+      }
+      matches.push(hit);
+    }
+    if (truncated && matches.length >= MAX_MATCHES) break;
+  }
+  return { matches, truncated };
+}
 function ownPadDir(profile) {
   const tabId = profile.ownTab?.id || profile.identity?.tabId;
   if (!tabId || !/^[A-Za-z0-9_-]{4,64}$/.test(tabId)) return null;
@@ -4351,24 +4517,49 @@ function* execute(profile, name, raw, deadline) {
   if (name === "glob" || name === "search") {
     const rawPattern = a.pattern || "**/*";
     const pattern = globPattern(rawPattern);
-    const root = yield* host.io.fs.canonicalPath(profile.root);
+    if (name === "search" && (!a.text || a.text.length > 4096)) throw new Error("invalid search text");
+    const budget = new IoBudget(IO_BUDGET);
+    const root = yield* budget.run(host.io.fs.canonicalPath(profile.root));
     if (!root) throw new Error("root unavailable or denied by host");
     const normRoot = root.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").replace(/\/+$/, "");
-    const SKIP_DIRS = /* @__PURE__ */ new Set(["node_modules", ".git", "target", "dist", ".next", ".turbo", ".venv", "__pycache__"]);
+    const skipped = SKIP_DIRS.filter((dir) => !rawPattern.includes(dir));
+    if (name === "search") {
+      const query = {
+        text: a.text,
+        regex: a.regex === true,
+        ci: a.case_insensitive === true,
+        context: typeof a.context === "number" ? Math.max(0, Math.min(5, a.context)) : 0,
+        rawPattern,
+        pattern,
+        skipped,
+        root,
+        normRoot,
+        timeoutMs: Math.max(1e3, Math.min(SEARCH_TIMEOUT_MS, deadline - host.unixNowMs()))
+      };
+      for (const backend of ["rg", "git"]) {
+        const found = yield* budget.run(searchWith(backend, query));
+        if (found) return found;
+      }
+    }
     const maxDepth = rawPattern.includes("**") ? 8 : Math.min(8, rawPattern.split("/").length - 1);
     const files = [];
     const queue = [{ path: root, depth: 0 }];
     let visited = 0;
     let budgetExceeded = false;
+    const walkLimit = name === "glob" ? IO_BUDGET : SEARCH_WALK_BUDGET;
     while (queue.length && !budgetExceeded) {
+      if (budget.used >= walkLimit) {
+        budgetExceeded = true;
+        break;
+      }
       const dir = queue.shift();
-      const entries = yield* host.io.fs.readDir(dir.path);
+      const entries = yield* budget.run(host.io.fs.readDir(dir.path));
       if (!Array.isArray(entries)) continue;
       for (const entry of entries.sort((x, y) => x.path.localeCompare(y.path))) {
         const normEntry = entry.path.replace(/^\\\\\?\\/, "").replace(/\\/g, "/");
         const rel = normEntry.startsWith(`${normRoot}/`) ? normEntry.slice(normRoot.length + 1) : normEntry.slice(normRoot.length + 1);
         const seg = entry.name || rel.split("/").pop() || "";
-        if (entry.isDir && SKIP_DIRS.has(seg) && !rawPattern.includes(seg)) continue;
+        if (entry.isDir && skipped.includes(seg)) continue;
         if (++visited > 2e3) {
           budgetExceeded = true;
           break;
@@ -4383,7 +4574,6 @@ function* execute(profile, name, raw, deadline) {
       }
     }
     if (name === "glob") return { files: files.sort().slice(0, 200), truncated: budgetExceeded || files.length > 200 };
-    if (!a.text || a.text.length > 4096) throw new Error("invalid search text");
     const useRegex = a.regex === true;
     const ci = a.case_insensitive === true;
     const ctxLines = typeof a.context === "number" ? Math.max(0, Math.min(5, a.context)) : 0;
@@ -4404,9 +4594,10 @@ function* execute(profile, name, raw, deadline) {
     }
     const matches = [];
     for (const file of files.sort()) {
+      if (budget.left() < 2 * file.split("/").length + 2) return { matches, truncated: true };
       let content;
       try {
-        content = yield* read(yield* confinedPath(profile, file));
+        content = yield* budget.run(read(yield* budget.run(confinedPath(profile, file))));
       } catch {
         continue;
       }
@@ -4427,7 +4618,7 @@ function* execute(profile, name, raw, deadline) {
         }
       }
     }
-    return { matches, truncated: false };
+    return { matches, truncated: budgetExceeded };
   }
   throw new Error(`unknown tool: ${name}`);
 }
@@ -5298,6 +5489,15 @@ function poll(id, cursor) {
   if (!Number.isInteger(index) || index < 0 || index > s.revision) throw new Error("invalid cursor");
   return { messages: s.rows.filter((_, i) => s.revisions[i] > index), cursor: String(s.revision), done: s.done };
 }
+function* cancelTurn(id) {
+  const s = session(id);
+  if (s.frozen) return { cancelled: false };
+  if (s.done && !s.execution && !s.request) return { cancelled: false };
+  if (s.execution) resolveToolCallStatus(s, s.execution.call.id, "unknown");
+  for (const queued of s.calls) resolveToolCallStatus(s, queued.id, "abandoned");
+  yield* stop(s, "Turn cancelled by owner.", true);
+  return { cancelled: true };
+}
 function* close(id) {
   const s = session(id);
   if (s.frozen) yield* cancel(s);
@@ -5901,6 +6101,7 @@ var plugin_default = defineProviderIo({
   sendMessage: send,
   pump,
   poll,
+  cancelTurn,
   closeSession: close,
   sessionInfo: info,
   completedUsage,

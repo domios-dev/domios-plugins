@@ -144,6 +144,7 @@ export default defineProviderIo({
   sendMessage: harness.send,
   pump: harness.pump,
   poll: harness.poll,
+  cancelTurn: harness.cancelTurn,
   closeSession: harness.close,
   sessionInfo: harness.info,
   completedUsage: harness.completedUsage,

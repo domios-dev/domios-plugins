@@ -834,6 +834,22 @@ export function poll(id: string, cursor?: string | null) {
   return { messages: s.rows.filter((_, i) => s.revisions[i] > index), cursor: String(s.revision), done: s.done };
 }
 
+/**
+ * The owner's Stop: closes an in-flight model stream or running process, marks the turn stopped and
+ * persists it, leaving the session open and idle. A turn whose boundary consume has an unknown durable
+ * outcome (frozen) is not rewritten: only `inboundBoundaryStatus` may settle it.
+ */
+export function* cancelTurn(id: string): HostIoSteps<{ cancelled: boolean }> {
+  const s = session(id);
+  if (s.frozen) return { cancelled: false };
+  if (s.done && !s.execution && !s.request) return { cancelled: false };
+  // No row stays live: the killed process's outcome is unknown, queued calls never ran.
+  if (s.execution) resolveToolCallStatus(s, s.execution.call.id, "unknown");
+  for (const queued of s.calls) resolveToolCallStatus(s, queued.id, "abandoned");
+  yield* stop(s, "Turn cancelled by owner.", true);
+  return { cancelled: true };
+}
+
 export function* close(id: string): HostIoSteps<void> {
   const s = session(id);
   if (s.frozen) yield* cancel(s);

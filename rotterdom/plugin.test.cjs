@@ -918,3 +918,125 @@ test('history persists as an append-only JSONL log: saves append delta lines and
  assert.equal(recovered.turns.at(-1).content,'after crash');
  assert.equal(historySegments(f,id).some(raw=>raw.includes('"con\n')||raw.includes('"con{')),false);
 });
+function countContinuations(f) {
+ const io=f.host.io,run=io.run,counts=[];
+ io.run=steps=>{let n=0;const counted=(function*(){let r=steps.next();while(!r.done){n++;let v;try{v=yield r.value}catch(e){r=steps.throw(e);continue}r=steps.next(v)}return r.value})();try{return run(counted)}finally{counts.push(n)}};
+ return counts;
+}
+function withExec(f,handler) {
+ const old=f.host.exec,calls=[];
+ const exec=json=>{const opts=JSON.parse(json);calls.push(opts);return handler(opts)};
+ f.host.exec=Object.assign(exec,{start:old.start,poll:old.poll,close:old.close});
+ return calls;
+}
+function toolResult(p,id,toolId) {return JSON.parse(p.poll(id).messages.find(m=>m.type==='tool_result'&&m.toolId===toolId).toolResult)}
+function runSearch(f,id,args) {
+ f.config.profiles[0]; const p=f.plugin;openChat(p,id,'coding');p.sendMessage(id,'find it');
+ for(let i=0;i<6&&!p.poll(id).done;i++)p.pump(id);
+ assert.equal(p.poll(id).done,true);
+ return toolResult(p,id,'s');
+}
+test('cancelTurn stops an in-flight stream or running process cleanly and is a no-op when idle',()=>{
+ const f=fixture([reply('',[call('sh','shell',{command:'sleep 100',description:'wait'}),call('q','read_file',{path:'a.txt'})]),reply('after')]);
+ const closedStreams=[],closedJobs=[];
+ f.host.fetch.streamClose=j=>closedStreams.push(j);
+ f.host.exec.start=()=>({jobId:'long'});f.host.exec.poll=()=>({done:false});f.host.exec.close=j=>closedJobs.push(j);
+ const p=f.plugin;openChat(p,'stop','coding');
+ assert.deepEqual({...p.cancelTurn('stop')},{cancelled:false});
+ assert.throws(()=>p.cancelTurn('foreign'),/not open/);
+ // An in-flight model stream is closed and the turn ends with a stop-reason row.
+ p.sendMessage('stop','first');
+ assert.deepEqual({...p.cancelTurn('stop')},{cancelled:true});
+ assert.deepEqual(closedStreams,['0']);
+ let polled=p.poll('stop');
+ assert.equal(polled.done,true);
+ assert.deepEqual({type:polled.messages.at(-1).type,content:polled.messages.at(-1).content,systemSubtype:polled.messages.at(-1).systemSubtype},
+  {type:'system',content:'Turn cancelled by owner.',systemSubtype:'turn_stop_reason'});
+ assert.deepEqual({...p.cancelTurn('stop')},{cancelled:false});
+ // A running process is killed; its row's outcome is unknown and the queued call never ran.
+ p.sendMessage('stop','second');
+ for(let i=0;i<3;i++)p.pump('stop');
+ assert.equal(p.poll('stop').messages.find(m=>m.type==='tool_call'&&m.toolId==='sh').toolStatus,'running');
+ assert.deepEqual({...p.cancelTurn('stop')},{cancelled:true});
+ assert.deepEqual(closedJobs,['long']);
+ polled=p.poll('stop');
+ assert.equal(polled.done,true);
+ assert.equal(polled.messages.find(m=>m.type==='tool_call'&&m.toolId==='sh').toolStatus,'unknown');
+ assert.equal(polled.messages.find(m=>m.type==='tool_call'&&m.toolId==='q').toolStatus,'abandoned');
+ assert.equal(polled.messages.at(-1).content,'Turn cancelled by owner.');
+ // The stop is persisted: both calls are answered as unconfirmed and never replay; the session stays usable.
+ const stored=storedHistory(f,'stop');
+ for(const id of ['sh','q'])assert.match(stored.turns.find(t=>t.role==='tool'&&t.toolCallId===id).content,/never replayed/);
+ p.pump('stop');
+ assert.deepEqual(closedJobs,['long']);
+ p.sendMessage('stop','third');p.pump('stop');
+ assert.equal(p.poll('stop').messages.at(-1).content,'after');
+ p.closeSession('stop');openChat(p,'stop','coding');
+ assert.equal(p.poll('stop').done,true);
+});
+test('search runs rg once over the root: glob, skip dirs, context, case and literal flags, 200-match cap',()=>{
+ const f=fixture([reply('',[call('s','search',{text:'Alpha',pattern:'src/**',case_insensitive:true,context:1})]),reply('done')]);
+ const counts=countContinuations(f);let readDirs=0;f.host.fs.readDir=()=>{readDirs++;return []};
+ const many=Array.from({length:230},(_,i)=>`/project/src/many.ts\u0000${i+1}:1:alpha ${i}`).join('\n');
+ const calls=withExec(f,opts=>opts.bin==='rg'?{code:0,stdout:[
+  '/project/src/b.ts\u00002-before','/project/src/b.ts\u00003:6:beta alpha','/project/src/b.ts\u00004:1:alpha again','/project/src/b.ts\u00005-after','--',
+  '/project/src/a.ts\u00001:3:x Alpha','/project/node_modules/m.js\u00001:1:alpha','/project/docs/c.md\u00001:1:alpha',many,''].join('\n'),stderr:''}:{error:'unexpected'});
+ const out=runSearch(f,'rg','s');
+ assert.equal(calls.length,1);
+ assert.equal(calls[0].bin,'rg');
+ const args=calls[0].args;
+ assert.deepEqual(args.slice(-4),['-e','Alpha','--','/project']);
+ for(const flag of ['-F','-i','--null','--hidden','--no-config'])assert.ok(args.includes(flag),flag);
+ assert.deepEqual(args.slice(args.indexOf('-C'),args.indexOf('-C')+2),['-C','1']);
+ assert.deepEqual(args.slice(args.indexOf('-g'),args.indexOf('-g')+2),['-g','src/**']);
+ assert.ok(args.includes('!node_modules/'));
+ assert.equal(readDirs,0);
+ assert.equal(out.truncated,true);
+ assert.equal(out.matches.length,200);
+ assert.deepEqual(out.matches.slice(0,3),[
+  {path:'src/a.ts',line:1,text:'x Alpha',before:[],after:[]},
+  {path:'src/b.ts',line:3,text:'beta alpha',before:['before'],after:['alpha again']},
+  {path:'src/b.ts',line:4,text:'alpha again',before:['beta alpha'],after:['after']},
+ ]);
+ assert.equal(out.matches.some(m=>m.path.includes('node_modules')||m.path.startsWith('docs/')),false);
+ assert.ok(Math.max(...counts)<40,`max continuations ${Math.max(...counts)}`);
+});
+test('search falls back to git grep, keeps clipped output whole, and surfaces real rg errors',()=>{
+ const f=fixture([reply('',[call('s','search',{text:'a+',regex:true,context:1})]),reply('done')]);
+ const calls=withExec(f,opts=>opts.bin==='rg'?{error:'program not found'}:{code:0,stdout:'src/a.ts\u00001\u00003\u0000x aa\nsrc/a.ts\u00002\u0000next\nsrc/b.ts\u00007\u00001\u0000aa\nsrc/b.ts\u00008\u00001\u0000par',truncated:true,outputTooLarge:{stream:'stdout',limitBytes:131072,actualBytes:200000},error:'output_too_large'});
+ const out=runSearch(f,'git','s');
+ assert.deepEqual(calls.map(c=>c.bin),['rg','git']);
+ assert.deepEqual(calls[1].args.slice(0,5),['-c','core.quotepath=off','-C','/project','grep']);
+ assert.ok(calls[1].args.includes('-E')&&!calls[1].args.includes('-F'));
+ assert.equal(calls[1].args.at(-1),':(glob)**/*');
+ assert.equal(out.truncated,true);
+ assert.deepEqual(out.matches,[{path:'src/a.ts',line:1,text:'x aa',before:[],after:['next']},{path:'src/b.ts',line:7,text:'aa',before:[],after:[]}]);
+ const bad=fixture([reply('',[call('s','search',{text:'(',regex:true})]),reply('done')]);
+ withExec(bad,()=>({code:2,stdout:'',stderr:'regex parse error:\n    (\n    ^'}));
+ assert.deepEqual(runSearch(bad,'bad','s'),{error:'Error: search failed: regex parse error:'});
+});
+test('without rg or git, search and glob walk a bounded I/O budget and stay far below 256 continuations',()=>{
+ const f=fixture([reply('',[call('s','search',{text:'needle'})]),reply('',[call('g','glob',{pattern:'**/*.ts'})]),reply('done')]);
+ const counts=countContinuations(f);let reads=0;
+ withExec(f,()=>({error:'program not found'}));
+ const dirs=Array.from({length:300},(_,i)=>`d${String(i).padStart(3,'0')}`);
+ for(const d of dirs){f.files.set(`/project/${d}`,'');for(let j=0;j<30;j++)f.files.set(`/project/${d}/f${j}.ts`,d==='d000'&&j===0?'a\nneedle here\n':'nothing\n')}
+ f.host.fs.readDir=p=>{
+  if(p==='/project')return dirs.map(d=>({name:d,path:`/project/${d}`,isDir:true,isFile:false}));
+  const d=p.slice('/project/'.length);
+  return Array.from({length:30},(_,j)=>({name:`f${j}.ts`,path:`${p}/f${j}.ts`,isDir:false,isFile:true}));
+ };
+ const head=f.host.readFileHead;f.host.readFileHead=(p,n)=>{if(p.endsWith('.ts'))reads++;return head(p,n)};
+ const p=f.plugin;openChat(p,'walk','coding');p.sendMessage('walk','find');
+ for(let i=0;i<8&&!p.poll('walk').done;i++)p.pump('walk');
+ assert.equal(p.poll('walk').done,true);
+ const searched=toolResult(p,'walk','s');
+ assert.equal(searched.truncated,true);
+ assert.deepEqual(searched.matches,[{path:'d000/f0.ts',line:2,text:'needle here'}]);
+ assert.ok(reads>0&&reads<40,`${reads} file reads`);
+ const globbed=toolResult(p,'walk','g');
+ assert.equal(globbed.truncated,true);
+ assert.equal(globbed.files.length,200);
+ assert.ok(Math.max(...counts)<256,`max continuations ${Math.max(...counts)}`);
+ assert.ok(Math.max(...counts)<=160+60,`max continuations ${Math.max(...counts)}`);
+});
