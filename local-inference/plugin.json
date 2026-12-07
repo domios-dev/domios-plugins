@@ -1,0 +1,63 @@
+{
+  "license": "MIT",
+  "id": "local-inference",
+  "version": "0.1.0",
+  "minCodeterm": "1.24.0",
+  "hostApi": 2,
+  "hostIoJobs": true,
+  "displayName": "Llama",
+  "description": "Monitor GPU VRAM and active Ollama or llama-server models from the titlebar tray, manage model lifecycle, and check engine updates.",
+  "entry": "plugin.js",
+  "readme": "README.md",
+  "icon": "icon.svg",
+  "settingsSchema": "settings.schema.json",
+  "capabilities": {
+    "titlebarTray": true
+  },
+  "agentVerbs": [
+    "status",
+    "vram",
+    "models",
+    "start <name>",
+    "stop <name>",
+    "unload <name>",
+    "check-updates"
+  ],
+  "agentReadOnlyVerbs": [
+    "status",
+    "vram",
+    "models",
+    "check-updates"
+  ],
+  "agentKeywords": [
+    "local-inference",
+    "vram",
+    "gpu",
+    "ollama",
+    "llama-server",
+    "llama.cpp",
+    "qwen4",
+    "models"
+  ],
+  "permissions": {
+    "agentCommands": true,
+    "network": {
+      "allow": [
+        "127.0.0.1",
+        "localhost",
+        "[::1]",
+        "api.github.com"
+      ]
+    },
+    "subprocess": {
+      "allow": [
+        "nvidia-smi",
+        "ollama",
+        "llama-server",
+        "powershell",
+        "sh"
+      ]
+    }
+  },
+  "configHelp": "Inspect GPU VRAM and loaded models with `domios plugin local-inference status|vram|models` before launching a large local model. Configure `ollamaUrl` (default http://127.0.0.1:11434) and `llamaServers` entries (name, url e.g. http://127.0.0.1:18084, optional launcher e.g. C:/Developer/local-ai/Start-Qwen4.ps1, optional contextSize). For Tailnet endpoints (100.x.y.z or *.ts.net), grant the exact host in Domios plugin network permissions. When tuning llama.cpp (e.g. Qwen4 35B-A3B), set `--ctx-size`, `--cache-type-k`/`--cache-type-v` (`q4_0` or `q8_0`), `--flash-attn on`, and `--reasoning-budget` to fit available VRAM. Register running OpenAI-compatible servers for Rotterdom or OpenCode with `echo local | domios model-provider add --name qwen4 --kind openai-compatible --base-url http://127.0.0.1:18084/v1 --secret local-qwen4`. Check engine releases with `domios plugin local-inference check-updates`."
+}

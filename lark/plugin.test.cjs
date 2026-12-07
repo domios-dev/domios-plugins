@@ -1,33 +1,36 @@
-require("../scripts/host-io-fixture.cjs").installTestHostIo();
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { attachHostIo } = require("../scripts/host-io-fixture.cjs");
 
 const calls = [];
 let granted = false;
 const batteryReport = [0x55, 0xbb, 0xdd, 0x10, 0x80, 0, 9, 0, 1, 0, 97, 0, 0, 0, 4, 0, ...Array(48).fill(0)];
 let status = { granted: false, enabled: false, devicesSelected: false, available: false, captureActive: false };
-const sandbox = {
-  module: { exports: {} },
-  host: {
-    localRecording: {
-      status: () => status,
-      statusReport: () => batteryReport,
-      setEnabled(enabled) {
-        calls.push({ enabled });
-        if (!granted) throw new Error("local_recording_not_granted");
-        status.enabled = enabled;
-        return status;
-      },
-    },
-    receiverTarget: {
-      get: () => ({ tabId: "selected-tab" }),
-      clear: () => { calls.push({ clear: true }); return null; },
+const ioBackend = {
+  localRecording: {
+    status: () => status,
+    statusReport: () => batteryReport,
+    setEnabled(enabled) {
+      calls.push({ enabled });
+      if (!granted) throw new Error("local_recording_not_granted");
+      status.enabled = enabled;
+      return status;
     },
   },
+  receiverTarget: {
+    get: () => ({ tabId: "selected-tab" }),
+    clear: () => { calls.push({ clear: true }); return null; },
+  },
 };
-require("../scripts/host-io-fixture.cjs").attachHostIo(sandbox.host);
+const attachedHost = attachHostIo(ioBackend);
+// Expose ONLY host.io to the VM (no legacy sync host.localRecording / host.receiverTarget)
+// so tests prove lark works cleanly under hostApi 2 hostIoJobs=true confinement.
+const sandbox = {
+  module: { exports: {} },
+  host: { io: attachedHost.io },
+};
 vm.runInNewContext(fs.readFileSync(path.join(__dirname, "plugin.js"), "utf8"), sandbox);
 const plugin = sandbox.module.exports.default;
 const offered = { inputs: [{ inputId: "receiver", collectionId: "Col01" }],
@@ -62,7 +65,10 @@ const { button, ...trigger } = manifest.capabilities.localRecordingTrigger;
 assert.equal(button.pressUsage, 0xe9);
 assert.deepEqual(trigger,
   { vendorId: 0x3547, productId: 8, usagePage: 12, usage: 1 });
-assert.deepEqual(Object.keys(plugin), ["renderGlance", "statusBubble", "onAgentCommand", "viewCall"]);
+assert.deepEqual(Object.keys(plugin), ["renderGlance", "statusBubble", "trayStatus", "trayAction", "onAgentCommand", "viewCall"]);
+assert.equal(manifest.capabilities.titlebarTray, true);
+assert.equal(manifest.hostIoJobs, true);
+assert.equal(manifest.version, "0.1.4");
 status.granted = true; status.enabled = true; status.devicesSelected = true; status.available = true;
 assert.equal(plugin.statusBubble({tabId:"selected-tab"}).label, "LARK 97%");
 assert.equal(plugin.statusBubble({tabId:"foreign-tab"}), null);
@@ -110,12 +116,12 @@ assert.equal(plugin.onAgentCommand({ verb: "enable", args: [] }).error, "unsuppo
 assert.ok(plugin.onAgentCommand({ verb: "status", args: ["foreign-device"] }).error);
 assert.equal(plugin.onAgentCommand({ verb: "help", args: [] }).result.length > 0, true);
 status = completeStatus;
-const originalReport = sandbox.host.localRecording.statusReport;
-sandbox.host.localRecording.statusReport = () => ({ error: "receiver_status_unavailable" });
+const originalReport = ioBackend.localRecording.statusReport;
+ioBackend.localRecording.statusReport = () => ({ error: "receiver_status_unavailable" });
 assert.equal(plugin.viewCall("diagnostics").receiverReport.error, "receiver_status_unavailable");
 assert.equal(plugin.viewCall("diagnostics").batteries.length, 0);
 assert.equal(plugin.viewCall("connection").state, "connected");
-sandbox.host.localRecording.statusReport = originalReport;
+ioBackend.localRecording.statusReport = originalReport;
 const packageJson = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
 const channel = JSON.parse(fs.readFileSync(path.join(__dirname, "../channel.json"), "utf8"));
 assert.equal(manifest.version, packageJson.version);
@@ -134,4 +140,65 @@ assert.equal(rendered, 1);
 mountSandbox.module.exports.mountView({ getElementById() { return null; } }, () => rendered += 1);
 assert.equal(rendered, 1);
 assert.ok(fs.readFileSync(path.join(__dirname, "ui/index.html"), "utf8").includes('id="ct-root"'));
-console.log("lark plugin: 10 connection-state fixtures, diagnostic commands/report gating, release metadata and UI mount passed");
+
+// titlebarTray contract tests
+status = { ...completeStatus, captureActive: false };
+batteryReport[10] = 97;
+const trayConnected = plugin.trayStatus();
+assert.equal(trayConnected.visible, true);
+assert.equal(trayConnected.badge, "97%");
+assert.equal(trayConnected.tone, "ok");
+assert.equal(trayConnected.title, "LARK M2");
+assert.ok(trayConnected.metrics.some(m => m.label === "Status" && m.value === "Connected"));
+assert.ok(trayConnected.metrics.some(m => m.label === "Audio" && m.value === "Standby"));
+assert.equal(trayConnected.items.length, 2);
+assert.equal(trayConnected.items[1].title, "Microphone 2");
+assert.ok(trayConnected.items[1].detail.includes("97%"));
+assert.ok(!trayConnected.actions.some(a => a.label === "Disable LARK" || a.id === "clear-target"));
+assert.equal(trayConnected.actions.some(a => a.id === "refresh"), false);
+
+// Active capture state
+status = { ...completeStatus, captureActive: true };
+const trayRecording = plugin.trayStatus();
+assert.equal(trayRecording.badge, "REC");
+assert.equal(trayRecording.tone, "danger");
+assert.ok(trayRecording.metrics.some(m => m.label === "Audio" && m.value === "Capture active"));
+
+// Low battery warning
+status = { ...completeStatus, captureActive: false };
+batteryReport[10] = 12;
+assert.equal(plugin.trayStatus().tone, "warn");
+batteryReport[10] = 97;
+
+// Receiver not connected is a normal idle state (no warning badge/dot)
+status = { ...completeStatus, available: false };
+const trayNotConnected = plugin.trayStatus();
+assert.equal(trayNotConnected.badge, "");
+assert.equal(trayNotConnected.tone, "muted");
+// The state is said once (the Status fact); no duplicate receiver row, and the subtitle only explains.
+assert.equal(trayNotConnected.items.length, 0);
+assert.equal(trayNotConnected.metrics.find(m => m.label === "Status").value, "Not connected");
+assert.ok(!trayNotConnected.subtitle.startsWith("Not connected"));
+status = { ...completeStatus, captureActive: false };
+
+// Quick toggle disables then enables LARK cleanly
+const callsBeforeToggle = calls.length;
+const afterDisable = plugin.trayAction("toggle");
+assert.equal(status.enabled, false);
+assert.equal(afterDisable.badge, "Off");
+assert.equal(afterDisable.tone, "muted");
+assert.ok(afterDisable.actions.some(a => a.id === "toggle" && a.label === "Enable LARK"));
+
+const afterEnable = plugin.trayAction("toggle");
+assert.equal(status.enabled, true);
+assert.equal(afterEnable.badge, "97%");
+assert.equal(calls.length, callsBeforeToggle + 2);
+
+// Clear target + refresh
+const afterClearTarget = plugin.trayAction("clear-target");
+assert.equal(calls.at(-1).clear, true);
+assert.ok(afterClearTarget.subtitle.includes("General Agent"));
+const afterRefresh = plugin.trayAction("refresh");
+assert.equal(afterRefresh.metrics.find(m => m.label === "Status").value, "Connected");
+
+console.log("lark plugin: 10 connection-state fixtures, titlebarTray, diagnostic commands/report gating, release metadata and UI mount passed");
