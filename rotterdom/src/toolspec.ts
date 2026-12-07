@@ -21,7 +21,7 @@ export interface ToolSpec {
 export const TOOL_SPECS: readonly ToolSpec[] = [
   {
     name: "shell",
-    description: "Run a shell command in the profile root (or root-relative cwd). Always pass a short description of what and why. Do not use shell for file reads/writes/edits inside the project root; use read_file, write_file, edit_file, glob, or search instead.",
+    description: "Run a shell command in the profile root (or root-relative cwd). Always pass a short description of what and why. Never use sleep, Start-Sleep, or polling loops to wait for other agents or replies — end your turn instead so Domios wakes you when they arrive. Do not use shell for file reads/writes/edits inside the project root; use read_file, write_file, edit_file, glob, or search instead.",
     required: ["command"],
     optional: ["description", "cwd", "timeout_ms"],
     types: { timeout_ms: "integer" },
@@ -66,7 +66,7 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
   { name: "blueprint_list", description: "List this caller's Blueprints.", required: [], effect: "read", domios: true },
   { name: "tab_read", description: "Read a profile-approved tab.", required: ["tab"], effect: "read", domios: true, target: "tabs" },
   { name: "tab_describe", description: "Describe a profile-approved tab.", required: ["tab", "description"], effect: "write", domios: true, target: "tabs" },
-  { name: "send", description: "Send a message to a profile-approved agent tab.", required: ["tab", "text"], effect: "write", domios: true, target: "tabs" },
+  { name: "send", description: "Send a message to a profile-approved agent tab. After sending, end your turn to wait for the reply — never sleep or poll.", required: ["tab", "text"], effect: "write", domios: true, target: "tabs" },
   { name: "plan_report", description: "Report to a profile-approved plan.", required: ["plan", "text"], effect: "write", domios: true, target: "plans" },
   { name: "report", description: "Report to this agent's assigned parent and task.", required: ["text"], effect: "write", domios: true },
   { name: "blueprint_input", description: "Submit text to a profile-approved Blueprint.", required: ["blueprint", "text"], effect: "write", domios: true, target: "blueprints" },
@@ -74,7 +74,7 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
   { name: "agent_list", description: "Read this caller's durable agent ledger.", required: [], effect: "read", domios: true },
   { name: "agent_inspect", description: "Inspect one approved agent tab.", required: ["tab"], effect: "read", domios: true, target: "tabs" },
   { name: "agent_compact", description: "Request compaction of an approved agent tab. Daemon authority still applies.", required: ["tab"], effect: "write", domios: true, target: "tabs" },
-  { name: "agent_spawn", description: "Spawn an approved provider in this caller's workspace with an exact task and description.", required: ["provider", "task", "description"], optional: ["model"], effect: "write", domios: true, target: "providers" },
+  { name: "agent_spawn", description: "Spawn an approved provider in this caller's workspace with an exact task and description. After spawning, end your turn — Domios delivers the worker's report into your next turn; never sleep or poll.", required: ["provider", "task", "description"], optional: ["model"], effect: "write", domios: true, target: "providers" },
   { name: "plan_get", description: "Read a profile-approved Domios plan.", required: ["plan"], effect: "read", domios: true, target: "plans" },
   { name: "mem_get", description: "Read one memory item available to this caller.", required: ["id"], effect: "read", domios: true },
   { name: "mem_save", description: "Save an explicitly requested fact or note in an approved memory area.", required: ["kind", "area", "title", "text"], effect: "write", domios: true, target: "memoryAreas", values: { kind: ["fact", "note"] } },

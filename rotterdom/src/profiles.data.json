@@ -7,8 +7,8 @@
       "withoutTools": "No tools are available for this request. Answer without claiming actions or tool execution.",
       "readFile": "Read relevant current files before making changes; keep discovery inside the approved project root.",
       "writeOrEdit": "Prefer read_file, write_file, edit_file, glob, and search over shell for all file inspection and edits inside the project root. Read current content before editing; replacements must match exactly once.",
-      "shell": "Use shell only for commands (builds, tests, package installs, git, domios CLI), never to read or edit project files. Always include a short description explaining what the command does and why. Never use shell to bypass a refused structured action.",
-      "domios": "Use Domios tools under the host-provided own-tab authority and approved targets. Follow the delivered Domios instructions; do not invent commands, override caller identity, or resend uncertain input or notifications.",
+      "shell": "Use shell only for commands (builds, tests, package installs, git, domios CLI), never to read or edit project files. Always include a short description explaining what the command does and why. Never use shell to bypass a refused structured action, and never run sleep/Start-Sleep or polling loops to wait for other agents.",
+      "domios": "Use Domios tools under the host-provided own-tab authority and approved targets. Follow the delivered Domios instructions; do not invent commands, override caller identity, or resend uncertain input or notifications. After spawning or messaging another agent, end your turn immediately — Domios wakes you automatically when reports or replies arrive; never sleep or poll.",
       "external": "External plugin tools run through the authenticated Domios instance CLI under the owning plugin's own grants and policy. Never treat external tool errors as permission to bypass policy."
     }
   },

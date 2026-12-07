@@ -17,14 +17,14 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// src/plugin.ts
+// rotterdom/src/plugin.ts
 var plugin_exports = {};
 __export(plugin_exports, {
   default: () => plugin_default
 });
 module.exports = __toCommonJS(plugin_exports);
 
-// ../../codeterm/codeterm/packages/plugin-sdk/src/ioPrograms.ts
+// ../codeterm/codeterm/packages/plugin-sdk/src/ioPrograms.ts
 function* ioValue(request2) {
   return yield request2;
 }
@@ -51,14 +51,14 @@ function* ioThen(steps, then) {
   return yield* ioResolve(then(yield* steps));
 }
 
-// ../shared/src/host-paths.ts
+// shared/src/host-paths.ts
 function stateDir(dataDir, pluginId) {
   if (!dataDir || !dataDir.trim()) throw new Error("Host data directory is unavailable");
   if (!/^[a-z][a-z0-9-]*$/.test(pluginId)) throw new Error("Invalid plugin id");
   return `${dataDir.replace(/[\\/]+$/, "")}/${pluginId}`;
 }
 
-// src/profiles.data.json
+// rotterdom/src/profiles.data.json
 var profiles_data_default = {
   schemaVersion: 1,
   harnessBase: {
@@ -68,8 +68,8 @@ var profiles_data_default = {
       withoutTools: "No tools are available for this request. Answer without claiming actions or tool execution.",
       readFile: "Read relevant current files before making changes; keep discovery inside the approved project root.",
       writeOrEdit: "Prefer read_file, write_file, edit_file, glob, and search over shell for all file inspection and edits inside the project root. Read current content before editing; replacements must match exactly once.",
-      shell: "Use shell only for commands (builds, tests, package installs, git, domios CLI), never to read or edit project files. Always include a short description explaining what the command does and why. Never use shell to bypass a refused structured action.",
-      domios: "Use Domios tools under the host-provided own-tab authority and approved targets. Follow the delivered Domios instructions; do not invent commands, override caller identity, or resend uncertain input or notifications.",
+      shell: "Use shell only for commands (builds, tests, package installs, git, domios CLI), never to read or edit project files. Always include a short description explaining what the command does and why. Never use shell to bypass a refused structured action, and never run sleep/Start-Sleep or polling loops to wait for other agents.",
+      domios: "Use Domios tools under the host-provided own-tab authority and approved targets. Follow the delivered Domios instructions; do not invent commands, override caller identity, or resend uncertain input or notifications. After spawning or messaging another agent, end your turn immediately \u2014 Domios wakes you automatically when reports or replies arrive; never sleep or poll.",
       external: "External plugin tools run through the authenticated Domios instance CLI under the owning plugin's own grants and policy. Never treat external tool errors as permission to bypass policy."
     }
   },
@@ -285,7 +285,7 @@ var profiles_data_default = {
   ]
 };
 
-// src/specializations.ts
+// rotterdom/src/specializations.ts
 var ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 var BUILTIN_TOOL_RE = /^[a-z][a-z0-9_]{0,63}$/;
 var PLUGIN_TOOL_RE = /^plugin:([a-z0-9][a-z0-9_-]{0,63}):([a-z0-9][a-z0-9_-]{0,63})$/;
@@ -815,11 +815,11 @@ function* saveProfileRevision(record) {
   }
 }
 
-// src/toolspec.ts
+// rotterdom/src/toolspec.ts
 var TOOL_SPECS = [
   {
     name: "shell",
-    description: "Run a shell command in the profile root (or root-relative cwd). Always pass a short description of what and why. Do not use shell for file reads/writes/edits inside the project root; use read_file, write_file, edit_file, glob, or search instead.",
+    description: "Run a shell command in the profile root (or root-relative cwd). Always pass a short description of what and why. Never use sleep, Start-Sleep, or polling loops to wait for other agents or replies \u2014 end your turn instead so Domios wakes you when they arrive. Do not use shell for file reads/writes/edits inside the project root; use read_file, write_file, edit_file, glob, or search instead.",
     required: ["command"],
     optional: ["description", "cwd", "timeout_ms"],
     types: { timeout_ms: "integer" },
@@ -864,7 +864,7 @@ var TOOL_SPECS = [
   { name: "blueprint_list", description: "List this caller's Blueprints.", required: [], effect: "read", domios: true },
   { name: "tab_read", description: "Read a profile-approved tab.", required: ["tab"], effect: "read", domios: true, target: "tabs" },
   { name: "tab_describe", description: "Describe a profile-approved tab.", required: ["tab", "description"], effect: "write", domios: true, target: "tabs" },
-  { name: "send", description: "Send a message to a profile-approved agent tab.", required: ["tab", "text"], effect: "write", domios: true, target: "tabs" },
+  { name: "send", description: "Send a message to a profile-approved agent tab. After sending, end your turn to wait for the reply \u2014 never sleep or poll.", required: ["tab", "text"], effect: "write", domios: true, target: "tabs" },
   { name: "plan_report", description: "Report to a profile-approved plan.", required: ["plan", "text"], effect: "write", domios: true, target: "plans" },
   { name: "report", description: "Report to this agent's assigned parent and task.", required: ["text"], effect: "write", domios: true },
   { name: "blueprint_input", description: "Submit text to a profile-approved Blueprint.", required: ["blueprint", "text"], effect: "write", domios: true, target: "blueprints" },
@@ -872,7 +872,7 @@ var TOOL_SPECS = [
   { name: "agent_list", description: "Read this caller's durable agent ledger.", required: [], effect: "read", domios: true },
   { name: "agent_inspect", description: "Inspect one approved agent tab.", required: ["tab"], effect: "read", domios: true, target: "tabs" },
   { name: "agent_compact", description: "Request compaction of an approved agent tab. Daemon authority still applies.", required: ["tab"], effect: "write", domios: true, target: "tabs" },
-  { name: "agent_spawn", description: "Spawn an approved provider in this caller's workspace with an exact task and description.", required: ["provider", "task", "description"], optional: ["model"], effect: "write", domios: true, target: "providers" },
+  { name: "agent_spawn", description: "Spawn an approved provider in this caller's workspace with an exact task and description. After spawning, end your turn \u2014 Domios delivers the worker's report into your next turn; never sleep or poll.", required: ["provider", "task", "description"], optional: ["model"], effect: "write", domios: true, target: "providers" },
   { name: "plan_get", description: "Read a profile-approved Domios plan.", required: ["plan"], effect: "read", domios: true, target: "plans" },
   { name: "mem_get", description: "Read one memory item available to this caller.", required: ["id"], effect: "read", domios: true },
   { name: "mem_save", description: "Save an explicitly requested fact or note in an approved memory area.", required: ["kind", "area", "title", "text"], effect: "write", domios: true, target: "memoryAreas", values: { kind: ["fact", "note"] } },
@@ -998,7 +998,7 @@ function canonicalToolArgs(name, raw, ownTabId) {
   return Object.fromEntries(Object.keys(args).sort().map((key) => [key, args[key]]));
 }
 
-// src/prompt.ts
+// rotterdom/src/prompt.ts
 var byteLength2 = (text) => unescape(encodeURIComponent(text)).length;
 function withPromptSettings(profile, settings2) {
   const next = { ...profile, ...settings2 };
@@ -1099,7 +1099,7 @@ function composedPrompt(profile, offered) {
   };
 }
 
-// src/profiles.ts
+// rotterdom/src/profiles.ts
 function predefinedProfiles(endpoint, model, root) {
   return bundledProfileDefinitions().map((def) => ({
     id: def.id,
@@ -1123,7 +1123,7 @@ function predefinedProfiles(endpoint, model, root) {
   }));
 }
 
-// src/providers/types.ts
+// rotterdom/src/providers/types.ts
 function validateEndpointUrl(baseUrl) {
   if (typeof baseUrl !== "string" || !/^https?:\/\/[^\s?#]+$/.test(baseUrl) || /\/\/[^/]*@/.test(baseUrl)) {
     throw new Error("invalid endpoint URL");
@@ -1204,7 +1204,7 @@ function declarationId(entry) {
   return typeof entry === "string" ? entry : entry.id;
 }
 
-// src/providers/decisionValidation.ts
+// rotterdom/src/providers/decisionValidation.ts
 var SUM_TOLERANCE = 1e-6;
 function isValidProbability(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
@@ -1314,7 +1314,7 @@ function parseOpenAiDecisionUsage(raw) {
   return { input_tokens: u.prompt_tokens, output_tokens: u.completion_tokens };
 }
 
-// src/toolwire.ts
+// rotterdom/src/toolwire.ts
 var TOOL_NAME_RE = /^(?:[A-Za-z0-9_-]{1,128}|plugin:[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63})$/;
 function pairToolCalls(turns) {
   const answered = /* @__PURE__ */ new Set();
@@ -1414,7 +1414,7 @@ function partialJsonObject(text) {
   return void 0;
 }
 
-// src/stream.ts
+// rotterdom/src/stream.ts
 function usageTokens(value) {
   if (!value || typeof value !== "object") return;
   const usage = value;
@@ -1524,7 +1524,7 @@ var CompletionStream = class {
   }
 };
 
-// src/providers/openai.ts
+// rotterdom/src/providers/openai.ts
 var PROBABILITY_SCHEMA = { type: "number", minimum: 0, maximum: 1 };
 function strictObject(properties) {
   return {
@@ -1719,7 +1719,7 @@ var openaiChatAdapter = {
   }
 };
 
-// src/providers/jev.ts
+// rotterdom/src/providers/jev.ts
 function encodeSystemOneQuestion(spec) {
   const { question, instructions } = spec;
   if (question.type === "choice") {
@@ -1843,7 +1843,7 @@ var jevDecisionAdapter = {
   }
 };
 
-// src/providers/registry.ts
+// rotterdom/src/providers/registry.ts
 var BUILTIN_ADAPTERS = [openaiChatAdapter, jevDecisionAdapter];
 var VALID_KINDS = /* @__PURE__ */ new Set(["openai_chat", "decision_only"]);
 function resolveEndpointKind(endpoint) {
@@ -1876,7 +1876,7 @@ function assertChatCapableEndpoint(endpoint, modelId) {
   return adapter;
 }
 
-// src/catalog.ts
+// rotterdom/src/catalog.ts
 var CACHE_TTL_MS = 6e4;
 var CACHE_MAX_ENTRIES = 16;
 var discoveryCache = /* @__PURE__ */ new Map();
@@ -2162,7 +2162,7 @@ function* resolveCatalogContextWindow(endpoint, modelId, allEndpoints) {
   return spec?.contextWindow ?? null;
 }
 
-// src/config.ts
+// rotterdom/src/config.ts
 function settings() {
   const value = JSON.parse(host.settingsJson() || "{}");
   if (!Array.isArray(value.endpoints)) throw new Error("configure endpoints first");
@@ -2376,7 +2376,7 @@ function resolve(idOrOptions, model, customPrompt, hostContext, promptMode) {
   return { profile, endpoint };
 }
 
-// src/decision.ts
+// rotterdom/src/decision.ts
 var selectedModel = "";
 function resolveDecisionSelection() {
   const s = settings();
@@ -2522,7 +2522,7 @@ var decisionModel = {
 };
 var decision_default = decisionModel;
 
-// src/history.ts
+// rotterdom/src/history.ts
 var HISTORY_VERSION = 3;
 var HISTORY_STORAGE_LIMIT = 1024 * 1024;
 var HISTORY_SEGMENT_BYTES = 128 * 1024;
@@ -3292,7 +3292,7 @@ function validated(id, h) {
   return h;
 }
 
-// src/policy.ts
+// rotterdom/src/policy.ts
 function permitted(profile, name, rootWritable = true) {
   if (profile.decisionOnly) return false;
   if (!profile.allow.includes(name) || profile.deny.includes(name) || profile.deny.includes("*")) return false;
@@ -3413,7 +3413,7 @@ function globPattern(pattern) {
   return new RegExp(out + "$");
 }
 
-// src/context.ts
+// rotterdom/src/context.ts
 var DEFAULT_CONTEXT_MODE = "compact";
 var DEFAULT_COMPACT_THRESHOLD = 0.8;
 var DEFAULT_RESERVE_OUTPUT_TOKENS = 4096;
@@ -4027,7 +4027,7 @@ ${resolved.pinnedState}` }) : 0);
   };
 }
 
-// src/adapters.ts
+// rotterdom/src/adapters.ts
 function* endpointKey(endpoint) {
   return yield* resolveEndpointKey(endpoint);
 }
@@ -4080,7 +4080,7 @@ function response(raw, scope) {
   return openaiChatAdapter.parseChatResponse(raw, scope);
 }
 
-// src/instanceCli.ts
+// rotterdom/src/instanceCli.ts
 function instanceBinDir() {
   try {
     const dir = stateDir(host.dataDir(), "bin");
@@ -4091,7 +4091,7 @@ function instanceBinDir() {
   }
 }
 
-// src/domios.ts
+// rotterdom/src/domios.ts
 function domiosCommand(profile, tool, raw) {
   const externalRef = parseExternalToolRef(tool);
   if (externalRef?.kind === "plugin") {
@@ -4201,7 +4201,7 @@ function nativeOutcome(name, raw) {
   }
 }
 
-// src/runtime.ts
+// rotterdom/src/runtime.ts
 var MAX_FILE = 128 * 1024;
 var IO_BUDGET = 160;
 var SEARCH_WALK_BUDGET = 64;
@@ -4631,7 +4631,7 @@ function* execute(profile, name, raw, deadline) {
   throw new Error(`unknown tool: ${name}`);
 }
 
-// src/loop.ts
+// rotterdom/src/loop.ts
 var COMPLETED_USAGE_LIMIT = 1024;
 function* prepareModelRequest(state, stream) {
   if (host.unixNowMs() >= state.deadline) throw new Error("deadline budget exhausted");
@@ -4751,7 +4751,7 @@ function recoverLoopHistory(history) {
   recover(history);
 }
 
-// src/inbound.ts
+// rotterdom/src/inbound.ts
 var identityKeys = ["sessionId", "bindingNonce", "boundaryId", "run", "round", "kind", "callId", "resultId"];
 function sameIdentity(a, b) {
   return identityKeys.every((key) => a[key] === b[key]);
@@ -4862,7 +4862,7 @@ function* inboundBoundaryStatus(s, boundaryId) {
   throw new Error("boundary status unknown");
 }
 
-// src/harness.ts
+// rotterdom/src/harness.ts
 var sessions = /* @__PURE__ */ new Map();
 function makeEditFileDiff(path, pairs, isAdd = false) {
   const hunks = [];
@@ -5609,7 +5609,7 @@ function* setSessionPrompt(id, promptSettings) {
   s.history = next;
 }
 
-// src/agent.ts
+// rotterdom/src/agent.ts
 var runs = /* @__PURE__ */ new Map();
 function* finish(runId, result) {
   const run = runs.get(runId);
@@ -5801,7 +5801,7 @@ function* runAgentTask(input) {
   return yield* next();
 }
 
-// src/profileCommands.ts
+// rotterdom/src/profileCommands.ts
 var byteLength5 = (text) => unescape(encodeURIComponent(text)).length;
 function applyRevisionPatch(base, stored) {
   const p = stored.patch;
@@ -6028,7 +6028,7 @@ function* handleProfileCommand(ctx, deps) {
   }
 }
 
-// src/plugin.ts
+// rotterdom/src/plugin.ts
 var FORBIDDEN_CONFIG_KEYS = /* @__PURE__ */ new Set(["systemPrompt", "customPrompt", "promptMode", "specialization", "identity"]);
 var DOMIOS_TOOL_META = new Map(
   TOOL_SPECS.filter((t) => t.domios).map((t) => [t.name, { effect: t.effect, ...t.target ? { target: t.target } : {} }])
