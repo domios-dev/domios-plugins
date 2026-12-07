@@ -764,8 +764,14 @@ export function info(id: string): ChatSessionInfo {
   const s = session(id);
   const resolved = resolveContextSettings(s.history.profile, s.endpoint, s.contextWindow);
   const context = buildTurnContext(s.history.occupancy, resolved);
+  const sharedCount = s.allEndpoints.filter(
+    (e) => e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, s.history.profile.model),
+  ).length;
+  const reportedModel = sharedCount > 1
+    ? `${s.endpoint.id}/${s.history.profile.model}`
+    : s.history.profile.model;
   return {
-    model: s.history.profile.model,
+    model: reportedModel,
     ...(context ? { context } : {}),
   };
 }
@@ -777,8 +783,20 @@ export function completedUsage(id: string) {
 export function* setModel(id: string, rawModel: string): HostIoSteps<void> {
   const s = session(id);
   if (!s.done || s.boundary || s.frozen) throw new Error("session is busy");
-  const model = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
+  let model = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
   let targetEndpoint = s.endpoint;
+  if (typeof model === "string") {
+    const slash = model.indexOf("/");
+    if (slash > 0) {
+      const candidateEndpoint = model.slice(0, slash);
+      const restModel = model.slice(slash + 1);
+      const matched = restModel ? s.allEndpoints.find((e) => e.id === candidateEndpoint) : undefined;
+      if (matched) {
+        targetEndpoint = matched;
+        model = restModel;
+      }
+    }
+  }
   if (!isModelDeclaredOnEndpoint(targetEndpoint, model)) {
     const owner = s.allEndpoints.find(
       (e) =>

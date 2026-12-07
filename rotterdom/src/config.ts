@@ -199,11 +199,24 @@ export function resolve(
   );
 
   const rawModel = opts.model || working.model;
-  const normalizedModel = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
+  let normalizedModel = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
+  let explicitEndpointId: string | undefined;
+  if (typeof normalizedModel === "string") {
+    const slash = normalizedModel.indexOf("/");
+    if (slash > 0) {
+      const candidateEndpoint = normalizedModel.slice(0, slash);
+      const restModel = normalizedModel.slice(slash + 1);
+      if (restModel && s.endpoints.some((e) => e.id === candidateEndpoint)) {
+        explicitEndpointId = candidateEndpoint;
+        normalizedModel = restModel;
+      }
+    }
+  }
 
   const profile = withPromptSettings(
     {
       ...working,
+      ...(explicitEndpointId ? { endpoint: explicitEndpointId } : {}),
       model: normalizedModel,
       root: validatedIdentity?.cwd ?? working.root,
       ownTab: undefined,
@@ -218,7 +231,7 @@ export function resolve(
     },
   );
 
-  let endpoint = s.endpoints.find((e) => e.id === working.endpoint);
+  let endpoint = s.endpoints.find((e) => e.id === (explicitEndpointId ?? working.endpoint));
   if (
     rawProfile.source === "bundled" &&
     endpoint &&

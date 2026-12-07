@@ -2037,12 +2037,25 @@ function projectDecisionModel(spec) {
 }
 function* listPluginModels(endpoints, options = {}) {
   const specs = yield* listCatalog(endpoints, options);
+  const declaredCounts = /* @__PURE__ */ new Map();
+  for (const endpoint of endpoints) {
+    for (const raw of endpoint.models || []) {
+      const id = typeof raw === "string" ? raw : raw?.id;
+      if (typeof id === "string" && id) {
+        declaredCounts.set(id, (declaredCounts.get(id) ?? 0) + 1);
+      }
+    }
+  }
   const seen = /* @__PURE__ */ new Set();
   const out = [];
   for (const spec of specs) {
-    if (seen.has(spec.id)) continue;
-    seen.add(spec.id);
-    out.push(projectPluginModel(spec));
+    const qualifiedId = (declaredCounts.get(spec.id) ?? 0) > 1 ? `${spec.endpointId}/${spec.id}` : spec.id;
+    if (seen.has(qualifiedId)) continue;
+    seen.add(qualifiedId);
+    out.push({
+      ...projectPluginModel(spec),
+      id: qualifiedId
+    });
   }
   return out;
 }
@@ -2218,10 +2231,23 @@ function resolve(idOrOptions, model, customPrompt, hostContext, promptMode) {
     working.promptMode ?? "normal"
   );
   const rawModel = opts.model || working.model;
-  const normalizedModel = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
+  let normalizedModel = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
+  let explicitEndpointId;
+  if (typeof normalizedModel === "string") {
+    const slash = normalizedModel.indexOf("/");
+    if (slash > 0) {
+      const candidateEndpoint = normalizedModel.slice(0, slash);
+      const restModel = normalizedModel.slice(slash + 1);
+      if (restModel && s.endpoints.some((e) => e.id === candidateEndpoint)) {
+        explicitEndpointId = candidateEndpoint;
+        normalizedModel = restModel;
+      }
+    }
+  }
   const profile = withPromptSettings(
     {
       ...working,
+      ...explicitEndpointId ? { endpoint: explicitEndpointId } : {},
       model: normalizedModel,
       root: validatedIdentity?.cwd ?? working.root,
       ownTab: void 0,
@@ -2235,7 +2261,7 @@ function resolve(idOrOptions, model, customPrompt, hostContext, promptMode) {
       promptMode: effectivePromptMode
     }
   );
-  let endpoint = s.endpoints.find((e) => e.id === working.endpoint);
+  let endpoint = s.endpoints.find((e) => e.id === (explicitEndpointId ?? working.endpoint));
   if (rawProfile.source === "bundled" && endpoint && Array.isArray(endpoint.models) && !isModelDeclaredOnEndpoint(endpoint, profile.model)) {
     const owner = s.endpoints.find(
       (e) => typeof e.baseUrl === "string" && Array.isArray(e.models) && e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, profile.model)
@@ -4782,8 +4808,12 @@ function info(id) {
   const s = session(id);
   const resolved = resolveContextSettings(s.history.profile, s.endpoint, s.contextWindow);
   const context = buildTurnContext(s.history.occupancy, resolved);
+  const sharedCount = s.allEndpoints.filter(
+    (e) => e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, s.history.profile.model)
+  ).length;
+  const reportedModel = sharedCount > 1 ? `${s.endpoint.id}/${s.history.profile.model}` : s.history.profile.model;
   return {
-    model: s.history.profile.model,
+    model: reportedModel,
     ...context ? { context } : {}
   };
 }
@@ -4793,8 +4823,20 @@ function completedUsage(id) {
 function* setModel(id, rawModel) {
   const s = session(id);
   if (!s.done || s.boundary || s.frozen) throw new Error("session is busy");
-  const model = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
+  let model = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
   let targetEndpoint = s.endpoint;
+  if (typeof model === "string") {
+    const slash = model.indexOf("/");
+    if (slash > 0) {
+      const candidateEndpoint = model.slice(0, slash);
+      const restModel = model.slice(slash + 1);
+      const matched = restModel ? s.allEndpoints.find((e) => e.id === candidateEndpoint) : void 0;
+      if (matched) {
+        targetEndpoint = matched;
+        model = restModel;
+      }
+    }
+  }
   if (!isModelDeclaredOnEndpoint(targetEndpoint, model)) {
     const owner = s.allEndpoints.find(
       (e) => typeof e.baseUrl === "string" && Array.isArray(e.models) && e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, model)

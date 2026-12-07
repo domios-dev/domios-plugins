@@ -312,12 +312,26 @@ export function* listPluginModels(
   options: CatalogQueryOptions = {},
 ): HostIoSteps<Model[]> {
   const specs = yield* listCatalog(endpoints, options);
+  const declaredCounts = new Map<string, number>();
+  for (const endpoint of endpoints) {
+    for (const raw of endpoint.models || []) {
+      const id = typeof raw === "string" ? raw : raw?.id;
+      if (typeof id === "string" && id) {
+        declaredCounts.set(id, (declaredCounts.get(id) ?? 0) + 1);
+      }
+    }
+  }
   const seen = new Set<string>();
   const out: Model[] = [];
   for (const spec of specs) {
-    if (seen.has(spec.id)) continue;
-    seen.add(spec.id);
-    out.push(projectPluginModel(spec));
+    const qualifiedId =
+      (declaredCounts.get(spec.id) ?? 0) > 1 ? `${spec.endpointId}/${spec.id}` : spec.id;
+    if (seen.has(qualifiedId)) continue;
+    seen.add(qualifiedId);
+    out.push({
+      ...projectPluginModel(spec),
+      id: qualifiedId,
+    });
   }
   return out;
 }
