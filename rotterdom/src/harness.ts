@@ -445,6 +445,7 @@ export function* open(
     deadline: 0,
     tokens: 0,
     rounds: 0,
+    unlimitedBudgets: true,
     done: true,
     calls: [],
     onHistoryCommit: (next, events) => {

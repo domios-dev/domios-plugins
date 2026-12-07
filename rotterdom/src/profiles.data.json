@@ -62,7 +62,7 @@
       "budgets": {
         "tokens": 1000000,
         "turns": 64,
-        "deadlineMs": 900000
+        "deadlineMs": 3600000
       }
     },
     {
@@ -92,7 +92,7 @@
       "budgets": {
         "tokens": 1000000,
         "turns": 64,
-        "deadlineMs": 900000
+        "deadlineMs": 3600000
       }
     },
     {
@@ -129,7 +129,7 @@
       "budgets": {
         "tokens": 1000000,
         "turns": 64,
-        "deadlineMs": 900000
+        "deadlineMs": 3600000
       }
     },
     {
@@ -171,7 +171,7 @@
       "budgets": {
         "tokens": 1000000,
         "turns": 64,
-        "deadlineMs": 900000
+        "deadlineMs": 3600000
       },
       "targets": {
         "tabs": [],
@@ -218,7 +218,7 @@
       "budgets": {
         "tokens": 1000000,
         "turns": 64,
-        "deadlineMs": 900000
+        "deadlineMs": 3600000
       }
     }
   ]

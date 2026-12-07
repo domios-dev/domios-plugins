@@ -123,7 +123,7 @@ var profiles_data_default = {
       budgets: {
         tokens: 1e6,
         turns: 64,
-        deadlineMs: 9e5
+        deadlineMs: 36e5
       }
     },
     {
@@ -153,7 +153,7 @@ var profiles_data_default = {
       budgets: {
         tokens: 1e6,
         turns: 64,
-        deadlineMs: 9e5
+        deadlineMs: 36e5
       }
     },
     {
@@ -190,7 +190,7 @@ var profiles_data_default = {
       budgets: {
         tokens: 1e6,
         turns: 64,
-        deadlineMs: 9e5
+        deadlineMs: 36e5
       }
     },
     {
@@ -232,7 +232,7 @@ var profiles_data_default = {
       budgets: {
         tokens: 1e6,
         turns: 64,
-        deadlineMs: 9e5
+        deadlineMs: 36e5
       },
       targets: {
         tabs: [],
@@ -279,7 +279,7 @@ var profiles_data_default = {
       budgets: {
         tokens: 1e6,
         turns: 64,
-        deadlineMs: 9e5
+        deadlineMs: 36e5
       }
     }
   ]
@@ -3437,12 +3437,12 @@ ${resolved.pinnedState}` }) : 0);
   } else if (resolved.contextWindow !== null && resolved.compactionThresholdTokens !== null && !groups.some((g) => g.hasUnresolvedToolCalls) && estimate.estimatedPromptTokens >= resolved.compactionThresholdTokens) {
     const plan = planCompactionPartition(groups, resolved, baseOverheadTokens);
     if (plan.droppedGroups.length > 0) {
-      const remainingTokens = history.profile.budgets.tokens - tokensUsed;
-      if (remainingTokens <= 0) {
+      const remainingTokens = input.unlimitedBudgets ? resolved.reserveOutputTokens : history.profile.budgets.tokens - tokensUsed;
+      if (!input.unlimitedBudgets && remainingTokens <= 0) {
         throw new CompactionError("token budget exhausted before compaction");
       }
-      const remainingMs = deadline - host.unixNowMs();
-      if (remainingMs <= 0) {
+      const remainingMs = input.unlimitedBudgets ? history.profile.budgets.deadlineMs : deadline - host.unixNowMs();
+      if (!input.unlimitedBudgets && remainingMs <= 0) {
         throw new CompactionError("deadline budget exhausted before compaction");
       }
       const summarized = yield* runSummarizationRequest(
@@ -3467,7 +3467,7 @@ ${resolved.pinnedState}` }) : 0);
         });
       }
       const boundedUsage = updatedUsage.slice(-completedUsageLimit);
-      if (tokensUsed > history.profile.budgets.tokens) {
+      if (!input.unlimitedBudgets && tokensUsed > history.profile.budgets.tokens) {
         if (summarized.usage) {
           const withUsage = { ...history, usage: boundedUsage };
           yield* save(withUsage);
@@ -3543,8 +3543,8 @@ ${resolved.pinnedState}` }) : 0);
       }
     }
   }
-  const remainingRunBudget = history.profile.budgets.tokens - tokensUsed;
-  if (remainingRunBudget <= 0) {
+  const remainingRunBudget = input.unlimitedBudgets ? Number.MAX_SAFE_INTEGER : history.profile.budgets.tokens - tokensUsed;
+  if (!input.unlimitedBudgets && remainingRunBudget <= 0) {
     throw new Error("token budget exhausted");
   }
   const maxOutputTokens = resolved.contextWindow !== null ? Math.max(1, Math.min(remainingRunBudget, resolved.reserveOutputTokens)) : Math.max(1, Math.min(remainingRunBudget, DEFAULT_RESERVE_OUTPUT_TOKENS));
@@ -3978,8 +3978,12 @@ function* execute(profile, name, raw, deadline) {
 var COMPLETED_USAGE_LIMIT = 1024;
 function* prepareModelRequest(state, stream) {
   if (host.unixNowMs() >= state.deadline) throw new Error("deadline budget exhausted");
-  if (++state.rounds > state.history.profile.budgets.turns) throw new Error("turn budget exhausted");
-  if (state.history.profile.budgets.tokens - state.tokens <= 0) throw new Error("token budget exhausted");
+  if (!state.unlimitedBudgets) {
+    if (++state.rounds > state.history.profile.budgets.turns) throw new Error("turn budget exhausted");
+    if (state.history.profile.budgets.tokens - state.tokens <= 0) throw new Error("token budget exhausted");
+  } else {
+    state.rounds++;
+  }
   assertChatCapableEndpoint(state.endpoint, state.history.profile.model);
   assertModelChatCapable(state.endpoint, state.history.profile.model);
   const key = yield* endpointKey(state.endpoint);
@@ -3992,6 +3996,7 @@ function* prepareModelRequest(state, stream) {
     tokensUsed: state.tokens,
     round: state.rounds,
     completedUsageLimit: COMPLETED_USAGE_LIMIT,
+    unlimitedBudgets: state.unlimitedBudgets,
     onHistoryCommit: (next, events) => {
       state.history = next;
       state.onHistoryCommit?.(next, events);
@@ -4001,7 +4006,7 @@ function* prepareModelRequest(state, stream) {
     }
   });
   state.lastSystemPromptTokens = prepared.systemPromptTokens;
-  if (state.history.profile.budgets.tokens - state.tokens <= 0) {
+  if (!state.unlimitedBudgets && state.history.profile.budgets.tokens - state.tokens <= 0) {
     throw new Error("token budget exhausted");
   }
   const opts = buildPreparedRequest(state.endpoint, state.history.profile, key, prepared, stream);
@@ -4033,7 +4038,7 @@ function* recordAssistantCompletion(state, completed) {
       ...state.lastSystemPromptTokens !== void 0 ? { systemPromptTokens: state.lastSystemPromptTokens } : {}
     };
   }
-  if (state.tokens > state.history.profile.budgets.tokens) {
+  if (!state.unlimitedBudgets && state.tokens > state.history.profile.budgets.tokens) {
     if (completed.usage) yield* save(state.history);
     throw new Error("token budget exhausted");
   }
@@ -4485,6 +4490,7 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
     deadline: 0,
     tokens: 0,
     rounds: 0,
+    unlimitedBudgets: true,
     done: true,
     calls: [],
     onHistoryCommit: (next, events) => {

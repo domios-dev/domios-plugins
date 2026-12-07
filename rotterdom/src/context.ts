@@ -82,6 +82,7 @@ export interface ContextPrepareInput {
   tokensUsed: number;
   round: number;
   completedUsageLimit: number;
+  unlimitedBudgets?: boolean;
   onHistoryCommit?: (next: History, events: PersistedTimelineEvent[]) => void;
   onTokensSpent?: (tokens: number) => void;
 }
@@ -697,12 +698,16 @@ export function* prepareContextForRequest(
   ) {
     const plan = planCompactionPartition(groups, resolved, baseOverheadTokens);
     if (plan.droppedGroups.length > 0) {
-      const remainingTokens = history.profile.budgets.tokens - tokensUsed;
-      if (remainingTokens <= 0) {
+      const remainingTokens = input.unlimitedBudgets
+        ? resolved.reserveOutputTokens
+        : history.profile.budgets.tokens - tokensUsed;
+      if (!input.unlimitedBudgets && remainingTokens <= 0) {
         throw new CompactionError("token budget exhausted before compaction");
       }
-      const remainingMs = deadline - host.unixNowMs();
-      if (remainingMs <= 0) {
+      const remainingMs = input.unlimitedBudgets
+        ? history.profile.budgets.deadlineMs
+        : deadline - host.unixNowMs();
+      if (!input.unlimitedBudgets && remainingMs <= 0) {
         throw new CompactionError("deadline budget exhausted before compaction");
       }
 
@@ -730,7 +735,7 @@ export function* prepareContextForRequest(
       }
       const boundedUsage = updatedUsage.slice(-completedUsageLimit);
 
-      if (tokensUsed > history.profile.budgets.tokens) {
+      if (!input.unlimitedBudgets && tokensUsed > history.profile.budgets.tokens) {
         if (summarized.usage) {
           const withUsage: History = { ...history, usage: boundedUsage };
           yield* save(withUsage);
@@ -813,8 +818,10 @@ export function* prepareContextForRequest(
     }
   }
 
-  const remainingRunBudget = history.profile.budgets.tokens - tokensUsed;
-  if (remainingRunBudget <= 0) {
+  const remainingRunBudget = input.unlimitedBudgets
+    ? Number.MAX_SAFE_INTEGER
+    : history.profile.budgets.tokens - tokensUsed;
+  if (!input.unlimitedBudgets && remainingRunBudget <= 0) {
     throw new Error("token budget exhausted");
   }
   const maxOutputTokens =

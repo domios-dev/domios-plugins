@@ -28,6 +28,7 @@ export interface LoopState {
   deadline: number;
   tokens: number;
   rounds: number;
+  unlimitedBudgets?: boolean;
   lastSystemPromptTokens?: number;
   onHistoryCommit?: (next: History, events: PersistedTimelineEvent[]) => void;
 }
@@ -59,8 +60,12 @@ export function* prepareModelRequest(
   stream: boolean,
 ): HostIoSteps<PreparedRequest> {
   if (host.unixNowMs() >= state.deadline) throw new Error("deadline budget exhausted");
-  if (++state.rounds > state.history.profile.budgets.turns) throw new Error("turn budget exhausted");
-  if (state.history.profile.budgets.tokens - state.tokens <= 0) throw new Error("token budget exhausted");
+  if (!state.unlimitedBudgets) {
+    if (++state.rounds > state.history.profile.budgets.turns) throw new Error("turn budget exhausted");
+    if (state.history.profile.budgets.tokens - state.tokens <= 0) throw new Error("token budget exhausted");
+  } else {
+    state.rounds++;
+  }
 
   assertChatCapableEndpoint(state.endpoint, state.history.profile.model);
   assertModelChatCapable(state.endpoint, state.history.profile.model);
@@ -75,6 +80,7 @@ export function* prepareModelRequest(
     tokensUsed: state.tokens,
     round: state.rounds,
     completedUsageLimit: COMPLETED_USAGE_LIMIT,
+    unlimitedBudgets: state.unlimitedBudgets,
     onHistoryCommit: (next, events) => {
       state.history = next;
       state.onHistoryCommit?.(next, events);
@@ -85,7 +91,7 @@ export function* prepareModelRequest(
   });
   state.lastSystemPromptTokens = prepared.systemPromptTokens;
 
-  if (state.history.profile.budgets.tokens - state.tokens <= 0) {
+  if (!state.unlimitedBudgets && state.history.profile.budgets.tokens - state.tokens <= 0) {
     throw new Error("token budget exhausted");
   }
 
@@ -124,7 +130,7 @@ export function* recordAssistantCompletion(
         : {}),
     };
   }
-  if (state.tokens > state.history.profile.budgets.tokens) {
+  if (!state.unlimitedBudgets && state.tokens > state.history.profile.budgets.tokens) {
     if (completed.usage) yield* save(state.history);
     throw new Error("token budget exhausted");
   }
