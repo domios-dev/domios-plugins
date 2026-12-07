@@ -60,13 +60,14 @@ export function composedPrompt(
   profile = withPromptSettings(profile, {});
   const custom = profile.customPrompt ?? profile.systemPrompt;
   if (profile.promptMode === "full_custom") {
+    const fullText = profile.customPrompt ?? profile.basePrompt ?? profile.systemPrompt;
     const layer: ComposedLayer = {
       name: "full_custom",
-      bytes: byteLength(custom),
-      chars: custom.length,
-      text: custom,
+      bytes: byteLength(fullText),
+      chars: fullText.length,
+      text: fullText,
     };
-    return { text: custom, layers: [layer] };
+    return { text: fullText, layers: [layer] };
   }
 
   const projectContext = typeof profile.context === "string" ? profile.context : "";
@@ -109,7 +110,14 @@ export function composedPrompt(
 
   if (offered.includes("read_file")) lines.push(guidance.readFile);
   if (offered.includes("write_file") || offered.includes("edit_file")) lines.push(guidance.writeOrEdit);
-  if (offered.includes("shell")) lines.push(guidance.shell);
+  if (offered.includes("shell")) {
+    lines.push(guidance.shell);
+    if (typeof host !== "undefined" && typeof host.platform === "function" && host.platform() === "windows") {
+      lines.push(
+        "Shell environment: Windows PowerShell 5.1 (not bash, not PowerShell 7). Do not use `&&` or `||` command chaining — use `;` and check `$LASTEXITCODE` or `$?`. Use PowerShell cmdlets instead of POSIX-only utilities (`head -n`, `tail -n`, `rm -rf`, `grep`).",
+      );
+    }
+  }
   if (builtInTools.some((tool) => tool.domios)) lines.push(guidance.domios);
   if (externalTools.length) lines.push(guidance.external);
   if (projectContext) lines.push("Approved project context:", projectContext);

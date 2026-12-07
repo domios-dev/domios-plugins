@@ -24,7 +24,7 @@ __export(plugin_exports, {
 });
 module.exports = __toCommonJS(plugin_exports);
 
-// ../../../codeterm/codeterm/packages/plugin-sdk/src/ioPrograms.ts
+// ../../codeterm/codeterm/packages/plugin-sdk/src/ioPrograms.ts
 function* ioValue(request2) {
   return yield request2;
 }
@@ -1030,13 +1030,14 @@ function composedPrompt(profile, offered) {
   profile = withPromptSettings(profile, {});
   const custom = profile.customPrompt ?? profile.systemPrompt;
   if (profile.promptMode === "full_custom") {
+    const fullText = profile.customPrompt ?? profile.basePrompt ?? profile.systemPrompt;
     const layer = {
       name: "full_custom",
-      bytes: byteLength2(custom),
-      chars: custom.length,
-      text: custom
+      bytes: byteLength2(fullText),
+      chars: fullText.length,
+      text: fullText
     };
-    return { text: custom, layers: [layer] };
+    return { text: fullText, layers: [layer] };
   }
   const projectContext = typeof profile.context === "string" ? profile.context : "";
   const cwd = profile.identity?.cwd ?? profile.root;
@@ -1068,7 +1069,14 @@ function composedPrompt(profile, offered) {
   }
   if (offered.includes("read_file")) lines.push(guidance.readFile);
   if (offered.includes("write_file") || offered.includes("edit_file")) lines.push(guidance.writeOrEdit);
-  if (offered.includes("shell")) lines.push(guidance.shell);
+  if (offered.includes("shell")) {
+    lines.push(guidance.shell);
+    if (typeof host !== "undefined" && typeof host.platform === "function" && host.platform() === "windows") {
+      lines.push(
+        "Shell environment: Windows PowerShell 5.1 (not bash, not PowerShell 7). Do not use `&&` or `||` command chaining \u2014 use `;` and check `$LASTEXITCODE` or `$?`. Use PowerShell cmdlets instead of POSIX-only utilities (`head -n`, `tail -n`, `rm -rf`, `grep`)."
+      );
+    }
+  }
   if (builtInTools.some((tool) => tool.domios)) lines.push(guidance.domios);
   if (externalTools.length) lines.push(guidance.external);
   if (projectContext) lines.push("Approved project context:", projectContext);
