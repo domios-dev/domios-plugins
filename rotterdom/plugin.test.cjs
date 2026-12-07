@@ -359,6 +359,22 @@ test('chat streams snapshots with stable ids before EOF and rejects endpoint mis
  assert.throws(()=>p.openSession({tabId:'mismatch',model:'other-model',config:{profile:'coding'}}),/selected profile endpoint/);
 });
 
+test('reasoning streams as a live thinking row ahead of the answer and grows in place',()=>{
+ const f=fixture(); const polls=[
+  {done:false,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"reasoning_content":"Check the "},"finish_reason":null}]}\n\n']},
+  {done:false,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"reasoning_content":"tests first."},"finish_reason":null}]}\n\n']},
+  {done:true,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"content":"Done."},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":{"total_tokens":10}}\n\ndata: [DONE]\n\n']}
+ ];
+ f.host.fetch.streamPoll=()=>polls.shift();
+ const p=f.plugin;p.openSession({tabId:'think',config:{profile:'coding'}});p.sendMessage('think','hi');
+ p.pump('think');const first=p.poll('think');const thought=first.messages.at(-1);
+ assert.equal(thought.type,'thinking');assert.equal(thought.content,'Check the');
+ p.pump('think');const second=p.poll('think',first.cursor);
+ assert.equal(second.messages.at(-1).id,thought.id);assert.equal(second.messages.at(-1).content,'Check the tests first.');
+ p.pump('think');const last=p.poll('think',second.cursor);
+ assert.equal(last.messages.at(-1).type,'assistant');assert.equal(last.messages.at(-1).content,'Done.');
+});
+
 test('stream failure and cancellation close the job without executing partial tool calls',()=>{
  for(const cancel of [false,true]) {
   const f=fixture();let closed=0;
@@ -706,6 +722,21 @@ test('specialization exclusive allowlist, external plugin CLI dispatch, mandator
  // Adding targets when undefined fails closed as privilege broadening.
  const badTargets=p.onAgentCommand({sessionId:'spec-tab',verb:'profile',args:['set','coding'],body:JSON.stringify({targets:{tabs:['injected']}})});
  assert.ok('error' in badTargets);
+});
+
+test('a shell call is marked running while its process runs, then completed',()=>{
+ const f=fixture([reply('',[call('sh1','shell',{command:'npm test'})]),reply('ok')]);
+ let finished=false;
+ f.host.exec.start=()=>({jobId:'sh-live'});
+ f.host.exec.poll=()=>finished?{done:true,code:0,stdout:'passed\n',stderr:''}:{done:false};
+ const p=f.plugin;const {sessionId:sid}=p.openSession({config:{profile:'coding'}});
+ p.sendMessage(sid,'run tests');
+ let shell;
+ for(let i=0;i<8&&!shell;i++){advance(p,sid);shell=p.poll(sid).messages.find(m=>m.type==='tool_call'&&m.toolId==='sh1'&&m.toolStatus==='running');}
+ assert.ok(shell,'the call shows as running before it finishes');
+ finished=true;
+ for(let i=0;i<8;i++)advance(p,sid);
+ assert.equal(p.poll(sid).messages.find(m=>m.type==='tool_call'&&m.toolId==='sh1').toolStatus,'completed');
 });
 
 test('Claude-grade tools: line-range read_file, multi-edit/replace_all edit_file, regex/context search, and shell cwd/timeout',()=>{

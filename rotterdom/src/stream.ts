@@ -24,6 +24,8 @@ export class CompletionStream {
   private calls: { id: string; name: string; args: string }[] = [];
   constructor(private readonly scope?: string) {}
   content = "";
+  /** Reasoning the model streams before its answer (OpenAI-compatible `reasoning_content` / `reasoning`). */
+  reasoning = "";
   summary(): { finish: string; calls: number } { return { finish: this.finish ?? "pending", calls: this.calls.length }; }
 
   push(chunk: string): void {
@@ -69,6 +71,8 @@ export class CompletionStream {
         if (typeof delta.content !== "string") throw new Error("invalid stream content");
         this.content += delta.content;
       }
+      const reasoning = delta.reasoning_content ?? delta.reasoning;
+      if (typeof reasoning === "string") this.reasoning += reasoning;
       if (delta.tool_calls !== undefined) {
         if (!Array.isArray(delta.tool_calls)) throw new Error("invalid tool calls");
         for (const part of delta.tool_calls) {

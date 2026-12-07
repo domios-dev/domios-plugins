@@ -43,7 +43,7 @@ interface Session extends LoopState, inbound.BoundarySession {
   revisions: number[];
   revision: number;
   done: boolean;
-  request?: { job: string; stream: CompletionStream; row?: number; rowSeq?: number };
+  request?: { job: string; stream: CompletionStream; row?: number; rowSeq?: number; thinkingRow?: number };
   calls: NativeToolCall[];
   execution?: { job: string; call: NativeToolCall; domios: boolean };
   candidate?: { callId: string; resultId: string };
@@ -509,6 +509,15 @@ class StreamInterrupted extends Error {
 }
 
 function partial(s: Session, current: NonNullable<Session["request"]>): void {
+  // The model's reasoning shows as a live thinking row ahead of its answer, growing in place.
+  const reasoning = current.stream.reasoning.trim();
+  if (reasoning && current.thinkingRow === undefined && current.row === undefined) {
+    addRow(s, "thinking", reasoning);
+    current.thinkingRow = s.rows.length - 1;
+  } else if (reasoning && current.thinkingRow !== undefined && s.rows[current.thinkingRow]?.content !== reasoning) {
+    s.rows[current.thinkingRow].content = reasoning;
+    s.revisions[current.thinkingRow] = ++s.revision;
+  }
   if (current.stream.content && current.row === undefined) {
     const meta = addRow(s, "assistant", current.stream.content);
     current.row = s.rows.length - 1;
@@ -718,6 +727,8 @@ export function* pump(id: string): HostIoSteps<void> {
       } else if (step.kind === "pending") {
         host.log("debug", "[rotterdom.executor] process_started=1");
         s.execution = { job: step.jobId, call, domios: step.domios };
+        // The call is now actually running: the chat shows it live until its result lands.
+        resolveToolCallStatus(s, call.id, "running");
       } else {
         yield* recordResult(s, call, step.value, false, step.effectUnconfirmed, false);
       }
