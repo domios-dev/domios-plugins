@@ -2,7 +2,7 @@ import { ioValue, ioEncoded, ioThen, type HostIoSteps, type HostIoResult } from 
 import type { AgentTaskInput, AgentTaskResult, FetchResult } from "@codeterm/plugin-sdk";
 import { resolve, settings } from "./config";
 import { response } from "./adapters";
-import { CallLedgerLimitError, createHistory, load, save, type History } from "./history";
+import { CallLedgerLimitError, createHistory, forget, load, save, type History } from "./history";
 import { assertModelChatCapable } from "./catalog";
 import { assertChatCapableEndpoint } from "./providers";
 import { loadProfileRevisions, type StoredProfileRevision } from "./specializations";
@@ -35,6 +35,7 @@ function* finish(runId: string, result: AgentTaskResult): HostIoSteps<AgentTaskR
     yield* save(run.history);
   } finally {
     runs.delete(runId);
+    forget(run.history.id);
   }
   return result;
 }

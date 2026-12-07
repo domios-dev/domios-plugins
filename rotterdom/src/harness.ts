@@ -5,6 +5,7 @@ import { partialJsonObject } from "./toolwire";
 import {
   CallLedgerLimitError,
   createHistory,
+  forget,
   load,
   save,
   type History,
@@ -838,6 +839,7 @@ export function* close(id: string): HostIoSteps<void> {
   if (s.frozen) yield* cancel(s);
   else if (!s.done) yield* stop(s, "Turn cancelled; uncertain calls will not replay.");
   sessions.delete(id);
+  forget(id);
 }
 
 export function info(id: string): ChatSessionInfo {

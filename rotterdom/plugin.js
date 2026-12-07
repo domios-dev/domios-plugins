@@ -24,21 +24,21 @@ __export(plugin_exports, {
 });
 module.exports = __toCommonJS(plugin_exports);
 
-// ../../codeterm/codeterm-worktrees/pl-7lsisa-task-s5iucl-163f927f/packages/plugin-sdk/src/ioPrograms.ts
+// ../../../codeterm-plugins/node_modules/@codeterm/plugin-sdk/src/ioPrograms.ts
 function* ioValue(request2) {
   return yield request2;
 }
 function defineProviderIo(source, io) {
-  const exports2 = { ...source };
+  const exports = { ...source };
   for (const key of Object.keys(source)) {
     const value = source[key];
     if (typeof value !== "function") continue;
-    exports2[key] = function(...args) {
+    exports[key] = function(...args) {
       const result = value.apply(source, args);
       return result && typeof result.next === "function" ? io().run(result) : result;
     };
   }
-  return exports2;
+  return exports;
 }
 function* ioEncoded(steps) {
   return JSON.stringify(yield* steps);
@@ -647,15 +647,15 @@ function buildExternalPluginArgs(toolName, rawArgs) {
   }
   return stdin === void 0 ? { args } : { args, stdin };
 }
-function assertNoSecretFields(value, path2 = "payload") {
+function assertNoSecretFields(value, path = "payload") {
   if (!value || typeof value !== "object") return;
   if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) assertNoSecretFields(value[i], `${path2}[${i}]`);
+    for (let i = 0; i < value.length; i++) assertNoSecretFields(value[i], `${path}[${i}]`);
     return;
   }
   for (const [key, entry] of Object.entries(value)) {
-    if (SECRET_FIELD_RE.test(key)) throw new Error(`secret fields are forbidden in profile data: ${path2}.${key}`);
-    assertNoSecretFields(entry, `${path2}.${key}`);
+    if (SECRET_FIELD_RE.test(key)) throw new Error(`secret fields are forbidden in profile data: ${path}.${key}`);
+    assertNoSecretFields(entry, `${path}.${key}`);
   }
 }
 function validateProfileRevisionPatch(current, rawPatch, knownBuiltIns) {
@@ -990,8 +990,8 @@ function isEffectful(name, profile) {
 function canonicalToolArgs(name, raw, ownTabId) {
   const args = { ...checkToolArgs(name, raw) };
   if (name === "notify") {
-    args.level ||= "verbose";
-    args.severity ||= "info";
+    args.level || (args.level = "verbose");
+    args.severity || (args.severity = "info");
   }
   const spec = TOOL_SPECS.find((tool) => tool.name === name);
   if (spec?.target === "tabs" && args.tab === "self" && ownTabId) args.tab = ownTabId;
@@ -1122,9 +1122,9 @@ function validateEndpointUrl(baseUrl) {
   }
   return baseUrl.replace(/\/+$/, "");
 }
-function buildEndpointRequest(endpoint, path2, key) {
+function buildEndpointRequest(endpoint, path, key) {
   const base = validateEndpointUrl(endpoint.baseUrl);
-  const suffix = path2 ? path2.startsWith("/") ? path2 : `/${path2}` : "";
+  const suffix = path ? path.startsWith("/") ? path : `/${path}` : "";
   return {
     url: `${base}${suffix}`,
     headers: {
@@ -1443,22 +1443,23 @@ var CompletionStream = class {
     this.buffer += chunk;
     let end;
     while ((end = this.buffer.indexOf("\n")) >= 0) {
-      let line = this.buffer.slice(0, end);
+      let line2 = this.buffer.slice(0, end);
       this.buffer = this.buffer.slice(end + 1);
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-      if (!line) {
+      if (line2.endsWith("\r")) line2 = line2.slice(0, -1);
+      if (!line2) {
         this.event();
         continue;
       }
-      if (line[0] === ":") continue;
-      const colon = line.indexOf(":");
-      const field = colon < 0 ? line : line.slice(0, colon);
-      let value = colon < 0 ? "" : line.slice(colon + 1);
+      if (line2[0] === ":") continue;
+      const colon = line2.indexOf(":");
+      const field = colon < 0 ? line2 : line2.slice(0, colon);
+      let value = colon < 0 ? "" : line2.slice(colon + 1);
       if (value.startsWith(" ")) value = value.slice(1);
       if (field === "data") this.data.push(value);
     }
   }
   event() {
+    var _a, _b;
     if (!this.data.length) return;
     const raw = this.data.join("\n");
     this.data = [];
@@ -1494,7 +1495,7 @@ var CompletionStream = class {
         if (!Array.isArray(delta.tool_calls)) throw new Error("invalid tool calls");
         for (const part of delta.tool_calls) {
           if (!Number.isInteger(part.index) || part.index < 0 || part.index >= 16) throw new Error("invalid tool call index");
-          const slot = this.calls[part.index] ||= { id: "", name: "", args: "" };
+          const slot = (_a = this.calls)[_b = part.index] || (_a[_b] = { id: "", name: "", args: "" });
           if (part.type != null && part.type !== "function") throw new Error("invalid tool type");
           for (const [key, val] of [["id", part.id], ["name", part.function?.name], ["args", part.function?.arguments]]) {
             if (val != null) {
@@ -1605,8 +1606,8 @@ var openaiChatAdapter = {
   defaultCapabilities() {
     return { toolCalls: true, streaming: true, reasoning: false, decisionOnly: false };
   },
-  endpointRequest(endpoint, path2, key) {
-    return buildEndpointRequest(endpoint, path2, key);
+  endpointRequest(endpoint, path, key) {
+    return buildEndpointRequest(endpoint, path, key);
   },
   endpointKey(endpoint) {
     return resolveEndpointKey(endpoint);
@@ -1801,8 +1802,8 @@ var jevDecisionAdapter = {
   defaultCapabilities() {
     return { toolCalls: false, streaming: false, reasoning: false, decisionOnly: true };
   },
-  endpointRequest(endpoint, path2, key) {
-    return buildEndpointRequest(endpoint, path2, key);
+  endpointRequest(endpoint, path, key) {
+    return buildEndpointRequest(endpoint, path, key);
   },
   endpointKey(endpoint) {
     return resolveEndpointKey(endpoint);
@@ -2162,7 +2163,7 @@ function settings() {
   const defaultModelId = value.model || (typeof firstModel === "string" ? firstModel : firstModel?.id || "");
   if (value.profiles === void 0) {
     value.profiles = predefinedProfiles(defaultEndpoint?.id || "", defaultModelId, value.root || "");
-    value.defaultProfile ||= "coding";
+    value.defaultProfile || (value.defaultProfile = "coding");
   } else if (Array.isArray(value.profiles)) {
     value.profiles = value.profiles.map((item) => ({
       ...item,
@@ -2213,16 +2214,16 @@ function applyRevisionToProfile(profile, stored) {
   };
 }
 function applyHostSpecialization(base, spec, sessionPromptMode) {
-  const validated = validateSpecialization(spec);
+  const validated2 = validateSpecialization(spec);
   const baseAllowSet = new Set(base.allow);
-  const verifiedVerbs = indexPluginVerbs(validated.pluginVerbs);
+  const verifiedVerbs = indexPluginVerbs(validated2.pluginVerbs);
   let nextAllow;
-  if (!validated.tools) {
+  if (!validated2.tools) {
     nextAllow = [...base.allow];
-  } else if (validated.tools.policy === "exclusive") {
+  } else if (validated2.tools.policy === "exclusive") {
     const seen = /* @__PURE__ */ new Set();
     nextAllow = [];
-    for (const name of validated.tools.allow) {
+    for (const name of validated2.tools.allow) {
       if (seen.has(name)) continue;
       const ext = parseExternalToolRef(name);
       const allowed = ext ? ext.kind === "plugin" && verifiedVerbs.has(name) : baseAllowSet.has(name);
@@ -2234,7 +2235,7 @@ function applyHostSpecialization(base, spec, sessionPromptMode) {
   } else {
     const seen = new Set(base.allow);
     nextAllow = [...base.allow];
-    for (const name of validated.tools.allow) {
+    for (const name of validated2.tools.allow) {
       if (seen.has(name)) continue;
       const ext = parseExternalToolRef(name);
       if (ext?.kind === "plugin" && verifiedVerbs.has(name)) {
@@ -2243,23 +2244,23 @@ function applyHostSpecialization(base, spec, sessionPromptMode) {
       }
     }
   }
-  const nextDeny = validated.tools?.deny ? [.../* @__PURE__ */ new Set([...base.deny, ...validated.tools.deny])] : [...base.deny];
-  const nextPolicy = validated.tools?.policy ?? base.toolPolicy ?? "default";
-  const nextPromptMode = resolvePromptMode(sessionPromptMode, validated.promptMode, base.promptMode ?? "normal");
+  const nextDeny = validated2.tools?.deny ? [.../* @__PURE__ */ new Set([...base.deny, ...validated2.tools.deny])] : [...base.deny];
+  const nextPolicy = validated2.tools?.policy ?? base.toolPolicy ?? "default";
+  const nextPromptMode = resolvePromptMode(sessionPromptMode, validated2.promptMode, base.promptMode ?? "normal");
   return {
     ...base,
-    name: validated.displayName ?? base.name,
-    summary: validated.summary ?? base.summary,
-    source: validated.source,
-    revision: validated.revision ?? base.revision ?? 1,
-    specializationId: validated.id,
-    ...validated.basePrompt !== void 0 ? { basePrompt: validated.basePrompt } : {},
+    name: validated2.displayName ?? base.name,
+    summary: validated2.summary ?? base.summary,
+    source: validated2.source,
+    revision: validated2.revision ?? base.revision ?? 1,
+    specializationId: validated2.id,
+    ...validated2.basePrompt !== void 0 ? { basePrompt: validated2.basePrompt } : {},
     promptMode: nextPromptMode,
     toolPolicy: nextPolicy,
     allow: nextAllow,
     deny: nextDeny,
-    ...validated.context !== void 0 ? { context: validated.context } : {},
-    ...validated.pluginVerbs !== void 0 ? { pluginVerbs: [...validated.pluginVerbs] } : {}
+    ...validated2.context !== void 0 ? { context: validated2.context } : {},
+    ...validated2.pluginVerbs !== void 0 ? { pluginVerbs: [...validated2.pluginVerbs] } : {}
   };
 }
 function resolve(idOrOptions, model, customPrompt, hostContext, promptMode) {
@@ -2514,7 +2515,11 @@ var decisionModel = {
 var decision_default = decisionModel;
 
 // src/history.ts
-var HISTORY_VERSION = 2;
+var HISTORY_VERSION = 3;
+var HISTORY_STORAGE_LIMIT = 1024 * 1024;
+var HISTORY_SEGMENT_BYTES = 128 * 1024;
+var HISTORY_MAX_SEGMENTS = 64;
+var LOG_COMPACT_MIN_BYTES = 512 * 1024;
 var LEDGER_RECENT_LIMIT = 64;
 var LEDGER_RECENT_MAX_BYTES = 256 * 1024;
 var CALL_FINGERPRINT_LIMIT = 2048;
@@ -2800,7 +2805,7 @@ function complete(history, id, result, unconfirmed = false) {
   history.ledger[id] = { signature: "", state: unconfirmed ? "claimed" : "completed", result };
 }
 function appendPersistedEvent(history, event) {
-  const events = history.events ??= [];
+  const events = history.events ?? (history.events = []);
   events.push(event);
   if (events.length > MAX_PERSISTED_EVENTS) {
     history.events = events.slice(-MAX_PERSISTED_EVENTS);
@@ -2843,14 +2848,17 @@ function recover(history) {
   }
   if (appended) history.nextRow = Math.max(history.nextRow ?? 0, nextSeq);
 }
-function* path(id, create = true) {
+function* basePath(id, create = true) {
   if (!/^[A-Za-z0-9_-]{1,120}$/.test(id)) throw new Error("invalid session id");
   const manifest = host.manifestJson();
   const pluginId = manifest ? JSON.parse(manifest).id : null;
   if (typeof pluginId !== "string") throw new Error("Host plugin identity is unavailable");
   const dir = stateDir(host.dataDir(), pluginId);
   if (!dir || create && !(yield* host.io.fs.makeDirs(dir))) throw new Error("history directory unavailable");
-  return `${dir}/session-${id}.json`;
+  return `${dir}/session-${id}`;
+}
+function segmentPath(base, seg) {
+  return seg === 0 ? `${base}.jsonl` : `${base}.${seg}.jsonl`;
 }
 function validateFingerprints(raw) {
   if (raw === void 0) return;
@@ -2865,22 +2873,400 @@ function validateFingerprints(raw) {
     seen.add(item.id);
   }
 }
+var STATE_KEYS = ["run", "nextRow", "occupancy", "taskResult", "inbound"];
+var cursors = /* @__PURE__ */ new Map();
+var generation = 0;
+function emptyState() {
+  return { turns: [], usage: [], events: [], ledger: /* @__PURE__ */ new Map(), fps: [] };
+}
+function line(record) {
+  return `${JSON.stringify(record)}
+`;
+}
+function headerLine(id, gen, seg) {
+  return line({ t: "header", v: HISTORY_VERSION, id, gen, seg });
+}
+function shallowFields(value) {
+  if (!value) return void 0;
+  const record = value;
+  return new Map(Object.keys(record).map((key) => [key, record[key]]));
+}
+function sameShallow(value, ref, fields) {
+  if (value !== ref) return false;
+  if (!value || !fields) return value === ref;
+  const record = value;
+  const keys = Object.keys(record);
+  return keys.length === fields.size && keys.every((key) => fields.has(key) && fields.get(key) === record[key]);
+}
+function listDelta(prev, cur) {
+  if (cur.length >= prev.length) {
+    let i = 0;
+    while (i < prev.length && cur[i] === prev[i]) i++;
+    if (i === prev.length) return { ranges: null, added: cur.slice(i) };
+  }
+  const index = /* @__PURE__ */ new Map();
+  prev.forEach((item, i) => {
+    if (!index.has(item)) index.set(item, i);
+  });
+  const ranges = [];
+  let last = -1;
+  let k = 0;
+  for (; k < cur.length; k++) {
+    const at = index.get(cur[k]);
+    if (at === void 0 || at <= last) break;
+    const range = ranges[ranges.length - 1];
+    if (range && range[1] === at) range[1] = at + 1;
+    else ranges.push([at, at + 1]);
+    last = at;
+  }
+  return { ranges, added: cur.slice(k) };
+}
+function diffList(name, record, prev, cur, out) {
+  const { ranges, added } = listDelta(prev, cur);
+  if (ranges) out.push(line({ t: "keep", list: name, ranges }));
+  for (const item of added) out.push(line({ t: record, [record]: item }));
+  if (ranges) return () => cur.slice();
+  if (!added.length) return () => prev;
+  return () => {
+    for (const item of added) prev.push(item);
+    return prev;
+  };
+}
+function diffLedger(prev, cur, out) {
+  const next = /* @__PURE__ */ new Map();
+  const order = /* @__PURE__ */ new Map();
+  let n = 0;
+  for (const key of prev.keys()) order.set(key, n++);
+  let last = -1;
+  let moved = false;
+  for (const key of Object.keys(cur)) {
+    const rec = cur[key];
+    next.set(key, rec);
+    const at = order.get(key);
+    if (at !== void 0 && !moved && at > last) {
+      last = at;
+      if (prev.get(key) !== rec) out.push(line({ t: "ledger", id: key, rec }));
+      continue;
+    }
+    moved = true;
+    if (at !== void 0) out.push(line({ t: "ledger", id: key, del: true }));
+    out.push(line({ t: "ledger", id: key, rec }));
+  }
+  for (const key of prev.keys()) {
+    if (!next.has(key)) out.push(line({ t: "ledger", id: key, del: true }));
+  }
+  return next;
+}
+function diffFingerprints(prev, cur, out) {
+  let prefix = cur.length >= prev.length;
+  for (let i = 0; prefix && i < prev.length; i++) {
+    if (cur[i].id !== prev[i].id || cur[i].argsDigest !== prev[i].argsDigest) prefix = false;
+  }
+  if (!prefix) out.push(line({ t: "keep", list: "fps", ranges: [] }));
+  let changed = !prefix;
+  for (let i = 0; i < cur.length; i++) {
+    if (prefix && i < prev.length && cur[i].state === prev[i].state) continue;
+    const { id, argsDigest, state } = cur[i];
+    out.push(line({ t: "fp", fp: { id, argsDigest, state } }));
+    changed = true;
+  }
+  return changed ? () => cur.map(({ id, argsDigest, state }) => ({ id, argsDigest, state })) : () => prev;
+}
+function diff(prev, h) {
+  const out = [];
+  const profileJson = JSON.stringify(h.profile);
+  if (profileJson !== prev.profileJson) out.push(`{"t":"profile","profile":${profileJson}}
+`);
+  const set = {};
+  const unset = [];
+  const assign = (key, value) => {
+    if (value === void 0) unset.push(key);
+    else set[key] = value;
+  };
+  if (h.run !== prev.run) assign("run", h.run);
+  if (h.nextRow !== prev.nextRow) assign("nextRow", h.nextRow);
+  const occupancyJson = JSON.stringify(h.occupancy);
+  if (occupancyJson !== prev.occupancyJson) assign("occupancy", h.occupancy);
+  const taskResultJson = JSON.stringify(h.taskResult);
+  if (taskResultJson !== prev.taskResultJson) assign("taskResult", h.taskResult);
+  const inboundSame = sameShallow(h.inbound, prev.inbound, prev.inboundFields);
+  if (!inboundSame) assign("inbound", h.inbound);
+  if (Object.keys(set).length || unset.length) out.push(line({ t: "state", ...set, ...unset.length ? { unset } : {} }));
+  const compactionJson = JSON.stringify(h.compaction);
+  if (compactionJson !== prev.compactionJson) out.push(`{"t":"compaction","compaction":${compactionJson ?? "null"}}
+`);
+  const turns = diffList("turns", "turn", prev.turns, h.turns, out);
+  const ledger = diffLedger(prev.ledger, h.ledger, out);
+  const fps = diffFingerprints(prev.fps, h.callFingerprints ?? [], out);
+  const usage = diffList("usage", "usage", prev.usage, h.usage ?? [], out);
+  const events = diffList("events", "event", prev.events, h.events ?? [], out);
+  return {
+    lines: out,
+    commit: () => ({
+      profileJson,
+      run: h.run,
+      nextRow: h.nextRow,
+      occupancyJson,
+      taskResultJson,
+      compactionJson,
+      inbound: h.inbound,
+      inboundFields: inboundSame ? prev.inboundFields : shallowFields(h.inbound),
+      turns: turns(),
+      ledger,
+      fps: fps(),
+      usage: usage(),
+      events: events()
+    })
+  };
+}
+function stateOf(h) {
+  return {
+    profileJson: JSON.stringify(h.profile),
+    run: h.run,
+    nextRow: h.nextRow,
+    occupancyJson: JSON.stringify(h.occupancy),
+    taskResultJson: JSON.stringify(h.taskResult),
+    compactionJson: JSON.stringify(h.compaction),
+    inbound: h.inbound,
+    inboundFields: shallowFields(h.inbound),
+    turns: h.turns.slice(),
+    usage: (h.usage ?? []).slice(),
+    events: (h.events ?? []).slice(),
+    ledger: new Map(Object.keys(h.ledger).map((key) => [key, h.ledger[key]])),
+    fps: (h.callFingerprints ?? []).map(({ id, argsDigest, state }) => ({ id, argsDigest, state }))
+  };
+}
+function newGeneration() {
+  generation = (generation + 1) % 2147483647;
+  return `${host.unixNowMs().toString(36)}-${generation.toString(36)}-${Math.floor(Math.random() * 2147483647).toString(36)}`;
+}
+function* writeSegment(id, target, contents) {
+  let written = false;
+  try {
+    written = yield* host.io.fs.writeFileAtomic(target, contents);
+  } finally {
+    if (!written) cursors.delete(id);
+  }
+  if (!written) throw new Error("history persistence failed; execution stopped");
+}
+function encodeHistoryLog(history, gen = newGeneration()) {
+  const delta = diff(emptyState(), history);
+  return { text: headerLine(history.id, gen, 0) + delta.lines.join(""), commit: delta.commit };
+}
+function* checkpoint(history, base) {
+  const gen = newGeneration();
+  const { text, commit } = encodeHistoryLog(history, gen);
+  const bytes = byteLength3(text);
+  if (bytes >= HISTORY_STORAGE_LIMIT) throw new Error("history exceeds storage limit");
+  yield* writeSegment(history.id, segmentPath(base, 0), text);
+  cursors.set(history.id, { gen, seg: 0, tail: text, tailBytes: bytes, logBytes: bytes, checkpointBytes: bytes, state: commit() });
+}
 function* save(history) {
-  const encoded = JSON.stringify(history);
-  if (byteLength3(encoded) >= 1024 * 1024) throw new Error("history exceeds storage limit");
-  if (!(yield* host.io.fs.writeFileAtomic(yield* path(history.id), encoded))) {
-    throw new Error("history persistence failed; execution stopped");
+  const base = yield* basePath(history.id);
+  const cursor = cursors.get(history.id);
+  if (cursor) {
+    const delta = diff(cursor.state, history);
+    if (!delta.lines.length) return;
+    const text = delta.lines.join("");
+    const bytes = byteLength3(text);
+    const compactAt = Math.max(LOG_COMPACT_MIN_BYTES, 2 * cursor.checkpointBytes);
+    const roll = cursor.tailBytes + bytes > HISTORY_SEGMENT_BYTES;
+    const seg = roll ? cursor.seg + 1 : cursor.seg;
+    const head = roll ? headerLine(history.id, cursor.gen, seg) : "";
+    const headBytes = roll ? byteLength3(head) : 0;
+    const contentBytes = (roll ? headBytes : cursor.tailBytes) + bytes;
+    if (cursor.logBytes + headBytes + bytes <= compactAt && seg < HISTORY_MAX_SEGMENTS && contentBytes < HISTORY_STORAGE_LIMIT) {
+      const contents = (roll ? head : cursor.tail) + text;
+      yield* writeSegment(history.id, segmentPath(base, seg), contents);
+      cursors.set(history.id, {
+        ...cursor,
+        seg,
+        tail: contents,
+        tailBytes: contentBytes,
+        logBytes: cursor.logBytes + headBytes + bytes,
+        state: delta.commit()
+      });
+      return;
+    }
+  }
+  yield* checkpoint(history, base);
+}
+function forget(id) {
+  cursors.delete(id);
+}
+function segmentHeader(raw) {
+  const end = raw.indexOf("\n");
+  if (end < 0) return null;
+  try {
+    const record = JSON.parse(raw.slice(0, end));
+    return record && typeof record === "object" && record.t === "header" ? record : null;
+  } catch {
+    return null;
   }
 }
-function* load(id) {
-  const raw = yield* host.io.fs.readFileHead(yield* path(id, false), 1024 * 1024);
-  if (raw === null) return null;
-  if (byteLength3(raw) >= 1024 * 1024) throw new Error("history exceeds storage limit");
-  const h = JSON.parse(raw);
-  if (!h || typeof h !== "object") throw new Error("invalid persisted history");
-  if (h.version !== HISTORY_VERSION) {
-    throw new Error(`unsupported persisted history version: ${String(h.version)} (expected ${HISTORY_VERSION})`);
+function isObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function keepRanges(list, ranges) {
+  if (!Array.isArray(ranges)) throw new Error("invalid persisted history");
+  const kept = [];
+  let last = 0;
+  for (const range of ranges) {
+    if (!Array.isArray(range) || range.length !== 2) throw new Error("invalid persisted history");
+    const [start, end] = range;
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < last || end <= start || end > list.length) {
+      throw new Error("invalid persisted history");
+    }
+    for (let i = start; i < end; i++) kept.push(list[i]);
+    last = end;
   }
+  return kept;
+}
+function replay(id, segments) {
+  const h = { version: HISTORY_VERSION, id, turns: [], ledger: {}, callFingerprints: [], run: 0 };
+  let usage = [];
+  let events = [];
+  let fpIndex = /* @__PURE__ */ new Map();
+  let tail = "";
+  segments.forEach((raw, s) => {
+    const lines = raw.split("\n");
+    const complete2 = lines.length - 1;
+    for (let j = 1; j < complete2; j++) {
+      let r;
+      try {
+        r = JSON.parse(lines[j]);
+      } catch {
+        throw new Error("invalid persisted history");
+      }
+      if (!isObject(r)) throw new Error("invalid persisted history");
+      switch (r.t) {
+        case "profile":
+          if (!isObject(r.profile)) throw new Error("invalid persisted history");
+          h.profile = r.profile;
+          break;
+        case "state":
+          for (const key of STATE_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(r, key)) h[key] = r[key];
+          }
+          if (r.unset !== void 0) {
+            if (!Array.isArray(r.unset)) throw new Error("invalid persisted history");
+            for (const key of r.unset) {
+              if (!STATE_KEYS.some((allowed) => allowed === key)) throw new Error("invalid persisted history");
+              delete h[key];
+            }
+          }
+          break;
+        case "compaction":
+          if (r.compaction === null) delete h.compaction;
+          else if (isObject(r.compaction)) h.compaction = r.compaction;
+          else throw new Error("invalid persisted history");
+          break;
+        case "keep":
+          if (r.list === "turns") h.turns = keepRanges(h.turns, r.ranges);
+          else if (r.list === "usage") usage = keepRanges(usage, r.ranges);
+          else if (r.list === "events") events = keepRanges(events, r.ranges);
+          else if (r.list === "fps") {
+            h.callFingerprints = keepRanges(h.callFingerprints, r.ranges);
+            fpIndex = new Map(h.callFingerprints.map((fp, i) => [fp.id, i]));
+          } else throw new Error("invalid persisted history");
+          break;
+        case "turn":
+          if (!isObject(r.turn)) throw new Error("invalid persisted history");
+          h.turns.push(r.turn);
+          break;
+        case "usage":
+          if (!isObject(r.usage)) throw new Error("invalid persisted history");
+          usage.push(r.usage);
+          break;
+        case "event":
+          if (!isObject(r.event)) throw new Error("invalid persisted history");
+          events.push(r.event);
+          break;
+        case "ledger":
+          if (typeof r.id !== "string") throw new Error("invalid persisted history");
+          if (r.del === true) delete h.ledger[r.id];
+          else if (isObject(r.rec)) {
+            Object.defineProperty(h.ledger, r.id, { value: r.rec, enumerable: true, writable: true, configurable: true });
+          } else throw new Error("invalid persisted history");
+          break;
+        case "fp": {
+          const fp = r.fp;
+          if (!isObject(fp) || typeof fp.id !== "string") throw new Error("invalid persisted history");
+          const at = fpIndex.get(fp.id);
+          if (at === void 0) {
+            fpIndex.set(fp.id, h.callFingerprints.length);
+            h.callFingerprints.push(fp);
+          } else h.callFingerprints[at] = fp;
+          break;
+        }
+        default:
+          throw new Error("invalid persisted history");
+      }
+    }
+    if (s === segments.length - 1) tail = lines.slice(0, complete2).join("\n") + "\n";
+    else if (lines[complete2] !== "") throw new Error("invalid persisted history");
+  });
+  if (usage.length) h.usage = usage;
+  if (events.length) h.events = events;
+  return { history: h, tail };
+}
+function logSegments(id, raws) {
+  const first = raws[0];
+  if (first === null || first === void 0) return null;
+  const header = segmentHeader(first);
+  if (!header) throw new Error("invalid persisted history");
+  if (header.v !== HISTORY_VERSION) {
+    throw new Error(`unsupported persisted history version: ${String(header.v)} (expected ${HISTORY_VERSION})`);
+  }
+  if (header.id !== id || header.seg !== 0 || typeof header.gen !== "string") throw new Error("invalid persisted history");
+  const segments = [first];
+  for (let seg = 1; seg < raws.length; seg++) {
+    const raw = raws[seg];
+    const next = raw === null || raw === void 0 ? null : segmentHeader(raw);
+    if (!next || next.v !== HISTORY_VERSION || next.id !== id || next.gen !== header.gen || next.seg !== seg) break;
+    segments.push(raw);
+  }
+  return segments;
+}
+function decodeHistoryLog(id, raws) {
+  const segments = logSegments(id, raws);
+  return segments ? validated(id, replay(id, segments).history) : null;
+}
+function* readSegment(target) {
+  const raw = yield* host.io.fs.readFileHead(target, HISTORY_STORAGE_LIMIT);
+  if (raw !== null && byteLength3(raw) >= HISTORY_STORAGE_LIMIT) throw new Error("history exceeds storage limit");
+  return raw;
+}
+function* load(id) {
+  const base = yield* basePath(id, false);
+  cursors.delete(id);
+  const first = yield* readSegment(segmentPath(base, 0));
+  if (first === null) return null;
+  const raws = [first];
+  const gen = segmentHeader(first)?.gen;
+  for (let seg = 1; seg < HISTORY_MAX_SEGMENTS; seg++) {
+    const raw = yield* readSegment(segmentPath(base, seg));
+    if (raw === null || segmentHeader(raw)?.gen !== gen) break;
+    raws.push(raw);
+  }
+  const segments = logSegments(id, raws);
+  const { history: h, tail } = replay(id, segments);
+  validated(id, h);
+  const prior = segments.slice(0, -1).reduce((sum, raw) => sum + byteLength3(raw), 0);
+  const tailBytes = byteLength3(tail);
+  cursors.set(id, {
+    gen,
+    seg: segments.length - 1,
+    tail,
+    tailBytes,
+    logBytes: prior + tailBytes,
+    checkpointBytes: byteLength3(segments[0]),
+    state: stateOf(h)
+  });
+  recover(h);
+  return h;
+}
+function validated(id, h) {
   if (h.id !== id || !Array.isArray(h.turns) || !h.ledger || typeof h.ledger !== "object" || Array.isArray(h.ledger) || !h.profile) {
     throw new Error("invalid persisted history");
   }
@@ -2895,7 +3281,6 @@ function* load(id) {
   if (h.events !== void 0 && !Array.isArray(h.events)) {
     throw new Error("invalid persisted history events");
   }
-  recover(h);
   return h;
 }
 
@@ -2953,17 +3338,17 @@ function offeredTools(profile, rootWritable = true) {
   }
   return out;
 }
-function inside(root, path2, windows = false) {
+function inside(root, path, windows = false) {
   const norm = (s) => {
     const value = s.replace(/\\/g, "/").replace(/\/+$/, "");
     return windows ? value.toLowerCase() : value;
   };
-  const r = norm(root), p = norm(path2);
+  const r = norm(root), p = norm(path);
   return p === r || p.startsWith(`${r}/`);
 }
-function relativePath(root, path2) {
-  if (!path2 || /[\x00-\x1f]/.test(path2) || /^[\\/]|^[A-Za-z]:/.test(path2)) throw new Error("path must be root-relative");
-  const parts = path2.replace(/\\/g, "/").split("/");
+function relativePath(root, path) {
+  if (!path || /[\x00-\x1f]/.test(path) || /^[\\/]|^[A-Za-z]:/.test(path)) throw new Error("path must be root-relative");
+  const parts = path.replace(/\\/g, "/").split("/");
   if (parts.some((p) => !p || p === "." || p === ".." || /[:]/.test(p) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p) || /[. ]$/.test(p))) throw new Error("unsafe path");
   return `${root.replace(/[\\/]+$/, "")}/${parts.join("/")}`;
 }
@@ -3841,8 +4226,8 @@ function* confinedPath(profile, name, writing = false) {
     if (!root) throw new Error("root unavailable or denied by host");
     relName = name;
   }
-  const path2 = relativePath(root, relName);
-  const parts = path2.slice(root.length + 1).split("/");
+  const path = relativePath(root, relName);
+  const parts = path.slice(root.length + 1).split("/");
   let current = root;
   for (let i = 0; i < parts.length; i++) {
     current += `/${parts[i]}`;
@@ -3867,8 +4252,8 @@ function* confinedPath(profile, name, writing = false) {
   }
   return current;
 }
-function* read(path2) {
-  const content = yield* host.io.fs.readFileHead(path2, MAX_FILE + 1);
+function* read(path) {
+  const content = yield* host.io.fs.readFileHead(path, MAX_FILE + 1);
   if (content === null) throw new Error("read unavailable or denied by host");
   if (content.length > MAX_FILE || unescape(encodeURIComponent(content)).length > MAX_FILE) {
     throw new Error("file exceeds read limit");
@@ -3920,12 +4305,12 @@ function* execute(profile, name, raw, deadline) {
     const endLine = Math.min(totalLines, startLine + maxLines - 1);
     const slice = lines.slice(startLine - 1, endLine);
     const numbered = a.numbered !== false;
-    const content = numbered ? slice.map((line, idx) => `${startLine + idx}: ${line}`).join("\n") : slice.join("\n");
+    const content = numbered ? slice.map((line2, idx) => `${startLine + idx}: ${line2}`).join("\n") : slice.join("\n");
     return { content, startLine, endLine, totalLines, truncated: endLine < totalLines };
   }
   if (name === "write_file" || name === "edit_file") {
-    const path2 = yield* confinedPath(profile, a.path, name === "write_file");
-    const before = (yield* host.io.fs.fileExists(path2)) ? yield* read(path2) : "";
+    const path = yield* confinedPath(profile, a.path, name === "write_file");
+    const before = (yield* host.io.fs.fileExists(path)) ? yield* read(path) : "";
     const expected = a.expected !== void 0 ? a.expected : before;
     if (before !== expected) throw new Error("stale content");
     let next;
@@ -3940,15 +4325,15 @@ function* execute(profile, name, raw, deadline) {
     }
     if (unescape(encodeURIComponent(next)).length > MAX_FILE) throw new Error("write exceeds limit");
     const windows = host.platform() === "windows";
-    const lockPath = windows ? `${path2}.rotterdom.lock` : path2;
+    const lockPath = windows ? `${path}.rotterdom.lock` : path;
     const lock = yield* host.io.fs.lockFile(lockPath);
     if (!lock) throw new Error("file lock unavailable or denied by host");
     let attempted = false;
     try {
-      const content = (yield* host.io.fs.fileExists(path2)) ? yield* read(path2) : "";
+      const content = (yield* host.io.fs.fileExists(path)) ? yield* read(path) : "";
       if (content !== expected) throw new Error("stale content");
       attempted = true;
-      if (!(yield* host.io.fs.writeFileAtomic(path2, next))) throw new Error("write failed or denied by host");
+      if (!(yield* host.io.fs.writeFileAtomic(path, next))) throw new Error("write failed or denied by host");
       return name === "edit_file" ? { path: a.path, written: true, replacements } : { path: a.path, written: true };
     } catch (error) {
       if (attempted) throw new EffectUnconfirmed();
@@ -4010,12 +4395,12 @@ function* execute(profile, name, raw, deadline) {
       } catch (err) {
         throw new Error(`invalid regex: ${String(err)}`);
       }
-      matcher = (line) => re.test(line);
+      matcher = (line2) => re.test(line2);
     } else if (ci) {
       const needle = a.text.toLowerCase();
-      matcher = (line) => line.toLowerCase().includes(needle);
+      matcher = (line2) => line2.toLowerCase().includes(needle);
     } else {
-      matcher = (line) => line.includes(a.text);
+      matcher = (line2) => line2.includes(a.text);
     }
     const matches = [];
     for (const file of files.sort()) {
@@ -4088,9 +4473,10 @@ function* prepareModelRequest(state, stream) {
   return { opts, scope };
 }
 function* recordAssistantCompletion(state, completed) {
+  var _a;
   state.tokens += completed.tokens;
   if (completed.usage) {
-    (state.history.usage ??= []).push({
+    ((_a = state.history).usage ?? (_a.usage = [])).push({
       response_id: `${state.history.run}:${state.rounds}`,
       timestamp: Math.floor(host.unixNowMs() / 1e3),
       model: state.history.profile.model,
@@ -4279,7 +4665,7 @@ function* inboundBoundaryStatus(s, boundaryId) {
 
 // src/harness.ts
 var sessions = /* @__PURE__ */ new Map();
-function makeEditFileDiff(path2, pairs, isAdd = false) {
+function makeEditFileDiff(path, pairs, isAdd = false) {
   const hunks = [];
   let additions = 0;
   let deletions = 0;
@@ -4304,7 +4690,7 @@ function makeEditFileDiff(path2, pairs, isAdd = false) {
     cursor += Math.max(oldLinesArr.length, newLinesArr.length) + 1;
   }
   if (!hunks.length) return void 0;
-  return { path: path2, kind: isAdd ? "add" : "modify", additions, deletions, hunks };
+  return { path, kind: isAdd ? "add" : "modify", additions, deletions, hunks };
 }
 function toolPresentation(name, input) {
   const obj = input && typeof input === "object" && !Array.isArray(input) ? input : null;
@@ -4312,14 +4698,14 @@ function toolPresentation(name, input) {
     const desc = typeof obj?.description === "string" && obj.description.trim() ? obj.description.trim() : typeof obj?.command === "string" && obj.command.trim() ? obj.command.trim().slice(0, 120) : void 0;
     return { toolKind: "command", ...desc ? { toolDescription: desc, toolTitle: desc } : {} };
   }
-  const path2 = typeof obj?.path === "string" && obj.path.trim() ? obj.path.trim() : void 0;
+  const path = typeof obj?.path === "string" && obj.path.trim() ? obj.path.trim() : void 0;
   if (name === "read_file") {
     const start = typeof obj?.offset === "number" ? obj.offset : void 0;
     const limit = typeof obj?.limit === "number" ? obj.limit : void 0;
     const range = start !== void 0 ? `:${start}${limit !== void 0 ? `-${start + limit - 1}` : ""}` : "";
     return {
       toolKind: "read",
-      ...path2 ? { toolTitle: `Read ${path2}${range}`, toolLocations: [{ path: path2 }] } : {}
+      ...path ? { toolTitle: `Read ${path}${range}`, toolLocations: [{ path }] } : {}
     };
   }
   if (name === "edit_file") {
@@ -4333,26 +4719,26 @@ function toolPresentation(name, input) {
     } else if (typeof obj?.old === "string" && typeof obj?.new === "string") {
       pairs.push({ oldText: obj.old, newText: obj.new });
     }
-    const diff = path2 ? makeEditFileDiff(path2, pairs, false) : void 0;
+    const diff2 = path ? makeEditFileDiff(path, pairs, false) : void 0;
     return {
       toolKind: "edit",
-      ...path2 ? {
-        toolTitle: `Edited ${path2}`,
-        toolLocations: [{ path: path2 }],
-        ...diff ? { fileDiffs: [diff] } : {}
+      ...path ? {
+        toolTitle: `Edited ${path}`,
+        toolLocations: [{ path }],
+        ...diff2 ? { fileDiffs: [diff2] } : {}
       } : {}
     };
   }
   if (name === "write_file") {
     const oldText = typeof obj?.expected === "string" ? obj.expected : "";
     const newText = typeof obj?.content === "string" ? obj.content : "";
-    const diff = path2 ? makeEditFileDiff(path2, [{ oldText, newText }], !oldText) : void 0;
+    const diff2 = path ? makeEditFileDiff(path, [{ oldText, newText }], !oldText) : void 0;
     return {
       toolKind: "edit",
-      ...path2 ? {
-        toolTitle: `Edited ${path2}`,
-        toolLocations: [{ path: path2 }],
-        ...diff ? { fileDiffs: [diff] } : {}
+      ...path ? {
+        toolTitle: `Edited ${path}`,
+        toolLocations: [{ path }],
+        ...diff2 ? { fileDiffs: [diff2] } : {}
       } : {}
     };
   }
@@ -4671,7 +5057,7 @@ function partial(s, current) {
     const rowId = current.provisional?.[part.index];
     if (!rowId) {
       const meta = addRow(s, "tool_call", part.args, { toolId: part.id || `rotterdom_pending_${part.index}`, ...fields, toolStatus: "running" });
-      (current.provisional ??= {})[part.index] = meta.id;
+      (current.provisional ?? (current.provisional = {}))[part.index] = meta.id;
       continue;
     }
     const at = s.rows.findIndex((entry) => entry.id === rowId);
@@ -4917,6 +5303,7 @@ function* close(id) {
   if (s.frozen) yield* cancel(s);
   else if (!s.done) yield* stop(s, "Turn cancelled; uncertain calls will not replay.");
   sessions.delete(id);
+  forget(id);
 }
 function info(id) {
   const s = session(id);
@@ -5023,6 +5410,7 @@ function* finish(runId, result) {
     yield* save(run.history);
   } finally {
     runs.delete(runId);
+    forget(run.history.id);
   }
   return result;
 }
@@ -5590,6 +5978,8 @@ var plugin_default = defineProviderIo({
       createHistory,
       digestCallSignature,
       recover,
+      decodeHistoryLog,
+      encodeHistoryLog: (history) => encodeHistoryLog(history).text,
       HISTORY_VERSION,
       LEDGER_RECENT_LIMIT,
       CALL_FINGERPRINT_LIMIT,
