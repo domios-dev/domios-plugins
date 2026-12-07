@@ -5877,14 +5877,24 @@ function* readDeepseekEndpointBalance(endpoint) {
   }
   return cents;
 }
+function modelIdsOf(endpoint) {
+  if (!Array.isArray(endpoint.models)) return [];
+  const ids = [];
+  for (const entry of endpoint.models) {
+    const raw = typeof entry === "string" ? entry : entry && typeof entry === "object" ? entry.id : "";
+    const trimmed = String(raw || "").trim();
+    if (trimmed && !ids.includes(trimmed)) ids.push(trimmed);
+  }
+  return ids;
+}
 function* listModelGroupUsage(endpoints) {
   const out = [];
-  for (const endpoint of endpoints) {
-    if (!isDeepseekEndpoint(endpoint)) continue;
-    const cents = yield* readDeepseekEndpointBalance(endpoint);
-    if (cents == null) continue;
+  const seen = /* @__PURE__ */ new Set();
+  const push = (group, cents) => {
+    if (!group || seen.has(group)) return;
+    seen.add(group);
     out.push({
-      group: endpoint.id,
+      group,
       messages: 0,
       input_tokens: 0,
       output_tokens: 0,
@@ -5893,6 +5903,13 @@ function* listModelGroupUsage(endpoints) {
       cost_micros: 0,
       spend_remaining_cents: cents
     });
+  };
+  for (const endpoint of endpoints) {
+    if (!isDeepseekEndpoint(endpoint)) continue;
+    const cents = yield* readDeepseekEndpointBalance(endpoint);
+    if (cents == null) continue;
+    push(endpoint.id, cents);
+    for (const modelId of modelIdsOf(endpoint)) push(modelId, cents);
   }
   return out;
 }

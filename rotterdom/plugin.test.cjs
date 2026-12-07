@@ -1059,7 +1059,10 @@ test('modelGroupUsage reads DeepSeek USD balance, caches within TTL, and skips n
  f.plugin.__test.clearBalanceCache();
  const first=JSON.parse(JSON.stringify(f.plugin.modelGroupUsage()));
  assert.equal(fetches,1);
- assert.deepEqual(first,[{group:'deepseek',messages:0,input_tokens:0,output_tokens:0,cache_read_tokens:0,cache_write_tokens:0,cost_micros:0,spend_remaining_cents:1482}]);
+ assert.deepEqual(first,[
+  {group:'deepseek',messages:0,input_tokens:0,output_tokens:0,cache_read_tokens:0,cache_write_tokens:0,cost_micros:0,spend_remaining_cents:1482},
+  {group:'deepseek-chat',messages:0,input_tokens:0,output_tokens:0,cache_read_tokens:0,cache_write_tokens:0,cost_micros:0,spend_remaining_cents:1482},
+ ]);
  const second=JSON.parse(JSON.stringify(f.plugin.modelGroupUsage()));
  assert.equal(fetches,1,'cached within TTL');
  assert.deepEqual(second,first);

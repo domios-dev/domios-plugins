@@ -80,16 +80,27 @@ function* readDeepseekEndpointBalance(endpoint: ProviderEndpoint): HostIoSteps<n
   return cents;
 }
 
+function modelIdsOf(endpoint: ProviderEndpoint): string[] {
+  if (!Array.isArray(endpoint.models)) return [];
+  const ids: string[] = [];
+  for (const entry of endpoint.models) {
+    const raw = typeof entry === "string" ? entry : entry && typeof entry === "object" ? entry.id : "";
+    const trimmed = String(raw || "").trim();
+    if (trimmed && !ids.includes(trimmed)) ids.push(trimmed);
+  }
+  return ids;
+}
+
 export function* listModelGroupUsage(
   endpoints: readonly ProviderEndpoint[],
 ): HostIoSteps<ModelGroupUsage[]> {
   const out: ModelGroupUsage[] = [];
-  for (const endpoint of endpoints) {
-    if (!isDeepseekEndpoint(endpoint)) continue;
-    const cents = yield* readDeepseekEndpointBalance(endpoint);
-    if (cents == null) continue;
+  const seen = new Set<string>();
+  const push = (group: string, cents: number) => {
+    if (!group || seen.has(group)) return;
+    seen.add(group);
     out.push({
-      group: endpoint.id,
+      group,
       messages: 0,
       input_tokens: 0,
       output_tokens: 0,
@@ -98,6 +109,14 @@ export function* listModelGroupUsage(
       cost_micros: 0,
       spend_remaining_cents: cents,
     });
+  };
+  for (const endpoint of endpoints) {
+    if (!isDeepseekEndpoint(endpoint)) continue;
+    const cents = yield* readDeepseekEndpointBalance(endpoint);
+    if (cents == null) continue;
+    push(endpoint.id, cents);
+    // Single-endpoint models are reported as bare leaf ids by sessionInfo(), so index them too.
+    for (const modelId of modelIdsOf(endpoint)) push(modelId, cents);
   }
   return out;
 }
