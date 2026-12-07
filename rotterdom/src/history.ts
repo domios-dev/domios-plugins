@@ -9,7 +9,13 @@ import {
   validateSpecializationContext,
 } from "./specializations";
 
-export const HISTORY_VERSION = 2 as const;
+export const HISTORY_VERSION = 3 as const;
+/** Host bounded-read ceiling; every log segment and every checkpoint stays strictly below it. */
+export const HISTORY_STORAGE_LIMIT = 1024 * 1024;
+/** Saves rewrite only the tail segment, so one save writes at most this much plus its own delta. */
+export const HISTORY_SEGMENT_BYTES = 128 * 1024;
+export const HISTORY_MAX_SEGMENTS = 64;
+const LOG_COMPACT_MIN_BYTES = 512 * 1024;
 export const LEDGER_RECENT_LIMIT = 64;
 export const LEDGER_RECENT_MAX_BYTES = 256 * 1024;
 export const CALL_FINGERPRINT_LIMIT = 2048;
@@ -395,14 +401,19 @@ export function recover(history: History): void {
   if (appended) history.nextRow = Math.max(history.nextRow ?? 0, nextSeq);
 }
 
-function* path(id: string, create = true): HostIoSteps<string> {
+/** Returns the segment base path; segment 0 is `<base>.jsonl`, later segments `<base>.<n>.jsonl`. */
+function* basePath(id: string, create = true): HostIoSteps<string> {
   if (!/^[A-Za-z0-9_-]{1,120}$/.test(id)) throw new Error("invalid session id");
   const manifest = host.manifestJson();
   const pluginId: unknown = manifest ? JSON.parse(manifest).id : null;
   if (typeof pluginId !== "string") throw new Error("Host plugin identity is unavailable");
   const dir = stateDir(host.dataDir(), pluginId);
   if (!dir || (create && !(yield* host.io.fs.makeDirs(dir)))) throw new Error("history directory unavailable");
-  return `${dir}/session-${id}.json`;
+  return `${dir}/session-${id}`;
+}
+
+function segmentPath(base: string, seg: number): string {
+  return seg === 0 ? `${base}.jsonl` : `${base}.${seg}.jsonl`;
 }
 
 function validateFingerprints(raw: unknown): void {
@@ -428,23 +439,509 @@ function validateFingerprints(raw: unknown): void {
   }
 }
 
+/*
+ * Session history is an append-only JSONL log. Each line is one record:
+ *
+ *   header     {t,v,id,gen,seg}      first line of every segment; `gen` names the checkpoint it extends
+ *   profile    {t,profile}           the session profile (on create and whenever it changes)
+ *   state      {t,run?,nextRow?,occupancy?,taskResult?,inbound?,unset?}
+ *   compaction {t,compaction|null}   compaction state and summary
+ *   keep       {t,list,ranges}       a list kept only these index ranges (compaction, eviction, usage/event caps)
+ *   turn       {t,turn}              one appended ChatTurn
+ *   usage      {t,usage}             one completed usage record
+ *   event      {t,event}             one persisted timeline event
+ *   ledger     {t,id,rec|del}        call-ledger claim / completion / fold
+ *   fp         {t,fp}                call fingerprint insert or state change
+ *
+ * The host offers no append primitive, so a log is a chain of segment files written with
+ * writeFileAtomic: a save rewrites only the bounded tail segment (or starts the next one), making
+ * its cost independent of session length. When the log outgrows twice its last checkpoint a save
+ * writes a fresh checkpoint (the full state as the same records) into segment 0 under a new `gen`;
+ * stale later segments then stop matching and are never replayed. A failed write forgets the
+ * cursor, so the next save checkpoints from scratch whatever the disk holds.
+ */
+
+type ListName = "turns" | "usage" | "events" | "fps";
+type Ranges = [number, number][];
+const STATE_KEYS = ["run", "nextRow", "occupancy", "taskResult", "inbound"] as const;
+type StateKey = (typeof STATE_KEYS)[number];
+
+interface FingerprintSnapshot {
+  id: string;
+  argsDigest: string;
+  state: CallFingerprint["state"];
+}
+
+/** What the log on disk replays to, held by reference so a save can find its delta without serializing history. */
+interface PersistedState {
+  profileJson?: string;
+  run?: number;
+  nextRow?: number;
+  occupancyJson?: string;
+  taskResultJson?: string;
+  compactionJson?: string;
+  inbound?: InboundState;
+  inboundFields?: Map<string, unknown>;
+  turns: ChatTurn[];
+  usage: CompletedUsage[];
+  events: PersistedTimelineEvent[];
+  ledger: Map<string, CallRecord>;
+  fps: FingerprintSnapshot[];
+}
+
+interface LogCursor {
+  gen: string;
+  seg: number;
+  tail: string;
+  tailBytes: number;
+  logBytes: number;
+  checkpointBytes: number;
+  state: PersistedState;
+}
+
+const cursors = new Map<string, LogCursor>();
+let generation = 0;
+
+function emptyState(): PersistedState {
+  return { turns: [], usage: [], events: [], ledger: new Map(), fps: [] };
+}
+
+function line(record: Record<string, unknown>): string {
+  return `${JSON.stringify(record)}\n`;
+}
+
+function headerLine(id: string, gen: string, seg: number): string {
+  return line({ t: "header", v: HISTORY_VERSION, id, gen, seg });
+}
+
+function shallowFields(value: object | undefined): Map<string, unknown> | undefined {
+  if (!value) return undefined;
+  const record = value as Record<string, unknown>;
+  return new Map(Object.keys(record).map((key) => [key, record[key]]));
+}
+
+function sameShallow(value: object | undefined, ref: object | undefined, fields: Map<string, unknown> | undefined): boolean {
+  if (value !== ref) return false;
+  if (!value || !fields) return value === ref;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  return keys.length === fields.size && keys.every((key) => fields.has(key) && fields.get(key) === record[key]);
+}
+
+/** Splits `cur` into index ranges kept from `prev` (null when all of `prev` is an untouched prefix) plus appended items. */
+function listDelta<T>(prev: readonly T[], cur: readonly T[]): { ranges: Ranges | null; added: T[] } {
+  if (cur.length >= prev.length) {
+    let i = 0;
+    while (i < prev.length && cur[i] === prev[i]) i++;
+    if (i === prev.length) return { ranges: null, added: cur.slice(i) };
+  }
+  const index = new Map<T, number>();
+  prev.forEach((item, i) => {
+    if (!index.has(item)) index.set(item, i);
+  });
+  const ranges: Ranges = [];
+  let last = -1;
+  let k = 0;
+  for (; k < cur.length; k++) {
+    const at = index.get(cur[k]);
+    if (at === undefined || at <= last) break;
+    const range = ranges[ranges.length - 1];
+    if (range && range[1] === at) range[1] = at + 1;
+    else ranges.push([at, at + 1]);
+    last = at;
+  }
+  return { ranges, added: cur.slice(k) };
+}
+
+function diffList<T>(
+  name: ListName,
+  record: "turn" | "usage" | "event",
+  prev: T[],
+  cur: readonly T[],
+  out: string[],
+): () => T[] {
+  const { ranges, added } = listDelta(prev, cur);
+  if (ranges) out.push(line({ t: "keep", list: name, ranges }));
+  for (const item of added) out.push(line({ t: record, [record]: item }));
+  if (ranges) return () => cur.slice();
+  if (!added.length) return () => prev;
+  return () => {
+    for (const item of added) prev.push(item);
+    return prev;
+  };
+}
+
+function diffLedger(prev: Map<string, CallRecord>, cur: Record<string, CallRecord>, out: string[]): Map<string, CallRecord> {
+  const next = new Map<string, CallRecord>();
+  const order = new Map<string, number>();
+  let n = 0;
+  for (const key of prev.keys()) order.set(key, n++);
+  let last = -1;
+  let moved = false;
+  for (const key of Object.keys(cur)) {
+    const rec = cur[key];
+    next.set(key, rec);
+    const at = order.get(key);
+    if (at !== undefined && !moved && at > last) {
+      last = at;
+      if (prev.get(key) !== rec) out.push(line({ t: "ledger", id: key, rec }));
+      continue;
+    }
+    // Replay appends new keys; a key out of its persisted order is re-inserted to keep fold order exact.
+    moved = true;
+    if (at !== undefined) out.push(line({ t: "ledger", id: key, del: true }));
+    out.push(line({ t: "ledger", id: key, rec }));
+  }
+  for (const key of prev.keys()) {
+    if (!next.has(key)) out.push(line({ t: "ledger", id: key, del: true }));
+  }
+  return next;
+}
+
+function diffFingerprints(prev: FingerprintSnapshot[], cur: readonly CallFingerprint[], out: string[]): () => FingerprintSnapshot[] {
+  let prefix = cur.length >= prev.length;
+  for (let i = 0; prefix && i < prev.length; i++) {
+    if (cur[i].id !== prev[i].id || cur[i].argsDigest !== prev[i].argsDigest) prefix = false;
+  }
+  if (!prefix) out.push(line({ t: "keep", list: "fps", ranges: [] }));
+  let changed = !prefix;
+  for (let i = 0; i < cur.length; i++) {
+    if (prefix && i < prev.length && cur[i].state === prev[i].state) continue;
+    const { id, argsDigest, state } = cur[i];
+    out.push(line({ t: "fp", fp: { id, argsDigest, state } }));
+    changed = true;
+  }
+  return changed ? () => cur.map(({ id, argsDigest, state }) => ({ id, argsDigest, state })) : () => prev;
+}
+
+/** Records that turn the persisted state into `h`, and the persisted state to adopt once they are durable. */
+function diff(prev: PersistedState, h: History): { lines: string[]; commit: () => PersistedState } {
+  const out: string[] = [];
+
+  const profileJson = JSON.stringify(h.profile);
+  if (profileJson !== prev.profileJson) out.push(`{"t":"profile","profile":${profileJson}}\n`);
+
+  const set: Record<string, unknown> = {};
+  const unset: StateKey[] = [];
+  const assign = (key: StateKey, value: unknown) => {
+    if (value === undefined) unset.push(key);
+    else set[key] = value;
+  };
+  if (h.run !== prev.run) assign("run", h.run);
+  if (h.nextRow !== prev.nextRow) assign("nextRow", h.nextRow);
+  const occupancyJson = JSON.stringify(h.occupancy);
+  if (occupancyJson !== prev.occupancyJson) assign("occupancy", h.occupancy);
+  const taskResultJson = JSON.stringify(h.taskResult);
+  if (taskResultJson !== prev.taskResultJson) assign("taskResult", h.taskResult);
+  const inboundSame = sameShallow(h.inbound, prev.inbound, prev.inboundFields);
+  if (!inboundSame) assign("inbound", h.inbound);
+  if (Object.keys(set).length || unset.length) out.push(line({ t: "state", ...set, ...(unset.length ? { unset } : {}) }));
+
+  const compactionJson = JSON.stringify(h.compaction);
+  if (compactionJson !== prev.compactionJson) out.push(`{"t":"compaction","compaction":${compactionJson ?? "null"}}\n`);
+
+  const turns = diffList("turns", "turn", prev.turns, h.turns, out);
+  const ledger = diffLedger(prev.ledger, h.ledger, out);
+  const fps = diffFingerprints(prev.fps, h.callFingerprints ?? [], out);
+  const usage = diffList("usage", "usage", prev.usage, h.usage ?? [], out);
+  const events = diffList("events", "event", prev.events, h.events ?? [], out);
+
+  return {
+    lines: out,
+    commit: () => ({
+      profileJson,
+      run: h.run,
+      nextRow: h.nextRow,
+      occupancyJson,
+      taskResultJson,
+      compactionJson,
+      inbound: h.inbound,
+      inboundFields: inboundSame ? prev.inboundFields : shallowFields(h.inbound),
+      turns: turns(),
+      ledger,
+      fps: fps(),
+      usage: usage(),
+      events: events(),
+    }),
+  };
+}
+
+function stateOf(h: History): PersistedState {
+  return {
+    profileJson: JSON.stringify(h.profile),
+    run: h.run,
+    nextRow: h.nextRow,
+    occupancyJson: JSON.stringify(h.occupancy),
+    taskResultJson: JSON.stringify(h.taskResult),
+    compactionJson: JSON.stringify(h.compaction),
+    inbound: h.inbound,
+    inboundFields: shallowFields(h.inbound),
+    turns: h.turns.slice(),
+    usage: (h.usage ?? []).slice(),
+    events: (h.events ?? []).slice(),
+    ledger: new Map(Object.keys(h.ledger).map((key) => [key, h.ledger[key]])),
+    fps: (h.callFingerprints ?? []).map(({ id, argsDigest, state }) => ({ id, argsDigest, state })),
+  };
+}
+
+function newGeneration(): string {
+  generation = (generation + 1) % 0x7fffffff;
+  return `${host.unixNowMs().toString(36)}-${generation.toString(36)}-${Math.floor(Math.random() * 0x7fffffff).toString(36)}`;
+}
+
+function* writeSegment(id: string, target: string, contents: string): HostIoSteps<void> {
+  let written = false;
+  try {
+    written = yield* host.io.fs.writeFileAtomic(target, contents);
+  } finally {
+    // The outcome on disk is unknown after a failure; the next save rewrites a full checkpoint.
+    if (!written) cursors.delete(id);
+  }
+  if (!written) throw new Error("history persistence failed; execution stopped");
+}
+
+/** Full state as one fresh log generation in segment 0. */
+export function encodeHistoryLog(history: History, gen = newGeneration()): { text: string; commit: () => PersistedState } {
+  const delta = diff(emptyState(), history);
+  return { text: headerLine(history.id, gen, 0) + delta.lines.join(""), commit: delta.commit };
+}
+
+function* checkpoint(history: History, base: string): HostIoSteps<void> {
+  const gen = newGeneration();
+  const { text, commit } = encodeHistoryLog(history, gen);
+  const bytes = byteLength(text);
+  if (bytes >= HISTORY_STORAGE_LIMIT) throw new Error("history exceeds storage limit");
+  yield* writeSegment(history.id, segmentPath(base, 0), text);
+  cursors.set(history.id, { gen, seg: 0, tail: text, tailBytes: bytes, logBytes: bytes, checkpointBytes: bytes, state: commit() });
+}
+
 export function* save(history: History): HostIoSteps<void> {
-  const encoded = JSON.stringify(history);
-  if (byteLength(encoded) >= 1024 * 1024) throw new Error("history exceeds storage limit");
-  if (!(yield* host.io.fs.writeFileAtomic(yield* path(history.id), encoded))) {
-    throw new Error("history persistence failed; execution stopped");
+  const base = yield* basePath(history.id);
+  const cursor = cursors.get(history.id);
+  if (cursor) {
+    const delta = diff(cursor.state, history);
+    if (!delta.lines.length) return;
+    const text = delta.lines.join("");
+    const bytes = byteLength(text);
+    const compactAt = Math.max(LOG_COMPACT_MIN_BYTES, 2 * cursor.checkpointBytes);
+    const roll = cursor.tailBytes + bytes > HISTORY_SEGMENT_BYTES;
+    const seg = roll ? cursor.seg + 1 : cursor.seg;
+    const head = roll ? headerLine(history.id, cursor.gen, seg) : "";
+    const headBytes = roll ? byteLength(head) : 0;
+    const contentBytes = (roll ? headBytes : cursor.tailBytes) + bytes;
+    if (cursor.logBytes + headBytes + bytes <= compactAt && seg < HISTORY_MAX_SEGMENTS && contentBytes < HISTORY_STORAGE_LIMIT) {
+      const contents = (roll ? head : cursor.tail) + text;
+      yield* writeSegment(history.id, segmentPath(base, seg), contents);
+      cursors.set(history.id, {
+        ...cursor,
+        seg,
+        tail: contents,
+        tailBytes: contentBytes,
+        logBytes: cursor.logBytes + headBytes + bytes,
+        state: delta.commit(),
+      });
+      return;
+    }
+  }
+  yield* checkpoint(history, base);
+}
+
+/** Drops the in-memory log cursor of a closed session; a later save starts from a checkpoint. */
+export function forget(id: string): void {
+  cursors.delete(id);
+}
+
+interface SegmentHeader {
+  v: unknown;
+  id: unknown;
+  gen: unknown;
+  seg: unknown;
+}
+
+function segmentHeader(raw: string): SegmentHeader | null {
+  const end = raw.indexOf("\n");
+  if (end < 0) return null;
+  try {
+    const record = JSON.parse(raw.slice(0, end)) as { t?: unknown } & SegmentHeader;
+    return record && typeof record === "object" && record.t === "header" ? record : null;
+  } catch {
+    return null;
   }
 }
 
-export function* load(id: string): HostIoSteps<History | null> {
-  const raw = yield* host.io.fs.readFileHead(yield* path(id, false), 1024 * 1024);
-  if (raw === null) return null;
-  if (byteLength(raw) >= 1024 * 1024) throw new Error("history exceeds storage limit");
-  const h = JSON.parse(raw) as History;
-  if (!h || typeof h !== "object") throw new Error("invalid persisted history");
-  if (h.version !== HISTORY_VERSION) {
-    throw new Error(`unsupported persisted history version: ${String((h as { version?: unknown }).version)} (expected ${HISTORY_VERSION})`);
+function isObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function keepRanges<T>(list: T[], ranges: unknown): T[] {
+  if (!Array.isArray(ranges)) throw new Error("invalid persisted history");
+  const kept: T[] = [];
+  let last = 0;
+  for (const range of ranges) {
+    if (!Array.isArray(range) || range.length !== 2) throw new Error("invalid persisted history");
+    const [start, end] = range as unknown[];
+    if (!Number.isInteger(start) || !Number.isInteger(end) || (start as number) < last || (end as number) <= (start as number) || (end as number) > list.length) {
+      throw new Error("invalid persisted history");
+    }
+    for (let i = start as number; i < (end as number); i++) kept.push(list[i]);
+    last = end as number;
   }
+  return kept;
+}
+
+/** Replays the segments of one log generation; an unterminated final line (an interrupted write) is ignored. */
+function replay(id: string, segments: string[]): { history: History; tail: string } {
+  const h = { version: HISTORY_VERSION, id, turns: [], ledger: {}, callFingerprints: [], run: 0 } as unknown as History;
+  let usage: CompletedUsage[] = [];
+  let events: PersistedTimelineEvent[] = [];
+  let fpIndex = new Map<string, number>();
+  let tail = "";
+  segments.forEach((raw, s) => {
+    const lines = raw.split("\n");
+    const complete = lines.length - 1;
+    for (let j = 1; j < complete; j++) {
+      let r: Record<string, unknown>;
+      try {
+        r = JSON.parse(lines[j]);
+      } catch {
+        throw new Error("invalid persisted history");
+      }
+      if (!isObject(r)) throw new Error("invalid persisted history");
+      switch (r.t) {
+        case "profile":
+          if (!isObject(r.profile)) throw new Error("invalid persisted history");
+          h.profile = r.profile as unknown as Profile;
+          break;
+        case "state":
+          for (const key of STATE_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(r, key)) (h as unknown as Record<string, unknown>)[key] = r[key];
+          }
+          if (r.unset !== undefined) {
+            if (!Array.isArray(r.unset)) throw new Error("invalid persisted history");
+            for (const key of r.unset) {
+              if (!STATE_KEYS.some((allowed) => allowed === key)) throw new Error("invalid persisted history");
+              delete (h as unknown as Record<string, unknown>)[key as string];
+            }
+          }
+          break;
+        case "compaction":
+          if (r.compaction === null) delete h.compaction;
+          else if (isObject(r.compaction)) h.compaction = r.compaction as unknown as CompactionState;
+          else throw new Error("invalid persisted history");
+          break;
+        case "keep":
+          if (r.list === "turns") h.turns = keepRanges(h.turns, r.ranges);
+          else if (r.list === "usage") usage = keepRanges(usage, r.ranges);
+          else if (r.list === "events") events = keepRanges(events, r.ranges);
+          else if (r.list === "fps") {
+            h.callFingerprints = keepRanges(h.callFingerprints!, r.ranges);
+            fpIndex = new Map(h.callFingerprints.map((fp, i) => [fp.id, i]));
+          } else throw new Error("invalid persisted history");
+          break;
+        case "turn":
+          if (!isObject(r.turn)) throw new Error("invalid persisted history");
+          h.turns.push(r.turn as unknown as ChatTurn);
+          break;
+        case "usage":
+          if (!isObject(r.usage)) throw new Error("invalid persisted history");
+          usage.push(r.usage as unknown as CompletedUsage);
+          break;
+        case "event":
+          if (!isObject(r.event)) throw new Error("invalid persisted history");
+          events.push(r.event as unknown as PersistedTimelineEvent);
+          break;
+        case "ledger":
+          if (typeof r.id !== "string") throw new Error("invalid persisted history");
+          if (r.del === true) delete h.ledger[r.id];
+          else if (isObject(r.rec)) {
+            Object.defineProperty(h.ledger, r.id, { value: r.rec, enumerable: true, writable: true, configurable: true });
+          } else throw new Error("invalid persisted history");
+          break;
+        case "fp": {
+          const fp = r.fp as CallFingerprint;
+          if (!isObject(fp) || typeof fp.id !== "string") throw new Error("invalid persisted history");
+          const at = fpIndex.get(fp.id);
+          if (at === undefined) {
+            fpIndex.set(fp.id, h.callFingerprints!.length);
+            h.callFingerprints!.push(fp);
+          } else h.callFingerprints![at] = fp;
+          break;
+        }
+        default:
+          throw new Error("invalid persisted history");
+      }
+    }
+    if (s === segments.length - 1) tail = lines.slice(0, complete).join("\n") + "\n";
+    else if (lines[complete] !== "") throw new Error("invalid persisted history");
+  });
+  if (usage.length) h.usage = usage;
+  if (events.length) h.events = events;
+  return { history: h, tail };
+}
+
+/** Selects segment 0 and the later segments of its generation, refusing a foreign or older-format log. */
+function logSegments(id: string, raws: (string | null)[]): string[] | null {
+  const first = raws[0];
+  if (first === null || first === undefined) return null;
+  const header = segmentHeader(first);
+  if (!header) throw new Error("invalid persisted history");
+  if (header.v !== HISTORY_VERSION) {
+    throw new Error(`unsupported persisted history version: ${String(header.v)} (expected ${HISTORY_VERSION})`);
+  }
+  if (header.id !== id || header.seg !== 0 || typeof header.gen !== "string") throw new Error("invalid persisted history");
+  const segments = [first];
+  for (let seg = 1; seg < raws.length; seg++) {
+    const raw = raws[seg];
+    const next = raw === null || raw === undefined ? null : segmentHeader(raw);
+    if (!next || next.v !== HISTORY_VERSION || next.id !== id || next.gen !== header.gen || next.seg !== seg) break;
+    segments.push(raw!);
+  }
+  return segments;
+}
+
+/** Test seam: replays raw segment texts (index = segment number) without host IO. */
+export function decodeHistoryLog(id: string, raws: (string | null)[]): History | null {
+  const segments = logSegments(id, raws);
+  return segments ? validated(id, replay(id, segments).history) : null;
+}
+
+function* readSegment(target: string): HostIoSteps<string | null> {
+  const raw = yield* host.io.fs.readFileHead(target, HISTORY_STORAGE_LIMIT);
+  if (raw !== null && byteLength(raw) >= HISTORY_STORAGE_LIMIT) throw new Error("history exceeds storage limit");
+  return raw;
+}
+
+export function* load(id: string): HostIoSteps<History | null> {
+  const base = yield* basePath(id, false);
+  cursors.delete(id);
+  const first = yield* readSegment(segmentPath(base, 0));
+  if (first === null) return null;
+  const raws: (string | null)[] = [first];
+  const gen = segmentHeader(first)?.gen;
+  for (let seg = 1; seg < HISTORY_MAX_SEGMENTS; seg++) {
+    const raw = yield* readSegment(segmentPath(base, seg));
+    if (raw === null || segmentHeader(raw)?.gen !== gen) break;
+    raws.push(raw);
+  }
+  const segments = logSegments(id, raws)!;
+  const { history: h, tail } = replay(id, segments);
+  validated(id, h);
+  const prior = segments.slice(0, -1).reduce((sum, raw) => sum + byteLength(raw), 0);
+  const tailBytes = byteLength(tail);
+  cursors.set(id, {
+    gen: gen as string,
+    seg: segments.length - 1,
+    tail,
+    tailBytes,
+    logBytes: prior + tailBytes,
+    checkpointBytes: byteLength(segments[0]),
+    state: stateOf(h),
+  });
+  recover(h);
+  return h;
+}
+
+function validated(id: string, h: History): History {
   if (
     h.id !== id ||
     !Array.isArray(h.turns) ||
@@ -466,6 +963,5 @@ export function* load(id: string): HostIoSteps<History | null> {
   if (h.events !== undefined && !Array.isArray(h.events)) {
     throw new Error("invalid persisted history events");
   }
-  recover(h);
   return h;
 }

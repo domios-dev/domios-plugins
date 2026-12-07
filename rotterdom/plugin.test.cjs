@@ -28,6 +28,13 @@ function sseReply(value) {
 }
 function reply(content, calls) {return {choices:[{message:{content,tool_calls:calls},finish_reason:calls?.length?'tool_calls':'stop'}],usage:{total_tokens:10}}}
 function call(id,name,args) {return {id,type:'function',function:{name,arguments:JSON.stringify(args)}}}
+function historySegments(f,id,dir='/instance/rotterdom') {
+ const base=`${dir}/session-${id}`,raws=[];
+ for(let n=0;n<64;n++){const raw=f.files.get(n?`${base}.${n}.jsonl`:`${base}.jsonl`);if(raw===undefined)break;raws.push(raw)}
+ return raws;
+}
+function storedHistory(f,id,dir) {return f.plugin.__test.decodeHistoryLog(id,historySegments(f,id,dir))}
+function storeHistory(f,history,dir='/instance/rotterdom') {f.files.set(`${dir}/session-${history.id}.jsonl`,f.plugin.__test.encodeHistoryLog(history))}
 function openBound(f,id,opts={}) {
  const {profile:prof,customPrompt,promptMode,specialization,identity,...rest}=opts;
  return f.plugin.openSession({tabId:id,bindingNonce:`nonce-${id}`,systemPrompt:`opaque-host-${id}`,
@@ -68,24 +75,23 @@ test('completed usage keeps response identity and response model across reload',
 test('completed usage bounds restored history and new responses to the most recent 1024',()=>{
  const f=fixture([{...reply('next'),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}}]);
  const p=f.plugin;openChat(p,'bounded-usage','coding');p.closeSession('bounded-usage');
- const path='/instance/rotterdom/session-bounded-usage.json';
- const history=JSON.parse(f.files.get(path));
+ const history=storedHistory(f,'bounded-usage');
  history.usage=Array.from({length:1100},(_,i)=>({response_id:`old-${i}`,timestamp:0,model:'fixture',tokens:{input:7,uncached_input:7,output:3}}));
- f.files.set(path,JSON.stringify(history));openChat(p,'bounded-usage','coding');
+ storeHistory(f,history);openChat(p,'bounded-usage','coding');
  assert.equal(p.completedUsage('bounded-usage').length,1024);
  assert.equal(p.completedUsage('bounded-usage')[0].response_id,'old-76');
  p.sendMessage('bounded-usage','new');p.pump('bounded-usage');
  assert.equal(p.completedUsage('bounded-usage').length,1024);
  assert.equal(p.completedUsage('bounded-usage')[0].response_id,'old-77');
  assert.equal(p.completedUsage('bounded-usage').at(-1).response_id,'1:1');
- assert.equal(JSON.parse(f.files.get(path)).usage.length,1024);
+ assert.equal(storedHistory(f,'bounded-usage').usage.length,1024);
 });
 
 test('history follows validated host plugin identity without crossing namespaces',()=>{
  const f=fixture();
  f.host.manifestJson=()=>JSON.stringify({id:'rotterdom-qa'});
  f.plugin.openSession({tabId:'isolated',config:{profile:'coding'}});
- assert.ok(f.files.has('/instance/rotterdom-qa/session-isolated.json'));
+ assert.ok(f.files.has('/instance/rotterdom-qa/session-isolated.jsonl'));
  assert.equal([...f.files.keys()].some(p=>p.startsWith('/instance/rotterdom/')),false);
  for(const manifest of [null, '{}', '{"id":"../rotterdom"}']) {
   const invalid=fixture(); invalid.host.manifestJson=()=>manifest;
@@ -139,7 +145,7 @@ test('tool loop writes, edits, persists history and returns final response',()=>
  assert.equal(f.files.get('/project/a.txt'),'two');
  assert.equal(p.poll('session').done,true);
  assert.equal(p.poll('session').messages.at(-1).content,'finished');
- const h=JSON.parse(f.files.get('/instance/rotterdom/session-session.json'));
+ const h=storedHistory(f,'session');
  assert.equal(h.ledger.write.state,'completed');assert.equal(h.ledger.edit.state,'completed');
  assert.equal(f.requests[1].messages.at(-1).role,'tool');
  p.closeSession('session');openChat(p,'session','coding');
@@ -353,7 +359,7 @@ test('chat streams snapshots with stable ids before EOF and rejects endpoint mis
  assert.equal(first.done,false);assert.equal(partial.content,'hel');
  p.pump('stream');const last=p.poll('stream',first.cursor);
  assert.equal(last.done,true);assert.equal(last.messages.length,1);assert.equal(last.messages[0].id,partial.id);assert.equal(last.messages[0].content,'hello');
- const h=JSON.parse(f.files.get('/instance/rotterdom/session-stream.json'));
+ const h=storedHistory(f,'stream');
  assert.equal(h.turns.filter(t=>t.role==='assistant').length,1);assert.equal(h.turns.at(-1).content,'hello');
  f.config.endpoints.push({id:'other',baseUrl:'http://localhost:1235/v1',models:['other-model']});
  assert.throws(()=>p.openSession({tabId:'mismatch',model:'other-model',config:{profile:'coding'}}),/selected profile endpoint/);
@@ -410,7 +416,7 @@ test('stream failure and cancellation close the job without executing partial to
   if(cancel) p.closeSession('interrupted');
   else { f.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[],error:'connection lost'});p.pump('interrupted');assert.equal(p.poll('interrupted').messages.at(-1).systemSubtype,'turn_stop_reason'); }
   assert.equal(closed,1);assert.equal(f.files.has('/project/a.txt'),false);
-  const h=JSON.parse(f.files.get('/instance/rotterdom/session-interrupted.json'));
+  const h=storedHistory(f,'interrupted');
   assert.equal(h.turns.filter(t=>t.role==='assistant').length,0);
  }
 });
@@ -493,7 +499,7 @@ test('fallback call identity changes by run and round and malformed batches exec
  const f=fixture([reply('',[call(undefined,'write_file',{path:'fallback.txt',expected:'',content:'one'})]),reply('',[call(undefined,'edit_file',{path:'fallback.txt',expected:'one',old:'one',new:'two'})]),reply('done')]);
  const p=f.plugin;openChat(p,'fallback','coding');p.sendMessage('fallback','update');for(let i=0;i<6;i++)p.pump('fallback');
  assert.equal(f.files.get('/project/fallback.txt'),'two');
- const history=JSON.parse(f.files.get('/instance/rotterdom/session-fallback.json'));
+ const history=storedHistory(f,'fallback');
  const keys=Object.keys(history.ledger);assert.equal(keys.length,2);assert.notEqual(keys[0],keys[1]);
  assert.ok(keys[0].includes('run_1_round_1'));assert.ok(keys[1].includes('run_1_round_2'));
  const bad=fixture([reply('',[call('good','write_file',{path:'bad.txt',expected:'',content:'bad'}),{id:'bad',type:'function',function:{name:'write_file',arguments:'{"path":'}}])]);
@@ -551,7 +557,7 @@ test('native stdin tools never repeat uncertain defaults or self aliases under n
  assert.equal(starts.length,2);assert.equal(p.poll('no-replay').done,true);
  for(const start of starts){assert.equal(start.env,undefined);assert.ok(['$(opaque)','opaque-notice'].includes(start.stdin));assert.equal(start.bin,'/instance/bin/codeterm');assert.equal(start.args.some(arg=>arg==='$(opaque)'||arg==='opaque-notice'),false);assert.ok(start.args.includes('--from-pad'))}
  assert.equal([...f.files.keys()].some(path=>path.startsWith('/pad/')),false);
- const history=JSON.parse(f.files.get('/instance/rotterdom/session-no-replay.json'));
+ const history=storedHistory(f,'no-replay');
  assert.equal(history.ledger['send-once'].state,'claimed');
  assert.equal(history.ledger['notify-once'].state,'claimed');
 });
@@ -563,7 +569,7 @@ test('native process start uncertainty prevents a second identical effect',()=>{
  f.host.exec.start=()=>{starts++;throw new Error('injected start failure')};
  const p=f.plugin;openBound(f,'uncertain-start');p.sendMessage('uncertain-start','one');for(let i=0;i<8;i++)advance(p,'uncertain-start');
  assert.equal(starts,1);assert.equal(p.poll('uncertain-start').done,true);
- assert.equal(JSON.parse(f.files.get('/instance/rotterdom/session-uncertain-start.json')).ledger.first.state,'claimed');
+ assert.equal(storedHistory(f,'uncertain-start').ledger.first.state,'claimed');
 });
 
 test('session prompt replacement survives reload and explicit opening input replaces it',()=>{
@@ -592,7 +598,7 @@ test('history uses the host bounded-read ceiling and refuses oversized stored da
  const f=fixture(),p=f.plugin;let reads=0;
  const read=f.host.readFileHead;f.host.readFileHead=(path,n)=>{assert.ok(n<=1024*1024);reads++;return read(path,n)};
  openBound(f,'storage-bound');p.closeSession('storage-bound');openBound(f,'storage-bound');assert.ok(reads>0);
- const path='/instance/rotterdom/session-storage-bound.json';p.closeSession('storage-bound');
+ const path='/instance/rotterdom/session-storage-bound.jsonl';p.closeSession('storage-bound');
  const oversized='x'.repeat(1024*1024);f.files.set(path,oversized);assert.throws(()=>openBound(f,'storage-bound'),/history exceeds/);assert.equal(f.files.get(path),oversized);
 });
 
@@ -627,7 +633,7 @@ test('only a sent CLI receipt opens a native send boundary; pending continues wi
   const ready=p.inboundBoundary(id);
   if(delivery==='sent'){assert.equal(ready.kind,'domios_result');consume(p,id,ready);p.pump(id)}else{assert.equal(ready,null);assert.equal(p.poll(id).messages.at(-1).toolInterrupted,true)}
   p.pump(id);assert.equal(p.poll(id).done,true);assert.equal(f.requests.length,2);
-  const record=JSON.parse(f.files.get(`/instance/rotterdom/session-${id}.json`)).ledger['send-call'];assert.equal(record.state,delivery==='sent'?'completed':'claimed');
+  const record=storedHistory(f,id).ledger['send-call'];assert.equal(record.state,delivery==='sent'?'completed':'claimed');
  }
  const t=fixture().plugin.__test;
  for(const receipt of [{ok:false,bytes_written:true,delivery:'sent'},{ok:true,bytes_written:false,delivery:'sent'},{bytes_written:true,delivery:'sent'}])assert.equal(t.nativeOutcome('send',{code:0,stdout:JSON.stringify({result:receipt})}),'unconfirmed');
@@ -640,7 +646,7 @@ test('shell and file effects retain canonical cross-id claims after uncertain ex
   if(tool==='shell'){f.host.exec.start=()=>{effects++;return {jobId:'shell'}};f.host.exec.poll=()=>({done:true,code:1,stdout:'partial'})}
   else{const write=f.host.writeFileAtomic;f.host.writeFileAtomic=(path,body)=>{if(path==='/project/uncertain.txt'){effects++;return false}return write(path,body)}}
   const p=f.plugin,id=`uncertain-${tool.replace('_','-')}`;openChat(p,id,'coding');p.sendMessage(id,'one');for(let i=0;i<8;i++)p.pump(id);
-  assert.equal(effects,1);assert.equal(p.poll(id).done,true);assert.equal(JSON.parse(f.files.get(`/instance/rotterdom/session-${id}.json`)).ledger.original.state,'claimed');
+  assert.equal(effects,1);assert.equal(p.poll(id).done,true);assert.equal(storedHistory(f,id).ledger.original.state,'claimed');
  }
 });
 
@@ -664,7 +670,7 @@ test('schema-invalid effectful calls produce recoverable results and keep siblin
   }
   assert.equal(f.files.has('/project/missing.txt'),false);assert.equal(f.files.has('/project/extra.txt'),false);
   assert.equal(f.files.get('/project/sibling.txt'),'written-once');assert.equal(f.writes.filter(path=>path==='/project/sibling.txt').length,1);
-  const history=JSON.parse(f.files.get(`/instance/rotterdom/session-${historyId}.json`));
+  const history=storedHistory(f,historyId);
   assert.deepEqual(Object.keys(history.ledger),['missing','extra','sibling']);
   for(const id of ['missing','extra','sibling'])assert.equal(history.ledger[id].state,'completed');
   const results=history.turns.filter(turn=>turn.role==='tool');assert.equal(results.length,3);
@@ -862,4 +868,53 @@ test('own agent pad allows write_file/read_file via pad: prefix or absolute path
  assert.ok(p3.error&&p3.error.includes('root-relative'));
  assert.ok(p4.error&&p4.error.includes('unsafe path'));
  assert.equal(f.files.has('/instance/runtime/agent-pads/other-tab/evil.md'),false);
+});
+
+test('history persists as an append-only JSONL log: saves append delta lines and load replays the exact session',()=>{
+ const t0=fixture().plugin.__test,SEG=128*1024;
+ const big=i=>`answer ${i} `+'r'.repeat(2500);
+ const f=fixture(Array.from({length:260},(_,i)=>({...reply(big(i)),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}}))),p=f.plugin,t=p.__test,id='jsonl';
+ const base='/instance/rotterdom/session-jsonl',writes=[],write=f.host.writeFileAtomic;
+ f.host.writeFileAtomic=(path,body)=>{if(path.startsWith(base))writes.push({path,bytes:Buffer.byteLength(body),before:f.files.get(path),body});return write(path,body)};
+ const records=raw=>raw.split('\n').filter(Boolean).map(l=>JSON.parse(l));
+ openChat(p,id,'coding');p.sendMessage(id,'first');p.pump(id);
+ const types=new Set(records(f.files.get(`${base}.jsonl`)).map(r=>r.t));
+ for(const kind of ['header','profile','state','turn','usage']) assert.ok(types.has(kind),kind);
+ assert.equal(records(f.files.get(`${base}.jsonl`))[0].v,t0.HISTORY_VERSION);
+ // An incremental save appends only its delta: the earlier bytes are untouched and nothing is re-serialized.
+ const before=f.files.get(`${base}.jsonl`);p.sendMessage(id,'second');const after=f.files.get(`${base}.jsonl`);
+ assert.ok(after.startsWith(before));
+ const delta=records(after.slice(before.length));
+ assert.deepEqual(delta.filter(r=>r.t==='turn').map(r=>r.turn.content),['second']);
+ assert.equal(delta.some(r=>r.t==='header'||r.t==='profile'||r.t==='usage'),false);
+ p.pump(id);
+ for(let i=0;i<240;i++){p.sendMessage(id,`message ${i}`);p.pump(id)}
+ // Long sessions roll bounded tail segments; only checkpoints (log twice its live size) rewrite the whole state.
+ const live=storedHistory(f,id);
+ assert.equal(live.turns.length,2*242);
+ assert.ok(f.files.has(`${base}.1.jsonl`));
+ const tails=writes.filter(w=>w.before!==undefined&&w.body.startsWith(w.before));
+ assert.ok(tails.length>writes.length*0.8,`${tails.length}/${writes.length} writes appended`);
+ assert.ok(writes.every(w=>w.bytes<SEG+8192||records(w.body)[0].seg===0),'only segment-0 checkpoints exceed the tail bound');
+ assert.ok(writes.filter(w=>w.bytes>=SEG+8192).length<=2);
+ const gens=new Set(writes.map(w=>records(w.body)[0].gen));
+ assert.ok(gens.size>=2,'the log was checkpointed into a new generation');
+ const chain=historySegments(f,id).length;
+ f.files.set(`${base}.${chain}.jsonl`,`{"t":"header","v":${t0.HISTORY_VERSION},"id":"${id}","gen":"stale","seg":${chain}}\n{"t":"turn","turn":{"role":"user","content":"stale"}}\n`);
+ assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage(id))),JSON.parse(JSON.stringify(live.usage)));
+ // A checkpoint leaves stale segments of the old generation; replay ignores them and reproduces the same state.
+ const encoded=t.decodeHistoryLog(id,[t.encodeHistoryLog(live)]);
+ assert.deepEqual(encoded,live);
+ p.closeSession(id);openChat(p,id,'coding');
+ const reopened=storedHistory(f,id);
+ assert.deepEqual(reopened.turns,live.turns);assert.deepEqual(reopened.ledger,live.ledger);assert.deepEqual(reopened.usage,live.usage);
+ // A write torn mid-line leaves an unterminated tail that load ignores and the next save drops.
+ p.closeSession(id);
+ const segs=historySegments(f,id),last=segs.length-1,lastPath=last?`${base}.${last}.jsonl`:`${base}.jsonl`;
+ f.files.set(lastPath,f.files.get(lastPath)+'{"t":"turn","turn":{"role":"user","con');
+ openChat(p,id,'coding');p.sendMessage(id,'after crash');
+ const recovered=storedHistory(f,id);
+ assert.equal(recovered.turns.length,live.turns.length+1);
+ assert.equal(recovered.turns.at(-1).content,'after crash');
+ assert.equal(historySegments(f,id).some(raw=>raw.includes('"con\n')||raw.includes('"con{')),false);
 });

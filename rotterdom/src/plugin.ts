@@ -13,7 +13,9 @@ import {
   claim,
   complete,
   createHistory,
+  decodeHistoryLog,
   digestCallSignature,
+  encodeHistoryLog,
   recover,
 } from "./history";
 import {
@@ -224,6 +226,8 @@ export default defineProviderIo({
       createHistory,
       digestCallSignature,
       recover,
+      decodeHistoryLog,
+      encodeHistoryLog: (history: Parameters<typeof encodeHistoryLog>[0]) => encodeHistoryLog(history).text,
       HISTORY_VERSION,
       LEDGER_RECENT_LIMIT,
       CALL_FINGERPRINT_LIMIT,

@@ -18,7 +18,9 @@ import {
   claim,
   complete,
   createHistory,
+  decodeHistoryLog,
   digestCallSignature,
+  encodeHistoryLog,
   recover,
 } from "./src/history.ts";
 import {
@@ -30,6 +32,21 @@ import {
   resolveContextWindow,
 } from "./src/context.ts";
 import { validateSpecializationContext } from "./src/specializations.ts";
+
+function readHistory(env, id) {
+  const base = `/instance/rotterdom/session-${id}`;
+  const raws = [];
+  for (let n = 0; n < 64; n++) {
+    const raw = env.files.get(n ? `${base}.${n}.jsonl` : `${base}.jsonl`);
+    if (raw === undefined) break;
+    raws.push(raw);
+  }
+  return decodeHistoryLog(id, raws);
+}
+
+function writeHistory(env, history) {
+  env.files.set(`/instance/rotterdom/session-${history.id}.jsonl`, encodeHistoryLog(history).text);
+}
 
 function sseReply(value) {
   const m = value.choices[0].message;
@@ -460,7 +477,7 @@ test("3 & 4. Compaction triggers at threshold, preserves 4-layer prompt/pinnedSt
   assert.equal(summaries[0].content, "SUMMARY_V1: Goal tracked, edited notes.txt, ready for step 3.");
 
   // Persisted History v2 checks.
-  const persisted = JSON.parse(env.files.get("/instance/rotterdom/session-compact-sess.json"));
+  const persisted = readHistory(env, "compact-sess");
   assert.equal(persisted.version, HISTORY_VERSION);
   assert.equal(persisted.compaction.mode, "compact");
   assert.equal(persisted.compaction.epoch, 1);
@@ -546,7 +563,7 @@ test("5. Compaction failure fails truthfully without corrupting history, losing 
   assert.match(stopRow.content, /compaction failed/i);
 
   // Persisted history stays uncorrupted and preserves the pending tool result and settled call ledger!
-  const persisted = JSON.parse(env.files.get("/instance/rotterdom/session-fail-sess.json"));
+  const persisted = readHistory(env, "fail-sess");
   assert.equal(persisted.compaction, undefined);
   assert.equal(persisted.ledger["call-write-once"].state, "completed");
   const pendingToolTurn = persisted.turns.find((t) => t.role === "tool" && t.toolCallId === "call-write-once");
@@ -649,8 +666,7 @@ test("6. Bounded call ledger folds older calls into compact fingerprints, preser
   plugin.openSession({ tabId: "cap-live", config: { profile: "cap-prof" } });
   plugin.closeSession("cap-live");
   // Seed persisted History v2 at exact LEDGER_RECENT_LIMIT + CALL_FINGERPRINT_LIMIT.
-  const capPath = "/instance/rotterdom/session-cap-live.json";
-  const seeded = JSON.parse(capEnv.files.get(capPath));
+  const seeded = readHistory(capEnv, "cap-live");
   for (let i = 0; i < LEDGER_RECENT_LIMIT; i++) {
     seeded.ledger[`recent-${i}`] = { signature: `read_file:{"path":"r${i}"}`, state: "completed", result: "{}" };
   }
@@ -659,7 +675,7 @@ test("6. Bounded call ledger folds older calls into compact fingerprints, preser
     argsDigest: digestCallSignature(`read_file:{"path":"f${i}"}`),
     state: "settled",
   }));
-  capEnv.files.set(capPath, JSON.stringify(seeded));
+  writeHistory(capEnv, seeded);
 
   plugin.openSession({ tabId: "cap-live", config: { profile: "cap-prof" } });
   plugin.sendMessage("cap-live", "try writing");
@@ -667,7 +683,7 @@ test("6. Bounded call ledger folds older calls into compact fingerprints, preser
   assert.equal(capPolled.done, true);
   assert.equal(capFileWrites, 0);
   assert.match(capPolled.messages.at(-1).content, /fresh session/i);
-  const afterCap = JSON.parse(capEnv.files.get(capPath));
+  const afterCap = readHistory(capEnv, "cap-live");
   assert.equal(afterCap.callFingerprints.length, CALL_FINGERPRINT_LIMIT);
   assert.equal(afterCap.callFingerprints[0].id, "fp-0"); // Oldest fingerprint NOT evicted!
   plugin.closeSession("cap-live");
@@ -772,7 +788,7 @@ test("7. mode=limited executes multi-turn + tools with ZERO summarization calls,
   assert.equal(polled.messages.filter((m) => m.timelineMarker?.kind === "context_compaction").length, 0);
 
   // Evicted call lim-read-1 still retained in ledger/fingerprints across reload!
-  const saved = JSON.parse(env.files.get("/instance/rotterdom/session-lim-sess.json"));
+  const saved = readHistory(env, "lim-sess");
   assert.equal(saved.compaction.mode, "limited");
   assert.equal(saved.compaction.summary, undefined);
   assert.ok(saved.compaction.evictedTurnCount > 0);
@@ -814,31 +830,28 @@ test("7. mode=limited executes multi-turn + tools with ZERO summarization calls,
   assert.throws(() => planLimitedWindow(groups, tinyResolved, 200), /context window exceeded/i);
 });
 
-test("8. History v2 cleanly rejects legacy v1 persisted files with no migration shim, and bundled limited profile exists", () => {
+test("8. History log cleanly rejects an older persisted version with no migration shim, and bundled limited profile exists", () => {
   const config = {
     endpoints: [{ id: "local", baseUrl: "http://127.0.0.1:1234/v1", discoverModels: false, models: [{ id: "m1", contextWindow: 8_192 }] }],
     root: "/project",
     model: "m1",
   };
-  const v1History = {
-    version: 1,
-    id: "legacy-v1",
-    profile: { ...baseProfile, model: "m1" },
-    turns: [{ role: "user", content: "old" }],
-    ledger: {},
-    run: 1,
-  };
+  const v1Log = [
+    { t: "header", v: 1, id: "legacy-v1", gen: "old", seg: 0 },
+    { t: "profile", profile: { ...baseProfile, model: "m1" } },
+    { t: "turn", turn: { role: "user", content: "old" } },
+  ].map((record) => `${JSON.stringify(record)}\n`).join("");
   const env = installRuntime(config, {
-    files: [["/instance/rotterdom/session-legacy-v1.json", JSON.stringify(v1History)]],
+    files: [["/instance/rotterdom/session-legacy-v1.jsonl", v1Log]],
   });
 
-  // Legacy v1 rejected cleanly on load (zero migration shim!).
+  // Older log version rejected cleanly on load (zero migration shim!).
   assert.throws(
     () => plugin.openSession({ tabId: "legacy-v1", config: { profile: "coding" } }),
     /unsupported persisted history version: 1/i,
   );
   // Original file untouched (not silently migrated).
-  assert.equal(JSON.parse(env.files.get("/instance/rotterdom/session-legacy-v1.json")).version, 1);
+  assert.equal(env.files.get("/instance/rotterdom/session-legacy-v1.jsonl"), v1Log);
 
   // Bundled presets include the predefined bakeable "limited" profile.
   const presets = plugin.listPresets();
@@ -862,8 +875,7 @@ test("9. Arbitrary turns.length > 1000 brick wall is removed for long sessions",
   plugin.openSession({ tabId: "long-sess", config: { profile: "long-prof" } });
   plugin.closeSession("long-sess");
 
-  const path = "/instance/rotterdom/session-long-sess.json";
-  const persisted = JSON.parse(env.files.get(path));
+  const persisted = readHistory(env, "long-sess");
   persisted.turns = Array.from({ length: 1_005 }, (_, i) => ({
     role: i % 2 === 0 ? "user" : "assistant",
     content: "ok",
@@ -871,7 +883,7 @@ test("9. Arbitrary turns.length > 1000 brick wall is removed for long sessions",
     rowSeq: i,
   }));
   persisted.nextRow = 1_005;
-  env.files.set(path, JSON.stringify(persisted));
+  writeHistory(env, persisted);
 
   plugin.openSession({ tabId: "long-sess", config: { profile: "long-prof" } });
   // Must NOT throw "history limit reached; open a new session" at 1005 turns!
@@ -1016,7 +1028,7 @@ test("10. compactInstructions (default vs custom, <= 4 KiB cap, strictly tool-le
   assert.equal(env.streamRequests[0].messages[0].content, "FULL_CUSTOM_STUDIO_PROMPT_V1");
 
   // Verify History v2 persists promptMode, customPrompt, basePrompt, specializationId, pinnedState, compactInstructions, and compaction state.
-  const persisted = JSON.parse(env.files.get("/instance/rotterdom/session-studio-sess.json"));
+  const persisted = readHistory(env, "studio-sess");
   assert.equal(persisted.version, HISTORY_VERSION);
   assert.equal(persisted.profile.promptMode, "full_custom");
   assert.equal(persisted.profile.customPrompt, "FULL_CUSTOM_STUDIO_PROMPT_V1");
@@ -1132,7 +1144,7 @@ test("11. History v2 restore never widens authority, drops unverified pluginVerb
 
   // Must NEVER resurrect write_file, glob (exclusive stays exclusive!), denied read_file, or unverified plugin:ext:run!
   assert.equal(narrowedEnv.streamRequests[0].tools, undefined);
-  const persistedNarrow = JSON.parse(narrowedEnv.files.get("/instance/rotterdom/session-sec-sess.json"));
+  const persistedNarrow = readHistory(narrowedEnv, "sec-sess");
   assert.equal(persistedNarrow.profile.toolPolicy, "exclusive");
   assert.equal(persistedNarrow.profile.readOnly, true);
   assert.deepEqual(persistedNarrow.profile.allow, ["read_file"]); // intersected with current allow; plugin:ext:run dropped!
@@ -1193,10 +1205,9 @@ test("11. History v2 restore never widens authority, drops unverified pluginVerb
   plugin.closeSession("plain-ctx");
 
   // Tampered/invalid persisted old.profile.context on disk fails closed on load.
-  const tamperedPath = "/instance/rotterdom/session-plain-ctx.json";
-  const tampered = JSON.parse(explicitEnv.files.get(tamperedPath));
+  const tampered = readHistory(explicitEnv, "plain-ctx");
   tampered.profile.context = { mode: "compact", compactInstructions: "bad\0nul" };
-  explicitEnv.files.set(tamperedPath, JSON.stringify(tampered));
+  writeHistory(explicitEnv, tampered);
   installRuntime(baseCfg, { files: explicitEnv.files });
   assert.throws(
     () => plugin.openSession({ tabId: "plain-ctx", config: { profile: "coding" } }),
@@ -1321,8 +1332,7 @@ test("13. Bundled profiles scale reserveOutputTokens on 2K/4K models, recover() 
   const recEnv = installRuntime(recCfg);
   plugin.openSession({ tabId: "rec-order", config: { profile: "coding" } });
   plugin.closeSession("rec-order");
-  const recPath = "/instance/rotterdom/session-rec-order.json";
-  const recHist = JSON.parse(recEnv.files.get(recPath));
+  const recHist = readHistory(recEnv, "rec-order");
   recHist.events = [
     { id: "row_rec-order_5", type: "system", content: "Context compacted (2 turns summarized)", systemSubtype: "contextCompaction", timelineMarker: { kind: "context_compaction" }, seq: 5 },
   ];
@@ -1331,7 +1341,7 @@ test("13. Bundled profiles scale reserveOutputTokens on 2K/4K models, recover() 
   ];
   recHist.ledger = { "c-lost": { signature: 'write_file:{"path":"x"}', state: "claimed" } };
   recHist.nextRow = 10;
-  recEnv.files.set(recPath, JSON.stringify(recHist));
+  writeHistory(recEnv, recHist);
 
   plugin.openSession({ tabId: "rec-order", config: { profile: "coding" } });
   const recRows = plugin.poll("rec-order").messages;

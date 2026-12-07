@@ -31,6 +31,7 @@ import {
   listPluginModels,
   projectPluginModel,
 } from "./src/catalog.ts";
+import { decodeHistoryLog } from "./src/history.ts";
 import decisionModel, { resetSelectedDecisionModel } from "./src/decision.ts";
 import {
   buildExternalPluginArgs,
@@ -1027,7 +1028,7 @@ test("end-to-end plugin source: 4-layer prompt boundary, specialization exclusiv
   assert.equal(starts[0].stdin, "opaque-stdin");
 
   // Verify fallback call id was scoped per run+round on the unified loop!
-  const persisted = JSON.parse(env.files.get("/instance/rotterdom/session-spec-e2e.json"));
+  const persisted = decodeHistoryLog("spec-e2e", [env.files.get("/instance/rotterdom/session-spec-e2e.jsonl")]);
   assert.ok(Object.keys(persisted.ledger)[0].includes("spec-e2e_run_1_round_1"));
 
   // Verify ordered 4-layer prompt composition: Layer 1 (basePrompt + mandatory host identity) -> Layer 2 (opaque host) -> Layer 3 (custom).
