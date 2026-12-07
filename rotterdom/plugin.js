@@ -5382,7 +5382,7 @@ function* pump(id) {
       yield* ioValue({ op: "fetchStreamClose", job: current.job });
       s.request = void 0;
       yield* recordAssistantCompletion(s, completed);
-      const outTokens = completed.usage?.outputTokens ?? 0;
+      const outTokens = completed.usage?.output ?? 0;
       const elapsedMs = host.unixNowMs() - (current.firstTokenAt ?? current.startedAt);
       if (outTokens > 0 && elapsedMs >= 20) {
         s.genTokens = (s.genTokens ?? 0) + outTokens;
