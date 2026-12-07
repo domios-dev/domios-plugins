@@ -5814,6 +5814,89 @@ function* runAgentTask(input) {
   return yield* next();
 }
 
+// rotterdom/src/balance.ts
+var DEEPSEEK_HOST = "api.deepseek.com";
+var DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance";
+var BALANCE_TTL_MS = 6e4;
+var BALANCE_TIMEOUT_MS = 4e3;
+var balanceCache = /* @__PURE__ */ new Map();
+var balanceGeneration = 0;
+function clearBalanceCache() {
+  balanceCache.clear();
+  balanceGeneration++;
+}
+function isDeepseekEndpoint(endpoint) {
+  const raw = String(endpoint.baseUrl || "").trim();
+  if (!raw) return false;
+  const match = raw.match(/^https?:\/\/([^/:?#]+)/i);
+  return match ? match[1].toLowerCase() === DEEPSEEK_HOST : false;
+}
+function parseDeepseekBalanceCents(response2) {
+  if (!response2 || response2.status !== 200 || typeof response2.body !== "string") return null;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(response2.body);
+  } catch {
+    return null;
+  }
+  const infos = parsed && Array.isArray(parsed.balance_infos) ? parsed.balance_infos : [];
+  const total = infos.find((info2) => info2?.currency === "USD")?.total_balance;
+  if (typeof total !== "string" || !/^-?\d+(?:\.\d+)?$/.test(total)) return null;
+  const cents = Math.round(Number(total) * 100);
+  return Number.isSafeInteger(cents) ? cents : null;
+}
+function* readDeepseekEndpointBalance(endpoint) {
+  const cacheKey = `${endpoint.id}|${endpoint.secret ?? ""}`;
+  const now = host.unixNowMs();
+  const cached = balanceCache.get(cacheKey);
+  if (cached && now - cached.atMs < BALANCE_TTL_MS) return cached.cents;
+  let key = null;
+  try {
+    key = yield* resolveEndpointKey(endpoint);
+  } catch {
+    return null;
+  }
+  if (!key) return null;
+  const gen = balanceGeneration;
+  let result = null;
+  try {
+    result = yield* ioThen(
+      host.io.fetch({
+        url: DEEPSEEK_BALANCE_URL,
+        method: "GET",
+        headers: { authorization: `Bearer ${key}` },
+        timeoutMs: BALANCE_TIMEOUT_MS
+      }),
+      (reply) => reply
+    );
+  } catch {
+  }
+  const cents = parseDeepseekBalanceCents(result);
+  if (gen === balanceGeneration) {
+    balanceCache.set(cacheKey, { atMs: host.unixNowMs(), cents });
+  }
+  return cents;
+}
+function* listModelGroupUsage(endpoints) {
+  const out = [];
+  for (const endpoint of endpoints) {
+    if (!isDeepseekEndpoint(endpoint)) continue;
+    const cents = yield* readDeepseekEndpointBalance(endpoint);
+    if (cents == null) continue;
+    out.push({
+      group: endpoint.id,
+      messages: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      cost_micros: 0,
+      spend_remaining_cents: cents
+    });
+  }
+  return out;
+}
+
 // rotterdom/src/profileCommands.ts
 var byteLength5 = (text) => unescape(encodeURIComponent(text)).length;
 function applyRevisionPatch(base, stored) {
@@ -6135,6 +6218,10 @@ var plugin_default = defineProviderIo({
     const s = settings();
     return yield* listPluginModels(s.endpoints);
   },
+  *modelGroupUsage() {
+    const s = settings();
+    return yield* listModelGroupUsage(s.endpoints);
+  },
   listPresets() {
     return settings().profiles.map((p) => ({
       id: p.id,
@@ -6221,7 +6308,11 @@ var plugin_default = defineProviderIo({
       domiosCommand,
       nativeOutcome,
       listCatalog,
-      clearCatalogCache
+      clearCatalogCache,
+      isDeepseekEndpoint,
+      parseDeepseekBalanceCents,
+      listModelGroupUsage,
+      clearBalanceCache
     },
     () => host.io
   )

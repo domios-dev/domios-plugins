@@ -1040,3 +1040,30 @@ test('without rg or git, search and glob walk a bounded I/O budget and stay far 
  assert.ok(Math.max(...counts)<256,`max continuations ${Math.max(...counts)}`);
  assert.ok(Math.max(...counts)<=160+60,`max continuations ${Math.max(...counts)}`);
 });
+test('modelGroupUsage reads DeepSeek USD balance, caches within TTL, and skips non-DeepSeek endpoints',()=>{
+ const f=fixture();
+ f.config.endpoints=[
+  {id:'local',baseUrl:'http://127.0.0.1:8080/v1',models:['m']},
+  {id:'deepseek',baseUrl:'https://api.deepseek.com/v1',secret:'deepseek_api_key',models:['deepseek-chat']},
+ ];
+ f.host.secretGet=(name)=>name==='deepseek_api_key'?'ds-test-token':null;
+ let fetches=0;
+ f.host.fetch.async=(opts,then)=>{
+  if(opts.url==='https://api.deepseek.com/user/balance'){
+   fetches++;
+   assert.equal(opts.headers.authorization,'Bearer ds-test-token');
+   return then({status:200,body:JSON.stringify({is_available:true,balance_infos:[{currency:'CNY',total_balance:'0.00'},{currency:'USD',total_balance:'14.82'}]})});
+  }
+  return then({status:404,body:''});
+ };
+ f.plugin.__test.clearBalanceCache();
+ const first=JSON.parse(JSON.stringify(f.plugin.modelGroupUsage()));
+ assert.equal(fetches,1);
+ assert.deepEqual(first,[{group:'deepseek',messages:0,input_tokens:0,output_tokens:0,cache_read_tokens:0,cache_write_tokens:0,cost_micros:0,spend_remaining_cents:1482}]);
+ const second=JSON.parse(JSON.stringify(f.plugin.modelGroupUsage()));
+ assert.equal(fetches,1,'cached within TTL');
+ assert.deepEqual(second,first);
+ assert.equal(f.plugin.__test.parseDeepseekBalanceCents({status:500,body:'err'}),null);
+ assert.equal(f.plugin.__test.isDeepseekEndpoint({id:'x',baseUrl:'https://api.deepseek.com/v1',models:[]}),true);
+ assert.equal(f.plugin.__test.isDeepseekEndpoint({id:'y',baseUrl:'http://127.0.0.1:8080/v1',models:[]}),false);
+});

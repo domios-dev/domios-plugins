@@ -1,4 +1,4 @@
-import { defineProviderIo, type AgentCommandCtx, type ChatBackendOpenSessionCtx, type HostIoSteps, type Model } from "@codeterm/plugin-sdk";
+import { defineProviderIo, type AgentCommandCtx, type ChatBackendOpenSessionCtx, type HostIoSteps, type Model, type ModelGroupUsage } from "@codeterm/plugin-sdk";
 import decisionModel from "./decision";
 import * as harness from "./harness";
 import { resolve, settings } from "./config";
@@ -35,6 +35,7 @@ import { BUILTIN_TOOL_NAMES, BUILTIN_WRITER_NAMES, TOOL_SPECS, openAiTools } fro
 import { domiosCommand, nativeOutcome } from "./domios";
 import { runAgentTask, abortAgentTask } from "./agent";
 import { listCatalog, listPluginModels, clearCatalogCache } from "./catalog";
+import { clearBalanceCache, isDeepseekEndpoint, listModelGroupUsage, parseDeepseekBalanceCents } from "./balance";
 import {
   loadProfileRevisions,
   type SessionIdentity,
@@ -159,6 +160,11 @@ export default defineProviderIo({
     return yield* listPluginModels(s.endpoints);
   },
 
+  *modelGroupUsage(): HostIoSteps<ModelGroupUsage[]> {
+    const s = settings();
+    return yield* listModelGroupUsage(s.endpoints);
+  },
+
   listPresets() {
     return settings().profiles.map((p) => ({
       id: p.id,
@@ -249,6 +255,10 @@ export default defineProviderIo({
       nativeOutcome,
       listCatalog,
       clearCatalogCache,
+      isDeepseekEndpoint,
+      parseDeepseekBalanceCents,
+      listModelGroupUsage,
+      clearBalanceCache,
     },
     () => host.io,
   ),
