@@ -835,7 +835,7 @@ var TOOL_SPECS = [
   },
   {
     name: "write_file",
-    description: "Create or replace a file under the profile root or your own agent pad (`pad:<name>` or `<padDir>/<name>`). Prefer this over shell for creating or rewriting files. Optional expected checks current content before writing.",
+    description: "Create or replace a file under the profile root or your own agent pad (`pad:<name>` or `<padDir>/<name>`). Prefer this over shell for creating or rewriting files. Keep each write_file payload compact (split large batches or scripts into smaller files instead of one huge tool call). Optional expected checks current content before writing.",
     required: ["path", "content"],
     optional: ["expected"],
     effect: "write"
@@ -5231,8 +5231,8 @@ function* stop(s, reason, systemRow = false) {
   yield* save(s.history);
 }
 var StreamInterrupted = class extends Error {
-  constructor(classification) {
-    super("Response interrupted");
+  constructor(classification, message = "Response interrupted") {
+    super(message);
     this.classification = classification;
   }
 };
@@ -5375,6 +5375,12 @@ function* pump(id) {
       } catch {
         const summary2 = current.stream.summary();
         host.log("debug", `[rotterdom.response] parser=refused finish=${summary2.finish} calls=${summary2.calls}`);
+        if (summary2.finish === "length") {
+          throw new StreamInterrupted(
+            "output_token_limit",
+            "Response hit output token limit while generating a tool call; split large edits into smaller steps"
+          );
+        }
         throw new StreamInterrupted("incomplete_response");
       }
       const summary = current.stream.summary();
@@ -5495,7 +5501,7 @@ function* pump(id) {
     if (e instanceof StreamInterrupted) {
       if (e.classification === "invalid_sse") host.log("debug", "[rotterdom.response] parser=error");
       host.log("debug", `[rotterdom.stream] ${e.classification}`);
-      yield* stop(s, "Response interrupted", true);
+      yield* stop(s, e.message, true);
     } else if (e instanceof CompactionError || e instanceof ContextWindowError || e instanceof CallLedgerLimitError) {
       yield* stop(s, e.message, true);
     } else {

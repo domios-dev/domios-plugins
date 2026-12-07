@@ -541,8 +541,8 @@ function* stop(s: Session, reason: string, systemRow = false): HostIoSteps<void>
 }
 
 class StreamInterrupted extends Error {
-  constructor(readonly classification: string) {
-    super("Response interrupted");
+  constructor(readonly classification: string, message = "Response interrupted") {
+    super(message);
   }
 }
 
@@ -707,6 +707,12 @@ export function* pump(id: string): HostIoSteps<void> {
       } catch {
         const summary = current.stream.summary();
         host.log("debug", `[rotterdom.response] parser=refused finish=${summary.finish} calls=${summary.calls}`);
+        if (summary.finish === "length") {
+          throw new StreamInterrupted(
+            "output_token_limit",
+            "Response hit output token limit while generating a tool call; split large edits into smaller steps",
+          );
+        }
         throw new StreamInterrupted("incomplete_response");
       }
       const summary = current.stream.summary();
@@ -832,7 +838,7 @@ export function* pump(id: string): HostIoSteps<void> {
     if (e instanceof StreamInterrupted) {
       if (e.classification === "invalid_sse") host.log("debug", "[rotterdom.response] parser=error");
       host.log("debug", `[rotterdom.stream] ${e.classification}`);
-      yield* stop(s, "Response interrupted", true);
+      yield* stop(s, e.message, true);
     } else if (e instanceof CompactionError || e instanceof ContextWindowError || e instanceof CallLedgerLimitError) {
       yield* stop(s, e.message, true);
     } else {

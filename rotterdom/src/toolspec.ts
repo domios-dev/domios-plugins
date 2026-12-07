@@ -37,7 +37,7 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
   },
   {
     name: "write_file",
-    description: "Create or replace a file under the profile root or your own agent pad (`pad:<name>` or `<padDir>/<name>`). Prefer this over shell for creating or rewriting files. Optional expected checks current content before writing.",
+    description: "Create or replace a file under the profile root or your own agent pad (`pad:<name>` or `<padDir>/<name>`). Prefer this over shell for creating or rewriting files. Keep each write_file payload compact (split large batches or scripts into smaller files instead of one huge tool call). Optional expected checks current content before writing.",
     required: ["path", "content"],
     optional: ["expected"],
     effect: "write",
