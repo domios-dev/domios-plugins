@@ -17,28 +17,28 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// rotterdom/src/plugin.ts
+// src/plugin.ts
 var plugin_exports = {};
 __export(plugin_exports, {
   default: () => plugin_default
 });
 module.exports = __toCommonJS(plugin_exports);
 
-// node_modules/@codeterm/plugin-sdk/src/ioPrograms.ts
+// ../../codeterm/codeterm-worktrees/pl-7lsisa-task-s5iucl-163f927f/packages/plugin-sdk/src/ioPrograms.ts
 function* ioValue(request2) {
   return yield request2;
 }
 function defineProviderIo(source, io) {
-  const exports = { ...source };
+  const exports2 = { ...source };
   for (const key of Object.keys(source)) {
     const value = source[key];
     if (typeof value !== "function") continue;
-    exports[key] = function(...args) {
+    exports2[key] = function(...args) {
       const result = value.apply(source, args);
       return result && typeof result.next === "function" ? io().run(result) : result;
     };
   }
-  return exports;
+  return exports2;
 }
 function* ioEncoded(steps) {
   return JSON.stringify(yield* steps);
@@ -51,14 +51,14 @@ function* ioThen(steps, then) {
   return yield* ioResolve(then(yield* steps));
 }
 
-// shared/src/host-paths.ts
+// ../shared/src/host-paths.ts
 function stateDir(dataDir, pluginId) {
   if (!dataDir || !dataDir.trim()) throw new Error("Host data directory is unavailable");
   if (!/^[a-z][a-z0-9-]*$/.test(pluginId)) throw new Error("Invalid plugin id");
   return `${dataDir.replace(/[\\/]+$/, "")}/${pluginId}`;
 }
 
-// rotterdom/src/profiles.data.json
+// src/profiles.data.json
 var profiles_data_default = {
   schemaVersion: 1,
   harnessBase: {
@@ -285,7 +285,7 @@ var profiles_data_default = {
   ]
 };
 
-// rotterdom/src/specializations.ts
+// src/specializations.ts
 var ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 var BUILTIN_TOOL_RE = /^[a-z][a-z0-9_]{0,63}$/;
 var PLUGIN_TOOL_RE = /^plugin:([a-z0-9][a-z0-9_-]{0,63}):([a-z0-9][a-z0-9_-]{0,63})$/;
@@ -815,7 +815,7 @@ function* saveProfileRevision(record) {
   }
 }
 
-// rotterdom/src/toolspec.ts
+// src/toolspec.ts
 var TOOL_SPECS = [
   {
     name: "shell",
@@ -990,15 +990,15 @@ function isEffectful(name, profile) {
 function canonicalToolArgs(name, raw, ownTabId) {
   const args = { ...checkToolArgs(name, raw) };
   if (name === "notify") {
-    args.level || (args.level = "verbose");
-    args.severity || (args.severity = "info");
+    args.level ||= "verbose";
+    args.severity ||= "info";
   }
   const spec = TOOL_SPECS.find((tool) => tool.name === name);
   if (spec?.target === "tabs" && args.tab === "self" && ownTabId) args.tab = ownTabId;
   return Object.fromEntries(Object.keys(args).sort().map((key) => [key, args[key]]));
 }
 
-// rotterdom/src/prompt.ts
+// src/prompt.ts
 var byteLength2 = (text) => unescape(encodeURIComponent(text)).length;
 function withPromptSettings(profile, settings2) {
   const next = { ...profile, ...settings2 };
@@ -1091,7 +1091,7 @@ function composedPrompt(profile, offered) {
   };
 }
 
-// rotterdom/src/profiles.ts
+// src/profiles.ts
 function predefinedProfiles(endpoint, model, root) {
   return bundledProfileDefinitions().map((def) => ({
     id: def.id,
@@ -1115,7 +1115,7 @@ function predefinedProfiles(endpoint, model, root) {
   }));
 }
 
-// rotterdom/src/providers/types.ts
+// src/providers/types.ts
 function validateEndpointUrl(baseUrl) {
   if (typeof baseUrl !== "string" || !/^https?:\/\/[^\s?#]+$/.test(baseUrl) || /\/\/[^/]*@/.test(baseUrl)) {
     throw new Error("invalid endpoint URL");
@@ -1196,7 +1196,7 @@ function declarationId(entry) {
   return typeof entry === "string" ? entry : entry.id;
 }
 
-// rotterdom/src/providers/decisionValidation.ts
+// src/providers/decisionValidation.ts
 var SUM_TOLERANCE = 1e-6;
 function isValidProbability(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
@@ -1306,7 +1306,7 @@ function parseOpenAiDecisionUsage(raw) {
   return { input_tokens: u.prompt_tokens, output_tokens: u.completion_tokens };
 }
 
-// rotterdom/src/toolwire.ts
+// src/toolwire.ts
 var TOOL_NAME_RE = /^(?:[A-Za-z0-9_-]{1,128}|plugin:[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63})$/;
 function pairToolCalls(turns) {
   const answered = /* @__PURE__ */ new Set();
@@ -1366,7 +1366,7 @@ function openAiMessage(t) {
   return { role: t.role, content: t.content };
 }
 
-// rotterdom/src/stream.ts
+// src/stream.ts
 function usageTokens(value) {
   if (!value || typeof value !== "object") return;
   const usage = value;
@@ -1413,7 +1413,6 @@ var CompletionStream = class {
     }
   }
   event() {
-    var _a, _b;
     if (!this.data.length) return;
     const raw = this.data.join("\n");
     this.data = [];
@@ -1447,7 +1446,7 @@ var CompletionStream = class {
         if (!Array.isArray(delta.tool_calls)) throw new Error("invalid tool calls");
         for (const part of delta.tool_calls) {
           if (!Number.isInteger(part.index) || part.index < 0 || part.index >= 16) throw new Error("invalid tool call index");
-          const slot = (_a = this.calls)[_b = part.index] || (_a[_b] = { id: "", name: "", args: "" });
+          const slot = this.calls[part.index] ||= { id: "", name: "", args: "" };
           if (part.type != null && part.type !== "function") throw new Error("invalid tool type");
           for (const [key, val] of [["id", part.id], ["name", part.function?.name], ["args", part.function?.arguments]]) {
             if (val != null) {
@@ -1468,7 +1467,7 @@ var CompletionStream = class {
   }
 };
 
-// rotterdom/src/providers/openai.ts
+// src/providers/openai.ts
 var PROBABILITY_SCHEMA = { type: "number", minimum: 0, maximum: 1 };
 function strictObject(properties) {
   return {
@@ -1663,7 +1662,7 @@ var openaiChatAdapter = {
   }
 };
 
-// rotterdom/src/providers/jev.ts
+// src/providers/jev.ts
 function encodeSystemOneQuestion(spec) {
   const { question, instructions } = spec;
   if (question.type === "choice") {
@@ -1787,7 +1786,7 @@ var jevDecisionAdapter = {
   }
 };
 
-// rotterdom/src/providers/registry.ts
+// src/providers/registry.ts
 var BUILTIN_ADAPTERS = [openaiChatAdapter, jevDecisionAdapter];
 var VALID_KINDS = /* @__PURE__ */ new Set(["openai_chat", "decision_only"]);
 function resolveEndpointKind(endpoint) {
@@ -1820,7 +1819,7 @@ function assertChatCapableEndpoint(endpoint, modelId) {
   return adapter;
 }
 
-// rotterdom/src/catalog.ts
+// src/catalog.ts
 var CACHE_TTL_MS = 6e4;
 var CACHE_MAX_ENTRIES = 16;
 var discoveryCache = /* @__PURE__ */ new Map();
@@ -2093,7 +2092,7 @@ function* resolveCatalogContextWindow(endpoint, modelId, allEndpoints) {
   return spec?.contextWindow ?? null;
 }
 
-// rotterdom/src/config.ts
+// src/config.ts
 function settings() {
   const value = JSON.parse(host.settingsJson() || "{}");
   if (!Array.isArray(value.endpoints)) throw new Error("configure endpoints first");
@@ -2102,7 +2101,7 @@ function settings() {
   const defaultModelId = value.model || (typeof firstModel === "string" ? firstModel : firstModel?.id || "");
   if (value.profiles === void 0) {
     value.profiles = predefinedProfiles(defaultEndpoint?.id || "", defaultModelId, value.root || "");
-    value.defaultProfile || (value.defaultProfile = "coding");
+    value.defaultProfile ||= "coding";
   } else if (Array.isArray(value.profiles)) {
     value.profiles = value.profiles.map((item) => ({
       ...item,
@@ -2294,7 +2293,7 @@ function resolve(idOrOptions, model, customPrompt, hostContext, promptMode) {
   return { profile, endpoint };
 }
 
-// rotterdom/src/decision.ts
+// src/decision.ts
 var selectedModel = "";
 function resolveDecisionSelection() {
   const s = settings();
@@ -2440,7 +2439,7 @@ var decisionModel = {
 };
 var decision_default = decisionModel;
 
-// rotterdom/src/history.ts
+// src/history.ts
 var HISTORY_VERSION = 2;
 var LEDGER_RECENT_LIMIT = 64;
 var LEDGER_RECENT_MAX_BYTES = 256 * 1024;
@@ -2727,7 +2726,7 @@ function complete(history, id, result, unconfirmed = false) {
   history.ledger[id] = { signature: "", state: unconfirmed ? "claimed" : "completed", result };
 }
 function appendPersistedEvent(history, event) {
-  const events = history.events ?? (history.events = []);
+  const events = history.events ??= [];
   events.push(event);
   if (events.length > MAX_PERSISTED_EVENTS) {
     history.events = events.slice(-MAX_PERSISTED_EVENTS);
@@ -2826,7 +2825,7 @@ function* load(id) {
   return h;
 }
 
-// rotterdom/src/policy.ts
+// src/policy.ts
 function permitted(profile, name, rootWritable = true) {
   if (profile.decisionOnly) return false;
   if (!profile.allow.includes(name) || profile.deny.includes(name) || profile.deny.includes("*")) return false;
@@ -2947,7 +2946,7 @@ function globPattern(pattern) {
   return new RegExp(out + "$");
 }
 
-// rotterdom/src/context.ts
+// src/context.ts
 var DEFAULT_CONTEXT_MODE = "compact";
 var DEFAULT_COMPACT_THRESHOLD = 0.8;
 var DEFAULT_RESERVE_OUTPUT_TOKENS = 4096;
@@ -3561,7 +3560,7 @@ ${resolved.pinnedState}` }) : 0);
   };
 }
 
-// rotterdom/src/adapters.ts
+// src/adapters.ts
 function* endpointKey(endpoint) {
   return yield* resolveEndpointKey(endpoint);
 }
@@ -3614,7 +3613,7 @@ function response(raw, scope) {
   return openaiChatAdapter.parseChatResponse(raw, scope);
 }
 
-// rotterdom/src/instanceCli.ts
+// src/instanceCli.ts
 function instanceBinDir() {
   try {
     const dir = stateDir(host.dataDir(), "bin");
@@ -3625,7 +3624,7 @@ function instanceBinDir() {
   }
 }
 
-// rotterdom/src/domios.ts
+// src/domios.ts
 function domiosCommand(profile, tool, raw) {
   const externalRef = parseExternalToolRef(tool);
   if (externalRef?.kind === "plugin") {
@@ -3735,7 +3734,7 @@ function nativeOutcome(name, raw) {
   }
 }
 
-// rotterdom/src/runtime.ts
+// src/runtime.ts
 var MAX_FILE = 128 * 1024;
 function ownPadDir(profile) {
   const tabId = profile.ownTab?.id || profile.identity?.tabId;
@@ -3974,7 +3973,7 @@ function* execute(profile, name, raw, deadline) {
   throw new Error(`unknown tool: ${name}`);
 }
 
-// rotterdom/src/loop.ts
+// src/loop.ts
 var COMPLETED_USAGE_LIMIT = 1024;
 function* prepareModelRequest(state, stream) {
   if (host.unixNowMs() >= state.deadline) throw new Error("deadline budget exhausted");
@@ -4015,10 +4014,9 @@ function* prepareModelRequest(state, stream) {
   return { opts, scope };
 }
 function* recordAssistantCompletion(state, completed) {
-  var _a;
   state.tokens += completed.tokens;
   if (completed.usage) {
-    ((_a = state.history).usage ?? (_a.usage = [])).push({
+    (state.history.usage ??= []).push({
       response_id: `${state.history.run}:${state.rounds}`,
       timestamp: Math.floor(host.unixNowMs() / 1e3),
       model: state.history.profile.model,
@@ -4094,7 +4092,7 @@ function recoverLoopHistory(history) {
   recover(history);
 }
 
-// rotterdom/src/inbound.ts
+// src/inbound.ts
 var identityKeys = ["sessionId", "bindingNonce", "boundaryId", "run", "round", "kind", "callId", "resultId"];
 function sameIdentity(a, b) {
   return identityKeys.every((key) => a[key] === b[key]);
@@ -4205,7 +4203,7 @@ function* inboundBoundaryStatus(s, boundaryId) {
   throw new Error("boundary status unknown");
 }
 
-// rotterdom/src/harness.ts
+// src/harness.ts
 var sessions = /* @__PURE__ */ new Map();
 function makeEditFileDiff(path2, pairs, isAdd = false) {
   const hunks = [];
@@ -4570,7 +4568,7 @@ function* send(id, text) {
     yield* startRequest(s);
   } catch (e) {
     const isSystemError = e instanceof CompactionError || e instanceof ContextWindowError || e instanceof CallLedgerLimitError;
-    yield* stop(s, isSystemError ? e.message : String(e), isSystemError);
+    yield* stop(s, isSystemError || e instanceof Error ? e.message : String(e), true);
   }
 }
 function* recordResult(s, call, value, domios = false, effectUnconfirmed = false, process = false) {
@@ -4619,7 +4617,7 @@ function* pump(id) {
   const s = session(id);
   if (s.done || s.frozen) return;
   if (s.boundary) {
-    if (host.unixNowMs() >= s.deadline) yield* stop(s, "turn deadline exceeded");
+    if (host.unixNowMs() >= s.deadline) yield* stop(s, "turn deadline exceeded", true);
     return;
   }
   try {
@@ -4751,7 +4749,7 @@ function* pump(id) {
     } else if (e instanceof CompactionError || e instanceof ContextWindowError || e instanceof CallLedgerLimitError) {
       yield* stop(s, e.message, true);
     } else {
-      yield* stop(s, String(e));
+      yield* stop(s, e instanceof Error ? e.message : String(e), true);
     }
   }
 }
@@ -4847,7 +4845,7 @@ function* setSessionPrompt(id, promptSettings) {
   s.history = next;
 }
 
-// rotterdom/src/agent.ts
+// src/agent.ts
 var runs = /* @__PURE__ */ new Map();
 function* finish(runId, result) {
   const run = runs.get(runId);
@@ -5038,7 +5036,7 @@ function* runAgentTask(input) {
   return yield* next();
 }
 
-// rotterdom/src/profileCommands.ts
+// src/profileCommands.ts
 var byteLength5 = (text) => unescape(encodeURIComponent(text)).length;
 function applyRevisionPatch(base, stored) {
   const p = stored.patch;
@@ -5265,7 +5263,7 @@ function* handleProfileCommand(ctx, deps) {
   }
 }
 
-// rotterdom/src/plugin.ts
+// src/plugin.ts
 var FORBIDDEN_CONFIG_KEYS = /* @__PURE__ */ new Set(["systemPrompt", "customPrompt", "promptMode", "specialization", "identity"]);
 var DOMIOS_TOOL_META = new Map(
   TOOL_SPECS.filter((t) => t.domios).map((t) => [t.name, { effect: t.effect, ...t.target ? { target: t.target } : {} }])

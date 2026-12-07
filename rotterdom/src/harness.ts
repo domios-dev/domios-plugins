@@ -531,7 +531,7 @@ export function* send(id: string, text: string): HostIoSteps<void> {
   } catch (e) {
     const isSystemError =
       e instanceof CompactionError || e instanceof ContextWindowError || e instanceof CallLedgerLimitError;
-    yield* stop(s, isSystemError ? e.message : String(e), isSystemError);
+    yield* stop(s, isSystemError || e instanceof Error ? (e as Error).message : String(e), true);
   }
 }
 
@@ -592,7 +592,7 @@ export function* pump(id: string): HostIoSteps<void> {
   const s = session(id);
   if (s.done || s.frozen) return;
   if (s.boundary) {
-    if (host.unixNowMs() >= s.deadline) yield* stop(s, "turn deadline exceeded");
+    if (host.unixNowMs() >= s.deadline) yield* stop(s, "turn deadline exceeded", true);
     return;
   }
   try {
@@ -728,7 +728,7 @@ export function* pump(id: string): HostIoSteps<void> {
     } else if (e instanceof CompactionError || e instanceof ContextWindowError || e instanceof CallLedgerLimitError) {
       yield* stop(s, e.message, true);
     } else {
-      yield* stop(s, String(e));
+      yield* stop(s, e instanceof Error ? e.message : String(e), true);
     }
   }
 }
