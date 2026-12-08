@@ -1747,9 +1747,30 @@ function* awaitSaves(id, base) {
     yield* logFs().fileExists(segmentPath(base, 0));
   }
 }
-function unreadable(path) {
-  logWarning(`${path} exists but could not be read`);
-  return new Error("history unreadable; execution stopped");
+var UNREADABLE_ATTEMPTS = 3;
+var UNREADABLE_WINDOW_MS = 2e3;
+var UNREADABLE_GAP_MAX_STEPS = 1 << 16;
+function unreadable(path, attempts, elapsed) {
+  const elapsedMs = Math.round(elapsed);
+  const name = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
+  logWarning(`${path} exists but could not be read (${attempts} attempts over ${elapsedMs} ms)`);
+  return new Error(
+    `history unreadable: ${name} exists but could not be read (${attempts} attempts over ${elapsedMs} ms; another process, such as an antivirus scan, may be holding it). Nothing was written; retry once the file is readable; execution stopped`
+  );
+}
+function* readExisting(path, read2) {
+  const started = host.unixNowMs();
+  for (let attempt = 1; ; attempt++) {
+    const value = yield* read2();
+    if (value !== null) return value;
+    if (!(yield* logFs().fileExists(path))) return null;
+    const elapsed = host.unixNowMs() - started;
+    if (attempt >= UNREADABLE_ATTEMPTS || elapsed >= UNREADABLE_WINDOW_MS) throw unreadable(path, attempt, elapsed);
+    const next = started + attempt * UNREADABLE_WINDOW_MS / UNREADABLE_ATTEMPTS;
+    for (let step = 0; step < UNREADABLE_GAP_MAX_STEPS && host.unixNowMs() < next; step++) {
+      if (!(yield* logFs().fileExists(path))) break;
+    }
+  }
 }
 function logFs() {
   return host.io.fs;
@@ -2028,7 +2049,7 @@ function encodeHistoryLog(history, gen = newGeneration()) {
 function* startLog(history, base) {
   const id = history.id;
   const fs = logFs();
-  if (yield* fs.fileExists(segmentPath(base, 0))) throw unreadable(segmentPath(base, 0));
+  if (yield* fs.fileExists(segmentPath(base, 0))) throw new Error("history log changed on disk; execution stopped");
   const gen = newGeneration();
   const delta = diff(emptyState(), history);
   const first = delta.head.join("") + delta.tail.join("");
@@ -2150,10 +2171,10 @@ function* saveLocked(history, base) {
   try {
     if (cursor.rotate || cursor.segBytes + bytes > segmentCap() || !append && cursor.tail === void 0) {
       const seg = cursor.seg + 1;
-      const blocked = /* @__PURE__ */ new Set();
+      const blocked = /* @__PURE__ */ new Map();
       if ((yield* probeHeader(base, id, cursor.gen, seg, /* @__PURE__ */ new Map(), blocked)) || blocked.size) {
         cursor.broken = true;
-        throw blocked.size ? unreadable(segmentPath(base, seg)) : new Error("history log changed on disk; execution stopped");
+        throw blocked.get(seg) ?? new Error("history log changed on disk; execution stopped");
       }
       const head = headerLine(id, cursor.gen, seg, cursor.state.nextTx, true);
       yield* durable(cursor, fs.writeFileAtomic(checkpointPath(base, seg), checkpointText(id, cursor.gen, seg, cursor.state)));
@@ -2262,11 +2283,8 @@ function parseLines(raw, where) {
 }
 function* readSegment(base, id, gen, seg, mustRead = false) {
   const path = segmentPath(base, seg);
-  const raw = yield* readWhole(path);
-  if (!raw) {
-    if (mustRead && (yield* logFs().fileExists(path))) throw unreadable(path);
-    return null;
-  }
+  const raw = mustRead ? yield* readExisting(path, () => readWhole(path)) : yield* readWhole(path);
+  if (!raw) return null;
   const header = parseHeader(raw.text);
   if (!header || header.v !== HISTORY_VERSION || header.id !== id || header.gen !== gen || header.seg !== seg || !isOrdinal(header.tx)) {
     logWarning(`${path} has no matching segment header; skipped`);
@@ -2479,8 +2497,16 @@ function* probeHeader(base, id, gen, seg, headers, blocked) {
   const known = headers.get(seg);
   if (known) return known;
   const path = segmentPath(base, seg);
-  const raw = yield* logFs().readFileHead(path, HEADER_PROBE_BYTES);
-  if (raw === null && blocked && (yield* logFs().fileExists(path))) blocked.add(seg);
+  const head = () => logFs().readFileHead(path, HEADER_PROBE_BYTES);
+  let raw = null;
+  if (!blocked) raw = yield* head();
+  else {
+    try {
+      raw = yield* readExisting(path, head);
+    } catch (error) {
+      blocked.set(seg, error);
+    }
+  }
   const header = raw === null ? null : parseHeader(raw);
   if (!header || header.v !== HISTORY_VERSION || header.id !== id || header.gen !== gen || header.seg !== seg || !isOrdinal(header.tx)) {
     return null;
@@ -2491,11 +2517,8 @@ function* probeHeader(base, id, gen, seg, headers, blocked) {
 }
 function* locateLog(id, base) {
   const first = segmentPath(base, 0);
-  const raw = yield* logFs().readFileHead(first, HEADER_PROBE_BYTES);
-  if (raw === null) {
-    if (yield* logFs().fileExists(first)) throw unreadable(first);
-    return null;
-  }
+  const raw = yield* readExisting(first, () => logFs().readFileHead(first, HEADER_PROBE_BYTES));
+  if (raw === null) return null;
   const header = parseHeader(raw);
   if (!header) throw new Error("invalid persisted history");
   if (header.v !== HISTORY_VERSION) {
@@ -2506,7 +2529,7 @@ function* locateLog(id, base) {
   }
   const gen = header.gen;
   const headers = /* @__PURE__ */ new Map([[0, header]]);
-  const blocked = /* @__PURE__ */ new Set();
+  const blocked = /* @__PURE__ */ new Map();
   let lo = 0;
   for (; ; ) {
     let step = 1;
@@ -2528,7 +2551,7 @@ function* locateLog(id, base) {
       }
     }
     if (next < 0) {
-      for (let seg = lo + 1; seg <= lo + LOCATE_GAP_PROBES; seg++) if (blocked.has(seg)) throw unreadable(segmentPath(base, seg));
+      for (let seg = lo + 1; seg <= lo + LOCATE_GAP_PROBES; seg++) if (blocked.has(seg)) throw blocked.get(seg);
       return { gen, last: lo, headers };
     }
     logWarning(`segment ${lo + 1} of session ${id} is missing or unreadable; continuing from segment ${next}`);
@@ -2708,11 +2731,9 @@ function* readLog(id, maxRows, wait) {
   return { history: h, records: newestRecords(r.records, maxRows), replayed, cursor, writes };
 }
 function* loadLegacy(id, base, maxRows, writes) {
-  const first = yield* readWhole(legacySegmentPath(base, 0));
-  if (first === null) {
-    if (yield* logFs().fileExists(legacySegmentPath(base, 0))) throw unreadable(legacySegmentPath(base, 0));
-    return null;
-  }
+  const legacyPath = legacySegmentPath(base, 0);
+  const first = yield* readExisting(legacyPath, () => readWhole(legacyPath));
+  if (first === null) return null;
   const raws = [first.text];
   const header = parseHeader(first.text);
   if (!header) throw new Error("invalid persisted history");

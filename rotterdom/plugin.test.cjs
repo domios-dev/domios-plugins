@@ -1660,7 +1660,7 @@ const largeTurn=i=>`message ${i} `+'x'.repeat(20000);
 function liveSegments(f,id){const s=historySegments(f,id);const gen=JSON.parse(s[0].split('\n')[0]).gen;const out=[];for(const x of s){if(JSON.parse(x.split('\n')[0]).gen!==gen)break;out.push(x)}return out}
 function liveUserTurns(f,id){return Array.from(f.plugin.__test.decodeTranscript(id,liveSegments(f,id)).filter(t=>t.role==='user'),t=>t.content.split(' ').slice(0,2).join(' '))}
 
-for (const mode of ['append','rewrite-1.24.0']) test(`${mode}: a segment 0 that exists but cannot be read fails closed: no new log generation, no empty session`,()=>{
+for (const mode of ['append','rewrite-1.24.0']) test(`${mode}: an unreadable segment 0 is read again over ~2 s, then fails closed with a retry hint: no new log generation, no empty session`,()=>{
  const n=30,f=fixture(Array.from({length:n+20},(_,i)=>reply(`answer ${i}`))),p=f.plugin,id='unreadable';
  if(mode==='append')withLogPrimitives(f);
  f.host.fetch.async=(req,then)=>then({status:200,body:JSON.stringify(reply('SUMMARY'))});
@@ -1668,32 +1668,57 @@ for (const mode of ['append','rewrite-1.24.0']) test(`${mode}: a segment 0 that 
  assert.equal(p.compactSession(id).compacted,true);
  for(let i=n;i<n+3;i++){p.sendMessage(id,largeTurn(i));p.pump(id)}
  const before=liveUserTurns(f,id),t0=`/instance/rotterdom/session-${id}.t0.jsonl`,head0=f.files.get(t0).split('\n')[0];
- const io=f.host.io.fs,realHead=io.readFileHead;let headFails=0;
- io.readFileHead=function*(path,m){if(headFails>0&&path===t0){headFails--;return null}return yield* realHead(path,m)};
- const wkey=mode==='append'?'appendFile':'writeFileAtomic',realWrite=io[wkey];let failWrite=true;
+ // Host time passes 50 ms per host step; a locked segment 0 reads as nothing while headFails lasts.
+ const io=f.host.io.fs,realHead=io.readFileHead,realExists=io.fileExists;let now=100,headFails=0;const headReads=[];
+ f.host.unixNowMs=()=>now;
+ io.fileExists=function*(path){now+=50;return yield* realExists(path)};
+ io.readFileHead=function*(path,m){if(path===t0){headReads.push(now);if(headFails>0){headFails--;return null}}return yield* realHead(path,m)};
+ const wkey=mode==='append'?'appendFile':'writeFileAtomic',realWrite=io[wkey];let failWrite=false;
  io[wkey]=function*(path,s){if(failWrite&&/\.t\d+\.jsonl$/.test(path)){failWrite=false;return false}return yield* realWrite(path,s)};
- // A write fails; the save after it re-reads the log while segment 0 cannot be read (a lock, a sandbox refusal).
- headFails=1;
- const errors=[];
- try{p.sendMessage(id,largeTurn(100));p.pump(id)}catch(e){errors.push(e.message)}
- for(let i=0;i<3;i++)try{p.pump(id)}catch(e){errors.push(e.message)}
- assert.equal(headFails,0,'the save after the failed write re-read the log');
- // The turn stops on it (an error, or the stop row) and nothing is written over the log.
- const stops=p.poll(id).messages.filter(m=>m.systemSubtype==='turn_stop_reason').map(m=>m.content);
- assert.ok([...errors,...stops].some(m=>/history unreadable/.test(m)),JSON.stringify([...errors,...stops]));
+ const run=(fn,out)=>{try{fn()}catch(e){out.push(e.message)}};
+ const stops=()=>Array.from(p.poll(id).messages.filter(m=>m.systemSubtype==='turn_stop_reason'),m=>m.content);
+ const spacing=reads=>reads.slice(1).map((at,i)=>at-reads[i]);
+ const hint=/history unreadable: session-unreadable\.t0\.jsonl exists but could not be read \(3 attempts over \d+ ms; .*retry once the file is readable/;
+
+ // A write fails, and the save after it re-reads the log while a lock makes segment 0 read as nothing twice:
+ // the third read, spaced in host time, succeeds and the session goes on.
+ failWrite=true;headFails=2;headReads.length=0;
+ const transient=[];const stopsBefore=stops().length;
+ run(()=>{p.sendMessage(id,largeTurn(100));p.pump(id)},transient);
+ for(let i=0;i<3;i++)run(()=>p.pump(id),transient);
+ assert.equal(headFails,0,'the save after the failed write re-read segment 0');
+ assert.equal([...transient,...stops().slice(stopsBefore)].some(m=>/history unreadable/.test(m)),false,JSON.stringify(transient));
+ const gaps=spacing(headReads.slice(0,3));
+ assert.ok(gaps.every(gap=>gap>=600&&gap<=800),`reads spaced over the window: ${gaps}`);
  assert.equal(f.files.get(t0).split('\n')[0],head0,'segment 0 keeps its generation');
- p.sendMessage(id,largeTurn(101));p.pump(id);
+
+ // A lock that outlasts the window: three reads within ~2 s, then the turn stops with a retry hint; nothing is
+ // written over the log.
+ failWrite=true;headFails=Infinity;headReads.length=0;
+ const persistent=[];
+ run(()=>{p.sendMessage(id,largeTurn(101));p.pump(id)},persistent);
+ for(let i=0;i<2;i++)run(()=>p.pump(id),persistent);
+ const seen=[...persistent,...stops()];
+ assert.ok(seen.some(m=>hint.test(m)),JSON.stringify(seen));
+ assert.ok(headReads.length>=3&&headReads[2]-headReads[0]<2000,`reads at ${headReads}`);
+ assert.equal(f.files.get(t0).split('\n')[0],head0,'segment 0 keeps its generation');
+ headFails=0;
+ run(()=>p.pump(id),[]);
+ p.sendMessage(id,largeTurn(102));p.pump(id);
  p.closeSession(id);
- // An open over an unreadable segment 0 fails instead of starting an empty session; the retried open has every turn.
- headFails=1;
- assert.throws(()=>openChat(p,id,'coding'),/history unreadable/);
- assert.equal(headFails,0);
+
+ // An open over a segment 0 locked past the window fails with the hint instead of starting an empty session; a
+ // shorter lock is read through; the open has every turn.
+ headFails=Infinity;
+ assert.throws(()=>openChat(p,id,'coding'),hint);
  assert.equal(f.files.get(t0).split('\n')[0],head0);
+ headFails=2;
  openChat(p,id,'coding');
- assert.ok(p.poll(id).messages.some(m=>m.type==='user'&&m.content.startsWith('message 101 ')));
+ assert.equal(headFails,0);
+ assert.ok(p.poll(id).messages.some(m=>m.type==='user'&&m.content.startsWith('message 102 ')));
  const after=liveUserTurns(f,id);
  assert.deepEqual(after.slice(0,before.length),before,'every earlier turn is kept');
- assert.equal(after.at(-1),'message 101');
+ assert.equal(after.at(-1),'message 102');
  p.closeSession(id);
 });
 

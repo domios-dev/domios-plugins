@@ -612,10 +612,42 @@ function* awaitSaves(id: string, base: string): HostIoSteps<void> {
   }
 }
 
-/** A file that exists but could not be read: the load or save stops rather than taking it for absent. */
-function unreadable(path: string): Error {
-  logWarning(`${path} exists but could not be read`);
-  return new Error("history unreadable; execution stopped");
+/** Reads of a log file that exists but reads as nothing (a lock held by an antivirus scan or a sandbox). */
+const UNREADABLE_ATTEMPTS = 3;
+/** Host time those reads are spread over before the load or save fails closed. */
+const UNREADABLE_WINDOW_MS = 2_000;
+/** Host steps between two reads at most: ends the pause on a host whose clock does not advance. */
+const UNREADABLE_GAP_MAX_STEPS = 1 << 16;
+
+/** A file that still exists but could not be read: the load or save stops rather than taking it for absent. */
+function unreadable(path: string, attempts: number, elapsed: number): Error {
+  const elapsedMs = Math.round(elapsed);
+  const name = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
+  logWarning(`${path} exists but could not be read (${attempts} attempts over ${elapsedMs} ms)`);
+  return new Error(
+    `history unreadable: ${name} exists but could not be read (${attempts} attempts over ${elapsedMs} ms; another process, ` +
+      `such as an antivirus scan, may be holding it). Nothing was written; retry once the file is readable; execution stopped`,
+  );
+}
+
+/**
+ * `read()` of a log file, which returns null when it gets nothing. Null passes for "absent" only when the file
+ * does not exist; an existing file is read again, spread over a short window of host time (a plugin cannot sleep:
+ * cheap host steps pass the time), and throws `history unreadable` if it still cannot be read.
+ */
+function* readExisting<T>(path: string, read: () => HostIoSteps<T | null>): HostIoSteps<T | null> {
+  const started = host.unixNowMs();
+  for (let attempt = 1; ; attempt++) {
+    const value = yield* read();
+    if (value !== null) return value;
+    if (!(yield* logFs().fileExists(path))) return null;
+    const elapsed = host.unixNowMs() - started;
+    if (attempt >= UNREADABLE_ATTEMPTS || elapsed >= UNREADABLE_WINDOW_MS) throw unreadable(path, attempt, elapsed);
+    const next = started + (attempt * UNREADABLE_WINDOW_MS) / UNREADABLE_ATTEMPTS;
+    for (let step = 0; step < UNREADABLE_GAP_MAX_STEPS && host.unixNowMs() < next; step++) {
+      if (!(yield* logFs().fileExists(path))) break;
+    }
+  }
 }
 
 interface FileRange {
@@ -961,8 +993,8 @@ function* startLog(history: History, base: string): HostIoSteps<void> {
   const id = history.id;
   const fs = logFs();
   // Only where no log exists (a new session, or a legacy one migrating to its first v4 log): a segment 0 on
-  // disk that the load did not see (unreadable, or written since) is never replaced by a new generation.
-  if (yield* fs.fileExists(segmentPath(base, 0))) throw unreadable(segmentPath(base, 0));
+  // disk that the load did not see (written since it looked) is never replaced by a new generation.
+  if (yield* fs.fileExists(segmentPath(base, 0))) throw new Error("history log changed on disk; execution stopped");
   const gen = newGeneration();
   const delta = diff(emptyState(), history);
   const first = delta.head.join("") + delta.tail.join("");
@@ -1104,10 +1136,10 @@ function* saveLocked(history: History, base: string): HostIoSteps<void> {
       const seg = cursor.seg + 1;
       // Segments are only ever added past the last one: a same-generation segment there means the log moved on,
       // and one that exists but cannot be read may be one.
-      const blocked = new Set<number>();
+      const blocked = new Map<number, Error>();
       if ((yield* probeHeader(base, id, cursor.gen, seg, new Map(), blocked)) || blocked.size) {
         cursor.broken = true;
-        throw blocked.size ? unreadable(segmentPath(base, seg)) : new Error("history log changed on disk; execution stopped");
+        throw blocked.get(seg) ?? new Error("history log changed on disk; execution stopped");
       }
       const head = headerLine(id, cursor.gen, seg, cursor.state.nextTx, true);
       yield* durable(cursor, fs.writeFileAtomic(checkpointPath(base, seg), checkpointText(id, cursor.gen, seg, cursor.state)));
@@ -1243,11 +1275,8 @@ function parseLines(raw: string, where: string): { records: Record<string, unkno
 /** A segment of generation `gen`; null when missing or not of it. With `mustRead`, an existing segment that cannot be read throws. */
 function* readSegment(base: string, id: string, gen: string, seg: number, mustRead = false): HostIoSteps<ParsedSegment | null> {
   const path = segmentPath(base, seg);
-  const raw = yield* readWhole(path);
-  if (!raw) {
-    if (mustRead && (yield* logFs().fileExists(path))) throw unreadable(path);
-    return null;
-  }
+  const raw = mustRead ? yield* readExisting(path, () => readWhole(path)) : yield* readWhole(path);
+  if (!raw) return null;
   const header = parseHeader(raw.text);
   if (!header || header.v !== HISTORY_VERSION || header.id !== id || header.gen !== gen || header.seg !== seg || !isOrdinal(header.tx)) {
     logWarning(`${path} has no matching segment header; skipped`);
@@ -1497,20 +1526,31 @@ interface LogLocation {
   headers: Map<number, SegmentHeader>;
 }
 
-/** Segment `seg`'s header if it belongs to generation `gen`; an existing segment whose head could not be read joins `blocked`. */
+/**
+ * Segment `seg`'s header if it belongs to generation `gen`. With `blocked`, an existing segment whose head still
+ * cannot be read after the retries joins it with its error.
+ */
 function* probeHeader(
   base: string,
   id: string,
   gen: string,
   seg: number,
   headers: Map<number, SegmentHeader>,
-  blocked?: Set<number>,
+  blocked?: Map<number, Error>,
 ): HostIoSteps<SegmentHeader | null> {
   const known = headers.get(seg);
   if (known) return known;
   const path = segmentPath(base, seg);
-  const raw = yield* logFs().readFileHead(path, HEADER_PROBE_BYTES);
-  if (raw === null && blocked && (yield* logFs().fileExists(path))) blocked.add(seg);
+  const head = () => logFs().readFileHead(path, HEADER_PROBE_BYTES);
+  let raw: string | null = null;
+  if (!blocked) raw = yield* head();
+  else {
+    try {
+      raw = yield* readExisting(path, head);
+    } catch (error) {
+      blocked.set(seg, error as Error);
+    }
+  }
   const header = raw === null ? null : parseHeader(raw);
   if (!header || header.v !== HISTORY_VERSION || header.id !== id || header.gen !== gen || header.seg !== seg || !isOrdinal(header.tx)) {
     return null;
@@ -1523,13 +1563,10 @@ function* probeHeader(
 /** Segment 0's header, then the last segment of its generation by exponential and binary search over headers. */
 function* locateLog(id: string, base: string): HostIoSteps<LogLocation | null> {
   const first = segmentPath(base, 0);
-  const raw = yield* logFs().readFileHead(first, HEADER_PROBE_BYTES);
-  if (raw === null) {
-    // "No log" only when there is none: a segment 0 that exists but could not be read (a lock, a sandbox
-    // refusal) must never let a save start a new generation over it, or an open start an empty session.
-    if (yield* logFs().fileExists(first)) throw unreadable(first);
-    return null;
-  }
+  // "No log" only when there is none: a segment 0 that exists but cannot be read (a lock, a sandbox refusal)
+  // must never let a save start a new generation over it, or an open start an empty session.
+  const raw = yield* readExisting(first, () => logFs().readFileHead(first, HEADER_PROBE_BYTES));
+  if (raw === null) return null;
   const header = parseHeader(raw);
   if (!header) throw new Error("invalid persisted history");
   if (header.v !== HISTORY_VERSION) {
@@ -1540,7 +1577,7 @@ function* locateLog(id: string, base: string): HostIoSteps<LogLocation | null> {
   }
   const gen = header.gen;
   const headers = new Map<number, SegmentHeader>([[0, header as unknown as SegmentHeader]]);
-  const blocked = new Set<number>();
+  const blocked = new Map<number, Error>();
   let lo = 0;
   for (;;) {
     let step = 1;
@@ -1566,7 +1603,7 @@ function* locateLog(id: string, base: string): HostIoSteps<LogLocation | null> {
     if (next < 0) {
       // The end is only where the next segments are absent or of another log: one that exists but could not be
       // read may continue this log, and writing past an earlier segment would reuse its ordinals.
-      for (let seg = lo + 1; seg <= lo + LOCATE_GAP_PROBES; seg++) if (blocked.has(seg)) throw unreadable(segmentPath(base, seg));
+      for (let seg = lo + 1; seg <= lo + LOCATE_GAP_PROBES; seg++) if (blocked.has(seg)) throw blocked.get(seg)!;
       return { gen, last: lo, headers };
     }
     logWarning(`segment ${lo + 1} of session ${id} is missing or unreadable; continuing from segment ${next}`);
@@ -1800,11 +1837,9 @@ function* readLog(id: string, maxRows: number, wait: boolean): HostIoSteps<ReadL
 
 /** Pre-0.2.10 (version 3) log: replayed whole, tolerantly; the next save writes it into a new log. */
 function* loadLegacy(id: string, base: string, maxRows: number, writes: number): HostIoSteps<ReadLog | null> {
-  const first = yield* readWhole(legacySegmentPath(base, 0));
-  if (first === null) {
-    if (yield* logFs().fileExists(legacySegmentPath(base, 0))) throw unreadable(legacySegmentPath(base, 0));
-    return null;
-  }
+  const legacyPath = legacySegmentPath(base, 0);
+  const first = yield* readExisting(legacyPath, () => readWhole(legacyPath));
+  if (first === null) return null;
   const raws = [first.text];
   const header = parseHeader(first.text);
   if (!header) throw new Error("invalid persisted history");
