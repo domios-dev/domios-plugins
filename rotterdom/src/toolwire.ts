@@ -1,4 +1,5 @@
-import type { ChatTurn, NativeToolCall, ToolPart } from "./types";
+import type { ChatTurn, ImageAttachmentRef, NativeToolCall, ToolPart } from "./types";
+import { formatImagePlaceholder } from "./images";
 
 type Json = Record<string, unknown>;
 const TOOL_NAME_RE = /^(?:[A-Za-z0-9_-]{1,128}|plugin:[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63})$/;
@@ -62,7 +63,9 @@ export function finishToolCalls(parts: ToolPart[], scope?: string): NativeToolCa
   });
 }
 
-export function openAiMessage(t: ChatTurn): Json {
+export type ImageUrlResolver = (ref: ImageAttachmentRef) => string | null;
+
+export function openAiMessage(t: ChatTurn, resolveImageUrl?: ImageUrlResolver): Json {
   if (t.role === "tool") {
     return { role: "tool", tool_call_id: t.toolCallId, content: t.meter ? `${t.content}\n${t.meter}` : t.content };
   }
@@ -73,20 +76,61 @@ export function openAiMessage(t: ChatTurn): Json {
       tool_calls: t.toolCalls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.arguments } })),
     };
   }
+  if (t.role === "user" && t.attachments && t.attachments.length > 0) {
+    const parts: Json[] = [];
+    const textPieces: string[] = [];
+    let hasImagePart = false;
+    if (t.content) {
+      parts.push({ type: "text", text: t.content });
+      textPieces.push(t.content);
+    }
+    for (const att of t.attachments) {
+      const url = resolveImageUrl ? resolveImageUrl(att) : null;
+      if (url) {
+        hasImagePart = true;
+        parts.push({ type: "image_url", image_url: { url } });
+      } else {
+        const placeholder = formatImagePlaceholder(att);
+        parts.push({ type: "text", text: placeholder });
+        textPieces.push(placeholder);
+      }
+    }
+    if (!hasImagePart) {
+      return { role: "user", content: textPieces.join("\n") };
+    }
+    return { role: "user", content: parts };
+  }
   return { role: t.role, content: t.content };
 }
 
-/** Best-effort parse of a JSON object whose text is still streaming: closes an open string and open brackets and
- *  drops a dangling key or comma. Returns undefined when nothing usable can be recovered yet. */
-export function partialJsonObject(text: string): Record<string, unknown> | undefined {
-  const asObject = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
-  try { return asObject(JSON.parse(text)); } catch { /* still streaming */ }
-  let body = "";
-  const closers: string[] = [];
-  let inString = false;
-  let escaped = false;
-  for (const ch of text) {
-    body += ch;
+/** Structural state of a streaming JSON text, advanced incrementally as the text grows. */
+export interface PartialJsonScan {
+  scanned: number;
+  inString: boolean;
+  escaped: boolean;
+  closers: string[];
+  /** Offsets of the last few `,` and `{` outside strings, oldest first: where end repairs can reach back to. */
+  seps?: number[];
+}
+
+export function newPartialJsonScan(): PartialJsonScan {
+  return { scanned: 0, inString: false, escaped: false, closers: [], seps: [] };
+}
+
+/**
+ * Separators an end repair can consume: each of the 4 repair rounds drops at most a trailing comma and one
+ * `,"key"` / `{"key"`, so the repair never reaches past the 9th separator from the end.
+ */
+const REPAIR_SEPARATORS = 9;
+
+/** Advances `scan` over the characters `text` gained since the last call (a shorter text rescans from the start). */
+export function scanPartialJson(scan: PartialJsonScan, text: string): PartialJsonScan {
+  if (text.length < scan.scanned || !scan.seps) Object.assign(scan, newPartialJsonScan());
+  let { inString, escaped } = scan;
+  const closers = scan.closers;
+  const seps = scan.seps!;
+  for (let i = scan.scanned; i < text.length; i++) {
+    const ch = text[i];
     if (inString) {
       if (escaped) escaped = false;
       else if (ch === "\\") escaped = true;
@@ -94,25 +138,51 @@ export function partialJsonObject(text: string): Record<string, unknown> | undef
       continue;
     }
     if (ch === '"') inString = true;
-    else if (ch === "{") closers.push("}");
-    else if (ch === "[") closers.push("]");
+    else if (ch === "{") {
+      closers.push("}");
+      seps.push(i);
+    } else if (ch === "[") closers.push("]");
     else if (ch === "}" || ch === "]") closers.pop();
+    else if (ch === ",") seps.push(i);
+    if (seps.length > REPAIR_SEPARATORS * 2) seps.splice(0, seps.length - REPAIR_SEPARATORS);
   }
-  if (inString) {
-    if (escaped) body = body.slice(0, -1);
-    body = body.replace(/\\u[0-9a-fA-F]{0,3}$/, "") + '"';
+  if (seps.length > REPAIR_SEPARATORS) seps.splice(0, seps.length - REPAIR_SEPARATORS);
+  scan.scanned = text.length;
+  scan.inString = inString;
+  scan.escaped = escaped;
+  return scan;
+}
+
+/** Repairs touch only the end of the text: a dangling key or value is short. */
+const PARTIAL_REPAIR_WINDOW = 4096;
+
+/** Best-effort parse of a JSON object whose text is still streaming: closes an open string and open brackets and
+ *  drops a dangling key or comma. Returns undefined when nothing usable can be recovered yet. With a `scan`
+ *  kept for the same growing text, only the new characters are scanned. The repairs see the last 4 KiB, widened
+ *  to every separator they can reach, so the result equals repairing the whole text. */
+export function partialJsonObject(text: string, scan?: PartialJsonScan): Record<string, unknown> | undefined {
+  const asObject = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  try { return asObject(JSON.parse(text)); } catch { /* still streaming */ }
+  const state = scanPartialJson(scan ?? newPartialJsonScan(), text);
+  const seps = state.seps!;
+  const reach = seps.length < REPAIR_SEPARATORS ? 0 : seps[0];
+  const cut = Math.max(0, Math.min(text.length - PARTIAL_REPAIR_WINDOW, reach));
+  const head = text.slice(0, cut);
+  let end = text.slice(cut);
+  if (state.inString) {
+    if (state.escaped) end = end.slice(0, -1);
+    end = end.replace(/\\u[0-9a-fA-F]{0,3}$/, "") + '"';
   }
-  const close = closers.slice().reverse().join("");
-  let candidate = body;
+  const close = state.closers.slice().reverse().join("");
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    try { return asObject(JSON.parse(candidate + close)); } catch { /* trim and retry */ }
-    const trimmed = candidate
-      .replace(/\s+$/, "")
+    try { return asObject(JSON.parse(head + end + close)); } catch { /* trim and retry */ }
+    const trimmed = end
+      .trimEnd()
       .replace(/,$/, "")
       .replace(/(?:,|\{)\s*"(?:[^"\\]|\\.)*"\s*:?$/, (match) => (match.startsWith("{") ? "{" : ""))
       .replace(/:\s*$/, ": null");
-    if (trimmed === candidate) break;
-    candidate = trimmed;
+    if (trimmed === end) break;
+    end = trimmed;
   }
   return undefined;
 }

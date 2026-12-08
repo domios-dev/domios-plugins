@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CompletionStream } from './src/stream.ts';
+import { newPartialJsonScan, partialJsonObject } from './src/toolwire.ts';
 const event = x => `data: ${JSON.stringify(x)}\r\n\r\n`;
 const delta = (d, finish_reason=null) => event({choices:[{index:0,delta:d,finish_reason}]});
 const usage = event({choices:[],usage:{total_tokens:12}});
@@ -79,4 +80,64 @@ test('truncated() extracts complete finish=length streams while refusing incompl
  const noUsage = new CompletionStream();
  noUsage.push(delta({ content: 'partial' }, 'length') + done);
  assert.equal(noUsage.truncated(), null);
+});
+
+/** The whole-text partial parser before the incremental scan (reference for equivalence). */
+function referencePartialJsonObject(text) {
+ const asObject=value=>value&&typeof value==='object'&&!Array.isArray(value)?value:undefined;
+ try{return asObject(JSON.parse(text))}catch{}
+ let body='';const closers=[];let inString=false,escaped=false;
+ for(const ch of text){body+=ch;if(inString){if(escaped)escaped=false;else if(ch==='\\')escaped=true;else if(ch==='"')inString=false;continue}
+  if(ch==='"')inString=true;else if(ch==='{')closers.push('}');else if(ch==='[')closers.push(']');else if(ch==='}'||ch===']')closers.pop()}
+ if(inString){if(escaped)body=body.slice(0,-1);body=body.replace(/\\u[0-9a-fA-F]{0,3}$/,'')+'"'}
+ const close=closers.slice().reverse().join('');let candidate=body;
+ for(let attempt=0;attempt<4;attempt++){try{return asObject(JSON.parse(candidate+close))}catch{}
+  const trimmed=candidate.replace(/\s+$/,'').replace(/,$/,'').replace(/(?:,|\{)\s*"(?:[^"\\]|\\.)*"\s*:?$/,m=>m.startsWith('{')?'{':'').replace(/:\s*$/,': null');
+  if(trimmed===candidate)break;candidate=trimmed}
+ return undefined;
+}
+
+test('incremental partial JSON scan matches the whole-text parse on every prefix of a growing tool call',()=>{
+ const edits=Array.from({length:3},(_,i)=>({old:`line ${i} "quoted" \\ backé\n`.repeat(90),new:`next ${i}\t{[brackets]}  😀\n`.repeat(90)}));
+ const text=JSON.stringify({path:'src/a.ts',edits,flags:[true,null,1.5e3],nested:{deep:{list:[[],{}],s:'tail \\u'}}},null,1);
+ assert.ok(text.length>4096*3,'longer than the repair window');
+ const scan=newPartialJsonScan();
+ for(let n=0;n<=text.length;n+=n<400?1:13){
+  const prefix=text.slice(0,n);
+  assert.deepEqual(partialJsonObject(prefix,scan),referencePartialJsonObject(prefix),`prefix ${n}`);
+ }
+ assert.deepEqual(partialJsonObject(text,scan),JSON.parse(text));
+ // A shorter text (a new call in the slot) rescans from the start.
+ assert.deepEqual(partialJsonObject('{"path":"b',scan),{path:'b'});
+});
+
+test('partial JSON repair equals the whole-text repair when a dangling key, whitespace or open string outgrows the 4 KiB window',()=>{
+ let seed=7;const rnd=n=>{seed=(seed*1103515245+12345)&0x7fffffff;return seed%n};
+ const pieces=['a','"','\\','\\\\','\\"','\\u00e9','\\ud83d\\ude00','\u{1F600}','\u00e9','{','}','[',']',',',':',' ','\n','\\n','x'.repeat(50),'\\u12','\ud83d'];
+ const randVal=d=>{
+  const k=rnd(d>3?3:6);
+  if(k===0)return 'str '+Array.from({length:rnd(30)},()=>pieces[rnd(pieces.length)]).join('');
+  if(k===1)return rnd(1000)/7;
+  if(k===2)return rnd(2)===0;
+  if(k===3)return Array.from({length:rnd(4)},()=>randVal(d+1));
+  const o={};for(let i=0;i<rnd(4);i++)o['k'+i+pieces[rnd(pieces.length)]]=randVal(d+1);return o;
+ };
+ const docs=[];
+ for(let i=0;i<400;i++)docs.push(JSON.stringify({path:'p',content:randVal(0),extra:randVal(1)}));
+ docs.push(JSON.stringify({path:'p',['k'.repeat(5000)]:'v'}));
+ docs.push(JSON.stringify({content:'\\'.repeat(5000)+'\u{1F600}'.repeat(3000)}));
+ docs.push(JSON.stringify({a:'x'.repeat(5000),b:{c:[1,2,'y'.repeat(4500)]}}));
+ docs.push(JSON.stringify({a:['s1','s2','s3','s4','s5','s6','s7','s8','s9','s10'],b:'z'.repeat(5000)}));
+ docs.push('{"a":1,'+' '.repeat(6000));
+ let checks=0;
+ for(const doc of docs){
+  const scan=newPartialJsonScan();
+  for(let i=0;i<doc.length;){
+   i=Math.min(doc.length,i+1+rnd(doc.length>4000?300:7));
+   const prefix=doc.slice(0,i);
+   assert.deepEqual(partialJsonObject(prefix,scan),referencePartialJsonObject(prefix),`prefix ${i} of a ${doc.length}-char document`);
+   checks++;
+  }
+ }
+ assert.ok(checks>9000,`${checks} prefixes`);
 });

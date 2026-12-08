@@ -1,5 +1,6 @@
 import { ioValue, type AgentCommandCtx, type HostIoSteps } from "@codeterm/plugin-sdk";
 import { isDecisionOnlyModel, isModelDeclaredOnEndpoint } from "./catalog";
+import { utf8Length } from "./textCut";
 import type { ProviderEndpoint } from "./providers";
 import {
   bundledHarnessBase,
@@ -78,7 +79,7 @@ export type AgentCommandResponse =
   | { result: string; catalogueChanged?: boolean }
   | { error: string };
 
-const byteLength = (text: string): number => unescape(encodeURIComponent(text)).length;
+const byteLength = utf8Length;
 
 function applyRevisionPatch(base: InspectableProfile, stored: StoredProfileRevision): InspectableProfile {
   const p: EditableProfilePatch = stored.patch;

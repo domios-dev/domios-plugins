@@ -1,21 +1,17 @@
 import { stateDir } from "../../shared/src/host-paths";
-import type { AgentTaskResult, ChatTimelineMarker, HostIoSteps, UsageTokens } from "@codeterm/plugin-sdk";
+import type { AgentTaskResult, ChatTimelineMarker, HostIoFs, HostIoSteps, UsageTokens } from "@codeterm/plugin-sdk";
 import type { ChatTurn, ContextMode, Profile } from "./types";
 import type { InboundState } from "./inbound";
 import { canonicalToolArgs, isEffectful } from "./toolspec";
+import { wellFormed } from "./textCut";
 import {
   buildExternalPluginArgs,
   parseExternalToolRef,
   validateSpecializationContext,
 } from "./specializations";
 
-export const HISTORY_VERSION = 3 as const;
-/** Host bounded-read ceiling; every log segment and every checkpoint stays strictly below it. */
-export const HISTORY_STORAGE_LIMIT = 1024 * 1024;
-/** Saves rewrite only the tail segment, so one save writes at most this much plus its own delta. */
-export const HISTORY_SEGMENT_BYTES = 128 * 1024;
-export const HISTORY_MAX_SEGMENTS = 64;
-const LOG_COMPACT_MIN_BYTES = 512 * 1024;
+/** Log format: an append-only transcript of segments with per-segment checkpoints (see the persistence notes). */
+export const HISTORY_VERSION = 4 as const;
 export const LEDGER_RECENT_LIMIT = 64;
 export const LEDGER_RECENT_MAX_BYTES = 256 * 1024;
 export const CALL_FINGERPRINT_LIMIT = 2048;
@@ -68,6 +64,8 @@ export interface PersistedTimelineEvent {
   systemSubtype: string;
   timelineMarker?: ChatTimelineMarker;
   seq: number;
+  /** Transcript ordinal of this event's record in the session log; set once persisted. */
+  tx?: number;
 }
 
 export interface CompletedUsage {
@@ -118,7 +116,7 @@ const SHA256_K = [
 ];
 
 function utf8Bytes(text: string): number[] {
-  const encoded = unescape(encodeURIComponent(text));
+  const encoded = unescape(encodeURIComponent(wellFormed(text)));
   const out = new Array<number>(encoded.length);
   for (let i = 0; i < encoded.length; i++) out[i] = encoded.charCodeAt(i);
   return out;
@@ -216,9 +214,7 @@ function ownRecord<T>(obj: Record<string, T>, key: string): T | undefined {
   return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
 }
 
-function byteLength(text: string): number {
-  return unescape(encodeURIComponent(text)).length;
-}
+const byteLength = utf8Length;
 
 function resolveBounds(bounds?: LedgerBounds): {
   recentLimit: number;
@@ -401,7 +397,7 @@ export function recover(history: History): void {
   if (appended) history.nextRow = Math.max(history.nextRow ?? 0, nextSeq);
 }
 
-/** Returns the segment base path; segment 0 is `<base>.jsonl`, later segments `<base>.<n>.jsonl`. */
+/** Returns the session base path; transcript segment n is `<base>.t<n>.jsonl`, its checkpoint `<base>.t<n>.ckpt.json`. */
 function* basePath(id: string, create = true): HostIoSteps<string> {
   if (!/^[A-Za-z0-9_-]{1,120}$/.test(id)) throw new Error("invalid session id");
   const manifest = host.manifestJson();
@@ -413,6 +409,15 @@ function* basePath(id: string, create = true): HostIoSteps<string> {
 }
 
 function segmentPath(base: string, seg: number): string {
+  return `${base}.t${seg}.jsonl`;
+}
+
+function checkpointPath(base: string, seg: number): string {
+  return `${base}.t${seg}.ckpt.json`;
+}
+
+/** The pre-0.2.10 log (version 3): segment 0 is `<base>.jsonl`, later segments `<base>.<n>.jsonl`. */
+function legacySegmentPath(base: string, seg: number): string {
   return seg === 0 ? `${base}.jsonl` : `${base}.${seg}.jsonl`;
 }
 
@@ -440,31 +445,56 @@ function validateFingerprints(raw: unknown): void {
 }
 
 /*
- * Session history is an append-only JSONL log. Each line is one record:
+ * Session history is an append-only JSONL transcript in segment files, plus one small checkpoint per segment:
  *
- *   header     {t,v,id,gen,seg}      first line of every segment; `gen` names the checkpoint it extends
- *   profile    {t,profile}           the session profile (on create and whenever it changes)
+ *   `<base>.t<n>.jsonl`      segment n: a header line, then records; once rotated it is never written again
+ *   `<base>.t<n>.ckpt.json`  the bounded session state at the start of segment n (n >= 1): no turns, ever
+ *
+ * Records (one JSON object per line):
+ *
+ *   header     {t,v,id,gen,seg,tx,ckpt?}  first line; `tx` is the transcript ordinal at the segment start
+ *   profile    {t,profile}                the session profile (when it changes)
  *   state      {t,run?,nextRow?,occupancy?,taskResult?,inbound?,unset?}
- *   compaction {t,compaction|null}   compaction state and summary
- *   keep       {t,list,ranges}       a list kept only these index ranges (compaction, eviction, usage/event caps)
- *   turn       {t,turn}              one appended ChatTurn
- *   usage      {t,usage}             one completed usage record
- *   event      {t,event}             one persisted timeline event
- *   ledger     {t,id,rec|del}        call-ledger claim / completion / fold
- *   fp         {t,fp}                call fingerprint insert or state change
+ *   compaction {t,compaction|null}        compaction state and the latest summary
+ *   ctx        {t,pin,from}               the model context: turns with tx in `pin` or tx >= `from`
+ *   turn       {t,tx,turn}                one transcript turn
+ *   event      {t,tx,event}               one timeline event row
+ *   meter      {t,tx,meter}               the status line later attached to turn `tx`
+ *   usage      {t,usage}                  one completed usage record
+ *   ledger     {t,id,rec|del}             call-ledger claim / completion / fold
+ *   fp         {t,fp}, fpreset {t}        call fingerprint insert or state change; reset
  *
- * The host offers no append primitive, so a log is a chain of segment files written with
- * writeFileAtomic: a save rewrites only the bounded tail segment (or starts the next one), making
- * its cost independent of session length. When the log outgrows twice its last checkpoint a save
- * writes a fresh checkpoint (the full state as the same records) into segment 0 under a new `gen`;
- * stale later segments then stop matching and are never replayed. A failed write forgets the
- * cursor, so the next save checkpoints from scratch whatever the disk holds.
+ * The transcript keeps every turn and event: compaction and trimming change only the in-memory model context and
+ * move the persisted `ctx` window, never the stored records. A save appends only its delta lines (host
+ * `appendFile`; a host without it rewrites just the tail segment, capped lower). Past the segment cap a save
+ * writes the checkpoint of the state so far and opens the next segment, so the total log is unbounded while
+ * a load reads the tail segment, its checkpoint and only the segments that hold the context window and the
+ * first page of rows. Reads go through ranged chunks (`readFileRange`) or the tail window, with no size
+ * ceiling and no throw: a corrupt line is skipped and logged. `gen` names one log instance: a fresh session
+ * starts a new generation and stale segments of an older one stop matching.
  */
 
-type ListName = "turns" | "usage" | "events" | "fps";
-type Ranges = [number, number][];
 const STATE_KEYS = ["run", "nextRow", "occupancy", "taskResult", "inbound"] as const;
 type StateKey = (typeof STATE_KEYS)[number];
+
+export const LEGACY_HISTORY_VERSION = 3;
+/** Rotation threshold of one segment; the log as a whole has no size limit. */
+export const HISTORY_SEGMENT_BYTES = 256 * 1024;
+/** On a host without `appendFile` every save rewrites the tail segment: a smaller cap bounds that rewrite. */
+export const HISTORY_REWRITE_SEGMENT_BYTES = 128 * 1024;
+
+function segmentCap(): number {
+  return canAppend() ? HISTORY_SEGMENT_BYTES : HISTORY_REWRITE_SEGMENT_BYTES;
+}
+/** Model-context turns restored on load are read back from the log tail up to this many bytes. */
+export const HISTORY_CONTEXT_LOAD_BYTES = 4 * 1024 * 1024;
+/** Rows restored into a reopened session: the UI's first page, read from the tail. */
+export const HISTORY_FIRST_PAGE_ROWS = 300;
+const READ_CHUNK_BYTES = 1024 * 1024;
+const TAIL_READ_LIMIT = 4 * 1024 * 1024;
+const HEAD_READ_LIMIT = 1024 * 1024;
+const HEADER_PROBE_BYTES = 4096;
+const PERSISTED_USAGE_LIMIT = 1024;
 
 interface FingerprintSnapshot {
   id: string;
@@ -472,46 +502,226 @@ interface FingerprintSnapshot {
   state: CallFingerprint["state"];
 }
 
+interface ContextWindowSpec {
+  pin: number[];
+  from: number;
+}
+
 /** What the log on disk replays to, held by reference so a save can find its delta without serializing history. */
 interface PersistedState {
+  profileRef?: Profile;
   profileJson?: string;
   run?: number;
   nextRow?: number;
   occupancyJson?: string;
+  taskResultRef?: AgentTaskResult;
   taskResultJson?: string;
+  compactionRef?: CompactionState;
   compactionJson?: string;
   inbound?: InboundState;
   inboundFields?: Map<string, unknown>;
-  turns: ChatTurn[];
+  ctx: ContextWindowSpec;
+  /** The persisted context turns held in memory, by transcript ordinal. */
+  ctxTurns: Map<number, ChatTurn>;
+  /** Every persisted context turn is in `ctxTurns` (false after a load cut the window to its budget). */
+  complete: boolean;
+  /** Persisted context turns with `ctx.from <= tx < loadedFrom` were not loaded. */
+  loadedFrom: number;
   usage: CompletedUsage[];
   events: PersistedTimelineEvent[];
   ledger: Map<string, CallRecord>;
   fps: FingerprintSnapshot[];
+  nextTx: number;
+}
+
+interface SegmentHeader {
+  v: number;
+  id: string;
+  gen: string;
+  seg: number;
+  tx: number;
+  ckpt?: boolean;
+}
+
+/** One row-bearing transcript record; its object carries the record's `tx`. */
+export interface TranscriptRecord {
+  turn?: ChatTurn;
+  event?: PersistedTimelineEvent;
+  /** When the record was written (ms since epoch), if the log stored it. */
+  at?: number;
 }
 
 interface LogCursor {
+  base: string;
   gen: string;
   seg: number;
-  tail: string;
-  tailBytes: number;
-  logBytes: number;
-  checkpointBytes: number;
+  segBytes: number;
+  /** Text of the tail segment, kept only when the host has no appendFile and a save rewrites the tail. */
+  tail?: string;
+  /** The next save opens a new segment (the tail may end in a torn line or could not be read whole). */
+  rotate?: boolean;
+  /** A write failed and the tail on disk is unknown: the next save re-reads the log first. */
+  broken?: boolean;
+  headers: Map<number, SegmentHeader>;
+  page?: { seg: number; records: TranscriptRecord[] };
   state: PersistedState;
 }
 
+/** A transcript object and the ordinal a save gave it. */
+type Stamp = [{ tx?: number }, number];
+
+/** The live log cursor of each session; only a save or an explicit adopt() replaces it. */
 const cursors = new Map<string, LogCursor>();
+/** Sessions with a save in progress: saves of one session never interleave (every host step yields the VM). */
+const saving = new Set<string>();
+/** Write attempts per session, so a load that raced a write is never adopted. */
+const writeCounts = new Map<string, number>();
+/** Ordinals of a delta whose write reported failure; its bytes may still have landed. */
+const unconfirmed = new Map<string, Stamp[]>();
+/** Per-session observers of committed records (the harness maps row ids to ordinals). */
+const commitObservers = new Map<string, (stamps: readonly Stamp[]) => void>();
 let generation = 0;
+/** How long a save waits for another save of the same session before failing closed. */
+const SAVE_WAIT_MS = 60_000;
+/** Ends the wait on a host whose clock does not advance; the time bound ends it everywhere else. */
+const SAVE_WAIT_MAX_STEPS = 1 << 20;
+/** Checkpoints kept behind the tail segment; older ones are removed (segments are never removed). */
+const CHECKPOINTS_KEPT = 4;
+/** Segments probed past an apparent end of the log, so a missing or unreadable one does not hide later ones. */
+const LOCATE_GAP_PROBES = 8;
+
+/** Calls `observer` with every committed record of session `id` (its object and ordinal); null unregisters. */
+export function observeCommits(id: string, observer: ((stamps: readonly Stamp[]) => void) | null): void {
+  if (observer) commitObservers.set(id, observer);
+  else commitObservers.delete(id);
+}
+
+function bumpWrites(id: string): void {
+  writeCounts.set(id, (writeCounts.get(id) ?? 0) + 1);
+}
+
+function* awaitSaves(id: string, base: string): HostIoSteps<void> {
+  if (!saving.has(id)) return;
+  // Bounded by time, not steps: a slow write of the save in flight is no reason to fail this one.
+  const until = host.unixNowMs() + SAVE_WAIT_MS;
+  for (let step = 0; saving.has(id); step++) {
+    if (host.unixNowMs() >= until || step >= SAVE_WAIT_MAX_STEPS) throw new Error("history persistence busy; execution stopped");
+    // Any host step lets the save in flight progress.
+    yield* logFs().fileExists(segmentPath(base, 0));
+  }
+}
+
+/** Reads of a log file that exists but reads as nothing (a lock held by an antivirus scan or a sandbox). */
+const UNREADABLE_ATTEMPTS = 3;
+/** Host time those reads are spread over before the load or save fails closed. */
+const UNREADABLE_WINDOW_MS = 2_000;
+/** Host steps between two reads at most: ends the pause on a host whose clock does not advance. */
+const UNREADABLE_GAP_MAX_STEPS = 1 << 16;
+
+/** A file that still exists but could not be read: the load or save stops rather than taking it for absent. */
+function unreadable(path: string, attempts: number, elapsed: number): Error {
+  const elapsedMs = Math.round(elapsed);
+  const name = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
+  logWarning(`${path} exists but could not be read (${attempts} attempts over ${elapsedMs} ms)`);
+  return new Error(
+    `history unreadable: ${name} exists but could not be read (${attempts} attempts over ${elapsedMs} ms; another process, ` +
+      `such as an antivirus scan, may be holding it). Nothing was written; retry once the file is readable; execution stopped`,
+  );
+}
+
+/**
+ * `read()` of a log file, which returns null when it gets nothing. Null passes for "absent" only when the file
+ * does not exist; an existing file is read again, spread over a short window of host time (a plugin cannot sleep:
+ * cheap host steps pass the time), and throws `history unreadable` if it still cannot be read.
+ */
+function* readExisting<T>(path: string, read: () => HostIoSteps<T | null>): HostIoSteps<T | null> {
+  const started = host.unixNowMs();
+  for (let attempt = 1; ; attempt++) {
+    const value = yield* read();
+    if (value !== null) return value;
+    if (!(yield* logFs().fileExists(path))) return null;
+    const elapsed = host.unixNowMs() - started;
+    if (attempt >= UNREADABLE_ATTEMPTS || elapsed >= UNREADABLE_WINDOW_MS) throw unreadable(path, attempt, elapsed);
+    const next = started + (attempt * UNREADABLE_WINDOW_MS) / UNREADABLE_ATTEMPTS;
+    for (let step = 0; step < UNREADABLE_GAP_MAX_STEPS && host.unixNowMs() < next; step++) {
+      if (!(yield* logFs().fileExists(path))) break;
+    }
+  }
+}
+
+interface FileRange {
+  text: string;
+  offset: number;
+  bytes: number;
+  size: number;
+  eof: boolean;
+}
+
+/** Host fs with the optional primitives of the host contract (appendFile, readFileRange, fileSize). */
+type LogFs = HostIoFs & {
+  appendFile?: (path: string, contents: string) => HostIoSteps<boolean>;
+  readFileRange?: (path: string, offset: number, maxBytes: number) => HostIoSteps<FileRange | null>;
+  fileSize?: (path: string) => HostIoSteps<number | null>;
+};
+
+function logFs(): LogFs {
+  return host.io.fs as LogFs;
+}
+
+function canAppend(): boolean {
+  return typeof logFs().appendFile === "function";
+}
+
+function utf8Length(text: string): number {
+  let n = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length) {
+      const d = text.charCodeAt(i + 1);
+      if (d >= 0xdc00 && d <= 0xdfff) {
+        n += 4;
+        i++;
+      } else n += 3;
+    } else n += 3;
+  }
+  return n;
+}
+
+function logWarning(message: string): void {
+  try {
+    host.log("warn", `[rotterdom.history] ${message}`);
+  } catch {
+    /* logging is best effort */
+  }
+}
 
 function emptyState(): PersistedState {
-  return { turns: [], usage: [], events: [], ledger: new Map(), fps: [] };
+  return {
+    ctx: { pin: [], from: 0 },
+    ctxTurns: new Map(),
+    complete: true,
+    loadedFrom: 0,
+    usage: [],
+    events: [],
+    ledger: new Map(),
+    fps: [],
+    nextTx: 0,
+  };
 }
 
 function line(record: Record<string, unknown>): string {
   return `${JSON.stringify(record)}\n`;
 }
 
-function headerLine(id: string, gen: string, seg: number): string {
-  return line({ t: "header", v: HISTORY_VERSION, id, gen, seg });
+function headerLine(id: string, gen: string, seg: number, tx: number, ckpt = false): string {
+  return line({ t: "header", v: HISTORY_VERSION, id, gen, seg, tx, ...(ckpt ? { ckpt: true } : {}) });
+}
+
+/** A turn or event as stored: the record carries its ordinal, the object never a stale one. */
+function recordJson(value: { tx?: number }): string {
+  return JSON.stringify(value.tx === undefined ? value : { ...value, tx: undefined });
 }
 
 function shallowFields(value: object | undefined): Map<string, unknown> | undefined {
@@ -526,49 +736,6 @@ function sameShallow(value: object | undefined, ref: object | undefined, fields:
   const record = value as Record<string, unknown>;
   const keys = Object.keys(record);
   return keys.length === fields.size && keys.every((key) => fields.has(key) && fields.get(key) === record[key]);
-}
-
-/** Splits `cur` into index ranges kept from `prev` (null when all of `prev` is an untouched prefix) plus appended items. */
-function listDelta<T>(prev: readonly T[], cur: readonly T[]): { ranges: Ranges | null; added: T[] } {
-  if (cur.length >= prev.length) {
-    let i = 0;
-    while (i < prev.length && cur[i] === prev[i]) i++;
-    if (i === prev.length) return { ranges: null, added: cur.slice(i) };
-  }
-  const index = new Map<T, number>();
-  prev.forEach((item, i) => {
-    if (!index.has(item)) index.set(item, i);
-  });
-  const ranges: Ranges = [];
-  let last = -1;
-  let k = 0;
-  for (; k < cur.length; k++) {
-    const at = index.get(cur[k]);
-    if (at === undefined || at <= last) break;
-    const range = ranges[ranges.length - 1];
-    if (range && range[1] === at) range[1] = at + 1;
-    else ranges.push([at, at + 1]);
-    last = at;
-  }
-  return { ranges, added: cur.slice(k) };
-}
-
-function diffList<T>(
-  name: ListName,
-  record: "turn" | "usage" | "event",
-  prev: T[],
-  cur: readonly T[],
-  out: string[],
-): () => T[] {
-  const { ranges, added } = listDelta(prev, cur);
-  if (ranges) out.push(line({ t: "keep", list: name, ranges }));
-  for (const item of added) out.push(line({ t: record, [record]: item }));
-  if (ranges) return () => cur.slice();
-  if (!added.length) return () => prev;
-  return () => {
-    for (const item of added) prev.push(item);
-    return prev;
-  };
 }
 
 function diffLedger(prev: Map<string, CallRecord>, cur: Record<string, CallRecord>, out: string[]): Map<string, CallRecord> {
@@ -603,7 +770,7 @@ function diffFingerprints(prev: FingerprintSnapshot[], cur: readonly CallFingerp
   for (let i = 0; prefix && i < prev.length; i++) {
     if (cur[i].id !== prev[i].id || cur[i].argsDigest !== prev[i].argsDigest) prefix = false;
   }
-  if (!prefix) out.push(line({ t: "keep", list: "fps", ranges: [] }));
+  if (!prefix) out.push(line({ t: "fpreset" }));
   let changed = !prefix;
   for (let i = 0; i < cur.length; i++) {
     if (prefix && i < prev.length && cur[i].state === prev[i].state) continue;
@@ -614,12 +781,47 @@ function diffFingerprints(prev: FingerprintSnapshot[], cur: readonly CallFingerp
   return changed ? () => cur.map(({ id, argsDigest, state }) => ({ id, argsDigest, state })) : () => prev;
 }
 
-/** Records that turn the persisted state into `h`, and the persisted state to adopt once they are durable. */
-function diff(prev: PersistedState, h: History): { lines: string[]; commit: () => PersistedState } {
-  const out: string[] = [];
+/**
+ * The persisted context window after a save whose in-memory context holds `ctxTx`. Turns leave the context
+ * only from its front (compaction keeps an optional pinned head plus a recent suffix), so the window is the
+ * pinned ordinals plus everything from `from` on; turns appended later join it by construction.
+ */
+function nextContext(prev: PersistedState, ctxTx: readonly number[], kept: number, foreign: number): ContextWindowSpec {
+  if (prev.complete && foreign === 0 && kept === prev.ctxTurns.size) return prev.ctx;
+  let excludedMax = Math.max(prev.ctx.from, prev.loadedFrom) - 1;
+  const current = new Set(ctxTx);
+  for (const tx of prev.ctxTurns.keys()) {
+    if (!current.has(tx) && tx > excludedMax) excludedMax = tx;
+  }
+  const from = excludedMax + 1;
+  const pin = ctxTx.filter((tx) => tx < from).sort((a, b) => a - b);
+  if (from === prev.ctx.from && pin.length === prev.ctx.pin.length && pin.every((tx, i) => tx === prev.ctx.pin[i])) {
+    return prev.ctx;
+  }
+  return { pin, from };
+}
 
-  const profileJson = JSON.stringify(h.profile);
-  if (profileJson !== prev.profileJson) out.push(`{"t":"profile","profile":${profileJson}}\n`);
+interface Delta {
+  /** State records: profile, state, compaction, ledger, fingerprints, usage. */
+  head: string[];
+  /** Transcript records (turns and events), ordinals `prev.nextTx` upward. */
+  body: string[];
+  /** Records about earlier transcript entries: meters and the context window. */
+  tail: string[];
+  /** The transcript objects of `body` and the ordinals they are written under. */
+  stamped: Stamp[];
+  /** Adopts the saved state once the lines are durable and stamps the new records' ordinals on their objects. */
+  commit: () => PersistedState;
+}
+
+/** Records that turn the persisted state into `h`. */
+function diff(prev: PersistedState, h: History): Delta {
+  const head: string[] = [];
+  let profileJson = prev.profileJson;
+  if (h.profile !== prev.profileRef) {
+    profileJson = JSON.stringify(h.profile);
+    if (profileJson !== prev.profileJson) head.push(`{"t":"profile","profile":${profileJson}}\n`);
+  }
 
   const set: Record<string, unknown> = {};
   const unset: StateKey[] = [];
@@ -631,57 +833,129 @@ function diff(prev: PersistedState, h: History): { lines: string[]; commit: () =
   if (h.nextRow !== prev.nextRow) assign("nextRow", h.nextRow);
   const occupancyJson = JSON.stringify(h.occupancy);
   if (occupancyJson !== prev.occupancyJson) assign("occupancy", h.occupancy);
-  const taskResultJson = JSON.stringify(h.taskResult);
-  if (taskResultJson !== prev.taskResultJson) assign("taskResult", h.taskResult);
+  let taskResultJson = prev.taskResultJson;
+  if (h.taskResult !== prev.taskResultRef) {
+    taskResultJson = JSON.stringify(h.taskResult);
+    if (taskResultJson !== prev.taskResultJson) assign("taskResult", h.taskResult);
+  }
   const inboundSame = sameShallow(h.inbound, prev.inbound, prev.inboundFields);
   if (!inboundSame) assign("inbound", h.inbound);
-  if (Object.keys(set).length || unset.length) out.push(line({ t: "state", ...set, ...(unset.length ? { unset } : {}) }));
+  if (Object.keys(set).length || unset.length) head.push(line({ t: "state", ...set, ...(unset.length ? { unset } : {}) }));
 
-  const compactionJson = JSON.stringify(h.compaction);
-  if (compactionJson !== prev.compactionJson) out.push(`{"t":"compaction","compaction":${compactionJson ?? "null"}}\n`);
+  let compactionJson = prev.compactionJson;
+  if (h.compaction !== prev.compactionRef) {
+    compactionJson = JSON.stringify(h.compaction);
+    if (compactionJson !== prev.compactionJson) head.push(`{"t":"compaction","compaction":${compactionJson ?? "null"}}\n`);
+  }
 
-  const turns = diffList("turns", "turn", prev.turns, h.turns, out);
-  const ledger = diffLedger(prev.ledger, h.ledger, out);
-  const fps = diffFingerprints(prev.fps, h.callFingerprints ?? [], out);
-  const usage = diffList("usage", "usage", prev.usage, h.usage ?? [], out);
-  const events = diffList("events", "event", prev.events, h.events ?? [], out);
+  const ledger = diffLedger(prev.ledger, h.ledger, head);
+  const fps = diffFingerprints(prev.fps, h.callFingerprints ?? [], head);
+  // Keyed by response id: after a resync the log's copies are other objects than the in-memory ones.
+  const knownUsage = new Set<string>(prev.usage.map((item) => item.response_id));
+  for (const item of h.usage ?? []) {
+    if (!knownUsage.has(item.response_id)) {
+      knownUsage.add(item.response_id);
+      head.push(line({ t: "usage", usage: item }));
+    }
+  }
+
+  // Transcript: turns and events not yet in the log, merged in row order; ordinals continue the log.
+  const body: string[] = [];
+  const tail: string[] = [];
+  const stamped: Stamp[] = [];
+  const ctxTx: number[] = [];
+  const at = host.unixNowMs();
+  const persisted = (value: { tx?: number }) => typeof value.tx === "number" && value.tx < prev.nextTx;
+  const events = h.events ?? [];
+  const fresh = events.filter((event) => !persisted(event));
+  let next = prev.nextTx;
+  let e = 0;
+  const pushEvent = (event: PersistedTimelineEvent) => {
+    body.push(`{"t":"event","tx":${next},"at":${at},"event":${recordJson(event)}}\n`);
+    stamped.push([event, next++]);
+  };
+  let kept = 0;
+  let foreign = 0;
+  for (const turn of h.turns) {
+    if (persisted(turn)) {
+      ctxTx.push(turn.tx!);
+      const ref = prev.ctxTurns.get(turn.tx!);
+      if (!ref) foreign++;
+      else {
+        kept++;
+        if (ref !== turn && (ref.meter ?? null) !== (turn.meter ?? null)) {
+          tail.push(line({ t: "meter", tx: turn.tx, meter: turn.meter ?? null }));
+        }
+      }
+      continue;
+    }
+    const seq = turn.rowSeq;
+    while (e < fresh.length && seq !== undefined && fresh[e].seq < seq) pushEvent(fresh[e++]);
+    body.push(`{"t":"turn","tx":${next},"at":${at},"turn":${recordJson(turn)}}\n`);
+    stamped.push([turn, next]);
+    ctxTx.push(next++);
+  }
+  while (e < fresh.length) pushEvent(fresh[e++]);
+
+  const ctx = nextContext(prev, ctxTx, kept, foreign);
+  if (ctx !== prev.ctx) tail.push(line({ t: "ctx", pin: ctx.pin, from: ctx.from }));
 
   return {
-    lines: out,
-    commit: () => ({
-      profileJson,
-      run: h.run,
-      nextRow: h.nextRow,
-      occupancyJson,
-      taskResultJson,
-      compactionJson,
-      inbound: h.inbound,
-      inboundFields: inboundSame ? prev.inboundFields : shallowFields(h.inbound),
-      turns: turns(),
-      ledger,
-      fps: fps(),
-      usage: usage(),
-      events: events(),
-    }),
+    head,
+    body,
+    tail,
+    stamped,
+    commit: () => {
+      for (const [target, tx] of stamped) target.tx = tx;
+      if (stamped.length) commitObservers.get(h.id)?.(stamped);
+      const ctxTurns = new Map<number, ChatTurn>();
+      for (const turn of h.turns) if (typeof turn.tx === "number") ctxTurns.set(turn.tx, turn);
+      return {
+        profileRef: h.profile,
+        profileJson,
+        run: h.run,
+        nextRow: h.nextRow,
+        occupancyJson,
+        taskResultRef: h.taskResult,
+        taskResultJson,
+        compactionRef: h.compaction,
+        compactionJson,
+        inbound: h.inbound,
+        inboundFields: inboundSame ? prev.inboundFields : shallowFields(h.inbound),
+        ctx,
+        ctxTurns,
+        complete: true,
+        loadedFrom: ctx.from,
+        usage: (h.usage ?? []).slice(-PERSISTED_USAGE_LIMIT),
+        events: events.slice(-MAX_PERSISTED_EVENTS),
+        ledger,
+        fps: fps(),
+        nextTx: next,
+      };
+    },
   };
 }
 
-function stateOf(h: History): PersistedState {
-  return {
-    profileJson: JSON.stringify(h.profile),
-    run: h.run,
-    nextRow: h.nextRow,
-    occupancyJson: JSON.stringify(h.occupancy),
-    taskResultJson: JSON.stringify(h.taskResult),
-    compactionJson: JSON.stringify(h.compaction),
-    inbound: h.inbound,
-    inboundFields: shallowFields(h.inbound),
-    turns: h.turns.slice(),
-    usage: (h.usage ?? []).slice(),
-    events: (h.events ?? []).slice(),
-    ledger: new Map(Object.keys(h.ledger).map((key) => [key, h.ledger[key]])),
-    fps: (h.callFingerprints ?? []).map(({ id, argsDigest, state }) => ({ id, argsDigest, state })),
-  };
+/** The bounded session state a segment starts from: never a turn, only cursors, the summary and bookkeeping. */
+function checkpointText(id: string, gen: string, seg: number, s: PersistedState): string {
+  const state: Record<string, unknown> = {};
+  if (s.run !== undefined) state.run = s.run;
+  if (s.nextRow !== undefined) state.nextRow = s.nextRow;
+  if (s.inbound !== undefined) state.inbound = s.inbound;
+  const parts = [`{"t":"ckpt","v":${HISTORY_VERSION},"id":${JSON.stringify(id)},"gen":${JSON.stringify(gen)},"seg":${seg},"tx":${s.nextTx}`];
+  if (s.profileJson !== undefined) parts.push(`"profile":${s.profileJson}`);
+  if (s.occupancyJson !== undefined) parts.push(`"occupancy":${s.occupancyJson}`);
+  if (s.taskResultJson !== undefined) parts.push(`"taskResult":${s.taskResultJson}`);
+  if (s.compactionJson !== undefined) parts.push(`"compaction":${s.compactionJson}`);
+  parts.push(
+    `"state":${JSON.stringify(state)}`,
+    `"ctx":${JSON.stringify(s.ctx)}`,
+    `"ledger":${JSON.stringify([...s.ledger])}`,
+    `"fps":${JSON.stringify(s.fps)}`,
+    `"usage":${JSON.stringify(s.usage)}`,
+    `"events":${JSON.stringify(s.events)}`,
+  );
+  return `${parts.join(",")}}\n`;
 }
 
 function newGeneration(): string {
@@ -689,99 +963,910 @@ function newGeneration(): string {
   return `${host.unixNowMs().toString(36)}-${generation.toString(36)}-${Math.floor(Math.random() * 0x7fffffff).toString(36)}`;
 }
 
-function* writeSegment(id: string, target: string, contents: string): HostIoSteps<void> {
+function* durable(cursor: LogCursor | null, steps: HostIoSteps<boolean>): HostIoSteps<void> {
   let written = false;
   try {
-    written = yield* host.io.fs.writeFileAtomic(target, contents);
+    written = yield* steps;
   } finally {
-    // The outcome on disk is unknown after a failure; the next save rewrites a full checkpoint.
-    if (!written) cursors.delete(id);
+    // The outcome on disk is unknown after a failure; the next save re-reads the log and opens a new segment.
+    if (!written && cursor) cursor.broken = true;
   }
   if (!written) throw new Error("history persistence failed; execution stopped");
 }
 
-/** Full state as one fresh log generation in segment 0. */
+/** Full state as one fresh log generation (test seam and fresh-log writer): segment 0 text. */
 export function encodeHistoryLog(history: History, gen = newGeneration()): { text: string; commit: () => PersistedState } {
   const delta = diff(emptyState(), history);
-  return { text: headerLine(history.id, gen, 0) + delta.lines.join(""), commit: delta.commit };
+  return {
+    text: headerLine(history.id, gen, 0, 0) + delta.head.join("") + delta.body.join("") + delta.tail.join(""),
+    commit: delta.commit,
+  };
 }
 
-function* checkpoint(history: History, base: string): HostIoSteps<void> {
+/**
+ * Starts a new log generation holding `history`. A migrated legacy history can exceed one segment: the later
+ * segments (the newest few with a checkpoint) are written first and segment 0 last, so a crash leaves the old
+ * log in force.
+ */
+function* startLog(history: History, base: string): HostIoSteps<void> {
+  const id = history.id;
+  const fs = logFs();
+  // Only where no log exists (a new session, or a legacy one migrating to its first v4 log): a segment 0 on
+  // disk that the load did not see (written since it looked) is never replaced by a new generation.
+  if (yield* fs.fileExists(segmentPath(base, 0))) throw new Error("history log changed on disk; execution stopped");
   const gen = newGeneration();
-  const { text, commit } = encodeHistoryLog(history, gen);
-  const bytes = byteLength(text);
-  if (bytes >= HISTORY_STORAGE_LIMIT) throw new Error("history exceeds storage limit");
-  yield* writeSegment(history.id, segmentPath(base, 0), text);
-  cursors.set(history.id, { gen, seg: 0, tail: text, tailBytes: bytes, logBytes: bytes, checkpointBytes: bytes, state: commit() });
+  const delta = diff(emptyState(), history);
+  const first = delta.head.join("") + delta.tail.join("");
+  const segments: { tx: number; lines: string[]; bytes: number }[] = [{ tx: 0, lines: [first], bytes: utf8Length(first) }];
+  const cap = segmentCap();
+  delta.body.forEach((text, tx) => {
+    const bytes = utf8Length(text);
+    let seg = segments[segments.length - 1];
+    if (seg.bytes + bytes > cap && seg.bytes > 0 && (segments.length > 1 || seg.lines.length > 1)) {
+      seg = { tx, lines: [], bytes: 0 };
+      segments.push(seg);
+    }
+    seg.lines.push(text);
+    seg.bytes += bytes;
+  });
+  const state = delta.commit();
+  const headers = new Map<number, SegmentHeader>();
+  let lastText = "";
+  for (let n = segments.length - 1; n >= 0; n--) {
+    const seg = segments[n];
+    const ckpt = n > 0 && n >= segments.length - CHECKPOINTS_KEPT;
+    if (ckpt) {
+      const snapshot: PersistedState = {
+        ...state,
+        nextTx: seg.tx,
+        events: state.events.filter((event) => (event.tx ?? 0) < seg.tx),
+      };
+      yield* durable(null, fs.writeFileAtomic(checkpointPath(base, n), checkpointText(id, gen, n, snapshot)));
+    }
+    const text = headerLine(id, gen, n, seg.tx, ckpt) + seg.lines.join("");
+    yield* durable(null, fs.writeFileAtomic(segmentPath(base, n), text));
+    headers.set(n, { v: HISTORY_VERSION, id, gen, seg: n, tx: seg.tx, ...(ckpt ? { ckpt: true } : {}) });
+    if (n === segments.length - 1) lastText = text;
+  }
+  cursors.set(id, {
+    base,
+    gen,
+    seg: segments.length - 1,
+    segBytes: utf8Length(lastText),
+    ...(canAppend() ? {} : { tail: lastText }),
+    headers,
+    state,
+  });
 }
 
+/** Whether a transcript object is the record the log holds at its planned ordinal (same turn or event). */
+function sameRecord(target: { tx?: number }, found: TranscriptRecord): boolean {
+  const t = target as Partial<ChatTurn> & Partial<PersistedTimelineEvent>;
+  if (found.turn) {
+    const turn = found.turn;
+    return t.role === turn.role && t.sourceId === turn.sourceId && t.rowSeq === turn.rowSeq && t.content === turn.content;
+  }
+  return Boolean(found.event) && t.role === undefined && t.id === found.event!.id;
+}
+
+/**
+ * Takes the log on disk as the save base: after a failed write (its outcome unknown), or when a save finds no
+ * live cursor (a closed or never-opened session). The in-memory context is kept; records of a failed delta
+ * that did land get their ordinals, so they are never written twice. Without a log, returns undefined.
+ */
+function* resync(history: History): HostIoSteps<LogCursor | undefined> {
+  const id = history.id;
+  const failed = cursors.get(id)?.broken === true;
+  const pending = unconfirmed.get(id);
+  unconfirmed.delete(id);
+  cursors.delete(id);
+  const loaded = yield* readLog(id, 0, false);
+  const cursor = loaded?.cursor;
+  if (!cursor) return undefined;
+  const { ctx, nextTx } = cursor.state;
+  if (pending?.length) {
+    const onDisk = new Map<number, TranscriptRecord>();
+    for (const record of loaded!.replayed) {
+      const tx = (record.turn ?? record.event)?.tx;
+      if (typeof tx === "number") onDisk.set(tx, record);
+    }
+    const landed: Stamp[] = [];
+    for (const [target, tx] of pending) {
+      if (typeof target.tx === "number" || tx >= nextTx) continue;
+      const found = onDisk.get(tx);
+      if (found && sameRecord(target, found)) {
+        target.tx = tx;
+        landed.push([target, tx]);
+      }
+    }
+    if (landed.length) commitObservers.get(id)?.(landed);
+  }
+  const pins = new Set(ctx.pin);
+  const ctxTurns = new Map<number, ChatTurn>();
+  for (const turn of history.turns) {
+    if (typeof turn.tx === "number" && turn.tx < nextTx && (turn.tx >= ctx.from || pins.has(turn.tx))) ctxTurns.set(turn.tx, turn);
+  }
+  cursor.state = { ...cursor.state, ctxTurns, complete: false, loadedFrom: ctx.from };
+  if (failed) cursor.rotate = true;
+  return cursor;
+}
+
+/**
+ * Appends what changed since the last save. Saves of one session are serialized (each diffs against the state
+ * the previous one committed). Without a live cursor the log on disk is adopted and continued; a log is started
+ * only when the session has none.
+ */
 export function* save(history: History): HostIoSteps<void> {
-  const base = yield* basePath(history.id);
-  const cursor = cursors.get(history.id);
-  if (cursor) {
-    const delta = diff(cursor.state, history);
-    if (!delta.lines.length) return;
-    const text = delta.lines.join("");
-    const bytes = byteLength(text);
-    const compactAt = Math.max(LOG_COMPACT_MIN_BYTES, 2 * cursor.checkpointBytes);
-    const roll = cursor.tailBytes + bytes > HISTORY_SEGMENT_BYTES;
-    const seg = roll ? cursor.seg + 1 : cursor.seg;
-    const head = roll ? headerLine(history.id, cursor.gen, seg) : "";
-    const headBytes = roll ? byteLength(head) : 0;
-    const contentBytes = (roll ? headBytes : cursor.tailBytes) + bytes;
-    if (cursor.logBytes + headBytes + bytes <= compactAt && seg < HISTORY_MAX_SEGMENTS && contentBytes < HISTORY_STORAGE_LIMIT) {
-      const contents = (roll ? head : cursor.tail) + text;
-      yield* writeSegment(history.id, segmentPath(base, seg), contents);
-      cursors.set(history.id, {
-        ...cursor,
-        seg,
-        tail: contents,
-        tailBytes: contentBytes,
-        logBytes: cursor.logBytes + headBytes + bytes,
-        state: delta.commit(),
-      });
+  const id = history.id;
+  const base = yield* basePath(id);
+  yield* awaitSaves(id, base);
+  saving.add(id);
+  try {
+    yield* saveLocked(history, base);
+  } finally {
+    saving.delete(id);
+  }
+}
+
+function* saveLocked(history: History, base: string): HostIoSteps<void> {
+  const id = history.id;
+  let cursor = cursors.get(id);
+  if (!cursor || cursor.broken) {
+    cursor = yield* resync(history);
+    // The log just read is the save base from now on: later saves do not read it again.
+    if (cursor) cursors.set(id, cursor);
+  }
+  if (!cursor) {
+    bumpWrites(id);
+    yield* startLog(history, base);
+    return;
+  }
+  const delta = diff(cursor.state, history);
+  // Transcript records first: an append cut short can persist turns without the state that refers to them (an
+  // inbound receipt, a ledger entry), never a receipt without its user turn.
+  const text = delta.body.join("") + delta.head.join("") + delta.tail.join("");
+  if (!text) return;
+  const bytes = utf8Length(text);
+  const fs = logFs();
+  const append = canAppend();
+  bumpWrites(id);
+  try {
+    if (cursor.rotate || cursor.segBytes + bytes > segmentCap() || (!append && cursor.tail === undefined)) {
+      const seg = cursor.seg + 1;
+      // Segments are only ever added past the last one: a same-generation segment there means the log moved on,
+      // and one that exists but cannot be read may be one.
+      const blocked = new Map<number, Error>();
+      if ((yield* probeHeader(base, id, cursor.gen, seg, new Map(), blocked)) || blocked.size) {
+        cursor.broken = true;
+        throw blocked.get(seg) ?? new Error("history log changed on disk; execution stopped");
+      }
+      const head = headerLine(id, cursor.gen, seg, cursor.state.nextTx, true);
+      yield* durable(cursor, fs.writeFileAtomic(checkpointPath(base, seg), checkpointText(id, cursor.gen, seg, cursor.state)));
+      yield* durable(cursor, fs.writeFileAtomic(segmentPath(base, seg), head + text));
+      cursor.headers.set(seg, { v: HISTORY_VERSION, id, gen: cursor.gen, seg, tx: cursor.state.nextTx, ckpt: true });
+      cursor.seg = seg;
+      cursor.segBytes = utf8Length(head) + bytes;
+      cursor.tail = append ? undefined : head + text;
+      cursor.rotate = false;
+      cursor.page = undefined;
+      cursor.state = delta.commit();
+      // Only the newest checkpoints are ever read; an older one is replaced by a replay from an earlier one.
+      const stale = seg - CHECKPOINTS_KEPT;
+      if (stale >= 1) {
+        try {
+          yield* fs.removeFile(checkpointPath(base, stale));
+        } catch {
+          /* best effort */
+        }
+      }
       return;
     }
+    const path = segmentPath(base, cursor.seg);
+    if (append) yield* durable(cursor, fs.appendFile!(path, text));
+    else yield* durable(cursor, fs.writeFileAtomic(path, cursor.tail + text));
+  } catch (error) {
+    // The bytes may have landed: the resync before the next save stamps the records it finds on disk.
+    if (delta.stamped.length) unconfirmed.set(id, [...(unconfirmed.get(id) ?? []), ...delta.stamped]);
+    throw error;
   }
-  yield* checkpoint(history, base);
+  cursor.segBytes += bytes;
+  if (!append) cursor.tail += text;
+  cursor.page = undefined;
+  cursor.state = delta.commit();
 }
 
-/** Drops the in-memory log cursor of a closed session; a later save starts from a checkpoint. */
+/** Drops the in-memory log cursor of a closed session; a later load or save re-reads the log. */
 export function forget(id: string): void {
   cursors.delete(id);
-}
-
-interface SegmentHeader {
-  v: unknown;
-  id: unknown;
-  gen: unknown;
-  seg: unknown;
-}
-
-function segmentHeader(raw: string): SegmentHeader | null {
-  const end = raw.indexOf("\n");
-  if (end < 0) return null;
-  try {
-    const record = JSON.parse(raw.slice(0, end)) as { t?: unknown } & SegmentHeader;
-    return record && typeof record === "object" && record.t === "header" ? record : null;
-  } catch {
-    return null;
-  }
+  unconfirmed.delete(id);
+  commitObservers.delete(id);
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function keepRanges<T>(list: T[], ranges: unknown): T[] {
-  if (!Array.isArray(ranges)) throw new Error("invalid persisted history");
+function isOrdinal(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parseHeader(raw: string): (Record<string, unknown> & { t: "header" }) | null {
+  const end = raw.indexOf("\n");
+  if (end < 0) return null;
+  try {
+    const record = JSON.parse(raw.slice(0, end)) as unknown;
+    return isObject(record) && record.t === "header" ? (record as Record<string, unknown> & { t: "header" }) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whole-file read through ranged chunks; without readFileRange, the tail window (plus the head beyond 4 MiB). */
+function* readWhole(path: string): HostIoSteps<{ text: string; complete: boolean } | null> {
+  const fs = logFs();
+  if (typeof fs.readFileRange === "function") {
+    const parts: string[] = [];
+    let offset = 0;
+    for (;;) {
+      const range = yield* fs.readFileRange(path, offset, READ_CHUNK_BYTES);
+      if (!range) return offset === 0 ? null : { text: parts.join(""), complete: false };
+      parts.push(range.text);
+      if (range.eof) break;
+      // A chunk that does not advance before EOF leaves the rest unread.
+      if (range.bytes <= 0) return { text: parts.join(""), complete: false };
+      offset = range.offset + range.bytes;
+    }
+    return { text: parts.join(""), complete: true };
+  }
+  const tail = yield* fs.readFileTail(path, TAIL_READ_LIMIT);
+  if (tail === null) return null;
+  if (utf8Length(tail) < TAIL_READ_LIMIT - 4) return { text: tail, complete: true };
+  // Larger than the tail window: read the head too; the unread middle splits two lines, which parse skips.
+  const head = yield* fs.readFileHead(path, HEAD_READ_LIMIT);
+  logWarning(`${path} exceeds the ${TAIL_READ_LIMIT}-byte read window; its middle is unread (host readFileRange unavailable)`);
+  return { text: `${head ?? ""}\n${tail}`, complete: false };
+}
+
+interface ParsedSegment {
+  header: SegmentHeader;
+  records: Record<string, unknown>[];
+  sizes: number[];
+  bytes: number;
+  /** Segment text up to its last complete line (the tail rewrite base on hosts without appendFile). */
+  text: string;
+  /** The file ends in an unterminated line (an interrupted write); appending after it would corrupt a record. */
+  torn: boolean;
+}
+
+function parseLines(raw: string, where: string): { records: Record<string, unknown>[]; sizes: number[]; complete: string; torn: boolean } {
+  const lines = raw.split("\n");
+  const last = lines.length - 1;
+  const records: Record<string, unknown>[] = [];
+  const sizes: number[] = [];
+  for (let i = 1; i < last; i++) {
+    const text = lines[i];
+    if (!text) continue;
+    try {
+      const record: unknown = JSON.parse(text);
+      if (!isObject(record) || typeof record.t !== "string") throw new Error("not a record");
+      records.push(record);
+      sizes.push(text.length + 1);
+    } catch {
+      logWarning(`skipped a corrupt line ${i + 1} of ${where}`);
+    }
+  }
+  const torn = lines[last] !== "";
+  if (torn && last > 0) {
+    // A record written whole but for its newline still counts; the segment stays torn (the next save rotates).
+    try {
+      const record: unknown = JSON.parse(lines[last]);
+      if (isObject(record) && typeof record.t === "string") {
+        records.push(record);
+        sizes.push(lines[last].length + 1);
+      }
+    } catch {
+      /* an interrupted write: the fragment is dropped */
+    }
+  }
+  return { records, sizes, complete: torn ? raw.slice(0, raw.length - lines[last].length) : raw, torn };
+}
+
+/** A segment of generation `gen`; null when missing or not of it. With `mustRead`, an existing segment that cannot be read throws. */
+function* readSegment(base: string, id: string, gen: string, seg: number, mustRead = false): HostIoSteps<ParsedSegment | null> {
+  const path = segmentPath(base, seg);
+  const raw = mustRead ? yield* readExisting(path, () => readWhole(path)) : yield* readWhole(path);
+  if (!raw) return null;
+  const header = parseHeader(raw.text);
+  if (!header || header.v !== HISTORY_VERSION || header.id !== id || header.gen !== gen || header.seg !== seg || !isOrdinal(header.tx)) {
+    logWarning(`${path} has no matching segment header; skipped`);
+    return null;
+  }
+  const parsed = parseLines(raw.text, path);
+  return {
+    header: header as unknown as SegmentHeader,
+    records: parsed.records,
+    sizes: parsed.sizes,
+    bytes: utf8Length(parsed.complete),
+    text: parsed.complete,
+    torn: parsed.torn || !raw.complete,
+  };
+}
+
+function* readCheckpoint(base: string, id: string, gen: string, seg: number): HostIoSteps<Record<string, unknown> | null> {
+  const path = checkpointPath(base, seg);
+  const raw = yield* readWhole(path);
+  if (!raw) return null;
+  try {
+    const ckpt: unknown = JSON.parse(raw.text);
+    if (isObject(ckpt) && ckpt.t === "ckpt" && ckpt.v === HISTORY_VERSION && ckpt.id === id && ckpt.gen === gen && ckpt.seg === seg && isOrdinal(ckpt.tx)) {
+      return ckpt;
+    }
+  } catch {
+    /* fall through */
+  }
+  logWarning(`${path} is not a valid checkpoint; replaying from an earlier one`);
+  return null;
+}
+
+/** Replay accumulator: session state plus the transcript entries collected from the segments read. */
+interface Replay {
+  h: History;
+  ctx: ContextWindowSpec;
+  nextTx: number;
+  usage: CompletedUsage[];
+  events: PersistedTimelineEvent[];
+  fpIndex: Map<string, number>;
+  turns: Map<number, ChatTurn>;
+  turnBytes: Map<number, number>;
+  meters: Map<number, string | null>;
+  records: TranscriptRecord[];
+}
+
+function newReplay(id: string): Replay {
+  return {
+    h: { version: HISTORY_VERSION, id, turns: [], ledger: {}, callFingerprints: [], run: 0 } as unknown as History,
+    ctx: { pin: [], from: 0 },
+    nextTx: 0,
+    usage: [],
+    events: [],
+    fpIndex: new Map(),
+    turns: new Map(),
+    turnBytes: new Map(),
+    meters: new Map(),
+    records: [],
+  };
+}
+
+function setLedger(h: History, key: string, rec: CallRecord): void {
+  Object.defineProperty(h.ledger, key, { value: rec, enumerable: true, writable: true, configurable: true });
+}
+
+function validContextSpec(value: unknown): value is ContextWindowSpec {
+  return isObject(value) && isOrdinal(value.from) && Array.isArray(value.pin) && value.pin.every(isOrdinal);
+}
+
+function applyCheckpoint(r: Replay, c: Record<string, unknown>): void {
+  if (isObject(c.profile)) r.h.profile = c.profile as unknown as Profile;
+  const state = isObject(c.state) ? c.state : {};
+  for (const key of STATE_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(state, key)) (r.h as unknown as Record<string, unknown>)[key] = state[key];
+  }
+  if (c.occupancy !== undefined) r.h.occupancy = c.occupancy as ContextOccupancy;
+  if (c.taskResult !== undefined) r.h.taskResult = c.taskResult as AgentTaskResult;
+  if (isObject(c.compaction)) r.h.compaction = c.compaction as unknown as CompactionState;
+  if (validContextSpec(c.ctx)) r.ctx = { pin: [...c.ctx.pin], from: c.ctx.from };
+  if (Array.isArray(c.ledger)) {
+    for (const entry of c.ledger) {
+      if (Array.isArray(entry) && typeof entry[0] === "string" && isObject(entry[1])) setLedger(r.h, entry[0], entry[1] as unknown as CallRecord);
+    }
+  }
+  if (Array.isArray(c.fps)) {
+    for (const fp of c.fps) {
+      if (isObject(fp) && typeof fp.id === "string") {
+        r.fpIndex.set(fp.id, r.h.callFingerprints!.length);
+        r.h.callFingerprints!.push(fp as unknown as CallFingerprint);
+      }
+    }
+  }
+  if (Array.isArray(c.usage)) r.usage = c.usage.filter(isObject) as unknown as CompletedUsage[];
+  if (Array.isArray(c.events)) r.events = c.events.filter(isObject) as unknown as PersistedTimelineEvent[];
+  r.nextTx = Math.max(r.nextTx, c.tx as number);
+}
+
+/**
+ * Applies one segment's records. `state` replays session state; otherwise only transcript entries are taken
+ * (a segment older than the replay base). `rows` collects row records; `want` filters which turns to keep.
+ */
+function replaySegment(r: Replay, seg: ParsedSegment, opts: { state: boolean; rows: boolean; want?: (tx: number) => boolean }): void {
+  const where = `segment ${seg.header.seg}`;
+  if (opts.state) r.nextTx = Math.max(r.nextTx, seg.header.tx);
+  const skip = (record: Record<string, unknown>) => logWarning(`skipped an invalid ${String(record.t)} record in ${where}`);
+  seg.records.forEach((rec, i) => {
+    switch (rec.t) {
+      case "turn": {
+        if (!isOrdinal(rec.tx) || !isObject(rec.turn)) return skip(rec);
+        if (opts.state) r.nextTx = Math.max(r.nextTx, rec.tx + 1);
+        if (opts.want && !opts.want(rec.tx)) return;
+        const turn = rec.turn as unknown as ChatTurn;
+        turn.tx = rec.tx;
+        r.turns.set(rec.tx, turn);
+        r.turnBytes.set(rec.tx, seg.sizes[i]);
+        if (opts.rows) r.records.push(isOrdinal(rec.at) ? { turn, at: rec.at } : { turn });
+        return;
+      }
+      case "event": {
+        if (!isOrdinal(rec.tx) || !isObject(rec.event)) return skip(rec);
+        const event = rec.event as unknown as PersistedTimelineEvent;
+        event.tx = rec.tx;
+        if (opts.state) {
+          r.nextTx = Math.max(r.nextTx, rec.tx + 1);
+          r.events.push(event);
+          if (r.events.length > MAX_PERSISTED_EVENTS * 2) r.events = r.events.slice(-MAX_PERSISTED_EVENTS);
+        }
+        if (opts.rows) r.records.push(isOrdinal(rec.at) ? { event, at: rec.at } : { event });
+        return;
+      }
+      case "meter":
+        if (!isOrdinal(rec.tx) || (rec.meter !== null && typeof rec.meter !== "string")) return skip(rec);
+        r.meters.set(rec.tx, rec.meter as string | null);
+        return;
+    }
+    if (!opts.state) return;
+    switch (rec.t) {
+      case "profile":
+        if (!isObject(rec.profile)) return skip(rec);
+        r.h.profile = rec.profile as unknown as Profile;
+        return;
+      case "state": {
+        if (rec.unset !== undefined && (!Array.isArray(rec.unset) || rec.unset.some((key) => !STATE_KEYS.some((allowed) => allowed === key)))) {
+          return skip(rec);
+        }
+        for (const key of STATE_KEYS) {
+          if (Object.prototype.hasOwnProperty.call(rec, key)) (r.h as unknown as Record<string, unknown>)[key] = rec[key];
+        }
+        for (const key of (rec.unset as string[] | undefined) ?? []) delete (r.h as unknown as Record<string, unknown>)[key];
+        return;
+      }
+      case "compaction":
+        if (rec.compaction === null) delete r.h.compaction;
+        else if (isObject(rec.compaction)) r.h.compaction = rec.compaction as unknown as CompactionState;
+        else skip(rec);
+        return;
+      case "ctx":
+        if (!validContextSpec(rec)) return skip(rec);
+        r.ctx = { pin: [...rec.pin], from: rec.from };
+        return;
+      case "usage":
+        if (!isObject(rec.usage)) return skip(rec);
+        r.usage.push(rec.usage as unknown as CompletedUsage);
+        if (r.usage.length > PERSISTED_USAGE_LIMIT * 2) r.usage = r.usage.slice(-PERSISTED_USAGE_LIMIT);
+        return;
+      case "ledger":
+        if (typeof rec.id !== "string") return skip(rec);
+        if (rec.del === true) delete r.h.ledger[rec.id];
+        else if (isObject(rec.rec)) setLedger(r.h, rec.id, rec.rec as unknown as CallRecord);
+        else skip(rec);
+        return;
+      case "fp": {
+        const fp = rec.fp as CallFingerprint;
+        if (!isObject(fp) || typeof fp.id !== "string") return skip(rec);
+        const at = r.fpIndex.get(fp.id);
+        if (at === undefined) {
+          r.fpIndex.set(fp.id, r.h.callFingerprints!.length);
+          r.h.callFingerprints!.push(fp);
+        } else r.h.callFingerprints![at] = fp;
+        return;
+      }
+      case "fpreset":
+        r.h.callFingerprints = [];
+        r.fpIndex = new Map();
+        return;
+      default:
+        skip(rec);
+    }
+  });
+}
+
+function finishReplay(r: Replay): void {
+  const usage = r.usage.slice(-PERSISTED_USAGE_LIMIT);
+  const events = r.events.slice(-MAX_PERSISTED_EVENTS);
+  if (usage.length) r.h.usage = usage;
+  else delete r.h.usage;
+  if (events.length) r.h.events = events;
+  else delete r.h.events;
+}
+
+/** The context window's turns among those collected, ordinal order, with their meters applied. */
+function contextTurns(r: Replay, txs: number[]): ChatTurn[] {
+  return txs.map((tx) => {
+    const turn = r.turns.get(tx)!;
+    const meter = r.meters.get(tx);
+    if (meter === null) delete turn.meter;
+    else if (meter !== undefined) turn.meter = meter;
+    return turn;
+  });
+}
+
+export function transcriptRowCount(record: TranscriptRecord): number {
+  if (record.event) return 1;
+  const turn = record.turn!;
+  return (turn.synthetic ? 0 : 1) + (turn.toolCalls?.length ?? 0);
+}
+
+function recordTx(record: TranscriptRecord): number {
+  return (record.turn ?? record.event)!.tx ?? Number.MAX_SAFE_INTEGER;
+}
+
+/** The newest records holding at least `maxRows` rows (never fewer than one record), oldest first. */
+function newestRecords(records: TranscriptRecord[], maxRows: number): TranscriptRecord[] {
+  if (maxRows <= 0) return [];
+  let rows = 0;
+  let start = records.length;
+  while (start > 0 && rows < maxRows) rows += transcriptRowCount(records[--start]);
+  return records.slice(start);
+}
+
+/** Turns and events in row order (events slot in before the first later turn), for logs without ordinals. */
+function mergeBySeq(turns: readonly ChatTurn[], events: readonly PersistedTimelineEvent[]): TranscriptRecord[] {
+  const out: TranscriptRecord[] = [];
+  const pending = [...events].sort((a, b) => a.seq - b.seq);
+  let e = 0;
+  for (const turn of turns) {
+    while (e < pending.length && turn.rowSeq !== undefined && pending[e].seq < turn.rowSeq) out.push({ event: pending[e++] });
+    out.push({ turn });
+  }
+  while (e < pending.length) out.push({ event: pending[e++] });
+  return out;
+}
+
+interface LogLocation {
+  gen: string;
+  last: number;
+  headers: Map<number, SegmentHeader>;
+}
+
+/**
+ * Segment `seg`'s header if it belongs to generation `gen`. With `blocked`, an existing segment whose head still
+ * cannot be read after the retries joins it with its error.
+ */
+function* probeHeader(
+  base: string,
+  id: string,
+  gen: string,
+  seg: number,
+  headers: Map<number, SegmentHeader>,
+  blocked?: Map<number, Error>,
+): HostIoSteps<SegmentHeader | null> {
+  const known = headers.get(seg);
+  if (known) return known;
+  const path = segmentPath(base, seg);
+  const head = () => logFs().readFileHead(path, HEADER_PROBE_BYTES);
+  let raw: string | null = null;
+  if (!blocked) raw = yield* head();
+  else {
+    try {
+      raw = yield* readExisting(path, head);
+    } catch (error) {
+      blocked.set(seg, error as Error);
+    }
+  }
+  const header = raw === null ? null : parseHeader(raw);
+  if (!header || header.v !== HISTORY_VERSION || header.id !== id || header.gen !== gen || header.seg !== seg || !isOrdinal(header.tx)) {
+    return null;
+  }
+  const found = header as unknown as SegmentHeader;
+  headers.set(seg, found);
+  return found;
+}
+
+/** Segment 0's header, then the last segment of its generation by exponential and binary search over headers. */
+function* locateLog(id: string, base: string): HostIoSteps<LogLocation | null> {
+  const first = segmentPath(base, 0);
+  // "No log" only when there is none: a segment 0 that exists but cannot be read (a lock, a sandbox refusal)
+  // must never let a save start a new generation over it, or an open start an empty session.
+  const raw = yield* readExisting(first, () => logFs().readFileHead(first, HEADER_PROBE_BYTES));
+  if (raw === null) return null;
+  const header = parseHeader(raw);
+  if (!header) throw new Error("invalid persisted history");
+  if (header.v !== HISTORY_VERSION) {
+    throw new Error(`unsupported persisted history version: ${String(header.v)} (expected ${HISTORY_VERSION})`);
+  }
+  if (header.id !== id || header.seg !== 0 || typeof header.gen !== "string" || !isOrdinal(header.tx)) {
+    throw new Error("invalid persisted history");
+  }
+  const gen = header.gen;
+  const headers = new Map<number, SegmentHeader>([[0, header as unknown as SegmentHeader]]);
+  const blocked = new Map<number, Error>();
+  let lo = 0;
+  for (;;) {
+    let step = 1;
+    while (yield* probeHeader(base, id, gen, lo + step, headers, blocked)) {
+      lo += step;
+      step *= 2;
+    }
+    let hi = lo + step;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (yield* probeHeader(base, id, gen, mid, headers, blocked)) lo = mid;
+      else hi = mid;
+    }
+    // The search assumes contiguous segments; one that is missing or invalid must not hide later ones. (Segment
+    // lo + 1 was probed by the search.)
+    let next = -1;
+    for (let seg = lo + 2; seg <= lo + LOCATE_GAP_PROBES; seg++) {
+      if (yield* probeHeader(base, id, gen, seg, headers, blocked)) {
+        next = seg;
+        break;
+      }
+    }
+    if (next < 0) {
+      // The end is only where the next segments are absent or of another log: one that exists but could not be
+      // read may continue this log, and writing past an earlier segment would reuse its ordinals.
+      for (let seg = lo + 1; seg <= lo + LOCATE_GAP_PROBES; seg++) if (blocked.has(seg)) throw blocked.get(seg)!;
+      return { gen, last: lo, headers };
+    }
+    logWarning(`segment ${lo + 1} of session ${id} is missing or unreadable; continuing from segment ${next}`);
+    lo = next;
+  }
+}
+
+/** The segment whose ordinals cover `tx`, searching segments 0..`hi` by their headers. */
+function* segmentOfTx(base: string, id: string, loc: LogLocation, tx: number, hi: number): HostIoSteps<number | null> {
+  let lo = 0;
+  let found: number | null = null;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const header = yield* probeHeader(base, id, loc.gen, mid, loc.headers);
+    if (!header) return found;
+    if (header.tx <= tx) {
+      found = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  return found;
+}
+
+export interface LoadedHistory {
+  history: History;
+  /** The newest transcript records (the first page of rows), oldest first; their objects carry `tx`. */
+  records: TranscriptRecord[];
+  /**
+   * Makes this load the session's save base: later saves diff against `history`. A load never touches the live
+   * cursor by itself, so reading a session (peek, a task lookup) cannot disturb saves of the open one.
+   */
+  adopt: () => void;
+}
+
+/** One read of a session log. */
+interface ReadLog {
+  history: History;
+  records: TranscriptRecord[];
+  /** Every transcript record replayed, oldest first (resync matches a failed delta against them). */
+  replayed: TranscriptRecord[];
+  /** The log position this read describes; none for a legacy log (the next save starts a new log). */
+  cursor?: LogCursor;
+  /** The session's write count when the read began: a write since then may be missing from the read. */
+  writes: number;
+}
+
+export function* load(id: string): HostIoSteps<History | null> {
+  return (yield* loadSession(id, 0))?.history ?? null;
+}
+
+/** The persisted state of an open session; `adopt` makes it the save base when the caller switches to it. */
+export function* peek(id: string): HostIoSteps<{ history: History; adopt: () => void } | null> {
+  const loaded = yield* loadSession(id, 0);
+  return loaded ? { history: loaded.history, adopt: loaded.adopt } : null;
+}
+
+/**
+ * Loads a session from the tail of its log: the state from the newest checkpoint plus the records after it,
+ * the model context (pinned turns and the window from `ctx.from`, newest first within the load budget) and the
+ * newest `maxRows` rows of transcript. A pre-0.2.10 log loads whole and migrates into a new log on the next save.
+ */
+export function* loadSession(id: string, maxRows = HISTORY_FIRST_PAGE_ROWS): HostIoSteps<LoadedHistory | null> {
+  const read = yield* readLog(id, maxRows, true);
+  if (!read) return null;
+  return {
+    history: read.history,
+    records: read.records,
+    adopt: () => {
+      unconfirmed.delete(id);
+      if (!read.cursor) {
+        cursors.delete(id);
+        return;
+      }
+      // A save that ran while the log was read may be missing from it: re-read before the next save.
+      if ((writeCounts.get(id) ?? 0) !== read.writes) read.cursor.broken = true;
+      cursors.set(id, read.cursor);
+    },
+  };
+}
+
+function* readLog(id: string, maxRows: number, wait: boolean): HostIoSteps<ReadLog | null> {
+  const base = yield* basePath(id, false);
+  if (wait) yield* awaitSaves(id, base);
+  const writes = writeCounts.get(id) ?? 0;
+  const loc = yield* locateLog(id, base);
+  if (!loc) return yield* loadLegacy(id, base, maxRows, writes);
+
+  const segments = new Map<number, ParsedSegment | null>();
+  // A segment that exists but cannot be read stops the load: replaying past it would lose its state and reuse
+  // its ordinals. A missing or invalid one is a hole.
+  const read = function* (seg: number): HostIoSteps<ParsedSegment | null> {
+    if (!segments.has(seg)) segments.set(seg, yield* readSegment(base, id, loc.gen, seg, true));
+    return segments.get(seg) ?? null;
+  };
+
+  // State: the newest valid checkpoint at or before the tail, then every record after it.
+  let start = loc.last;
+  let ckpt: Record<string, unknown> | null = null;
+  for (;;) {
+    const seg = yield* read(start);
+    if (start === 0) break;
+    if (seg?.header.ckpt) {
+      ckpt = yield* readCheckpoint(base, id, loc.gen, start);
+      if (ckpt) break;
+    }
+    start--;
+  }
+  const r = newReplay(id);
+  if (ckpt) applyCheckpoint(r, ckpt);
+  for (let seg = start; seg <= loc.last; seg++) {
+    const parsed = segments.get(seg);
+    if (parsed) replaySegment(r, parsed, { state: true, rows: true });
+  }
+
+  // Context window and first page: read back from the tail while either still needs older segments.
+  const inWindow = (tx: number) => tx >= r.ctx.from;
+  let windowBytes = 0;
+  for (const [tx, bytes] of r.turnBytes) if (inWindow(tx)) windowBytes += bytes;
+  const rowCount = () => r.records.reduce((n, record) => n + transcriptRowCount(record), 0);
+  let low = start;
+  let budgetCut = false;
+  while (low > 0) {
+    const lowTx = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
+    const needWindow = lowTx > r.ctx.from;
+    if (needWindow && windowBytes >= HISTORY_CONTEXT_LOAD_BYTES) budgetCut = true;
+    if (!(needWindow && !budgetCut) && rowCount() >= maxRows) break;
+    low--;
+    const parsed = yield* read(low);
+    if (!parsed) continue;
+    const before = new Set(r.turnBytes.keys());
+    replaySegment(r, parsed, { state: false, rows: true });
+    for (const [tx, bytes] of r.turnBytes) if (!before.has(tx) && inWindow(tx)) windowBytes += bytes;
+  }
+
+  // Pinned turns older than everything read: one segment each, located by header.
+  for (const pin of r.ctx.pin) {
+    if (r.turns.has(pin) || pin >= r.ctx.from) continue;
+    const seg = yield* segmentOfTx(base, id, loc, pin, Math.max(0, low - 1));
+    if (seg === null) continue;
+    const parsed = yield* read(seg);
+    if (parsed) replaySegment(r, parsed, { state: false, rows: false, want: (tx) => tx === pin });
+  }
+
+  const window = [...r.turns.keys()].filter(inWindow).sort((a, b) => a - b);
+  let bytes = 0;
+  let cut = 0;
+  for (let i = window.length - 1; i >= 0; i--) {
+    bytes += r.turnBytes.get(window[i]) ?? 0;
+    if (bytes > HISTORY_CONTEXT_LOAD_BYTES) {
+      cut = i + 1;
+      budgetCut = true;
+      break;
+    }
+  }
+  let kept = window.slice(cut);
+  if (budgetCut) {
+    // Never open the window on a tool result whose call was left behind.
+    while (kept.length && r.turns.get(kept[0])!.role === "tool") kept = kept.slice(1);
+  }
+  const pins = r.ctx.pin.filter((tx) => tx < r.ctx.from && r.turns.has(tx));
+  const turns = contextTurns(r, [...pins, ...kept]);
+  finishReplay(r);
+  const h = r.h;
+  h.turns = turns;
+  validated(id, h);
+  // A measured occupancy described the prompt of a past request; a loaded session re-estimates its own.
+  if (h.occupancy) h.occupancy = { ...h.occupancy, measured: false };
+  // Records are written ahead of the state that counts them: rows never reuse a sequence number on disk.
+  let nextRow = h.nextRow ?? 0;
+  for (const turn of r.turns.values()) if (turn.rowSeq !== undefined && turn.rowSeq >= nextRow) nextRow = turn.rowSeq + 1;
+  for (const event of r.events) if (event.seq >= nextRow) nextRow = event.seq + 1;
+  if (nextRow > (h.nextRow ?? 0)) h.nextRow = nextRow;
+
+  const state: PersistedState = {
+    profileRef: h.profile,
+    profileJson: JSON.stringify(h.profile),
+    run: h.run,
+    nextRow: h.nextRow,
+    occupancyJson: JSON.stringify(h.occupancy),
+    taskResultRef: h.taskResult,
+    taskResultJson: JSON.stringify(h.taskResult),
+    compactionRef: h.compaction,
+    compactionJson: JSON.stringify(h.compaction),
+    inbound: h.inbound,
+    inboundFields: shallowFields(h.inbound),
+    ctx: r.ctx,
+    ctxTurns: new Map(turns.map((turn) => [turn.tx!, turn])),
+    complete: !budgetCut && pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length,
+    loadedFrom: budgetCut ? (kept[0] ?? r.nextTx) : r.ctx.from,
+    usage: (h.usage ?? []).slice(),
+    events: (h.events ?? []).slice(),
+    ledger: new Map(Object.keys(h.ledger).map((key) => [key, h.ledger[key]])),
+    fps: (h.callFingerprints ?? []).map(({ id: fpId, argsDigest, state: fpState }) => ({ id: fpId, argsDigest, state: fpState })),
+    nextTx: r.nextTx,
+  };
+  const tail = segments.get(loc.last) ?? null;
+  const cursor: LogCursor = {
+    base,
+    gen: loc.gen,
+    seg: loc.last,
+    segBytes: tail?.bytes ?? 0,
+    // A tail read whole and ending in a complete line is the rewrite base on hosts without appendFile.
+    ...(canAppend() || !tail || tail.torn ? {} : { tail: tail.text }),
+    // After a torn, partly read or unread tail a save opens a new segment: never append to or rewrite it.
+    rotate: !tail || tail.torn,
+    headers: loc.headers,
+    state,
+  };
+  const replayed = r.records.slice();
+
+  const answered = h.turns.length;
+  recover(h);
+  // Results recovered for unanswered calls are new transcript entries: they show as the newest rows.
+  for (const turn of h.turns.slice(answered)) r.records.push({ turn });
+  if (budgetCut) {
+    const seq = h.nextRow ?? 0;
+    h.nextRow = seq + 1;
+    const event: PersistedTimelineEvent = {
+      id: `row_${id}_${seq}`,
+      type: "system",
+      content: `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.`,
+      systemSubtype: "warning",
+      seq,
+    };
+    appendPersistedEvent(h, event);
+    r.records.push({ event });
+  }
+  r.records.sort((a, b) => recordTx(a) - recordTx(b));
+  return { history: h, records: newestRecords(r.records, maxRows), replayed, cursor, writes };
+}
+
+/** Pre-0.2.10 (version 3) log: replayed whole, tolerantly; the next save writes it into a new log. */
+function* loadLegacy(id: string, base: string, maxRows: number, writes: number): HostIoSteps<ReadLog | null> {
+  const legacyPath = legacySegmentPath(base, 0);
+  const first = yield* readExisting(legacyPath, () => readWhole(legacyPath));
+  if (first === null) return null;
+  const raws = [first.text];
+  const header = parseHeader(first.text);
+  if (!header) throw new Error("invalid persisted history");
+  if (header.v !== LEGACY_HISTORY_VERSION) {
+    throw new Error(`unsupported persisted history version: ${String(header.v)} (expected ${HISTORY_VERSION})`);
+  }
+  if (header.id !== id || header.seg !== 0 || typeof header.gen !== "string") throw new Error("invalid persisted history");
+  for (let seg = 1; ; seg++) {
+    const raw = yield* readWhole(legacySegmentPath(base, seg));
+    const next = raw === null ? null : parseHeader(raw.text);
+    if (!next || next.v !== LEGACY_HISTORY_VERSION || next.id !== id || next.gen !== header.gen || next.seg !== seg) break;
+    raws.push(raw!.text);
+  }
+  const h = validated(id, legacyReplay(id, raws));
+  if (h.occupancy) h.occupancy = { ...h.occupancy, measured: false };
+  recover(h);
+  return { history: h, records: newestRecords(mergeBySeq(h.turns, h.events ?? []), maxRows), replayed: [], writes };
+}
+
+function keepRanges<T>(list: T[], ranges: unknown): T[] | null {
+  if (!Array.isArray(ranges)) return null;
   const kept: T[] = [];
   let last = 0;
   for (const range of ranges) {
-    if (!Array.isArray(range) || range.length !== 2) throw new Error("invalid persisted history");
+    if (!Array.isArray(range) || range.length !== 2) return null;
     const [start, end] = range as unknown[];
     if (!Number.isInteger(start) || !Number.isInteger(end) || (start as number) < last || (end as number) <= (start as number) || (end as number) > list.length) {
-      throw new Error("invalid persisted history");
+      return null;
     }
     for (let i = start as number; i < (end as number); i++) kept.push(list[i]);
     last = end as number;
@@ -789,77 +1874,77 @@ function keepRanges<T>(list: T[], ranges: unknown): T[] {
   return kept;
 }
 
-/** Replays the segments of one log generation; an unterminated final line (an interrupted write) is ignored. */
-function replay(id: string, segments: string[]): { history: History; tail: string } {
+/** Replays a version-3 log generation; corrupt lines and invalid records are skipped and logged. */
+function legacyReplay(id: string, segments: string[]): History {
   const h = { version: HISTORY_VERSION, id, turns: [], ledger: {}, callFingerprints: [], run: 0 } as unknown as History;
   let usage: CompletedUsage[] = [];
   let events: PersistedTimelineEvent[] = [];
   let fpIndex = new Map<string, number>();
-  let tail = "";
   segments.forEach((raw, s) => {
-    const lines = raw.split("\n");
-    const complete = lines.length - 1;
-    for (let j = 1; j < complete; j++) {
-      let r: Record<string, unknown>;
-      try {
-        r = JSON.parse(lines[j]);
-      } catch {
-        throw new Error("invalid persisted history");
-      }
-      if (!isObject(r)) throw new Error("invalid persisted history");
+    const where = `legacy segment ${s}`;
+    const skip = (record: Record<string, unknown>) => logWarning(`skipped an invalid ${String(record.t)} record in ${where}`);
+    for (const r of parseLines(raw, where).records) {
       switch (r.t) {
         case "profile":
-          if (!isObject(r.profile)) throw new Error("invalid persisted history");
-          h.profile = r.profile as unknown as Profile;
+          if (!isObject(r.profile)) skip(r);
+          else h.profile = r.profile as unknown as Profile;
           break;
         case "state":
+          if (r.unset !== undefined && (!Array.isArray(r.unset) || r.unset.some((key) => !STATE_KEYS.some((allowed) => allowed === key)))) {
+            skip(r);
+            break;
+          }
           for (const key of STATE_KEYS) {
             if (Object.prototype.hasOwnProperty.call(r, key)) (h as unknown as Record<string, unknown>)[key] = r[key];
           }
-          if (r.unset !== undefined) {
-            if (!Array.isArray(r.unset)) throw new Error("invalid persisted history");
-            for (const key of r.unset) {
-              if (!STATE_KEYS.some((allowed) => allowed === key)) throw new Error("invalid persisted history");
-              delete (h as unknown as Record<string, unknown>)[key as string];
-            }
-          }
+          for (const key of (r.unset as string[] | undefined) ?? []) delete (h as unknown as Record<string, unknown>)[key];
           break;
         case "compaction":
           if (r.compaction === null) delete h.compaction;
           else if (isObject(r.compaction)) h.compaction = r.compaction as unknown as CompactionState;
-          else throw new Error("invalid persisted history");
+          else skip(r);
           break;
-        case "keep":
-          if (r.list === "turns") h.turns = keepRanges(h.turns, r.ranges);
-          else if (r.list === "usage") usage = keepRanges(usage, r.ranges);
-          else if (r.list === "events") events = keepRanges(events, r.ranges);
-          else if (r.list === "fps") {
-            h.callFingerprints = keepRanges(h.callFingerprints!, r.ranges);
+        case "keep": {
+          const lists: Record<string, unknown[]> = { turns: h.turns, usage, events, fps: h.callFingerprints! };
+          const list = typeof r.list === "string" ? lists[r.list] : undefined;
+          const kept = list ? keepRanges(list, r.ranges) : null;
+          if (!kept) {
+            skip(r);
+            break;
+          }
+          if (r.list === "turns") h.turns = kept as ChatTurn[];
+          else if (r.list === "usage") usage = kept as CompletedUsage[];
+          else if (r.list === "events") events = kept as PersistedTimelineEvent[];
+          else {
+            h.callFingerprints = kept as CallFingerprint[];
             fpIndex = new Map(h.callFingerprints.map((fp, i) => [fp.id, i]));
-          } else throw new Error("invalid persisted history");
+          }
           break;
+        }
         case "turn":
-          if (!isObject(r.turn)) throw new Error("invalid persisted history");
-          h.turns.push(r.turn as unknown as ChatTurn);
+          if (!isObject(r.turn)) skip(r);
+          else h.turns.push(r.turn as unknown as ChatTurn);
           break;
         case "usage":
-          if (!isObject(r.usage)) throw new Error("invalid persisted history");
-          usage.push(r.usage as unknown as CompletedUsage);
+          if (!isObject(r.usage)) skip(r);
+          else usage.push(r.usage as unknown as CompletedUsage);
           break;
         case "event":
-          if (!isObject(r.event)) throw new Error("invalid persisted history");
-          events.push(r.event as unknown as PersistedTimelineEvent);
+          if (!isObject(r.event)) skip(r);
+          else events.push(r.event as unknown as PersistedTimelineEvent);
           break;
         case "ledger":
-          if (typeof r.id !== "string") throw new Error("invalid persisted history");
-          if (r.del === true) delete h.ledger[r.id];
-          else if (isObject(r.rec)) {
-            Object.defineProperty(h.ledger, r.id, { value: r.rec, enumerable: true, writable: true, configurable: true });
-          } else throw new Error("invalid persisted history");
+          if (typeof r.id !== "string") skip(r);
+          else if (r.del === true) delete h.ledger[r.id];
+          else if (isObject(r.rec)) setLedger(h, r.id, r.rec as unknown as CallRecord);
+          else skip(r);
           break;
         case "fp": {
           const fp = r.fp as CallFingerprint;
-          if (!isObject(fp) || typeof fp.id !== "string") throw new Error("invalid persisted history");
+          if (!isObject(fp) || typeof fp.id !== "string") {
+            skip(r);
+            break;
+          }
           const at = fpIndex.get(fp.id);
           if (at === undefined) {
             fpIndex.set(fp.id, h.callFingerprints!.length);
@@ -868,77 +1953,124 @@ function replay(id: string, segments: string[]): { history: History; tail: strin
           break;
         }
         default:
-          throw new Error("invalid persisted history");
+          skip(r);
       }
     }
-    if (s === segments.length - 1) tail = lines.slice(0, complete).join("\n") + "\n";
-    else if (lines[complete] !== "") throw new Error("invalid persisted history");
   });
-  if (usage.length) h.usage = usage;
-  if (events.length) h.events = events;
-  return { history: h, tail };
+  if (usage.length) h.usage = usage.slice(-PERSISTED_USAGE_LIMIT);
+  if (events.length) h.events = events.slice(-MAX_PERSISTED_EVENTS);
+  return h;
 }
 
-/** Selects segment 0 and the later segments of its generation, refusing a foreign or older-format log. */
-function logSegments(id: string, raws: (string | null)[]): string[] | null {
+/** Test seam: replays raw segment texts (index = segment number) from segment 0 without host IO. */
+export function decodeHistoryLog(id: string, raws: (string | null)[]): History | null {
+  const decoded = decodeLog(id, raws);
+  return decoded ? decoded.history : null;
+}
+
+/** Test seam: every turn the log's transcript holds, ordinal order (the stored transcript, not the context). */
+export function decodeTranscript(id: string, raws: (string | null)[]): ChatTurn[] {
+  const decoded = decodeLog(id, raws);
+  return decoded ? decoded.transcript : [];
+}
+
+function decodeLog(id: string, raws: (string | null)[]): { history: History; transcript: ChatTurn[] } | null {
   const first = raws[0];
   if (first === null || first === undefined) return null;
-  const header = segmentHeader(first);
+  const header = parseHeader(first);
   if (!header) throw new Error("invalid persisted history");
+  if (header.v === LEGACY_HISTORY_VERSION) {
+    const legacy: string[] = [first];
+    for (let seg = 1; seg < raws.length; seg++) {
+      const next = raws[seg] ? parseHeader(raws[seg]!) : null;
+      if (!next || next.gen !== header.gen || next.seg !== seg) break;
+      legacy.push(raws[seg]!);
+    }
+    const h = validated(id, legacyReplay(id, legacy));
+    return { history: h, transcript: h.turns.slice() };
+  }
   if (header.v !== HISTORY_VERSION) {
     throw new Error(`unsupported persisted history version: ${String(header.v)} (expected ${HISTORY_VERSION})`);
   }
   if (header.id !== id || header.seg !== 0 || typeof header.gen !== "string") throw new Error("invalid persisted history");
-  const segments = [first];
-  for (let seg = 1; seg < raws.length; seg++) {
+  const r = newReplay(id);
+  for (let seg = 0; seg < raws.length; seg++) {
     const raw = raws[seg];
-    const next = raw === null || raw === undefined ? null : segmentHeader(raw);
-    if (!next || next.v !== HISTORY_VERSION || next.id !== id || next.gen !== header.gen || next.seg !== seg) break;
-    segments.push(raw!);
+    const segHeader = raw ? parseHeader(raw) : null;
+    if (!segHeader || segHeader.gen !== header.gen || segHeader.seg !== seg || !isOrdinal(segHeader.tx)) break;
+    const parsed = parseLines(raw!, `segment ${seg}`);
+    replaySegment(r, {
+      header: segHeader as unknown as SegmentHeader,
+      records: parsed.records,
+      sizes: parsed.sizes,
+      bytes: 0,
+      text: "",
+      torn: parsed.torn,
+    }, { state: true, rows: false });
   }
-  return segments;
+  const all = [...r.turns.keys()].sort((a, b) => a - b);
+  const pins = new Set(r.ctx.pin);
+  const turns = contextTurns(r, all.filter((tx) => tx >= r.ctx.from || pins.has(tx)));
+  finishReplay(r);
+  r.h.turns = turns;
+  return { history: validated(id, r.h), transcript: all.map((tx) => r.turns.get(tx)!) };
 }
 
-/** Test seam: replays raw segment texts (index = segment number) without host IO. */
-export function decodeHistoryLog(id: string, raws: (string | null)[]): History | null {
-  const segments = logSegments(id, raws);
-  return segments ? validated(id, replay(id, segments).history) : null;
-}
-
-function* readSegment(target: string): HostIoSteps<string | null> {
-  const raw = yield* host.io.fs.readFileHead(target, HISTORY_STORAGE_LIMIT);
-  if (raw !== null && byteLength(raw) >= HISTORY_STORAGE_LIMIT) throw new Error("history exceeds storage limit");
-  return raw;
-}
-
-export function* load(id: string): HostIoSteps<History | null> {
-  const base = yield* basePath(id, false);
-  cursors.delete(id);
-  const first = yield* readSegment(segmentPath(base, 0));
-  if (first === null) return null;
-  const raws: (string | null)[] = [first];
-  const gen = segmentHeader(first)?.gen;
-  for (let seg = 1; seg < HISTORY_MAX_SEGMENTS; seg++) {
-    const raw = yield* readSegment(segmentPath(base, seg));
-    if (raw === null || segmentHeader(raw)?.gen !== gen) break;
-    raws.push(raw);
+/**
+ * Up to `maxRows` rows of records strictly older than `beforeTx`, oldest first. A `gen` (from a cursor handed out
+ * earlier) must name the live log generation and `beforeTx` lie within it, or the cursor is invalid. A segment
+ * that cannot be read ends the page early with a cursor that retries it.
+ */
+export function* readTranscriptPage(
+  id: string,
+  beforeTx: number,
+  maxRows: number,
+  gen?: string,
+): HostIoSteps<{ records: TranscriptRecord[]; cursor: number | null; gen: string }> {
+  const cursor = cursors.get(id);
+  if (!cursor) throw new Error("session is not open");
+  if (gen !== undefined && (gen !== cursor.gen || !isOrdinal(beforeTx) || beforeTx > cursor.state.nextTx)) {
+    throw new Error("invalid cursor");
   }
-  const segments = logSegments(id, raws)!;
-  const { history: h, tail } = replay(id, segments);
-  validated(id, h);
-  const prior = segments.slice(0, -1).reduce((sum, raw) => sum + byteLength(raw), 0);
-  const tailBytes = byteLength(tail);
-  cursors.set(id, {
-    gen: gen as string,
-    seg: segments.length - 1,
-    tail,
-    tailBytes,
-    logBytes: prior + tailBytes,
-    checkpointBytes: byteLength(segments[0]),
-    state: stateOf(h),
-  });
-  recover(h);
-  return h;
+  if (!isOrdinal(beforeTx) || beforeTx === 0) return { records: [], cursor: null, gen: cursor.gen };
+  const loc: LogLocation = { gen: cursor.gen, last: cursor.seg, headers: cursor.headers };
+  let seg = yield* segmentOfTx(cursor.base, id, loc, beforeTx - 1, cursor.seg);
+  const collected: TranscriptRecord[] = [];
+  let rows = 0;
+  let full = false;
+  let retry: number | null = null;
+  while (seg !== null && seg >= 0 && !full) {
+    let records: TranscriptRecord[];
+    if (cursor.page?.seg === seg) records = cursor.page.records;
+    else {
+      const parsed = yield* readSegment(cursor.base, id, cursor.gen, seg);
+      if (!parsed) {
+        // Unreadable now (a host error or a missing file): what was read so far, and a cursor that retries here.
+        retry = collected.length ? recordTx(collected[collected.length - 1]) : beforeTx;
+        break;
+      }
+      const r = newReplay(id);
+      replaySegment(r, parsed, { state: false, rows: true });
+      records = r.records.sort((a, b) => recordTx(a) - recordTx(b));
+      if (seg !== cursor.seg) cursor.page = { seg, records };
+    }
+    for (let i = records.length - 1; i >= 0; i--) {
+      const record = records[i];
+      if (recordTx(record) >= beforeTx) continue;
+      const n = transcriptRowCount(record);
+      if (collected.length && rows + n > maxRows) {
+        full = true;
+        break;
+      }
+      collected.push(record);
+      rows += n;
+    }
+    seg--;
+  }
+  collected.reverse();
+  if (retry !== null) return { records: collected, cursor: retry, gen: cursor.gen };
+  const oldest = collected.length ? recordTx(collected[0]) : 0;
+  return { records: collected, cursor: oldest > 0 ? oldest : null, gen: cursor.gen };
 }
 
 function validated(id: string, h: History): History {

@@ -16,6 +16,12 @@ import { composedPrompt } from "./prompt";
 import { offeredTools } from "./policy";
 import { openAiTools } from "./toolspec";
 import { truncateMiddle } from "./meter";
+import { headUnits, malformedBodyRejection, repairJsonBody, utf8Length } from "./textCut";
+import {
+  IMAGE_ATTACHMENT_ESTIMATED_TOKENS,
+  dropTurnImageParts,
+  formatImagePlaceholder,
+} from "./images";
 
 export const DEFAULT_CONTEXT_MODE: ContextMode = "compact";
 export const DEFAULT_COMPACT_THRESHOLD = 0.8;
@@ -92,11 +98,44 @@ export interface ContextPrepareInput {
   round: number;
   completedUsageLimit: number;
   unlimitedBudgets?: boolean;
+  forceCompact?: { instructions?: string };
   onHistoryCommit?: (next: History, events: PersistedTimelineEvent[]) => void;
   onTokensSpent?: (tokens: number) => void;
 }
 
-const byteLength = (text: string): number => unescape(encodeURIComponent(text)).length;
+export interface ManualCompactionInput {
+  history: History;
+  endpoint: Endpoint;
+  key: string | null;
+  contextWindow: number | null;
+  deadline: number;
+  tokensUsed: number;
+  round: number;
+  completedUsageLimit: number;
+  unlimitedBudgets?: boolean;
+  instructions?: string;
+  onHistoryCommit?: (next: History, events: PersistedTimelineEvent[]) => void;
+  onTokensSpent?: (tokens: number) => void;
+}
+
+export interface ChatBackendCompactReceipt {
+  sessionId: string;
+  compacted: boolean;
+  summaryTokens?: number;
+}
+
+export interface ManualCompactionResult {
+  compacted: boolean;
+  fallbackTrimmed: boolean;
+  queued?: boolean;
+  usedTokens: number;
+  windowTokens: number | null;
+  compactedTurnCount: number;
+  droppedTurnCount: number;
+  reason?: string;
+}
+
+const byteLength = utf8Length;
 
 function clampReportedTokens(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
@@ -274,6 +313,7 @@ export function estimateTurnTokens(turn: ChatTurn): number {
   let tokens = 6 + estimateTextTokens(turn.content);
   if (turn.meter) tokens += estimateTextTokens(turn.meter) + 1;
   if (turn.toolCallId) tokens += estimateTextTokens(turn.toolCallId);
+  if (turn.attachments?.length) tokens += turn.attachments.length * IMAGE_ATTACHMENT_ESTIMATED_TOKENS;
   for (const call of turn.toolCalls ?? []) {
     tokens += 8 + estimateTextTokens(call.id) + estimateTextTokens(call.name) + estimateTextTokens(call.arguments);
   }
@@ -582,7 +622,11 @@ function formatTurnEntryForSummary(
     return `TOOL(${turn.toolCallId ?? ""}): ${content}`;
   }
   const content = caps ? truncateMiddle(turn.content, caps.textChars) : turn.content;
-  return `${turn.role.toUpperCase()}: ${content}`;
+  const images = turn.attachments?.length
+    ? turn.attachments.map(formatImagePlaceholder).join(" ")
+    : "";
+  const combined = content && images ? `${content} ${images}` : content || images;
+  return `${turn.role.toUpperCase()}: ${combined}`;
 }
 
 function formatTurnsForSummary(priorSummary: string | undefined, groups: readonly AtomicTurnGroup[]): string {
@@ -623,7 +667,7 @@ function clampToTokenBudget(text: string, tokenBudget: number): string {
     const ratio = (tokenBudget * 0.9) / Math.max(1, est);
     const nextChars = Math.max(32, Math.floor(result.length * ratio) - 48);
     if (nextChars >= result.length) {
-      result = result.slice(0, Math.max(1, Math.floor(result.length * 0.8)));
+      result = headUnits(result, Math.max(1, Math.floor(result.length * 0.8)));
     } else {
       result = truncateMiddle(result, nextChars);
     }
@@ -634,10 +678,10 @@ function clampToTokenBudget(text: string, tokenBudget: number): string {
     let hi = result.length;
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1;
-      if (estimateTextTokens(result.slice(0, mid)) <= tokenBudget) lo = mid;
+      if (estimateTextTokens(headUnits(result, mid)) <= tokenBudget) lo = mid;
       else hi = mid - 1;
     }
-    result = result.slice(0, lo);
+    result = headUnits(result, lo);
   }
   return result;
 }
@@ -749,10 +793,48 @@ function allocateEvent(
 const DEFAULT_COMPACTION_SYSTEM_PROMPT =
   "Produce one concise, factual continuation summary for this session. Preserve active goals, decisions, touched file paths and edits, command/Domios outcomes, and open items. Do not invent facts or call tools.";
 
+/** The retry after an empty or unusable summary: shorter input, a stricter format and no thinking. */
+const STRICT_COMPACTION_SYSTEM_PROMPT =
+  "Write the continuation summary of the conversation below now. Output only short plain bullet points under the headings Goals, Decisions, Files, Open tasks; at most 250 words. No preamble, no reasoning, no tool calls.";
+
 export function buildCompactionSystemPrompt(compactInstructions?: string): string {
   const custom = compactInstructions?.trim();
   if (!custom) return DEFAULT_COMPACTION_SYSTEM_PROMPT;
   return `${DEFAULT_COMPACTION_SYSTEM_PROMPT}\n\nDomain-specific compaction instructions:\n${custom}`;
+}
+
+/**
+ * Why a summary request produced no summary; `answered` failures (the model replied, unusably) are retried. An
+ * answer that was parsed still spent `tokens` (and reported `usage`): they count against the budgets.
+ */
+class SummaryFailure extends CompactionError {
+  constructor(
+    message: string,
+    readonly answered: boolean,
+    readonly reasoned = false,
+    readonly tokens = 0,
+    readonly usage?: UsageTokens,
+  ) {
+    super(message);
+  }
+}
+
+/** Removes inline thinking (`<think>…</think>`, or an unclosed one cut off by the output limit) from an answer. */
+export function stripThinking(text: string): string {
+  return text.replace(/<think>[\s\S]*?<\/think>/g, "").replace(/<think>[\s\S]*$/, "").trim();
+}
+
+/** Reasoning the endpoint returned beside the answer (`reasoning_content` / `reasoning`), and the finish reason. */
+function responseShape(body: string): { reasoning: boolean; finish: string | null } {
+  try {
+    const data = JSON.parse(body) as { choices?: { finish_reason?: unknown; message?: Record<string, unknown> }[] };
+    const choice = data.choices?.[0];
+    const message = choice?.message ?? {};
+    const reasoning = [message.reasoning_content, message.reasoning].some((value) => typeof value === "string" && value.trim() !== "");
+    return { reasoning, finish: typeof choice?.finish_reason === "string" ? choice.finish_reason : null };
+  } catch {
+    return { reasoning: false, finish: null };
+  }
 }
 
 function* runSummarizationRequest(
@@ -765,12 +847,17 @@ function* runSummarizationRequest(
   timeoutMs: number,
   contextWindow: number | null,
   compactInstructions?: string,
+  strict?: { noThinking: boolean },
 ): HostIoSteps<{ summary: string; tokens: number; usage?: UsageTokens }> {
   const adapter = assertChatCapableEndpoint(endpoint, profile.model);
-  const systemPrompt = buildCompactionSystemPrompt(compactInstructions);
+  const systemPrompt = strict ? STRICT_COMPACTION_SYSTEM_PROMPT : buildCompactionSystemPrompt(compactInstructions);
   const effectiveMaxTokens = Math.max(1, Math.min(MAX_COMPACTION_OUTPUT_TOKENS, maxTokens));
-  const inputBudget = computeCompactionInputBudget(contextWindow, systemPrompt, effectiveMaxTokens);
+  const fullBudget = computeCompactionInputBudget(contextWindow, systemPrompt, effectiveMaxTokens);
+  const inputBudget = strict ? Math.max(64, Math.floor(fullBudget / 2)) : fullBudget;
   const userContent = formatTurnsForSummaryBounded(priorSummary, groups, inputBudget);
+  // A summary needs no thinking: a thinking model can spend the whole output budget reasoning and answer nothing.
+  // Thinking is switched off where the endpoint is known to take the switch (configured, or seen reasoning).
+  const noThinking = strict?.noThinking || profile.params?.enable_thinking !== undefined;
   const req = adapter.buildChatRequest!({
     endpoint,
     model: profile.model,
@@ -780,40 +867,206 @@ function* runSummarizationRequest(
     maxTokens: effectiveMaxTokens,
     timeoutMs: Math.max(1, Math.min(MAX_COMPACTION_TIMEOUT_MS, timeoutMs)),
     stream: false,
-    params: { temperature: 0 },
+    params: { temperature: 0, ...(noThinking ? { enable_thinking: false } : {}) },
     key,
   });
+  // The retry after a failure sends its text in the repaired, ASCII-escaped form: a server that could not parse
+  // the first body gets one it can.
+  if (strict) req.body = repairJsonBody(req.body);
 
   let result: FetchResult;
   try {
     result = yield* ioThen(host.io.fetch(req), (reply: FetchResult) => reply);
   } catch (error) {
-    throw new CompactionError(`compaction request failed: ${String(error)}`);
+    throw new SummaryFailure(`compaction request failed: ${String(error)}`, false);
   }
 
   if (result.error || !result.status || result.status < 200 || result.status >= 300) {
-    throw new CompactionError(
+    // A request the server refused as too large or malformed is retried shorter (and repaired); an unreachable
+    // server is not. A host job that was lost before it answered ("job not found": a plugin reload drops the
+    // jobs of the VM it replaces) is tried once more as well.
+    const retryable = result.error
+      ? /^job not found$/i.test(result.error.trim())
+      : result.status === 400 ||
+        result.status === 413 ||
+        result.status === 422 ||
+        malformedBodyRejection(result.status, result.body);
+    throw new SummaryFailure(
       result.error
         ? `compaction failed: ${result.error}`
         : `compaction failed with HTTP ${result.status ?? "unknown"}`,
+      retryable,
     );
   }
 
+  const shape = responseShape(result.body || "");
   let parsed: { turn: ChatTurn; tokens: number; usage?: UsageTokens };
   try {
     parsed = adapter.parseChatResponse!(result.body || "");
   } catch (error) {
-    throw new CompactionError(`compaction response invalid: ${String(error)}`);
+    throw new SummaryFailure(`compaction response invalid: ${String(error)}`, true, shape.reasoning);
   }
 
   if (parsed.turn.toolCalls?.length) {
-    throw new CompactionError("compaction response unexpectedly emitted tool calls");
+    throw new SummaryFailure("compaction response unexpectedly emitted tool calls", true, shape.reasoning, parsed.tokens, parsed.usage);
   }
-  const summary = parsed.turn.content.trim().slice(0, MAX_SUMMARY_CHARS);
+  const raw = parsed.turn.content ?? "";
+  const reasoned = shape.reasoning || raw.includes("<think>");
+  const summary = headUnits(stripThinking(raw), MAX_SUMMARY_CHARS);
   if (!summary) {
-    throw new CompactionError("compaction response returned an empty summary");
+    const why = reasoned
+      ? `only reasoning${shape.finish === "length" ? " before the output limit" : ""}`
+      : shape.finish === "length"
+        ? "nothing before the output limit"
+        : "an empty summary";
+    throw new SummaryFailure(`compaction response returned ${why}`, true, reasoned, parsed.tokens, parsed.usage);
   }
   return { summary, tokens: parsed.tokens, usage: parsed.usage };
+}
+
+const EXTRACT_TEXT_CHARS = 280;
+const EXTRACT_ITEMS = 8;
+const EXTRACT_FILES = 40;
+/** An earlier summary is never cut below a model summary's cap. */
+const EXTRACT_PRIOR_CHARS = MAX_SUMMARY_CHARS;
+const EXTRACT_MAX_CHARS = 8000;
+/** What an extractive summary adds to a kept earlier summary at least (when its budget does not allow more). */
+const EXTRACT_MIN_NEW_TOKENS = 128;
+/** The extractive summary's heading and the earlier summary's label. */
+const EXTRACT_HEAD_TOKENS = 32;
+/** What fallback trimming gives the new facts of its summary at least, where the window has room. */
+const FALLBACK_SUMMARY_MIN_TOKENS = 64;
+const PATH_ARG_KEYS = ["path", "file_path", "filePath", "file", "target", "cwd"];
+
+function oneLine(text: string, chars: number): string {
+  return truncateMiddle(text.replace(/\s+/g, " ").trim(), chars);
+}
+
+/**
+ * A deterministic summary of turns leaving the context, for when the model returns none: the earlier summary,
+ * the user's goals, the assistant's latest conclusions, files touched and commands run, and the open request.
+ */
+export function extractiveSummary(
+  priorSummary: string | undefined,
+  groups: readonly AtomicTurnGroup[],
+  maxTokens = MAX_COMPACTION_OUTPUT_TOKENS,
+): string {
+  const turns = groups.flatMap((group) => group.turns);
+  const asks = turns.filter((turn) => turn.role === "user" && !turn.synthetic && turn.content.trim());
+  const answers = turns.filter((turn) => turn.role === "assistant" && turn.content.trim());
+  const files = new Map<string, Set<string>>();
+  const commands: string[] = [];
+  const failures: string[] = [];
+  const names = new Map<string, string>();
+  for (const turn of turns) {
+    for (const call of turn.toolCalls ?? []) {
+      names.set(call.id, call.name);
+      let args: unknown;
+      try {
+        args = JSON.parse(call.arguments);
+      } catch {
+        continue;
+      }
+      if (!args || typeof args !== "object") continue;
+      const record = args as Record<string, unknown>;
+      for (const key of PATH_ARG_KEYS) {
+        const value = record[key];
+        if (typeof value === "string" && value.trim() && value.length <= 400) {
+          if (!files.has(value)) files.set(value, new Set());
+          files.get(value)!.add(call.name);
+        }
+      }
+      for (const key of ["command", "cmd"]) {
+        const value = record[key];
+        if (typeof value === "string" && value.trim()) commands.push(oneLine(value, 160));
+      }
+    }
+    if (turn.role === "tool" && turn.toolCallId && /^\s*\{\s*"error"/.test(turn.content)) {
+      failures.push(`${names.get(turn.toolCallId) ?? "tool"}: ${oneLine(turn.content, 160)}`);
+    }
+  }
+
+  const parts: string[] = [];
+  if (asks.length) {
+    const picked = asks.length > EXTRACT_ITEMS ? [asks[0], ...asks.slice(-(EXTRACT_ITEMS - 1))] : asks;
+    parts.push(`Goals and requests:\n${picked.map((turn) => `- ${oneLine(turn.content, EXTRACT_TEXT_CHARS)}`).join("\n")}`);
+  }
+  if (answers.length) {
+    parts.push(`Decisions and findings:\n${answers.slice(-EXTRACT_ITEMS).map((turn) => `- ${oneLine(turn.content, EXTRACT_TEXT_CHARS)}`).join("\n")}`);
+  }
+  if (files.size) {
+    const listed = [...files].slice(-EXTRACT_FILES).map(([path, tools]) => `- ${path} (${[...tools].join(", ")})`);
+    parts.push(`Files touched:\n${listed.join("\n")}`);
+  }
+  if (commands.length) parts.push(`Commands run:\n${commands.slice(-EXTRACT_ITEMS).map((command) => `- ${command}`).join("\n")}`);
+  if (failures.length) parts.push(`Failed tool calls:\n${failures.slice(-EXTRACT_ITEMS).map((line) => `- ${line}`).join("\n")}`);
+  const last = asks[asks.length - 1];
+  if (last) parts.push(`Open task (latest request in this span): ${oneLine(last.content, EXTRACT_TEXT_CHARS * 2)}`);
+
+  // The earlier summary stays whole (it is the only record of older turns); the new facts take what the budget
+  // leaves. Only an earlier summary larger than the whole budget is cut.
+  const head = `Extractive summary of ${turns.length} earlier turns (the model returned no summary).`;
+  const prior = priorSummary?.trim();
+  const fixed = prior ? `${head}\n\nEarlier summary:\n${truncateMiddle(prior, EXTRACT_PRIOR_CHARS)}` : head;
+  const room = maxTokens - estimateTextTokens(fixed) - 1;
+  if (!parts.length || room < 8) return clampToTokenBudget(fixed, Math.max(1, maxTokens));
+  return `${fixed}\n\n${clampToTokenBudget(truncateMiddle(parts.join("\n\n"), EXTRACT_MAX_CHARS), room)}`;
+}
+
+/** The size an extractive summary may take in place of a model summary limited to `maxTokens` output tokens. */
+function extractiveBudget(priorSummary: string | undefined, maxTokens: number): number {
+  const limit = Math.max(1, Math.min(MAX_COMPACTION_OUTPUT_TOKENS, maxTokens));
+  // The earlier summary was already in the prompt and is kept whole, so the summary may exceed the limit by it.
+  const prior = priorSummary?.trim();
+  return prior ? Math.max(limit, estimateTextTokens(prior) + EXTRACT_MIN_NEW_TOKENS) : limit;
+}
+
+/**
+ * The summary of `groups` folded into the prior one: the model's, retried once with a strict prompt (and no
+ * thinking when the endpoint reasons) after an unusable answer, then an extractive one. `failure` is set when the
+ * summary is not the model's; a request that reached no answer (server down, refused) keeps throwing. `budget`
+ * is what the run has left (null: unlimited); an unusable answer is paid from it before the retry.
+ */
+export function* summarizeWithFallback(
+  args: Parameters<typeof runSummarizationRequest>,
+  budget: { tokens: number | null; deadline: number | null },
+): HostIoSteps<{ summary: string; tokens: number; usage: UsageTokens[]; failure?: string }> {
+  let first: SummaryFailure;
+  try {
+    const done = yield* runSummarizationRequest(...args);
+    return { summary: done.summary, tokens: done.tokens, usage: done.usage ? [done.usage] : [] };
+  } catch (error) {
+    if (!(error instanceof SummaryFailure)) throw error;
+    first = error;
+  }
+  if (!first.answered) throw first;
+  // The unusable answer was paid for: it counts, and the retry gets only what the budgets have left.
+  let tokens = first.tokens;
+  const usage = first.usage ? [first.usage] : [];
+  const extractive = (failure: string) => ({
+    summary: extractiveSummary(args[3], args[4], extractiveBudget(args[3], args[5])),
+    tokens,
+    usage,
+    failure,
+  });
+  const tokensLeft = budget.tokens === null ? null : budget.tokens - tokens;
+  const msLeft = budget.deadline === null ? args[6] : budget.deadline - host.unixNowMs();
+  if ((tokensLeft !== null && tokensLeft <= 0) || msLeft <= 0) {
+    return extractive(`${first.message}; no ${msLeft <= 0 ? "time" : "tokens"} left for a retry`);
+  }
+  const strictArgs = [...args] as Parameters<typeof runSummarizationRequest>;
+  if (tokensLeft !== null) strictArgs[5] = Math.min(args[5], tokensLeft);
+  strictArgs[6] = Math.min(args[6], msLeft);
+  strictArgs[9] = { noThinking: first.reasoned };
+  try {
+    const done = yield* runSummarizationRequest(...strictArgs);
+    return { summary: done.summary, tokens: tokens + done.tokens, usage: done.usage ? [...usage, done.usage] : usage };
+  } catch (error) {
+    if (!(error instanceof SummaryFailure)) throw error;
+    tokens += error.tokens;
+    if (error.usage) usage.push(error.usage);
+    return extractive(error.answered ? error.message : first.message);
+  }
 }
 
 function elideToolOutput(turn: ChatTurn): { turn: ChatTurn; elided: boolean } {
@@ -873,6 +1126,43 @@ function truncateOversizedTailTools(
   return { turns: candidate, postFull, truncatedCount };
 }
 
+function planManualUnknownWindowPartition(
+  groups: readonly AtomicTurnGroup[],
+  resolved: ResolvedContextSettings,
+): PartitionPlan {
+  const hasPinnedInitial =
+    resolved.pinInitialUserTurn &&
+    groups.length > 0 &&
+    groups[0].turns.length === 1 &&
+    groups[0].turns[0].role === "user";
+  const pinnedInitial = hasPinnedInitial ? groups[0] : null;
+  const rest = hasPinnedInitial ? groups.slice(1) : [...groups];
+  if (!rest.length) {
+    return { pinnedInitial, droppedGroups: [], keptTail: [] };
+  }
+  const mandatoryStart = findMandatoryTailStart(rest);
+  const keepTarget = Math.max(resolved.keepRecentTurns ?? DEFAULT_KEEP_RECENT_TURNS, rest.length - mandatoryStart);
+  let keptStart = Math.max(0, rest.length - keepTarget);
+  if (keptStart > mandatoryStart) keptStart = mandatoryStart;
+  if (keptStart === 0 && mandatoryStart > 0) {
+    keptStart = Math.max(1, Math.ceil(mandatoryStart / 2));
+  }
+  return {
+    pinnedInitial,
+    droppedGroups: rest.slice(0, keptStart),
+    keptTail: rest.slice(keptStart),
+  };
+}
+
+function mergeCompactInstructions(base?: string, extra?: string): string | undefined {
+  const a = base?.trim();
+  const b = extra?.trim();
+  if (!a && !b) return undefined;
+  if (!b) return a;
+  if (!a) return headUnits(b, 4096);
+  return headUnits(`${a}\n${b}`, 4096);
+}
+
 function* applyDeterministicFallbackTrimming(params: {
   history: History;
   groups: readonly AtomicTurnGroup[];
@@ -888,9 +1178,11 @@ function* applyDeterministicFallbackTrimming(params: {
   wireTurns: ChatTurn[];
   estimatedPromptTokens: number;
   systemPromptTokens: number;
+  droppedCount: number;
+  elidedCount: number;
 }> {
   const { history, groups, plan, resolved, promptText, tools, densityScale, reason, onHistoryCommit } = params;
-  const usableWindow = resolved.usableWindow!;
+  const usableWindow = resolved.usableWindow;
   const hasPinnedInitial = plan.pinnedInitial !== null;
   const rest = hasPinnedInitial ? groups.slice(1) : [...groups];
   const mandatoryStart = findMandatoryTailStart(rest);
@@ -910,12 +1202,27 @@ function* applyDeterministicFallbackTrimming(params: {
       : {}),
   };
 
-  // Stage 1: elide bulky older tool outputs while preserving conversation structure, summary, and recent tail.
+  // Stage 1: elide bulky older tool outputs and drop old image parts down to `[image: <path>]` text
+  // while preserving conversation structure, summary, and recent tail.
   let elidedCount = 0;
+  let droppedImagesCount = 0;
   const newlyElidedPerGroup: number[] = [];
+  const pinnedInitialTurns = plan.pinnedInitial
+    ? plan.pinnedInitial.turns.map((turn) => {
+        if (turn.attachments?.length) {
+          droppedImagesCount += turn.attachments.length;
+          return dropTurnImageParts(turn);
+        }
+        return turn;
+      })
+    : [];
   const elidedOlderGroups: AtomicTurnGroup[] = olderBeforeMandatory.map((group) => {
     let groupElided = 0;
     const turns = group.turns.map((turn) => {
+      if (turn.attachments?.length) {
+        droppedImagesCount += turn.attachments.length;
+        return dropTurnImageParts(turn);
+      }
       const res = elideToolOutput(turn);
       if (res.elided) {
         elidedCount++;
@@ -928,7 +1235,7 @@ function* applyDeterministicFallbackTrimming(params: {
   });
 
   const buildCandidateTurns = (dropBefore: number): ChatTurn[] => [
-    ...(plan.pinnedInitial ? plan.pinnedInitial.turns : []),
+    ...pinnedInitialTurns,
     ...elidedOlderGroups.slice(dropBefore).flatMap((g) => g.turns),
     ...mandatoryTail.flatMap((g) => g.turns),
   ];
@@ -944,11 +1251,11 @@ function* applyDeterministicFallbackTrimming(params: {
       : usableWindow;
   const scale = Number.isFinite(densityScale) && densityScale > 1 ? densityScale : 1;
 
-  // Stage 2: if no older tool outputs were elidable or prompt still exceeds target/usableWindow, drop older groups.
-  if (
-    olderBeforeMandatory.length > 0 &&
-    (elidedCount === 0 || Math.ceil(postFull.total * scale) > targetTokens || postFull.total > usableWindow)
-  ) {
+  // Stage 2: if no older tool outputs/images were elidable or prompt still exceeds target/usableWindow, drop older groups.
+  const exceedsTarget = () =>
+    (targetTokens !== null && Math.ceil(postFull.total * scale) > targetTokens) ||
+    (usableWindow !== null && postFull.total > usableWindow);
+  if (olderBeforeMandatory.length > 0 && (elidedCount + droppedImagesCount === 0 || exceedsTarget())) {
     const initialDrop = Math.min(mandatoryStart, plan.droppedGroups.length);
     if (initialDrop > 0) {
       dropEnd = initialDrop;
@@ -956,10 +1263,7 @@ function* applyDeterministicFallbackTrimming(params: {
       candidateTurns = buildCandidateTurns(dropEnd);
       postFull = estimateFullPromptTokens(promptText, buildWireTurns(candidateTurns, resolved, baseCompaction), tools);
     }
-    while (
-      dropEnd < mandatoryStart &&
-      (Math.ceil(postFull.total * scale) > targetTokens || postFull.total > usableWindow)
-    ) {
+    while (dropEnd < mandatoryStart && exceedsTarget()) {
       droppedCount += olderBeforeMandatory[dropEnd].turns.length;
       dropEnd++;
       candidateTurns = buildCandidateTurns(dropEnd);
@@ -967,27 +1271,49 @@ function* applyDeterministicFallbackTrimming(params: {
     }
   }
 
-  // Stage 3: if active tail itself still exceeds usableWindow, middle-truncate oversized tail tool outputs.
-  const tailTrim = truncateOversizedTailTools(candidateTurns, resolved, baseCompaction, promptText, tools, usableWindow);
-  candidateTurns = tailTrim.turns;
-  postFull = tailTrim.postFull;
-  const truncatedTailTools = tailTrim.truncatedCount;
+  // Turns never leave the window without a summary: dropped ones fold into an extractive one. It replaces the
+  // earlier summary (kept whole inside it, already in the prompt) and adds what the target leaves, between 64
+  // tokens and a model summary's size; the tail stage below makes room for it in the window.
+  const droppedGroups = elidedOlderGroups.slice(0, dropEnd);
+  const priorTokens = estimateTextTokens(baseCompaction.summary?.trim() ?? "");
+  const spare = targetTokens === null ? MAX_COMPACTION_OUTPUT_TOKENS : targetTokens - postFull.total;
+  const summaryTokens =
+    priorTokens + EXTRACT_HEAD_TOKENS + Math.min(MAX_COMPACTION_OUTPUT_TOKENS, Math.max(FALLBACK_SUMMARY_MIN_TOKENS, spare));
+  const summarized = (tokens: number): CompactionState =>
+    droppedCount === 0
+      ? baseCompaction
+      : {
+          ...baseCompaction,
+          summary: extractiveSummary(baseCompaction.summary, droppedGroups, tokens),
+          compactedTurnCount: (baseCompaction.compactedTurnCount ?? 0) + droppedCount,
+          compactedAt: now,
+        };
+  let nextCompaction = summarized(summaryTokens);
 
-  if (postFull.total > usableWindow) {
-    throw new ContextWindowError(
-      `context window exceeded after fallback trimming (~${postFull.total} > ${usableWindow})`,
-    );
+  // Stage 3: if active tail itself still exceeds usableWindow, middle-truncate oversized tail tool outputs.
+  let truncatedTailTools = 0;
+  if (usableWindow !== null) {
+    const tailTrim = truncateOversizedTailTools(candidateTurns, resolved, nextCompaction, promptText, tools, usableWindow);
+    candidateTurns = tailTrim.turns;
+    postFull = tailTrim.postFull;
+    truncatedTailTools = tailTrim.truncatedCount;
+
+    // A prompt at the window's limit: the summary's minimum never pushes it over. The summary shrinks by what the
+    // window lacks, at the limit even below the earlier summary's size (the window wins over keeping it whole).
+    let tokens = summaryTokens;
+    for (let attempt = 0; attempt < 4 && droppedCount > 0 && postFull.total > usableWindow && tokens > EXTRACT_HEAD_TOKENS; attempt++) {
+      tokens = Math.max(EXTRACT_HEAD_TOKENS, tokens - (postFull.total - usableWindow) - 8);
+      nextCompaction = summarized(tokens);
+      postFull = estimateFullPromptTokens(promptText, buildWireTurns(candidateTurns, resolved, nextCompaction), tools);
+    }
+
+    if (postFull.total > usableWindow) {
+      throw new ContextWindowError(
+        `context window exceeded after fallback trimming (~${postFull.total} > ${usableWindow})`,
+      );
+    }
   }
 
-  const nextCompaction: CompactionState = {
-    ...baseCompaction,
-    ...(droppedCount > 0
-      ? {
-          evictedTurnCount: (history.compaction?.evictedTurnCount ?? 0) + droppedCount,
-          evictedAt: now,
-        }
-      : {}),
-  };
   const nextWireTurns = buildWireTurns(candidateTurns, resolved, nextCompaction);
   const finalFull = estimateFullPromptTokens(promptText, nextWireTurns, tools);
 
@@ -997,7 +1323,7 @@ function* applyDeterministicFallbackTrimming(params: {
     actions.push(`elided ${keptElidedCount} older tool ${keptElidedCount === 1 ? "output" : "outputs"}`);
   }
   if (droppedCount > 0) {
-    actions.push(`dropped ${droppedCount} older ${droppedCount === 1 ? "turn" : "turns"}`);
+    actions.push(`folded ${droppedCount} older ${droppedCount === 1 ? "turn" : "turns"} into an extractive summary`);
   }
   if (truncatedTailTools > 0) {
     actions.push(
@@ -1037,6 +1363,515 @@ function* applyDeterministicFallbackTrimming(params: {
     wireTurns: nextWireTurns,
     estimatedPromptTokens: finalFull.total,
     systemPromptTokens: finalFull.systemPromptTokens,
+    droppedCount,
+    elidedCount: keptElidedCount,
+  };
+}
+
+function* runCompactModeStep(params: {
+  history: History;
+  endpoint: Endpoint;
+  key: string | null;
+  deadline: number;
+  tokensUsed: number;
+  round: number;
+  completedUsageLimit: number;
+  unlimitedBudgets?: boolean;
+  resolved: ResolvedContextSettings;
+  groups: readonly AtomicTurnGroup[];
+  baseOverheadTokens: number;
+  promptText: string;
+  tools: readonly unknown[];
+  wireTurns: ChatTurn[];
+  estimate: { estimatedPromptTokens: number; systemPromptTokens: number; deltaTokens: number; densityScale: number };
+  manual: boolean;
+  extraInstructions?: string;
+  onHistoryCommit?: (next: History, events: PersistedTimelineEvent[]) => void;
+  onTokensSpent?: (tokens: number) => void;
+}): HostIoSteps<{
+  history: History;
+  wireTurns: ChatTurn[];
+  estimate: { estimatedPromptTokens: number; systemPromptTokens: number; deltaTokens: number; densityScale: number };
+  tokensUsed: number;
+  compacted: boolean;
+  fallbackTrimmed: boolean;
+  compactedTurnCount: number;
+  droppedTurnCount: number;
+  reason?: string;
+}> {
+  const {
+    endpoint,
+    key,
+    deadline,
+    round,
+    completedUsageLimit,
+    unlimitedBudgets,
+    resolved,
+    groups,
+    baseOverheadTokens,
+    promptText,
+    tools,
+    manual,
+    extraInstructions,
+    onHistoryCommit,
+    onTokensSpent,
+  } = params;
+  let history = params.history;
+  let wireTurns = params.wireTurns;
+  let estimate = params.estimate;
+  let tokensUsed = params.tokensUsed;
+
+  const plan =
+    resolved.usableWindow !== null
+      ? planCompactionPartition(groups, resolved, baseOverheadTokens, estimate.densityScale)
+      : planManualUnknownWindowPartition(groups, resolved);
+
+  if (plan.droppedGroups.length > 0) {
+    const remainingTokens = unlimitedBudgets
+      ? resolved.reserveOutputTokens
+      : history.profile.budgets.tokens - tokensUsed;
+    if (!unlimitedBudgets && remainingTokens <= 0) {
+      throw new CompactionError("token budget exhausted before compaction");
+    }
+    const remainingMs = unlimitedBudgets
+      ? history.profile.budgets.deadlineMs
+      : deadline - host.unixNowMs();
+    if (!unlimitedBudgets && remainingMs <= 0) {
+      throw new CompactionError("deadline budget exhausted before compaction");
+    }
+
+    let summarized: { summary: string; tokens: number; usage: UsageTokens[]; failure?: string } | null = null;
+    let compactionFailureReason: string | null = null;
+    try {
+      summarized = yield* summarizeWithFallback(
+        [
+          endpoint,
+          history.profile,
+          key,
+          history.compaction?.summary,
+          plan.droppedGroups,
+          Math.min(remainingTokens, resolved.reserveOutputTokens),
+          remainingMs,
+          resolved.contextWindow,
+          mergeCompactInstructions(resolved.compactInstructions, extraInstructions),
+        ],
+        unlimitedBudgets ? { tokens: null, deadline: null } : { tokens: remainingTokens, deadline },
+      );
+    } catch (error) {
+      // Building, sending or reading the summary request never ends the turn: whatever fails (a URIError on a
+      // malformed text, a host error) falls back to deterministic trimming, which shows a warning row.
+      compactionFailureReason =
+        error instanceof CompactionError
+          ? error.message
+          : `compaction failed: ${error instanceof Error ? error.message : String(error)}`;
+    }
+
+    if (compactionFailureReason !== null || summarized === null) {
+      const trimmed = yield* applyDeterministicFallbackTrimming({
+        history,
+        groups,
+        plan,
+        resolved,
+        promptText,
+        tools,
+        densityScale: estimate.densityScale,
+        reason: compactionFailureReason ?? "compaction failed",
+        onHistoryCommit,
+      });
+      return {
+        history: trimmed.history,
+        wireTurns: trimmed.wireTurns,
+        estimate: {
+          estimatedPromptTokens: trimmed.estimatedPromptTokens,
+          systemPromptTokens: trimmed.systemPromptTokens,
+          deltaTokens: 0,
+          densityScale: 1,
+        },
+        tokensUsed,
+        compacted: true,
+        fallbackTrimmed: true,
+        compactedTurnCount: 0,
+        droppedTurnCount: trimmed.droppedCount,
+      };
+    }
+
+    tokensUsed += summarized.tokens;
+    onTokensSpent?.(summarized.tokens);
+    const updatedUsage = [...(history.usage ?? [])];
+    const usageId = `${history.run}:${round}:compact:${(history.compaction?.epoch ?? 0) + 1}`;
+    summarized.usage.forEach((tokens, attempt) => {
+      updatedUsage.push({
+        response_id: attempt ? `${usageId}:${attempt + 1}` : usageId,
+        timestamp: Math.floor(host.unixNowMs() / 1000),
+        model: history.profile.model,
+        tokens,
+      });
+    });
+    const boundedUsage = updatedUsage.slice(-completedUsageLimit);
+
+    if (!unlimitedBudgets && tokensUsed > history.profile.budgets.tokens) {
+      if (summarized.usage.length) {
+        const withUsage: History = { ...history, usage: boundedUsage };
+        yield* save(withUsage);
+        onHistoryCommit?.(withUsage, []);
+      }
+      throw new CompactionError("token budget exhausted during compaction");
+    }
+
+    const compactedCount = plan.droppedGroups.reduce((acc, g) => acc + g.turns.length, 0);
+    // Compaction drops old image parts down to `[image: <path>]` text on any pinned/older kept turns;
+    // only an active un-answered trailing turn keeps live image attachments.
+    const restAll = plan.pinnedInitial ? groups.slice(1) : [...groups];
+    const mandatoryStartInRest = findMandatoryTailStart(restAll);
+    const mandatoryCount = restAll.length - mandatoryStartInRest;
+    const keptOlderCount = Math.max(0, plan.keptTail.length - mandatoryCount);
+    let nextTurns = [
+      ...(plan.pinnedInitial ? plan.pinnedInitial.turns.map(dropTurnImageParts) : []),
+      ...plan.keptTail.slice(0, keptOlderCount).flatMap((g) => g.turns.map(dropTurnImageParts)),
+      ...plan.keptTail.slice(keptOlderCount).flatMap((g) => g.turns),
+    ];
+    const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
+    const now = host.unixNowMs();
+    const nextCompaction: CompactionState = {
+      mode: "compact",
+      epoch: nextEpoch,
+      summary: summarized.summary,
+      compactedTurnCount: (history.compaction?.compactedTurnCount ?? 0) + compactedCount,
+      compactedAt: now,
+      ...(history.compaction?.evictedTurnCount !== undefined
+        ? { evictedTurnCount: history.compaction.evictedTurnCount, evictedAt: history.compaction.evictedAt }
+        : {}),
+    };
+
+    let nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
+    let postFull = estimateFullPromptTokens(promptText, nextWireTurns, tools);
+    let shortenedTailTools = 0;
+    if (resolved.usableWindow !== null && postFull.total > resolved.usableWindow) {
+      const tailTrim = truncateOversizedTailTools(
+        nextTurns,
+        resolved,
+        nextCompaction,
+        promptText,
+        tools,
+        resolved.usableWindow,
+      );
+      if (tailTrim.truncatedCount > 0 && tailTrim.postFull.total <= resolved.usableWindow) {
+        nextTurns = tailTrim.turns;
+        nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
+        postFull = estimateFullPromptTokens(promptText, nextWireTurns, tools);
+        shortenedTailTools = tailTrim.truncatedCount;
+      }
+    }
+    if (resolved.usableWindow !== null && postFull.total > resolved.usableWindow) {
+      if (summarized.usage.length) {
+        const withUsage: History = { ...history, usage: boundedUsage };
+        yield* save(withUsage);
+        onHistoryCommit?.(withUsage, []);
+      }
+      throw new ContextWindowError(
+        `context window exceeded after compaction (~${postFull.total} > ${resolved.usableWindow})`,
+      );
+    }
+    const nextHistory: History = {
+      ...history,
+      turns: nextTurns,
+      compaction: nextCompaction,
+      occupancy: {
+        usedTokens: postFull.total,
+        windowTokens: resolved.contextWindow,
+        compactionThresholdTokens: resolved.compactionThresholdTokens,
+        mode: "compact",
+        updatedAt: now,
+        atTurnCount: nextTurns.length,
+        compactionEpoch: nextEpoch,
+        measured: false,
+        systemPromptTokens: postFull.systemPromptTokens,
+      },
+      ...(boundedUsage.length ? { usage: boundedUsage } : {}),
+      events: [...(history.events ?? [])],
+    };
+
+    const dividerEvent = allocateEvent(nextHistory, {
+      content: `Context compacted (${compactedCount} turns summarized)`,
+      systemSubtype: "contextCompaction",
+      timelineMarker: { kind: "context_compaction" },
+    });
+    const summaryEvent = allocateEvent(nextHistory, {
+      content: summarized.summary,
+      systemSubtype: "compact_summary",
+    });
+    const committedEvents: PersistedTimelineEvent[] = [dividerEvent, summaryEvent];
+    if (summarized.failure) {
+      committedEvents.push(
+        allocateEvent(nextHistory, {
+          content: `The model returned no usable compaction summary (${summarized.failure}), even on a stricter retry; ${compactedCount} older turns were compacted into an extractive summary (goals, decisions, files, open tasks).`,
+          systemSubtype: "warning",
+        }),
+      );
+    }
+    if (shortenedTailTools > 0) {
+      committedEvents.push(
+        allocateEvent(nextHistory, {
+          content: `Shortened ${shortenedTailTools} oversized recent tool ${shortenedTailTools === 1 ? "output" : "outputs"} after compaction to fit within the context window.`,
+          systemSubtype: "warning",
+        }),
+      );
+    }
+
+    yield* save(nextHistory);
+    onHistoryCommit?.(nextHistory, committedEvents);
+    return {
+      history: nextHistory,
+      wireTurns: nextWireTurns,
+      estimate: {
+        estimatedPromptTokens: postFull.total,
+        systemPromptTokens: postFull.systemPromptTokens,
+        deltaTokens: 0,
+        densityScale: 1,
+      },
+      tokensUsed,
+      compacted: true,
+      fallbackTrimmed: false,
+      compactedTurnCount: compactedCount,
+      droppedTurnCount: 0,
+    };
+  }
+
+  if (resolved.usableWindow !== null && estimate.estimatedPromptTokens > resolved.usableWindow) {
+    const full = estimateFullPromptTokens(promptText, wireTurns, tools);
+    if (full.total > resolved.usableWindow) {
+      const tailTrim = truncateOversizedTailTools(
+        history.turns,
+        resolved,
+        history.compaction,
+        promptText,
+        tools,
+        resolved.usableWindow,
+      );
+      if (tailTrim.truncatedCount > 0 && tailTrim.postFull.total <= resolved.usableWindow) {
+        const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
+        const now = host.unixNowMs();
+        const nextCompaction: CompactionState = {
+          mode: "compact",
+          epoch: nextEpoch,
+          ...(history.compaction?.summary !== undefined ? { summary: history.compaction.summary } : {}),
+          compactedTurnCount: history.compaction?.compactedTurnCount ?? 0,
+          ...(history.compaction?.compactedAt !== undefined ? { compactedAt: history.compaction.compactedAt } : {}),
+          ...(history.compaction?.evictedTurnCount !== undefined
+            ? { evictedTurnCount: history.compaction.evictedTurnCount, evictedAt: history.compaction.evictedAt }
+            : {}),
+        };
+        const nextWireTurns = buildWireTurns(tailTrim.turns, resolved, nextCompaction);
+        const nextFull = estimateFullPromptTokens(promptText, nextWireTurns, tools);
+        const nextHistory: History = {
+          ...history,
+          turns: tailTrim.turns,
+          compaction: nextCompaction,
+          occupancy: {
+            usedTokens: nextFull.total,
+            windowTokens: resolved.contextWindow,
+            compactionThresholdTokens: resolved.compactionThresholdTokens,
+            mode: "compact",
+            updatedAt: now,
+            atTurnCount: tailTrim.turns.length,
+            compactionEpoch: nextEpoch,
+            measured: false,
+            systemPromptTokens: nextFull.systemPromptTokens,
+          },
+          events: [...(history.events ?? [])],
+        };
+        const warningEvent = allocateEvent(nextHistory, {
+          content: `Recent tool outputs exceeded the context window; shortened ${tailTrim.truncatedCount} oversized tool ${tailTrim.truncatedCount === 1 ? "output" : "outputs"} to stay within the window and continue.`,
+          systemSubtype: "warning",
+        });
+        yield* save(nextHistory);
+        onHistoryCommit?.(nextHistory, [warningEvent]);
+        return {
+          history: nextHistory,
+          wireTurns: nextWireTurns,
+          estimate: {
+            estimatedPromptTokens: nextFull.total,
+            systemPromptTokens: nextFull.systemPromptTokens,
+            deltaTokens: 0,
+            densityScale: 1,
+          },
+          tokensUsed,
+          compacted: true,
+          fallbackTrimmed: true,
+          compactedTurnCount: 0,
+          droppedTurnCount: 0,
+        };
+      }
+      throw new ContextWindowError(
+        `context window exceeded with no older completed turns to compact (~${full.total} > ${resolved.usableWindow})`,
+      );
+    }
+    estimate = {
+      estimatedPromptTokens: full.total,
+      systemPromptTokens: full.systemPromptTokens,
+      deltaTokens: 0,
+      densityScale: 1,
+    };
+  }
+
+  return {
+    history,
+    wireTurns,
+    estimate,
+    tokensUsed,
+    compacted: false,
+    fallbackTrimmed: false,
+    compactedTurnCount: 0,
+    droppedTurnCount: 0,
+    ...(manual ? { reason: "nothing older to compact" } : {}),
+  };
+}
+
+/** Runs manual compaction on demand at any occupancy (including 100% / over-window) using the same bounded summarization + trimming fallback. */
+export function* compactContextNow(input: ManualCompactionInput): HostIoSteps<ManualCompactionResult> {
+  const { endpoint, key, deadline, round, completedUsageLimit, unlimitedBudgets, instructions } = input;
+  const history = input.history;
+  const resolved = resolveContextSettings(history.profile, endpoint, input.contextWindow);
+  assertContextConfiguration(resolved);
+
+  const rootWritable = yield* ioValue<boolean>({ op: "projectWriteAllowed", root: history.profile.root });
+  const offeredNames = offeredTools(history.profile, rootWritable);
+  const tools = openAiTools(offeredNames, history.profile);
+  const prompt = composedPrompt(history.profile, offeredNames);
+  const baseOverheadTokens =
+    8 +
+    estimateTextTokens(prompt.text) +
+    estimateToolsTokens(tools) +
+    (resolved.pinnedState
+      ? estimateTurnTokens({ role: "user", content: `[Pinned session state]\n${resolved.pinnedState}` })
+      : 0);
+
+  const wireTurns = buildWireTurns(history.turns, resolved, history.compaction);
+  const estimate = estimateRequestPromptTokens(prompt.text, wireTurns, tools, history);
+  const groups = groupAtomicTurns(history.turns);
+
+  if (groups.some((g) => g.hasUnresolvedToolCalls)) {
+    throw new CompactionError("cannot compact while tool calls are unresolved");
+  }
+  if (!history.turns.length) {
+    return {
+      compacted: false,
+      fallbackTrimmed: false,
+      usedTokens: estimate.estimatedPromptTokens,
+      windowTokens: resolved.contextWindow,
+      compactedTurnCount: 0,
+      droppedTurnCount: 0,
+      reason: "nothing older to compact",
+    };
+  }
+
+  if (resolved.mode === "limited") {
+    const plan = planLimitedWindow(groups, resolved, baseOverheadTokens);
+    const hasPinnedInitial = plan.pinnedInitial !== null;
+    const rest = hasPinnedInitial ? groups.slice(1) : [...groups];
+    const mandatoryStart = findMandatoryTailStart(rest);
+    const droppedGroups =
+      plan.droppedGroups.length > 0
+        ? plan.droppedGroups
+        : mandatoryStart > 0
+          ? rest.slice(0, Math.max(1, Math.ceil(mandatoryStart / 2)))
+          : [];
+    if (!droppedGroups.length) {
+      return {
+        compacted: false,
+        fallbackTrimmed: false,
+        usedTokens: estimate.estimatedPromptTokens,
+        windowTokens: resolved.contextWindow,
+        compactedTurnCount: 0,
+        droppedTurnCount: 0,
+        reason: "nothing older to compact",
+      };
+    }
+    const keptTail = rest.slice(droppedGroups.length);
+    const evictedCount = droppedGroups.reduce((acc, g) => acc + g.turns.length, 0);
+    const nextTurns = [
+      ...(plan.pinnedInitial ? plan.pinnedInitial.turns.map(dropTurnImageParts) : []),
+      ...keptTail.flatMap((g) => g.turns),
+    ];
+    const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
+    const now = host.unixNowMs();
+    const nextCompaction: CompactionState = {
+      mode: "limited",
+      epoch: nextEpoch,
+      compactedTurnCount: history.compaction?.compactedTurnCount ?? 0,
+      evictedTurnCount: (history.compaction?.evictedTurnCount ?? 0) + evictedCount,
+      evictedAt: now,
+    };
+    const nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
+    const postFull = estimateFullPromptTokens(prompt.text, nextWireTurns, tools);
+    if (resolved.usableWindow !== null && postFull.total > resolved.usableWindow) {
+      throw new ContextWindowError(
+        `context window exceeded after eviction (~${postFull.total} > ${resolved.usableWindow})`,
+      );
+    }
+    const nextHistory: History = {
+      ...history,
+      turns: nextTurns,
+      compaction: nextCompaction,
+      occupancy: {
+        usedTokens: postFull.total,
+        windowTokens: resolved.contextWindow,
+        compactionThresholdTokens: null,
+        mode: "limited",
+        updatedAt: now,
+        atTurnCount: nextTurns.length,
+        compactionEpoch: nextEpoch,
+        measured: false,
+        systemPromptTokens: postFull.systemPromptTokens,
+      },
+      events: [...(history.events ?? [])],
+    };
+    const event = allocateEvent(nextHistory, {
+      content: `Context trimmed (${evictedCount} older turns evicted without summarization)`,
+      systemSubtype: "context_epoch_boundary",
+    });
+    yield* save(nextHistory);
+    input.onHistoryCommit?.(nextHistory, [event]);
+    return {
+      compacted: true,
+      fallbackTrimmed: true,
+      usedTokens: postFull.total,
+      windowTokens: resolved.contextWindow,
+      compactedTurnCount: 0,
+      droppedTurnCount: evictedCount,
+    };
+  }
+
+  const out = yield* runCompactModeStep({
+    history,
+    endpoint,
+    key,
+    deadline,
+    tokensUsed: input.tokensUsed,
+    round,
+    completedUsageLimit,
+    unlimitedBudgets,
+    resolved,
+    groups,
+    baseOverheadTokens,
+    promptText: prompt.text,
+    tools,
+    wireTurns,
+    estimate,
+    manual: true,
+    extraInstructions: instructions,
+    onHistoryCommit: input.onHistoryCommit,
+    onTokensSpent: input.onTokensSpent,
+  });
+
+  return {
+    compacted: out.compacted,
+    fallbackTrimmed: out.fallbackTrimmed,
+    usedTokens: out.estimate.estimatedPromptTokens,
+    windowTokens: resolved.contextWindow,
+    compactedTurnCount: out.compactedTurnCount,
+    droppedTurnCount: out.droppedTurnCount,
+    ...(out.reason ? { reason: out.reason } : {}),
   };
 }
 
@@ -1070,7 +1905,7 @@ export function* prepareContextForRequest(
     if (plan.droppedGroups.length > 0) {
       const evictedCount = plan.droppedGroups.reduce((acc, g) => acc + g.turns.length, 0);
       const nextTurns = [
-        ...(plan.pinnedInitial ? plan.pinnedInitial.turns : []),
+        ...(plan.pinnedInitial ? plan.pinnedInitial.turns.map(dropTurnImageParts) : []),
         ...plan.keptTail.flatMap((g) => g.turns),
       ];
       const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
@@ -1136,259 +1971,38 @@ export function* prepareContextForRequest(
       };
     }
   } else if (
-    resolved.contextWindow !== null &&
-    resolved.compactionThresholdTokens !== null &&
     !groups.some((g) => g.hasUnresolvedToolCalls) &&
-    (estimate.estimatedPromptTokens >= resolved.compactionThresholdTokens ||
-      estimate.estimatedPromptTokens + resolved.reserveOutputTokens > resolved.contextWindow)
+    (Boolean(input.forceCompact) ||
+      (resolved.contextWindow !== null &&
+        resolved.compactionThresholdTokens !== null &&
+        (estimate.estimatedPromptTokens >= resolved.compactionThresholdTokens ||
+          estimate.estimatedPromptTokens + resolved.reserveOutputTokens > resolved.contextWindow)))
   ) {
-    const plan = planCompactionPartition(groups, resolved, baseOverheadTokens, estimate.densityScale);
-    if (plan.droppedGroups.length > 0) {
-      const remainingTokens = input.unlimitedBudgets
-        ? resolved.reserveOutputTokens
-        : history.profile.budgets.tokens - tokensUsed;
-      if (!input.unlimitedBudgets && remainingTokens <= 0) {
-        throw new CompactionError("token budget exhausted before compaction");
-      }
-      const remainingMs = input.unlimitedBudgets
-        ? history.profile.budgets.deadlineMs
-        : deadline - host.unixNowMs();
-      if (!input.unlimitedBudgets && remainingMs <= 0) {
-        throw new CompactionError("deadline budget exhausted before compaction");
-      }
-
-      let summarized: { summary: string; tokens: number; usage?: UsageTokens } | null = null;
-      let compactionFailureReason: string | null = null;
-      try {
-        summarized = yield* runSummarizationRequest(
-          endpoint,
-          history.profile,
-          key,
-          history.compaction?.summary,
-          plan.droppedGroups,
-          Math.min(remainingTokens, resolved.reserveOutputTokens),
-          remainingMs,
-          resolved.contextWindow,
-          resolved.compactInstructions,
-        );
-      } catch (error) {
-        if (error instanceof CompactionError) {
-          compactionFailureReason = error.message;
-        } else {
-          throw error;
-        }
-      }
-
-      if (compactionFailureReason !== null || summarized === null) {
-        const trimmed = yield* applyDeterministicFallbackTrimming({
-          history,
-          groups,
-          plan,
-          resolved,
-          promptText: prompt.text,
-          tools,
-          densityScale: estimate.densityScale,
-          reason: compactionFailureReason ?? "compaction failed",
-          onHistoryCommit: input.onHistoryCommit,
-        });
-        history = trimmed.history;
-        wireTurns = trimmed.wireTurns;
-        estimate = {
-          estimatedPromptTokens: trimmed.estimatedPromptTokens,
-          systemPromptTokens: trimmed.systemPromptTokens,
-          deltaTokens: 0,
-          densityScale: 1,
-        };
-      } else {
-        tokensUsed += summarized.tokens;
-        input.onTokensSpent?.(summarized.tokens);
-        const updatedUsage = [...(history.usage ?? [])];
-        if (summarized.usage) {
-          updatedUsage.push({
-            response_id: `${history.run}:${round}:compact`,
-            timestamp: Math.floor(host.unixNowMs() / 1000),
-            model: history.profile.model,
-            tokens: summarized.usage,
-          });
-        }
-        const boundedUsage = updatedUsage.slice(-completedUsageLimit);
-
-        if (!input.unlimitedBudgets && tokensUsed > history.profile.budgets.tokens) {
-          if (summarized.usage) {
-            const withUsage: History = { ...history, usage: boundedUsage };
-            yield* save(withUsage);
-            input.onHistoryCommit?.(withUsage, []);
-          }
-          throw new CompactionError("token budget exhausted during compaction");
-        }
-
-        const compactedCount = plan.droppedGroups.reduce((acc, g) => acc + g.turns.length, 0);
-        let nextTurns = [
-          ...(plan.pinnedInitial ? plan.pinnedInitial.turns : []),
-          ...plan.keptTail.flatMap((g) => g.turns),
-        ];
-        const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
-        const now = host.unixNowMs();
-        const nextCompaction: CompactionState = {
-          mode: "compact",
-          epoch: nextEpoch,
-          summary: summarized.summary,
-          compactedTurnCount: (history.compaction?.compactedTurnCount ?? 0) + compactedCount,
-          compactedAt: now,
-          ...(history.compaction?.evictedTurnCount !== undefined
-            ? { evictedTurnCount: history.compaction.evictedTurnCount, evictedAt: history.compaction.evictedAt }
-            : {}),
-        };
-
-        let nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
-        let postFull = estimateFullPromptTokens(prompt.text, nextWireTurns, tools);
-        let shortenedTailTools = 0;
-        if (postFull.total > resolved.usableWindow!) {
-          const tailTrim = truncateOversizedTailTools(
-            nextTurns,
-            resolved,
-            nextCompaction,
-            prompt.text,
-            tools,
-            resolved.usableWindow!,
-          );
-          if (tailTrim.truncatedCount > 0 && tailTrim.postFull.total <= resolved.usableWindow!) {
-            nextTurns = tailTrim.turns;
-            nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
-            postFull = estimateFullPromptTokens(prompt.text, nextWireTurns, tools);
-            shortenedTailTools = tailTrim.truncatedCount;
-          }
-        }
-        if (postFull.total > resolved.usableWindow!) {
-          if (summarized.usage) {
-            const withUsage: History = { ...history, usage: boundedUsage };
-            yield* save(withUsage);
-            input.onHistoryCommit?.(withUsage, []);
-          }
-          throw new ContextWindowError(
-            `context window exceeded after compaction (~${postFull.total} > ${resolved.usableWindow})`,
-          );
-        }
-        const nextHistory: History = {
-          ...history,
-          turns: nextTurns,
-          compaction: nextCompaction,
-          occupancy: {
-            usedTokens: postFull.total,
-            windowTokens: resolved.contextWindow,
-            compactionThresholdTokens: resolved.compactionThresholdTokens,
-            mode: "compact",
-            updatedAt: now,
-            atTurnCount: nextTurns.length,
-            compactionEpoch: nextEpoch,
-            measured: false,
-            systemPromptTokens: postFull.systemPromptTokens,
-          },
-          ...(boundedUsage.length ? { usage: boundedUsage } : {}),
-          events: [...(history.events ?? [])],
-        };
-
-        const dividerEvent = allocateEvent(nextHistory, {
-          content: `Context compacted (${compactedCount} turns summarized)`,
-          systemSubtype: "contextCompaction",
-          timelineMarker: { kind: "context_compaction" },
-        });
-        const summaryEvent = allocateEvent(nextHistory, {
-          content: summarized.summary,
-          systemSubtype: "compact_summary",
-        });
-        const committedEvents: PersistedTimelineEvent[] = [dividerEvent, summaryEvent];
-        if (shortenedTailTools > 0) {
-          committedEvents.push(
-            allocateEvent(nextHistory, {
-              content: `Shortened ${shortenedTailTools} oversized recent tool ${shortenedTailTools === 1 ? "output" : "outputs"} after compaction to fit within the context window.`,
-              systemSubtype: "warning",
-            }),
-          );
-        }
-
-        yield* save(nextHistory);
-        history = nextHistory;
-        input.onHistoryCommit?.(nextHistory, committedEvents);
-        wireTurns = nextWireTurns;
-        estimate = {
-          estimatedPromptTokens: postFull.total,
-          systemPromptTokens: postFull.systemPromptTokens,
-          deltaTokens: 0,
-          densityScale: 1,
-        };
-      }
-    } else if (estimate.estimatedPromptTokens > resolved.usableWindow!) {
-      const full = estimateFullPromptTokens(prompt.text, wireTurns, tools);
-      if (full.total > resolved.usableWindow!) {
-        const tailTrim = truncateOversizedTailTools(
-          history.turns,
-          resolved,
-          history.compaction,
-          prompt.text,
-          tools,
-          resolved.usableWindow!,
-        );
-        if (tailTrim.truncatedCount > 0 && tailTrim.postFull.total <= resolved.usableWindow!) {
-          const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
-          const now = host.unixNowMs();
-          const nextCompaction: CompactionState = {
-            mode: "compact",
-            epoch: nextEpoch,
-            ...(history.compaction?.summary !== undefined ? { summary: history.compaction.summary } : {}),
-            compactedTurnCount: history.compaction?.compactedTurnCount ?? 0,
-            ...(history.compaction?.compactedAt !== undefined ? { compactedAt: history.compaction.compactedAt } : {}),
-            ...(history.compaction?.evictedTurnCount !== undefined
-              ? { evictedTurnCount: history.compaction.evictedTurnCount, evictedAt: history.compaction.evictedAt }
-              : {}),
-          };
-          const nextWireTurns = buildWireTurns(tailTrim.turns, resolved, nextCompaction);
-          const nextFull = estimateFullPromptTokens(prompt.text, nextWireTurns, tools);
-          const nextHistory: History = {
-            ...history,
-            turns: tailTrim.turns,
-            compaction: nextCompaction,
-            occupancy: {
-              usedTokens: nextFull.total,
-              windowTokens: resolved.contextWindow,
-              compactionThresholdTokens: resolved.compactionThresholdTokens,
-              mode: "compact",
-              updatedAt: now,
-              atTurnCount: tailTrim.turns.length,
-              compactionEpoch: nextEpoch,
-              measured: false,
-              systemPromptTokens: nextFull.systemPromptTokens,
-            },
-            events: [...(history.events ?? [])],
-          };
-          const warningEvent = allocateEvent(nextHistory, {
-            content: `Recent tool outputs exceeded the context window; shortened ${tailTrim.truncatedCount} oversized tool ${tailTrim.truncatedCount === 1 ? "output" : "outputs"} to stay within the window and continue.`,
-            systemSubtype: "warning",
-          });
-          yield* save(nextHistory);
-          history = nextHistory;
-          input.onHistoryCommit?.(nextHistory, [warningEvent]);
-          wireTurns = nextWireTurns;
-          estimate = {
-            estimatedPromptTokens: nextFull.total,
-            systemPromptTokens: nextFull.systemPromptTokens,
-            deltaTokens: 0,
-            densityScale: 1,
-          };
-        } else {
-          throw new ContextWindowError(
-            `context window exceeded with no older completed turns to compact (~${full.total} > ${resolved.usableWindow})`,
-          );
-        }
-      } else {
-        estimate = {
-          estimatedPromptTokens: full.total,
-          systemPromptTokens: full.systemPromptTokens,
-          deltaTokens: 0,
-          densityScale: 1,
-        };
-      }
-    }
+    const out = yield* runCompactModeStep({
+      history,
+      endpoint,
+      key,
+      deadline,
+      tokensUsed,
+      round,
+      completedUsageLimit,
+      unlimitedBudgets: input.unlimitedBudgets,
+      resolved,
+      groups,
+      baseOverheadTokens,
+      promptText: prompt.text,
+      tools,
+      wireTurns,
+      estimate,
+      manual: Boolean(input.forceCompact),
+      extraInstructions: input.forceCompact?.instructions,
+      onHistoryCommit: input.onHistoryCommit,
+      onTokensSpent: input.onTokensSpent,
+    });
+    history = out.history;
+    wireTurns = out.wireTurns;
+    estimate = out.estimate;
+    tokensUsed = out.tokensUsed;
   }
 
   const remainingRunBudget = input.unlimitedBudgets

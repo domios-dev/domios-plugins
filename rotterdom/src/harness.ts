@@ -1,32 +1,48 @@
-import { ioValue, type ChatBackendCloseReceipt, type ChatSessionInfo, type ChatTimelineMarker, type HostIoResult, type HostIoSteps, type NormalizedChatMessage } from "@codeterm/plugin-sdk";
-import type { ChatTurn, Endpoint, NativeToolCall, Profile } from "./types";
+import { ioValue, type ChatAttachment, type ChatBackendCloseReceipt, type ChatSessionInfo, type ChatTimelineMarker, type HostIoResult, type HostIoSteps, type NormalizedChatMessage } from "@codeterm/plugin-sdk";
+import type { ChatTurn, Endpoint, ImageAttachmentRef, IncomingImageAttachment, NativeToolCall, Profile } from "./types";
 import { CompletionStream } from "./stream";
-import { partialJsonObject } from "./toolwire";
+import { headUnits, malformedBodyRejection, repairJsonBody, tailUnits } from "./textCut";
+
+/** How much of an error answer's body is read to classify it. */
+const REJECTION_BODY_CHARS = 4096;
+import { newPartialJsonScan, partialJsonObject, scanPartialJson, type PartialJsonScan } from "./toolwire";
+import {
+  formatImagePlaceholder,
+  isImageAttachment,
+  prepareIncomingImages,
+  type ImageDataCache,
+} from "./images";
 import {
   CallLedgerLimitError,
   appendPersistedEvent,
   createHistory,
   forget,
-  load,
+  loadSession,
+  observeCommits,
+  readTranscriptPage,
   save,
   type History,
   type PersistedTimelineEvent,
+  type TranscriptRecord,
 } from "./history";
 import { withPromptSettings, type PromptSettings } from "./prompt";
-import { assertModelChatCapable, isModelDeclaredOnEndpoint } from "./catalog";
+import { assertModelChatCapable, isModelDeclaredOnEndpoint, resolveModelVision } from "./catalog";
 import {
   indexPluginVerbs,
   parseExternalToolRef,
   validateSpecializationContext,
 } from "./specializations";
 import { assertChatCapableEndpoint } from "./providers";
+import { endpointKey } from "./adapters";
 import {
   CompactionError,
   ContextWindowError,
   assertContextConfiguration,
   buildTurnContext,
+  compactContextNow,
   resolveContextSettings,
   resolveEffectiveContextWindow,
+  type ChatBackendCompactReceipt,
 } from "./context";
 import {
   COMPLETED_USAGE_LIMIT,
@@ -49,17 +65,50 @@ import * as inbound from "./inbound";
 
 interface Session extends LoopState, inbound.BoundarySession {
   allEndpoints?: Endpoint[];
+  imageCache: ImageDataCache;
   rows: NormalizedChatMessage[];
   revisions: number[];
   revision: number;
   done: boolean;
-  request?: { job: string; stream: CompletionStream; scope: string; maxOutputTokens: number; startedAt: number; firstTokenAt?: number; row?: number; rowSeq?: number; thinkingRow?: number; provisional?: Record<number, string> };
+  request?: { job: string; stream: CompletionStream; scope: string; maxOutputTokens: number; startedAt: number; firstTokenAt?: number; row?: number; rowSeq?: number; thinkingRow?: number; provisional?: Record<number, string>; presented?: Record<number, CallPreview>; shown?: StreamShown;
+    /** The error answer read so far (status, bounded body) when the server refused the request. */
+    rejected?: { status: number; body: string };
+    /** Whether this request is the repaired retry of one the server could not parse. */
+    repaired?: boolean };
+  /** Rows older than this transcript ordinal are not in `rows` (restored or trimmed); `historyPage` serves them. */
+  pageFloor?: number;
+  /** Transcript ordinal of the record behind each persisted row in `rows`, by row id (set as records commit). */
+  rowTx: Map<string, number>;
   genTokens?: number;
   genMs?: number;
   calls: NativeToolCall[];
   execution?: { job: string; call: NativeToolCall; domios: boolean; live?: string };
   candidate?: { callId: string; resultId: string };
 }
+
+/**
+ * Live preview state of one streaming tool call. Its arguments only grow, so the JSON scan advances over the new
+ * characters alone; the full parse and diff (linear in the arguments) re-run only on a growth or time step.
+ */
+/** How much of the streamed answer and thinking their rows show, and when they last re-rendered. */
+interface StreamShown {
+  reasoning: { len: number; at: number };
+  content: { len: number; at: number };
+}
+
+interface CallPreview {
+  len: number;
+  scan: PartialJsonScan;
+  shownLen: number;
+  shownAt: number;
+}
+
+/** Arguments up to this size refresh their preview on every poll. */
+const PREVIEW_EVERY_POLL_CHARS = 4096;
+/** Larger arguments refresh once they grew by this factor (total preview work stays linear in their size)... */
+const PREVIEW_GROWTH = 1.125;
+/** ...or after this many milliseconds per character (64 KiB of arguments: at least every 2 s). */
+const PREVIEW_MS_PER_CHAR = 1 / 32;
 
 const sessions = new Map<string, Session>();
 
@@ -123,7 +172,7 @@ function toolPresentation(
     const desc = typeof obj?.description === "string" && obj.description.trim()
       ? obj.description.trim()
       : typeof obj?.command === "string" && obj.command.trim()
-        ? obj.command.trim().slice(0, 120)
+        ? headUnits(obj.command.trim(), 120)
         : undefined;
     return { toolKind: "command", ...(desc ? { toolDescription: desc, toolTitle: desc } : {}) };
   }
@@ -217,7 +266,7 @@ function liveOutput(s: Session, pending: NonNullable<Session["execution"]>, poll
   if (!chunk && !clear) return;
   const before = pending.live ?? "";
   const grown = chunk.startsWith(before) ? chunk : before + chunk;
-  pending.live = grown.length > LIVE_OUTPUT_CHARS ? grown.slice(-LIVE_OUTPUT_CHARS) : grown;
+  pending.live = grown.length > LIVE_OUTPUT_CHARS ? tailUnits(grown, LIVE_OUTPUT_CHARS) : grown;
   if (pending.live === before && !clear) return;
   for (let i = s.rows.length - 1; i >= 0; i--) {
     const entry = s.rows[i];
@@ -232,14 +281,48 @@ function liveOutput(s: Session, pending: NonNullable<Session["execution"]>, poll
 
 const MAX_IN_MEMORY_ROWS = 2000;
 
+/** Records the ordinals of committed transcript records against the rows they show (row ids are source ids). */
+function noteCommitted(s: Session, stamps: readonly (readonly [{ tx?: number }, number])[]): void {
+  for (const [target, tx] of stamps) {
+    const entry = target as Partial<ChatTurn> & Partial<PersistedTimelineEvent>;
+    if (entry.role === undefined) {
+      if (entry.id !== undefined) s.rowTx.set(entry.id, tx);
+      continue;
+    }
+    if (entry.sourceId !== undefined) s.rowTx.set(entry.sourceId, tx);
+    for (const call of entry.toolCalls ?? []) if (call.sourceId !== undefined) s.rowTx.set(call.sourceId, tx);
+  }
+}
+
 function trimRowsInMemory(s: Session): void {
   if (s.rows.length <= MAX_IN_MEMORY_ROWS) return;
   const drop = s.rows.length - MAX_IN_MEMORY_ROWS;
+  let dropped: number | undefined;
+  for (let i = 0; i < drop; i++) {
+    const tx = s.rowTx.get(s.rows[i].id);
+    s.rowTx.delete(s.rows[i].id);
+    if (tx !== undefined) dropped = Math.max(dropped ?? 0, tx);
+  }
   s.rows.splice(0, drop);
   s.revisions.splice(0, drop);
   if (s.request?.row !== undefined) {
     s.request.row = s.request.row >= drop ? s.request.row - drop : undefined;
   }
+  if (s.request?.thinkingRow !== undefined) {
+    s.request.thinkingRow = s.request.thinkingRow >= drop ? s.request.thinkingRow - drop : undefined;
+  }
+  if (dropped === undefined) return;
+  // Trimmed rows stay reachable through historyPage: the floor rises to the oldest record still held. A record
+  // whose rows were split by the trim is served whole by the page (its rows keep their ids).
+  let floor = dropped + 1;
+  for (const entry of s.rows) {
+    const tx = s.rowTx.get(entry.id);
+    if (tx !== undefined) {
+      floor = tx > dropped ? tx : dropped + 1;
+      break;
+    }
+  }
+  s.pageFloor = Math.max(s.pageFloor ?? 0, floor);
 }
 
 function addRow(
@@ -267,6 +350,7 @@ function addRow(
     toolExitCode?: number;
     toolStatus?: string;
     toolInterrupted?: boolean;
+    attachments?: ChatAttachment[];
   } = {},
 ): { id: string; seq: number } {
   const seq = extra.seq ?? (s.history.nextRow ?? 0);
@@ -323,69 +407,165 @@ function emitWarningEvent(s: Session, content: string): void {
   });
 }
 
-function restoredRows(s: Session): void {
-  type RestoreItem =
-    | { kind: "turn"; seq: number; order: number; turn: ChatTurn }
-    | { kind: "event"; seq: number; order: number; event: PersistedTimelineEvent };
+function toRowAttachments(refs?: readonly ImageAttachmentRef[]): ChatAttachment[] | undefined {
+  if (!refs?.length) return undefined;
+  return refs.map((ref) => ({
+    id: ref.id,
+    mimeType: ref.mimeType,
+    ...(ref.path ? { path: ref.path } : {}),
+    ...(ref.url ? { url: ref.url } : {}),
+  }));
+}
 
-  const items: RestoreItem[] = [];
-  let maxSeq = (s.history.nextRow ?? 0) - 1;
-  const events = s.history.events ?? [];
+type RowExtra = NonNullable<Parameters<typeof addRow>[3]>;
 
-  for (const turn of s.history.turns) {
-    if (turn.rowSeq !== undefined && turn.rowSeq > maxSeq) maxSeq = turn.rowSeq;
+/**
+ * Emits the rows of transcript records in row order (seq, then record order); a turn without a row seq gets
+ * the next one above `maxSeq`. `emit` returns the row id it used. Returns the highest seq seen or assigned.
+ */
+function emitRecordRows(
+  records: readonly TranscriptRecord[],
+  maxSeqStart: number,
+  emit: (type: string, content: string, extra: RowExtra, record: TranscriptRecord, index: number) => string,
+): number {
+  let maxSeq = maxSeqStart;
+  for (const record of records) {
+    const seq = record.event ? record.event.seq : record.turn!.rowSeq;
+    if (seq !== undefined && seq > maxSeq) maxSeq = seq;
   }
-  for (const event of events) {
-    if (event.seq > maxSeq) maxSeq = event.seq;
-  }
-
-  for (let i = 0; i < s.history.turns.length; i++) {
-    const turn = s.history.turns[i];
-    const seq = turn.rowSeq !== undefined ? turn.rowSeq : ++maxSeq;
-    items.push({ kind: "turn", seq, order: i, turn });
-  }
-  for (let j = 0; j < events.length; j++) {
-    const event = events[j];
-    items.push({ kind: "event", seq: event.seq, order: s.history.turns.length + j, event });
-  }
-
+  const items = records.map((record, order) => ({
+    record,
+    order,
+    seq: record.event ? record.event.seq : record.turn!.rowSeq !== undefined ? record.turn!.rowSeq : ++maxSeq,
+  }));
   items.sort((a, b) => a.seq - b.seq || a.order - b.order);
-
-  for (const item of items) {
-    if (item.kind === "event") {
-      const event = item.event;
-      addRow(s, event.type, event.content, {
+  for (const { record, seq } of items) {
+    if (record.event) {
+      const event = record.event;
+      emit(event.type, event.content, {
         id: event.id,
-        seq: event.seq,
+        seq,
         systemSubtype: event.systemSubtype,
         ...(event.timelineMarker ? { timelineMarker: event.timelineMarker } : {}),
-      });
+      }, record, 0);
       continue;
     }
-    const turn = item.turn;
+    const turn = record.turn!;
     if (turn.synthetic) continue;
-    const replyId = row(s, turn.role === "tool" ? "tool_result" : turn.role, turn.content, {
-      id: turn.sourceId ?? `${s.history.id}-${s.rows.length}`,
-      seq: item.seq,
+    const rowAttachments = turn.role === "user" ? toRowAttachments(turn.attachments) : undefined;
+    const replyId = emit(turn.role === "tool" ? "tool_result" : turn.role, turn.content, {
+      ...(turn.sourceId !== undefined ? { id: turn.sourceId } : {}),
+      seq,
       toolId: turn.toolCallId,
       ...(turn.role === "tool" ? { toolResult: turn.content } : {}),
-    });
-    for (const c of turn.toolCalls || []) {
-      const parsedInput = JSON.parse(c.arguments);
-      row(s, "tool_call", c.arguments, {
-        id: c.sourceId ?? `${s.history.id}-${s.rows.length}`,
-        seq: item.seq,
+      ...(rowAttachments ? { attachments: rowAttachments } : {}),
+    }, record, 0);
+    (turn.toolCalls || []).forEach((c, i) => {
+      let parsedInput: unknown;
+      try {
+        parsedInput = JSON.parse(c.arguments);
+      } catch {
+        parsedInput = undefined;
+      }
+      emit("tool_call", c.arguments, {
+        ...(c.sourceId !== undefined ? { id: c.sourceId } : {}),
+        seq,
         toolId: c.id,
         toolName: c.name,
         toolArgs: c.arguments,
         toolInput: parsedInput,
         ...toolPresentation(c.name, parsedInput),
         replyId,
-      });
-    }
+      }, record, i + 1);
+    });
   }
+  return maxSeq;
+}
 
+/**
+ * Id of a row whose record has no source id (rows from logs before source ids): its record's ordinal and its
+ * place among the record's rows, the same whether the row is restored or paged in.
+ */
+function stableRowId(sessionId: string, record: TranscriptRecord, index: number, seq: number | undefined): string {
+  const tx = (record.turn ?? record.event)!.tx;
+  return tx !== undefined ? `${sessionId}-tx${tx}-${index}` : `${sessionId}-s${seq ?? 0}-${index}`;
+}
+
+/** When each record was written, for its rows: its own stored time, else the next later one's, else now. */
+function recordTimes(records: readonly TranscriptRecord[]): Map<TranscriptRecord, string> {
+  const times = new Map<TranscriptRecord, string>();
+  let next = host.unixNowMs();
+  for (let i = records.length - 1; i >= 0; i--) {
+    const at = records[i].at;
+    if (at !== undefined && at <= next) next = at;
+    times.set(records[i], new Date(next).toISOString());
+  }
+  return times;
+}
+
+/** The reopened session's rows: the newest transcript records, read from the log tail (the UI's first page). */
+function restoredRows(s: Session, records: readonly TranscriptRecord[]): void {
+  const seen = new Set<string>();
+  const times = recordTimes(records);
+  const maxSeq = emitRecordRows(records, (s.history.nextRow ?? 0) - 1, (type, content, extra, record, index) => {
+    const id = extra.id ?? stableRowId(s.history.id, record, index, extra.seq);
+    if (seen.has(id)) return id;
+    seen.add(id);
+    row(s, type, content, { ...extra, id, timestamp: times.get(record) });
+    const source = record.turn ?? record.event!;
+    if (source.tx !== undefined) s.rowTx.set(id, source.tx);
+    else if (record.turn) {
+      // Not persisted yet (a recovered result): the row id becomes its source id, so it is kept on save.
+      if (index === 0) record.turn.sourceId = id;
+      else record.turn.toolCalls![index - 1].sourceId = id;
+    }
+    return id;
+  });
+  const oldest = records.length ? (records[0].turn ?? records[0].event)!.tx : undefined;
+  if (oldest !== undefined) s.pageFloor = oldest;
   s.history.nextRow = Math.max(s.history.nextRow ?? 0, maxSeq + 1);
+}
+
+/** A historyPage cursor: the ordinal to page below, bound to the log generation it came from. */
+const PAGE_CURSOR = /^([0-9]{1,15})\.([A-Za-z0-9-]{1,64})$/;
+
+/**
+ * Older transcript rows, read on demand from the log (host contract `historyPage`): up to `limit` rows strictly
+ * older than `cursor` (null: older than the rows `poll` holds), oldest first, never splitting one record's rows.
+ * The returned cursor pages further back; null means the transcript starts here. A cursor from another session
+ * or log generation, or past the log's end, is refused.
+ */
+export function* historyPage(
+  id: string,
+  cursor?: string | null,
+  limit?: number,
+): HostIoSteps<{ messages: NormalizedChatMessage[]; cursor: string | null }> {
+  const s = session(id);
+  const max = typeof limit === "number" && Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : 50;
+  let before: number | undefined;
+  let gen: string | undefined;
+  if (cursor === null || cursor === undefined) before = s.pageFloor;
+  else {
+    const parsed = typeof cursor === "string" ? PAGE_CURSOR.exec(cursor) : null;
+    if (!parsed) throw new Error("invalid cursor");
+    before = Number(parsed[1]);
+    gen = parsed[2];
+  }
+  if (before === undefined || (gen === undefined && before <= 0)) return { messages: [], cursor: null };
+  const page = yield* readTranscriptPage(id, before, max, gen);
+  const messages: NormalizedChatMessage[] = [];
+  const seen = new Set<string>();
+  const times = recordTimes(page.records);
+  emitRecordRows(page.records, -1, (type, content, extra, record, index) => {
+    const { seq, ...rest } = extra;
+    const rowId = rest.id ?? stableRowId(s.history.id, record, index, seq);
+    if (!seen.has(rowId)) {
+      seen.add(rowId);
+      messages.push({ ...rest, id: rowId, type, content, timestamp: times.get(record)! } as NormalizedChatMessage);
+    }
+    return rowId;
+  });
+  return { messages, cursor: page.cursor === null ? null : `${page.cursor}.${page.gen}` };
 }
 
 function session(id: string): Session {
@@ -407,7 +587,8 @@ export function* open(
   assertChatCapableEndpoint(endpoint, profile.model);
   assertModelChatCapable(endpoint, profile.model);
 
-  const old = resume ? (yield* load(id)) : null;
+  const loaded = resume ? (yield* loadSession(id)) : null;
+  const old = loaded?.history ?? null;
   if (resume === true && !old) throw new Error("persisted session not found");
   if (old && (old.profile.id !== profile.id || old.profile.root !== profile.root)) {
     throw new Error("resume profile or root changed");
@@ -503,9 +684,11 @@ export function* open(
   const s: Session = {
     history,
     allEndpoints,
+    imageCache: new Map(),
     rows: [],
     revisions: [],
     revision: 0,
+    rowTx: new Map(),
     endpoint,
     contextWindow,
     deadline: 0,
@@ -520,7 +703,7 @@ export function* open(
       emitCommittedEvents(s, events);
     },
   };
-  restoredRows(s);
+  restoredRows(s, loaded?.records ?? []);
   if (ownTab && history.inbound?.ready) {
     const ready = { ...history.inbound.ready, bindingNonce: ownTab.bindingNonce };
     history.inbound.ready = ready;
@@ -532,6 +715,9 @@ export function* open(
     s.tokens = saved.tokens;
     s.deadline = saved.deadline;
   }
+  // The loaded log becomes the save base; without one, the save adopts or starts the log itself.
+  loaded?.adopt();
+  observeCommits(id, (stamps) => noteCommitted(s, stamps));
   yield* save(history);
   sessions.set(id, s);
   return id;
@@ -557,6 +743,14 @@ function abandonProvisional(s: Session, provisional: Record<number, string> | un
 }
 
 function* stop(s: Session, reason: string, systemRow = false): HostIoSteps<void> {
+  if (s.request) {
+    // Throttled rows still show all the stream received before it ends (cancel, HTTP error, deadline).
+    try {
+      partial(s, s.request, true);
+    } catch (error) {
+      host.log("debug", `[rotterdom.stream] final render failed: ${String(error)}`);
+    }
+  }
   abandonProvisional(s, s.request?.provisional);
   yield* cancel(s);
   recoverLoopHistory(s.history);
@@ -575,36 +769,87 @@ class StreamInterrupted extends Error {
   }
 }
 
-function partial(s: Session, current: NonNullable<Session["request"]>): void {
+/** Whether a streamed text row (answer or thinking) re-renders now: the same steps as a large tool preview. */
+function textDue(shown: { len: number; at: number }, len: number, now: number, final: boolean): boolean {
+  if (len === shown.len) return false;
+  return (
+    final ||
+    len <= PREVIEW_EVERY_POLL_CHARS ||
+    len >= shown.len * PREVIEW_GROWTH ||
+    now - shown.at >= len * PREVIEW_MS_PER_CHAR
+  );
+}
+
+/**
+ * Projects the stream so far onto rows. Rows re-render on every poll while small; larger ones on a growth or time
+ * step (a revision bump re-sends the whole row, so per-poll bumps would cost O(L^2) over a long answer), and
+ * always on the `final` poll of the response.
+ */
+function partial(s: Session, current: NonNullable<Session["request"]>, final = false): void {
   if (
     current.firstTokenAt === undefined &&
     (current.stream.reasoning || current.stream.content || current.stream.inflightCalls().length > 0)
   ) {
     current.firstTokenAt = host.unixNowMs();
   }
+  const now = host.unixNowMs();
+  const shown = (current.shown ??= { reasoning: { len: 0, at: now }, content: { len: 0, at: now } });
   // The model's reasoning shows as a live thinking row ahead of its answer, growing in place.
-  const reasoning = current.stream.reasoning.trim();
-  if (reasoning && current.thinkingRow === undefined && current.row === undefined) {
-    addRow(s, "thinking", reasoning);
-    current.thinkingRow = s.rows.length - 1;
-  } else if (reasoning && current.thinkingRow !== undefined && s.rows[current.thinkingRow]?.content !== reasoning) {
-    s.rows[current.thinkingRow].content = reasoning;
-    s.revisions[current.thinkingRow] = ++s.revision;
+  const reasoning = current.stream.reasoning;
+  if (reasoning.length !== shown.reasoning.len) {
+    if (current.thinkingRow === undefined) {
+      if (current.row === undefined && /\S/.test(reasoning)) {
+        addRow(s, "thinking", reasoning.trim());
+        current.thinkingRow = s.rows.length - 1;
+        shown.reasoning = { len: reasoning.length, at: now };
+      }
+    } else if (textDue(shown.reasoning, reasoning.length, now, final)) {
+      const text = reasoning.trim();
+      const at = current.thinkingRow;
+      if (s.rows[at] && s.rows[at].content !== text) {
+        s.rows[at].content = text;
+        s.revisions[at] = ++s.revision;
+      }
+      shown.reasoning = { len: reasoning.length, at: now };
+    }
   }
-  if (current.stream.content && current.row === undefined) {
-    const meta = addRow(s, "assistant", current.stream.content);
+  const content = current.stream.content;
+  if (content && current.row === undefined) {
+    const meta = addRow(s, "assistant", content);
     current.row = s.rows.length - 1;
     current.rowSeq = meta.seq;
-  } else if (current.row !== undefined && s.rows[current.row].content !== current.stream.content) {
-    s.rows[current.row].content = current.stream.content;
-    s.revisions[current.row] = ++s.revision;
+    shown.content = { len: content.length, at: now };
+  } else if (current.row !== undefined && textDue(shown.content, content.length, now, final)) {
+    if (s.rows[current.row].content !== content) {
+      s.rows[current.row].content = content;
+      s.revisions[current.row] = ++s.revision;
+    }
+    shown.content = { len: content.length, at: now };
   }
   // Tool calls show up while the model is still writing their arguments: a provisional row per call that grows
   // with the arguments (an edit's diff is visible before the response ends) and becomes the real call row.
+  // A poll that brought nothing new for a call costs nothing; a large call re-renders on a growth or time step,
+  // so a stalled stream still catches up with what it already received.
   for (const part of current.stream.inflightCalls()) {
-    const input = partialJsonObject(part.args);
-    const fields = { toolName: part.name, toolArgs: part.args, ...(input ? { toolInput: input, ...toolPresentation(part.name, input) } : {}) };
     const rowId = current.provisional?.[part.index];
+    const previews = (current.presented ??= {});
+    const preview = (previews[part.index] ??= { len: -1, scan: newPartialJsonScan(), shownLen: 0, shownAt: now });
+    if (rowId && part.args.length === preview.shownLen) continue;
+    if (part.args.length !== preview.len) {
+      preview.len = part.args.length;
+      scanPartialJson(preview.scan, part.args);
+    }
+    const due =
+      !rowId ||
+      final ||
+      preview.len <= PREVIEW_EVERY_POLL_CHARS ||
+      preview.len >= preview.shownLen * PREVIEW_GROWTH ||
+      now - preview.shownAt >= preview.len * PREVIEW_MS_PER_CHAR;
+    if (!due) continue;
+    preview.shownLen = preview.len;
+    preview.shownAt = now;
+    const input = partialJsonObject(part.args, preview.scan);
+    const fields = { toolName: part.name, toolArgs: part.args, ...(input ? { toolInput: input, ...toolPresentation(part.name, input) } : {}) };
     if (!rowId) {
       const meta = addRow(s, "tool_call", part.args, { toolId: part.id || `rotterdom_pending_${part.index}`, ...fields, toolStatus: "running" });
       (current.provisional ??= {})[part.index] = meta.id;
@@ -618,20 +863,174 @@ function partial(s: Session, current: NonNullable<Session["request"]>): void {
   }
 }
 
-function* startRequest(s: Session): HostIoSteps<void> {
-  const { opts, scope, maxOutputTokens } = yield* prepareModelRequest(s, true);
+/**
+ * Starts the next model request. `repair` (the one retry after the server could not parse a request) sends the
+ * body with its strings stripped of anything malformed and written in ASCII.
+ */
+function* startRequest(s: Session, repair = false): HostIoSteps<void> {
+  const prepared = yield* prepareModelRequest(s, true);
+  const { scope, maxOutputTokens } = prepared;
+  const opts = repair ? { ...prepared.opts, body: repairJsonBody(prepared.opts.body) } : prepared.opts;
   const job = yield* ioValue<HostIoResult<"fetchStreamStart">>({ op: "fetchStreamStart", options: opts });
   if (!job.jobId) throw new Error(job.error || "request start failed");
-  s.request = { job: job.jobId, stream: new CompletionStream(scope), scope, maxOutputTokens, startedAt: host.unixNowMs() };
+  s.request = {
+    job: job.jobId,
+    stream: new CompletionStream(scope),
+    scope,
+    maxOutputTokens,
+    startedAt: host.unixNowMs(),
+    ...(repair ? { repaired: true } : {}),
+  };
 }
 
-export function* send(id: string, text: string): HostIoSteps<void> {
+export function* compact(id: string, instructions?: string): HostIoSteps<ChatBackendCompactReceipt> {
+  const s = session(id);
+  if (s.frozen) throw new Error("session has an unresolved inbound boundary");
+  const normalizedInstructions = typeof instructions === "string" && instructions.trim() ? instructions.trim() : undefined;
+  if (!s.done || s.boundary) {
+    s.forceCompact = normalizedInstructions ? { instructions: normalizedInstructions } : {};
+    const currentTokens = s.history.occupancy?.usedTokens;
+    return {
+      sessionId: id,
+      compacted: false,
+      ...(typeof currentTokens === "number" && Number.isFinite(currentTokens)
+        ? { summaryTokens: Math.max(0, Math.round(currentTokens)) }
+        : {}),
+    };
+  }
+  assertChatCapableEndpoint(s.endpoint, s.history.profile.model);
+  assertModelChatCapable(s.endpoint, s.history.profile.model);
+  const key = yield* endpointKey(s.endpoint);
+  const result = yield* compactContextNow({
+    history: s.history,
+    endpoint: s.endpoint,
+    key,
+    contextWindow: s.contextWindow,
+    deadline: host.unixNowMs() + s.history.profile.budgets.deadlineMs,
+    tokensUsed: s.tokens,
+    round: Math.max(1, s.rounds),
+    completedUsageLimit: COMPLETED_USAGE_LIMIT,
+    unlimitedBudgets: true,
+    ...(normalizedInstructions ? { instructions: normalizedInstructions } : {}),
+    onHistoryCommit: (next, events) => {
+      s.history = next;
+      emitCommittedEvents(s, events);
+    },
+    onTokensSpent: (spent) => {
+      s.tokens += spent;
+    },
+  });
+  return {
+    sessionId: id,
+    compacted: result.compacted,
+    ...(Number.isFinite(result.usedTokens) ? { summaryTokens: Math.max(0, Math.round(result.usedTokens)) } : {}),
+  };
+}
+
+function* prepareUserTurnInput(
+  s: Session,
+  text: string,
+  rawAttachments: readonly IncomingImageAttachment[],
+  run: number,
+): HostIoSteps<{ turnText: string; turnAttachments?: ImageAttachmentRef[]; noticeText?: string }> {
+  const validAttachments = rawAttachments.filter((att) => att && typeof att === "object");
+  const nonImagePaths = validAttachments
+    .filter((att) => !isImageAttachment(att) && typeof att.path === "string" && att.path.trim())
+    .map((att) => att.path!.trim())
+    .filter((p) => !text.includes(p));
+  const baseText = nonImagePaths.length
+    ? (text ? `${text}\n${nonImagePaths.map((p) => `[file: ${p}]`).join("\n")}` : nonImagePaths.map((p) => `[file: ${p}]`).join("\n"))
+    : text;
+
+  const imageAttachments = validAttachments.filter((att) => isImageAttachment(att));
+  if (imageAttachments.length === 0) {
+    return { turnText: baseText };
+  }
+  const vision = yield* resolveModelVision(s.endpoint, s.history.profile.model, s.allEndpoints);
+  const prepared = yield* prepareIncomingImages({
+    profile: s.history.profile,
+    sessionId: s.history.id,
+    run,
+    attachments: imageAttachments,
+    vision,
+    imageCache: s.imageCache,
+  });
+  if (vision) {
+    return {
+      turnText: baseText,
+      ...(prepared.refs.length ? { turnAttachments: prepared.refs } : {}),
+    };
+  }
+  if (prepared.refs.length > 0) {
+    const missingPlaceholders = prepared.refs
+      .filter((ref) => !ref.path || !baseText.includes(ref.path))
+      .map(formatImagePlaceholder);
+    const turnText = missingPlaceholders.length
+      ? (baseText ? `${baseText}\n${missingPlaceholders.join("\n")}` : missingPlaceholders.join("\n"))
+      : baseText;
+    const savedList = prepared.savedPaths.length
+      ? prepared.savedPaths.join(", ")
+      : prepared.refs.map((r) => r.path || r.id).join(", ");
+    return {
+      turnText,
+      noticeText: `this model cannot see images; saved as ${savedList}`,
+    };
+  }
+  return { turnText: baseText };
+}
+
+export function* send(
+  id: string,
+  textOrInput: string | { text?: string; attachments?: IncomingImageAttachment[] },
+  attachmentsArg?: IncomingImageAttachment[],
+): HostIoSteps<void> {
   const s = session(id);
   if (!s.done || s.boundary || s.frozen) throw new Error("session is busy");
-  if (!text || text.length > 32768) throw new Error("invalid message size");
+  const text = typeof textOrInput === "string" ? textOrInput : typeof textOrInput?.text === "string" ? textOrInput.text : "";
+  const rawAttachments = Array.isArray(attachmentsArg)
+    ? attachmentsArg
+    : typeof textOrInput === "object" && textOrInput !== null && Array.isArray(textOrInput.attachments)
+      ? textOrInput.attachments
+      : [];
+  const validAttachments = rawAttachments.filter((att) => att && typeof att === "object");
+
+  if ((!text && validAttachments.length === 0) || text.length > 32768) {
+    throw new Error("invalid message size");
+  }
+  const compactMatch = validAttachments.length === 0 ? /^\/compact(?:\s+([\s\S]+))?$/i.exec(text.trim()) : null;
+  if (compactMatch) {
+    try {
+      const res = yield* compact(id, compactMatch[1]?.trim() || undefined);
+      if (!res.compacted) {
+        emitWarningEvent(s, "Nothing older to compact yet.");
+        yield* save(s.history);
+      }
+    } catch (e) {
+      yield* stop(s, e instanceof Error ? e.message : String(e), true);
+    }
+    return;
+  }
+
   s.history.run++;
-  const meta = addRow(s, "user", text);
-  s.history.turns.push({ role: "user", content: text, sourceId: meta.id, rowSeq: meta.seq });
+  const { turnText, turnAttachments, noticeText } = yield* prepareUserTurnInput(
+    s,
+    text,
+    rawAttachments,
+    s.history.run,
+  );
+
+  const rowAttachments = toRowAttachments(turnAttachments);
+  const meta = addRow(s, "user", turnText, rowAttachments ? { attachments: rowAttachments } : {});
+  s.history.turns.push({
+    role: "user",
+    content: turnText,
+    ...(turnAttachments ? { attachments: turnAttachments } : {}),
+    sourceId: meta.id,
+    rowSeq: meta.seq,
+  });
+  if (noticeText) {
+    emitWarningEvent(s, noticeText);
+  }
   s.deadline = host.unixNowMs() + s.history.profile.budgets.deadlineMs;
   s.candidate = undefined;
   s.rounds = 0;
@@ -714,14 +1113,37 @@ export function* pump(id: string): HostIoSteps<void> {
       const current = s.request;
       const pollResult = yield* ioValue<HostIoResult<"fetchStreamPoll">>({ op: "fetchStreamPoll", job: current.job });
       if (pollResult.status && (pollResult.status < 200 || pollResult.status >= 300)) {
-        throw new StreamInterrupted(`http_${pollResult.status}`);
+        // An error answer: its body (bounded, read to its end) only decides whether the server could not parse
+        // the request; it is never shown or logged (it may quote the prompt).
+        const rejected = (current.rejected ??= { status: pollResult.status, body: "" });
+        rejected.body = headUnits(rejected.body + (pollResult.chunks ?? []).join(""), REJECTION_BODY_CHARS);
+        if (!pollResult.done && !pollResult.error && rejected.body.length < REJECTION_BODY_CHARS) return;
+        const malformed = malformedBodyRejection(rejected.status, rejected.body);
+        host.log("debug", `[rotterdom.stream] http_${rejected.status}${malformed ? " malformed_request" : ""}`);
+        if (malformed && !current.repaired) {
+          yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
+          s.request = undefined;
+          abandonProvisional(s, current.provisional);
+          emitWarningEvent(
+            s,
+            `The model server could not parse the request (HTTP ${rejected.status}); retrying once with its text repaired.`,
+          );
+          yield* startRequest(s, true);
+          return;
+        }
+        throw new StreamInterrupted(
+          `http_${rejected.status}`,
+          malformed
+            ? `The model server could not parse the request (HTTP ${rejected.status}), even after one retry with its text repaired.`
+            : undefined,
+        );
       }
       try {
         for (const chunk of pollResult.chunks || []) current.stream.push(chunk);
       } catch {
         throw new StreamInterrupted("invalid_sse");
       } finally {
-        partial(s, current);
+        partial(s, current, Boolean(pollResult.done || pollResult.error));
       }
       if (pollResult.error) {
         throw new StreamInterrupted(
@@ -973,6 +1395,30 @@ export function* pump(id: string): HostIoSteps<void> {
       if (!reuse) abandonProvisional(s, provisional);
       yield* save(s.history);
       if (!s.calls.length) {
+        if (s.forceCompact) {
+          const queued = s.forceCompact;
+          s.forceCompact = undefined;
+          const key = yield* endpointKey(s.endpoint);
+          yield* compactContextNow({
+            history: s.history,
+            endpoint: s.endpoint,
+            key,
+            contextWindow: s.contextWindow,
+            deadline: s.deadline,
+            tokensUsed: s.tokens,
+            round: Math.max(1, s.rounds),
+            completedUsageLimit: COMPLETED_USAGE_LIMIT,
+            unlimitedBudgets: true,
+            ...(queued.instructions ? { instructions: queued.instructions } : {}),
+            onHistoryCommit: (next, events) => {
+              s.history = next;
+              emitCommittedEvents(s, events);
+            },
+            onTokensSpent: (spent) => {
+              s.tokens += spent;
+            },
+          });
+        }
         s.done = true;
         return;
       }
@@ -1165,14 +1611,40 @@ export function inboundBoundary(id: string) {
   return inbound.inboundBoundary(session(id));
 }
 
-function publishConsumed(s: Session, receipt: inbound.BoundaryReceipt): void {
-  if (receipt.state !== "consumed") return;
+/**
+ * Shows the user rows of a consumed receipt. A receipt whose user turn is neither shown nor held (persisted
+ * without it by a write cut short) reports its outcome as unknown instead of consumed.
+ */
+function publishConsumed(s: Session, receipt: inbound.BoundaryReceipt): inbound.BoundaryReceipt {
+  if (receipt.state !== "consumed") return receipt;
+  const pending: ChatTurn[] = [];
   for (const id of receipt.sendIds) {
     if (s.rows.some((entry) => entry.id === id)) continue;
     const turn = s.history.turns.find((t) => t.role === "user" && t.sourceId === id);
-    if (!turn) throw new Error("persisted consumed source row unavailable");
-    row(s, "user", turn.content, { id, ...(turn.rowSeq !== undefined ? { seq: turn.rowSeq } : {}) });
+    if (!turn) {
+      host.log("warn", `[rotterdom.inbound] receipt ${receipt.boundaryId} has no persisted user turn for ${id}`);
+      return { ...receipt, state: "unknown" };
+    }
+    pending.push(turn);
   }
+  let minSeq: number | undefined;
+  for (const turn of pending) {
+    const id = turn.sourceId!;
+    if (turn.rowSeq !== undefined) {
+      minSeq = minSeq === undefined ? turn.rowSeq : Math.min(minSeq, turn.rowSeq);
+    }
+    const rowAttachments = toRowAttachments(turn.attachments);
+    row(s, "user", turn.content, {
+      id,
+      ...(turn.rowSeq !== undefined ? { seq: turn.rowSeq } : {}),
+      ...(rowAttachments ? { attachments: rowAttachments } : {}),
+    });
+  }
+  if (minSeq !== undefined && s.history.events?.length) {
+    const recentEvents = s.history.events.filter((e) => e.seq >= minSeq!);
+    if (recentEvents.length) emitCommittedEvents(s, recentEvents);
+  }
+  return receipt;
 }
 
 export function* consumeInboundBoundary(
@@ -1180,16 +1652,40 @@ export function* consumeInboundBoundary(
   request: inbound.ConsumeRequest,
 ): HostIoSteps<inbound.BoundaryReceipt> {
   const s = session(id);
-  const receipt = yield* inbound.consumeInboundBoundary(s, request);
-  publishConsumed(s, receipt);
-  return receipt;
+  const receipt = yield* inbound.consumeInboundBoundary(s, request, function* (claims, startSeq, run) {
+    let seq = startSeq;
+    const turns: ChatTurn[] = [];
+    const events: PersistedTimelineEvent[] = [];
+    for (const claim of claims) {
+      const prepared = yield* prepareUserTurnInput(s, claim.text, claim.attachments ?? [], run);
+      const turnSeq = seq++;
+      turns.push({
+        role: "user",
+        content: prepared.turnText,
+        ...(prepared.turnAttachments ? { attachments: prepared.turnAttachments } : {}),
+        sourceId: claim.sendId,
+        rowSeq: turnSeq,
+      });
+      if (prepared.noticeText) {
+        const noticeSeq = seq++;
+        events.push({
+          id: `row_${s.history.id}_${noticeSeq}`,
+          type: "system",
+          content: prepared.noticeText,
+          systemSubtype: "warning",
+          seq: noticeSeq,
+        });
+      }
+    }
+    return { turns, events, nextRowSeq: seq };
+  });
+  return publishConsumed(s, receipt);
 }
 
 export function* inboundBoundaryStatus(id: string, boundaryId: string): HostIoSteps<inbound.BoundaryReceipt> {
   const s = session(id);
   const receipt = yield* inbound.inboundBoundaryStatus(s, boundaryId);
-  publishConsumed(s, receipt);
-  return receipt;
+  return publishConsumed(s, receipt);
 }
 
 export function* setSessionPrompt(id: string, promptSettings: PromptSettings): HostIoSteps<void> {

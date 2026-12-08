@@ -1,6 +1,7 @@
 import type { HostIoSteps, UsageTokens } from "@codeterm/plugin-sdk";
 import type { Profile } from "./types";
 import { confinedPath, ownPadDir, MAX_FILE } from "./runtime";
+import { headUnits, tailUnits, utf8Length } from "./textCut";
 
 /** A tool result's persisted text is capped at this many characters (the call ledger and the wire share it). */
 export const TOOL_RESULT_CHARS = 32768;
@@ -53,19 +54,20 @@ export function statusLineParts(
   };
 }
 
-/** Keeps the head and the tail of `text` within `budget` characters, marking what was left out between them. */
+/**
+ * Keeps the head and the tail of `text` within `budget` characters, marking what was left out between them.
+ * Neither cut splits a surrogate pair.
+ */
 export function truncateMiddle(text: string, budget: number): string {
   if (text.length <= budget) return text;
   const keep = Math.max(0, Math.floor(budget));
-  const head = Math.floor(keep / 2);
-  const tail = keep - head;
-  const omitted = text.slice(head, text.length - tail);
+  const head = headUnits(text, Math.floor(keep / 2));
+  const tail = tailUnits(text, keep - Math.floor(keep / 2));
+  const omittedChars = text.length - head.length - tail.length;
   let lines = 0;
-  for (let i = 0; i < omitted.length; i++) if (omitted.charCodeAt(i) === 10) lines++;
-  return `${text.slice(0, head)}\n…[${omitted.length} chars, ${lines} lines omitted]…\n${tail ? text.slice(-tail) : ""}`;
+  for (let i = head.length; i < text.length - tail.length; i++) if (text.charCodeAt(i) === 10) lines++;
+  return `${head}\n…[${omittedChars} chars, ${lines} lines omitted]…\n${tail}`;
 }
-
-const utf8Length = (text: string): number => unescape(encodeURIComponent(text)).length;
 
 type ShellValue = Record<string, unknown> & { stdout?: unknown; stderr?: unknown };
 

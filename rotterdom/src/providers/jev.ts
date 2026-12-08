@@ -6,6 +6,7 @@ import type {
   FetchResult,
   NamedDecisionQuestion,
 } from "@codeterm/plugin-sdk";
+import { wellFormedJson } from "../textCut";
 import {
   buildEndpointRequest,
   parseDiscoveredModelsPayload,
@@ -99,7 +100,7 @@ function* executeSystemOne(
 
   try {
     const req = buildEndpointRequest(input.endpoint, input.endpoint.decisionPath ?? "", input.key);
-    const body = JSON.stringify(buildSystemOneRequestBody(input.model, input.state, questions));
+    const body = wellFormedJson(JSON.stringify(buildSystemOneRequestBody(input.model, input.state, questions)));
     return yield* ioThen(
       host.io.fetch({ ...req, method: "POST", body, timeoutMs }),
       (result: FetchResult): DecisionResponse | DecisionFailure => {

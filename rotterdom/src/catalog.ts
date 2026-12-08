@@ -1,6 +1,8 @@
-import type { DecisionModelInfo, HostIoSteps, Model } from "@codeterm/plugin-sdk";
+import { ioThen, type DecisionModelInfo, type FetchResult, type HostIoSteps, type Model } from "@codeterm/plugin-sdk";
 import {
   declarationId,
+  parseEndpointPropsVision,
+  propsUrlForEndpoint,
   resolveEndpointKind,
   resolveProviderAdapter,
   type DiscoveredModel,
@@ -24,10 +26,17 @@ interface CatalogCacheBucket {
   byEndpoint: Map<string, EndpointDiscoveryEntry>;
 }
 
+interface PropsVisionEntry {
+  discoveredAtMs: number;
+  vision: boolean;
+}
+
 const discoveryCache = new Map<string, CatalogCacheBucket>();
+const propsVisionCache = new Map<string, PropsVisionEntry>();
 
 export function clearCatalogCache(): void {
   discoveryCache.clear();
+  propsVisionCache.clear();
 }
 
 export function normalizeModelDeclaration(
@@ -60,11 +69,17 @@ export function normalizeModelDeclaration(
   ) {
     throw new Error(`invalid maxOutputTokens for model ${entry.id}`);
   }
+  if (entry.vision !== undefined && typeof entry.vision !== "boolean") {
+    throw new Error(`invalid vision for model ${entry.id}`);
+  }
+  if (kind === "decision_only" && entry.vision === true) {
+    throw new Error(`decision_only model ${entry.id} cannot enable chat or tool capabilities`);
+  }
   if (entry.capabilities !== undefined) {
     if (!entry.capabilities || typeof entry.capabilities !== "object" || Array.isArray(entry.capabilities)) {
       throw new Error(`invalid capabilities for model ${entry.id}`);
     }
-    for (const key of ["toolCalls", "streaming", "reasoning", "decisionOnly"] as const) {
+    for (const key of ["toolCalls", "streaming", "reasoning", "vision", "decisionOnly"] as const) {
       const value = entry.capabilities[key];
       if (value !== undefined && typeof value !== "boolean") {
         throw new Error(`invalid capability ${key} for model ${entry.id}`);
@@ -75,6 +90,7 @@ export function normalizeModelDeclaration(
       (entry.capabilities.toolCalls === true ||
         entry.capabilities.streaming === true ||
         entry.capabilities.reasoning === true ||
+        entry.capabilities.vision === true ||
         entry.capabilities.decisionOnly === false)
     ) {
       throw new Error(`decision_only model ${entry.id} cannot enable chat or tool capabilities`);
@@ -120,6 +136,7 @@ export function catalogFingerprint(
             displayName: m.displayName ?? null,
             contextWindow: m.contextWindow ?? null,
             maxOutputTokens: m.maxOutputTokens ?? null,
+            vision: m.vision ?? null,
             capabilities: m.capabilities ?? null,
             group: m.group ?? null,
             description: m.description ?? null,
@@ -152,6 +169,7 @@ function mergeCapabilities(
   providerKind: "openai_chat" | "decision_only",
   discovered?: Partial<ModelCapabilities>,
   declared?: Partial<ModelCapabilities>,
+  declaredVision?: boolean,
 ): ModelCapabilities {
   if (providerKind === "decision_only") {
     return { toolCalls: false, streaming: false, reasoning: false, decisionOnly: true };
@@ -161,6 +179,8 @@ function mergeCapabilities(
     streaming: declared?.streaming ?? discovered?.streaming ?? defaults.streaming,
     reasoning: declared?.reasoning ?? discovered?.reasoning ?? defaults.reasoning,
   };
+  const vision = declaredVision ?? declared?.vision ?? discovered?.vision ?? defaults.vision;
+  if (vision !== undefined) merged.vision = vision;
   const decisionOnly = declared?.decisionOnly ?? discovered?.decisionOnly ?? defaults.decisionOnly;
   if (decisionOnly !== undefined) merged.decisionOnly = decisionOnly;
   return merged;
@@ -192,7 +212,7 @@ function buildEndpointSpecs(
       decl.contextWindow !== undefined ? decl.contextWindow : (live?.contextWindow ?? null);
     const maxOutputTokens =
       decl.maxOutputTokens !== undefined ? decl.maxOutputTokens : (live?.maxOutputTokens ?? null);
-    const capabilities = mergeCapabilities(defaults, providerKind, live?.capabilities, decl.capabilities);
+    const capabilities = mergeCapabilities(defaults, providerKind, live?.capabilities, decl.capabilities, decl.vision);
     const group = decl.group ?? live?.group ?? endpoint.group ?? endpoint.id;
     const description = decl.description ?? live?.description;
     specs.push({
@@ -298,6 +318,7 @@ export function formatModelDescription(spec: ModelSpec): string {
     if (spec.capabilities.toolCalls) caps.push("tools");
     if (spec.capabilities.streaming) caps.push("streaming");
     if (spec.capabilities.reasoning) caps.push("reasoning");
+    if (spec.capabilities.vision) caps.push("vision");
     facts.push(caps.length ? caps.join(", ") : "chat");
   }
   const summary = facts.join(" · ");
@@ -425,6 +446,78 @@ export function resolveModelMaxOutputTokens(
   }
   const cached = cachedDiscoveredMaxOutputTokens(endpoint, modelId, allEndpoints);
   return cached ?? null;
+}
+
+export function cachedDiscoveredVision(
+  endpoint: ProviderEndpoint,
+  modelId: string,
+  allEndpoints?: readonly ProviderEndpoint[],
+): boolean | undefined {
+  const now = host.unixNowMs();
+  const buckets = allEndpoints
+    ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) as CatalogCacheBucket[]
+    : [...discoveryCache.values()];
+  for (const bucket of buckets) {
+    const cached = bucket.byEndpoint.get(endpoint.id);
+    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
+    const found = cached.models.find((m) => m.id === modelId);
+    if (found && typeof found.capabilities?.vision === "boolean") return found.capabilities.vision;
+  }
+  return undefined;
+}
+
+/**
+ * Resolves whether a model supports vision image inputs:
+ * explicit `models[].vision` -> `models[].capabilities.vision` -> discovered `/models` vision ->
+ * cached/live llama-server `GET /props` (`modalities.vision`) -> false.
+ */
+export function* resolveModelVision(
+  endpoint: ProviderEndpoint,
+  modelId: string,
+  allEndpoints?: readonly ProviderEndpoint[],
+): HostIoSteps<boolean> {
+  if (resolveEndpointKind(endpoint) === "decision_only") return false;
+  const declared = findDeclaredModel(endpoint, modelId);
+  if (declared?.vision !== undefined) return declared.vision;
+  if (declared?.capabilities?.vision !== undefined) return declared.capabilities.vision;
+
+  const cachedModelVision = cachedDiscoveredVision(endpoint, modelId, allEndpoints);
+  if (cachedModelVision !== undefined) return cachedModelVision;
+
+  const cacheKey = `${endpoint.id}|${endpoint.baseUrl}`;
+  const now = host.unixNowMs();
+  const cachedProps = propsVisionCache.get(cacheKey);
+  if (cachedProps && now - cachedProps.discoveredAtMs >= 0 && now - cachedProps.discoveredAtMs < CACHE_TTL_MS) {
+    return cachedProps.vision;
+  }
+
+  try {
+    const adapter = resolveProviderAdapter(endpoint);
+    const key = yield* adapter.endpointKey(endpoint);
+    const url = propsUrlForEndpoint(endpoint.baseUrl);
+    const headers: Record<string, string> = {
+      accept: "application/json",
+      ...(key ? { authorization: `Bearer ${key}` } : {}),
+    };
+    const discovered = yield* ioThen(
+      host.io.fetch({ url, method: "GET", headers, timeoutMs: 3000 }),
+      (result: FetchResult) => {
+        if (result.error || !result.status || result.status < 200 || result.status >= 300) return null;
+        return parseEndpointPropsVision(result.body);
+      },
+    );
+    if (discovered !== null) {
+      if (propsVisionCache.size >= CACHE_MAX_ENTRIES) {
+        const oldest = propsVisionCache.keys().next().value;
+        if (oldest !== undefined) propsVisionCache.delete(oldest);
+      }
+      propsVisionCache.set(cacheKey, { discoveredAtMs: now, vision: discovered });
+      return discovered;
+    }
+  } catch {
+    // Failed /props probes never poison config or crash the turn.
+  }
+  return false;
 }
 
 export function* resolveCatalogContextWindow(

@@ -10,7 +10,7 @@ function fixture(replies = []) {
  const config={endpoints:[{id:'local',baseUrl:'http://localhost:1234/v1',models:['fixture']}],profiles:[profile],defaultProfile:'coding'};
  const host={manifestJson:()=>JSON.stringify({id:'rotterdom'}),settingsJson:()=>JSON.stringify(config),unixNowMs:()=>clock,platform:()=> 'linux',secretGet:()=>null,sha256:text=>createHash('sha256').update(text).digest('hex'),log:()=>{},
   projectWriteAllowed:()=>true,canonicalPath:p => p==='/project'||files.has(p) ? p : null,isSymlink:()=>false,fileExists:p=>files.has(p),
-  readFile:p=>files.get(p)??null,readFileHead:(p,n)=>files.has(p)?files.get(p).slice(0,n):null,
+  readFile:p=>files.get(p)??null,readFileHead:(p,n)=>files.has(p)?files.get(p).slice(0,n):null,readFileTail:(p,n)=>files.has(p)?files.get(p).slice(-n):null,
   writeFileAtomic:(p,s)=>{files.set(p,s);writes.push(p);return true},makeDirs:()=>true,lockFile:()=> 'lock',unlockFile:()=>true,
   dataDir:()=>'/instance',fs:{expandHome:()=>{throw new Error('home alias must not be used')},readDir:()=>[]},shell:{quoteFor:s=>`'${s}'`},
   fetch:{stream:opts=>{requests.push(JSON.parse(opts.body));return {jobId:String(job++)}},streamPoll:()=>({done:true,status:200,chunks:[sseReply(replies.shift())]}),streamClose:()=>{}},
@@ -31,11 +31,28 @@ function reply(content, calls) {return {choices:[{message:{content,tool_calls:ca
 function call(id,name,args) {return {id,type:'function',function:{name,arguments:JSON.stringify(args)}}}
 function historySegments(f,id,dir='/instance/rotterdom') {
  const base=`${dir}/session-${id}`,raws=[];
- for(let n=0;n<64;n++){const raw=f.files.get(n?`${base}.${n}.jsonl`:`${base}.jsonl`);if(raw===undefined)break;raws.push(raw)}
+ for(let n=0;;n++){const raw=f.files.get(`${base}.t${n}.jsonl`);if(raw===undefined)break;raws.push(raw)}
  return raws;
 }
-function storedHistory(f,id,dir) {return f.plugin.__test.decodeHistoryLog(id,historySegments(f,id,dir))}
-function storeHistory(f,history,dir='/instance/rotterdom') {f.files.set(`${dir}/session-${history.id}.jsonl`,f.plugin.__test.encodeHistoryLog(history))}
+/** The persisted model context (turns without their transcript ordinals) and state. */
+function storedHistory(f,id,dir) {return stripTx(f.plugin.__test.decodeHistoryLog(id,historySegments(f,id,dir)))}
+/** Every turn the stored transcript holds. */
+function storedTranscript(f,id,dir) {return f.plugin.__test.decodeTranscript(id,historySegments(f,id,dir)).map(({tx,...turn})=>turn)}
+function stripTx(h) {if(!h)return h;h.turns=h.turns.map(({tx,...turn})=>turn);if(h.events)h.events=h.events.map(({tx,...event})=>event);return h}
+function storeHistory(f,history,dir='/instance/rotterdom') {f.files.set(`${dir}/session-${history.id}.t0.jsonl`,f.plugin.__test.encodeHistoryLog(history))}
+/** Gives the fixture host the 1.24.1 log primitives (appendFile, readFileRange, fileSize) over its file map. */
+function withLogPrimitives(f) {
+ const enc=s=>Buffer.from(s,'utf8'),io=f.host.io,appends=[];
+ io.fs.appendFile=function*(p,s){appends.push({path:p,bytes:Buffer.byteLength(s)});f.files.set(p,(f.files.get(p)??'')+s);return true};
+ io.fs.fileSize=function*(p){return f.files.has(p)?enc(f.files.get(p)).length:null};
+ io.fs.readFileRange=function*(p,offset,maxBytes){
+  if(!f.files.has(p))return null;const buf=enc(f.files.get(p)),size=buf.length;
+  let start=Math.min(offset,size);while(start<size&&(buf[start]&0xc0)===0x80)start++;
+  let end=Math.min(size,start+maxBytes);if(end<size)while(end>start&&(buf[end]&0xc0)===0x80)end--;
+  return {text:buf.subarray(start,end).toString('utf8'),offset:start,bytes:end-start,size,eof:end>=size};
+ };
+ return appends;
+}
 function openBound(f,id,opts={}) {
  const {profile:prof,customPrompt,promptMode,specialization,identity,...rest}=opts;
  return f.plugin.openSession({tabId:id,bindingNonce:`nonce-${id}`,systemPrompt:`opaque-host-${id}`,
@@ -92,7 +109,7 @@ test('history follows validated host plugin identity without crossing namespaces
  const f=fixture();
  f.host.manifestJson=()=>JSON.stringify({id:'rotterdom-qa'});
  f.plugin.openSession({tabId:'isolated',config:{profile:'coding'}});
- assert.ok(f.files.has('/instance/rotterdom-qa/session-isolated.jsonl'));
+ assert.ok(f.files.has('/instance/rotterdom-qa/session-isolated.t0.jsonl'));
  assert.equal([...f.files.keys()].some(p=>p.startsWith('/instance/rotterdom/')),false);
  for(const manifest of [null, '{}', '{"id":"../rotterdom"}']) {
   const invalid=fixture(); invalid.host.manifestJson=()=>manifest;
@@ -203,7 +220,7 @@ test('Blueprint Agent entry returns structured output, executes native tools and
  const files=f.files;
  Object.assign(context.host,{manifestJson:()=>JSON.stringify({id:'rotterdom'}),settingsJson:()=>JSON.stringify(f.config),unixNowMs:()=>100,platform:()=> 'linux',secretGet:()=>null,log:()=>{},
   projectWriteAllowed:()=>true,canonicalPath:path=>path==='/project'||files.has(path)?path:null,isSymlink:()=>false,fileExists:path=>files.has(path),
-  readFile:path=>files.get(path)??null,readFileHead:(path,n)=>files.has(path)?files.get(path).slice(0,n):null,
+  readFile:path=>files.get(path)??null,readFileHead:(path,n)=>files.has(path)?files.get(path).slice(0,n):null,readFileTail:(path,n)=>files.has(path)?files.get(path).slice(-n):null,
   writeFileAtomic:(path,text)=>{files.set(path,text);return true},makeDirs:()=>true,lockFile:()=> 'lock',unlockFile:()=>true,
   dataDir:()=>'/instance',fs:{expandHome:()=>{throw new Error('home alias must not be used')}},fetchStart:()=>JSON.stringify({jobId:'fetch'}),
   awaitJob:(job,then)=>then({status:200,body:JSON.stringify(replies.shift())}),exec:{close:()=>{}}});
@@ -264,6 +281,8 @@ test('decision capability and independently released metadata agree',()=>{
  const pkg=JSON.parse(fs.readFileSync(__dirname+'/package.json','utf8'));
  const channel=JSON.parse(fs.readFileSync(__dirname+'/../channel.json','utf8')).plugins.find(p=>p.id==='rotterdom');
  assert.equal(manifest.capabilities.decisionModel.tokenMode,'none');
+ assert.deepEqual(manifest.capabilities.attachments,{filePaths:true,inlineText:true,imagePaths:true});
+ assert.equal(manifest.capabilities.chatBackend.compact,true);
  assert.equal(manifest.version,pkg.version);assert.equal(manifest.version,channel.version);
  assert.equal(manifest.minCodeterm,channel.minCodeterm);
  const f=decisionFixture();assert.deepEqual(JSON.parse(JSON.stringify(f.plugin.primitives())),{choice:true,noul:true,score:true});
@@ -595,12 +614,17 @@ test('paused native boundary reload retains exact result identity and releases w
  resumed.plugin.pump('boundary-reload');resumed.plugin.pump('boundary-reload');assert.equal(executions,0);assert.equal(resumed.requests.length,1);assert.equal(resumed.plugin.poll('boundary-reload').done,true);
 });
 
-test('history uses the host bounded-read ceiling and refuses oversized stored data',()=>{
- const f=fixture(),p=f.plugin;let reads=0;
- const read=f.host.readFileHead;f.host.readFileHead=(path,n)=>{assert.ok(n<=1024*1024);reads++;return read(path,n)};
- openBound(f,'storage-bound');p.closeSession('storage-bound');openBound(f,'storage-bound');assert.ok(reads>0);
- const path='/instance/rotterdom/session-storage-bound.jsonl';p.closeSession('storage-bound');
- const oversized='x'.repeat(1024*1024);f.files.set(path,oversized);assert.throws(()=>openBound(f,'storage-bound'),/history exceeds/);assert.equal(f.files.get(path),oversized);
+test('non-JSONL history fails closed without touching disk, in the log and in a legacy file',()=>{
+ const f=fixture(),p=f.plugin,base='/instance/rotterdom/session-storage-bound';
+ openBound(f,'storage-bound');p.closeSession('storage-bound');
+ for(const garbage of ['x'.repeat(2*1024*1024),'{"t":"turn"}\n'.repeat(4096)]){
+  f.files.set(`${base}.t0.jsonl`,garbage);const before=[...f.files];
+  assert.throws(()=>openBound(f,'storage-bound'),/invalid persisted history/);
+  assert.deepEqual([...f.files],before);
+ }
+ f.files.delete(`${base}.t0.jsonl`);f.files.set(`${base}.jsonl`,'y'.repeat(3*1024*1024));const before=[...f.files];
+ assert.throws(()=>openBound(f,'storage-bound'),/invalid persisted history/);
+ assert.deepEqual([...f.files],before);
 });
 
 
@@ -871,53 +895,193 @@ test('own agent pad allows write_file/read_file via pad: prefix or absolute path
  assert.equal(f.files.has('/instance/runtime/agent-pads/other-tab/evil.md'),false);
 });
 
-test('history persists as an append-only JSONL log: saves append delta lines and load replays the exact session',()=>{
- const t0=fixture().plugin.__test,SEG=128*1024;
+test('on a 1.24.0 host the log rewrites only its bounded tail segment, rolls segments, never trims, and replays the exact session',()=>{
+ const t0=fixture().plugin.__test,SEG=t0.HISTORY_REWRITE_SEGMENT_BYTES,rounds=240;
  const big=i=>`answer ${i} `+'r'.repeat(2500);
- const f=fixture(Array.from({length:260},(_,i)=>({...reply(big(i)),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}}))),p=f.plugin,t=p.__test,id='jsonl';
+ const f=fixture(Array.from({length:rounds+4},(_,i)=>({...reply(big(i)),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}}))),p=f.plugin,t=p.__test,id='jsonl';
  const base='/instance/rotterdom/session-jsonl',writes=[],write=f.host.writeFileAtomic;
  f.host.writeFileAtomic=(path,body)=>{if(path.startsWith(base))writes.push({path,bytes:Buffer.byteLength(body),before:f.files.get(path),body});return write(path,body)};
  const records=raw=>raw.split('\n').filter(Boolean).map(l=>JSON.parse(l));
  openChat(p,id,'coding');p.sendMessage(id,'first');p.pump(id);
- const types=new Set(records(f.files.get(`${base}.jsonl`)).map(r=>r.t));
+ const types=new Set(records(f.files.get(`${base}.t0.jsonl`)).map(r=>r.t));
  for(const kind of ['header','profile','state','turn','usage']) assert.ok(types.has(kind),kind);
- assert.equal(records(f.files.get(`${base}.jsonl`))[0].v,t0.HISTORY_VERSION);
- // An incremental save appends only its delta: the earlier bytes are untouched and nothing is re-serialized.
- const before=f.files.get(`${base}.jsonl`);p.sendMessage(id,'second');const after=f.files.get(`${base}.jsonl`);
+ assert.equal(records(f.files.get(`${base}.t0.jsonl`))[0].v,t0.HISTORY_VERSION);
+ // An incremental save adds only its delta: the earlier bytes are untouched and nothing is re-serialized.
+ const before=f.files.get(`${base}.t0.jsonl`);p.sendMessage(id,'second');const after=f.files.get(`${base}.t0.jsonl`);
  assert.ok(after.startsWith(before));
  const delta=records(after.slice(before.length));
  assert.deepEqual(delta.filter(r=>r.t==='turn').map(r=>r.turn.content),['second']);
  assert.equal(delta.some(r=>r.t==='header'||r.t==='profile'||r.t==='usage'),false);
  p.pump(id);
- for(let i=0;i<240;i++){p.sendMessage(id,`message ${i}`);p.pump(id)}
- // Long sessions roll bounded tail segments; only checkpoints (log twice its live size) rewrite the whole state.
+ for(let i=0;i<rounds;i++){p.sendMessage(id,`message ${i}`);p.pump(id)}
+ // Saves rewrite only the newest segment (bounded); a full segment is sealed behind a small checkpoint and never
+ // written again, and no write drops bytes an earlier write stored.
+ assert.ok(historySegments(f,id).length>=3);
+ let newest=-1;
+ for(const w of writes){
+  if(w.path.endsWith('.ckpt.json')){assert.ok(w.bytes<96*1024,`checkpoint ${w.bytes} bytes`);assert.equal(w.body.includes('r'.repeat(100)),false,'checkpoint holds no transcript');continue}
+  const seg=Number(/\.t(\d+)\.jsonl$/.exec(w.path)[1]);
+  assert.ok(seg>=newest,`sealed segment ${seg} rewritten`);newest=seg;
+  assert.ok(w.bytes<=SEG+8192,`${w.path} ${w.bytes} bytes`);
+  assert.ok(w.before===undefined||w.body.startsWith(w.before),`${w.path} lost bytes`);
+ }
  const live=storedHistory(f,id);
- assert.equal(live.turns.length,2*242);
- assert.ok(f.files.has(`${base}.1.jsonl`));
- const tails=writes.filter(w=>w.before!==undefined&&w.body.startsWith(w.before));
- assert.ok(tails.length>writes.length*0.8,`${tails.length}/${writes.length} writes appended`);
- assert.ok(writes.every(w=>w.bytes<SEG+8192||records(w.body)[0].seg===0),'only segment-0 checkpoints exceed the tail bound');
- assert.ok(writes.filter(w=>w.bytes>=SEG+8192).length<=2);
- const gens=new Set(writes.map(w=>records(w.body)[0].gen));
- assert.ok(gens.size>=2,'the log was checkpointed into a new generation');
- const chain=historySegments(f,id).length;
- f.files.set(`${base}.${chain}.jsonl`,`{"t":"header","v":${t0.HISTORY_VERSION},"id":"${id}","gen":"stale","seg":${chain}}\n{"t":"turn","turn":{"role":"user","content":"stale"}}\n`);
+ assert.equal(live.turns.length,2*(rounds+2));
+ assert.deepEqual(storedTranscript(f,id).map(x=>x.content),live.turns.map(x=>x.content));
  assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage(id))),JSON.parse(JSON.stringify(live.usage)));
- // A checkpoint leaves stale segments of the old generation; replay ignores them and reproduces the same state.
- const encoded=t.decodeHistoryLog(id,[t.encodeHistoryLog(live)]);
- assert.deepEqual(encoded,live);
+ // A segment of another generation past the chain (an older log) is ignored.
+ const chain=historySegments(f,id).length;
+ f.files.set(`${base}.t${chain}.jsonl`,`{"t":"header","v":${t0.HISTORY_VERSION},"id":"${id}","gen":"stale","seg":${chain},"tx":0}\n{"t":"turn","tx":0,"turn":{"role":"user","content":"stale"}}\n`);
  p.closeSession(id);openChat(p,id,'coding');
  const reopened=storedHistory(f,id);
  assert.deepEqual(reopened.turns,live.turns);assert.deepEqual(reopened.ledger,live.ledger);assert.deepEqual(reopened.usage,live.usage);
- // A write torn mid-line leaves an unterminated tail that load ignores and the next save drops.
+ assert.equal(p.poll(id).messages.some(m=>m.content==='stale'),false);
+ // A write torn mid-line leaves an unterminated tail that load ignores and the next tail rewrite drops.
  p.closeSession(id);
- const segs=historySegments(f,id),last=segs.length-1,lastPath=last?`${base}.${last}.jsonl`:`${base}.jsonl`;
+ const last=chain-1,lastPath=`${base}.t${last}.jsonl`;
  f.files.set(lastPath,f.files.get(lastPath)+'{"t":"turn","turn":{"role":"user","con');
  openChat(p,id,'coding');p.sendMessage(id,'after crash');
- const recovered=storedHistory(f,id);
- assert.equal(recovered.turns.length,live.turns.length+1);
- assert.equal(recovered.turns.at(-1).content,'after crash');
+ const recovered=storedTranscript(f,id);
+ assert.equal(recovered.length,live.turns.length+1);
+ assert.equal(recovered.at(-1).content,'after crash');
  assert.equal(historySegments(f,id).some(raw=>raw.includes('"con\n')||raw.includes('"con{')),false);
+});
+
+test('on a 1.24.1 host a >5 MiB session appends only deltas, keeps every turn on disk, resumes within the context load budget and continues',()=>{
+ const rounds=64,big=i=>`answer ${i} `+String.fromCharCode(97+i%26).repeat(84*1024);
+ const f=fixture(Array.from({length:rounds+1},(_,i)=>reply(big(i)))),p=f.plugin,t=p.__test,id='huge',base='/instance/rotterdom/session-huge';
+ const appends=withLogPrimitives(f),bodies=[];let job=0;
+ f.host.fetch.stream=opts=>{bodies.push(Buffer.byteLength(opts.body));return {jobId:`huge-${job++}`}};
+ const atomic=[],write=f.host.writeFileAtomic;
+ f.host.writeFileAtomic=(path,body)=>{if(path.startsWith(base))atomic.push({path,bytes:Buffer.byteLength(body),existed:f.files.has(path),body});return write(path,body)};
+ openChat(p,id,'coding');
+ for(let i=0;i<rounds;i++){p.sendMessage(id,`message ${i}`);p.pump(id)}
+ const segs=historySegments(f,id),total=segs.reduce((n,raw)=>n+Buffer.byteLength(raw),0);
+ assert.ok(total>5*1024*1024,`${total} bytes on disk`);
+ // Saves append their delta; whole-file writes only create a new segment or its checkpoint, never rewrite one.
+ assert.ok(appends.length>=rounds,`${appends.length} appends`);
+ assert.ok(appends.every(a=>a.bytes<96*1024));
+ for(const w of atomic){
+  assert.equal(w.existed,false,`${w.path} rewritten`);
+  if(w.path.endsWith('.ckpt.json'))assert.ok(w.bytes<32*1024&&!w.body.includes('a'.repeat(1000)),'checkpoint holds no transcript');
+ }
+ // Every turn stays readable from disk.
+ const transcript=storedTranscript(f,id);
+ assert.equal(transcript.length,2*rounds);
+ transcript.filter(x=>x.role==='assistant').forEach((x,i)=>assert.ok(x.content===big(i),`turn ${i} differs`));
+ // Resume: the newest rows come back, the model context holds only what fits the load budget (visibly), and the
+ // session continues on the same log.
+ p.closeSession(id);
+ const ranges=[],range=f.host.io.fs.readFileRange;
+ f.host.io.fs.readFileRange=function*(path,offset,n){ranges.push(n);return yield* range(path,offset,n)};
+ openChat(p,id,'coding');
+ assert.ok(ranges.length>0&&ranges.every(n=>n<=1024*1024),'chunked ranged reads');
+ const rows=p.poll(id).messages;
+ assert.ok(rows.filter(m=>m.type==='assistant').at(-1).content===big(rounds-1));
+ assert.ok(rows.some(m=>m.systemSubtype==='warning'&&/load budget/.test(m.content)),'the budget cut is visible');
+ p.sendMessage(id,'continue');p.pump(id);
+ const sent=bodies.at(-1);
+ assert.ok(sent<t.HISTORY_CONTEXT_LOAD_BYTES+256*1024,`${sent} bytes sent`);
+ assert.ok(sent>t.HISTORY_CONTEXT_LOAD_BYTES/2,`${sent} bytes sent`);
+ assert.equal(storedTranscript(f,id).length,2*rounds+2);
+ assert.equal(historySegments(f,id).slice(0,segs.length).every((raw,i)=>raw.startsWith(segs[i])),true,'earlier segments kept intact');
+});
+
+test('a boundary status check reads the log without disturbing the live cursor, so later saves append no duplicates',()=>{
+ const counted=r=>({...r,usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}});
+ const f=fixture([counted(reply('a')),counted(reply('b'))]),p=f.plugin,id='peeked';
+ withLogPrimitives(f);
+ openChat(p,id,'coding');p.sendMessage(id,'one');p.pump(id);
+ assert.throws(()=>p.inboundBoundaryStatus(id,'unknown-boundary'));
+ p.sendMessage(id,'two');p.pump(id);
+ const lines=historySegments(f,id).join('').split('\n');
+ assert.equal(lines.filter(l=>l.startsWith('{"t":"usage"')).length,2);
+ assert.equal(lines.filter(l=>l.startsWith('{"t":"turn"')).length,4);
+ assert.deepEqual(Array.from(storedTranscript(f,id),x=>x.content),['one','a','two','b']);
+});
+
+test('historyPage pages the transcript older than the restored rows from the log, back to the first turn',()=>{
+ const rounds=200,f=fixture(Array.from({length:rounds},(_,i)=>reply(`answer ${i}`))),p=f.plugin,t=p.__test,id='paged';
+ withLogPrimitives(f);
+ openChat(p,id,'coding');
+ for(let i=0;i<rounds;i++){p.sendMessage(id,`message ${i}`);p.pump(id)}
+ p.closeSession(id);openChat(p,id,'coding');
+ const first=p.poll(id).messages;
+ assert.equal(first.length,t.HISTORY_FIRST_PAGE_ROWS);
+ assert.equal(first.at(-1).content,`answer ${rounds-1}`);
+ const older=[];let cursor=null,pages=0;
+ do{const page=p.historyPage(id,cursor,50);assert.ok(page.messages.length>0&&page.messages.length<=50);older.unshift(...page.messages);cursor=page.cursor;pages++}while(cursor!==null&&pages<100);
+ const all=[...older,...first];
+ assert.deepEqual(all.map(m=>m.content),Array.from({length:2*rounds},(_,i)=>i%2?`answer ${(i-1)/2}`:`message ${i/2}`));
+ assert.equal(new Set(all.map(m=>m.id)).size,all.length);
+ assert.ok(all.every(m=>typeof m.timestamp==='string'&&typeof m.type==='string'));
+ // Rows restored and paged in carry the time their record was written, not the time of the read.
+ assert.ok(all.every(m=>Date.parse(m.timestamp)<=100),'fixture clock: every record was written at t=100');
+ // Cursors are opaque and bound to the log generation: bare ordinals, other generations and ordinals past the
+ // log's end are refused.
+ const gen=p.historyPage(id,null,1).cursor.split('.')[1];
+ assert.throws(()=>p.historyPage(id,'not-a-cursor',10),/invalid cursor/);
+ assert.throws(()=>p.historyPage(id,'0',10),/invalid cursor/);
+ assert.throws(()=>p.historyPage(id,`${2*rounds}.other-gen`,10),/invalid cursor/);
+ assert.throws(()=>p.historyPage(id,`${2*rounds+1}.${gen}`,10),/invalid cursor/);
+ assert.throws(()=>p.historyPage('never-opened',null,10),/session is not open/);
+ assert.deepEqual(JSON.parse(JSON.stringify(p.historyPage(id,`0.${gen}`,10))),{messages:[],cursor:null});
+ assert.equal(p.historyPage(id,`${2*rounds}.${gen}`,1000).messages.length,200,'limit clamps to 200');
+ // The same record keeps its row ids whether it is restored or paged in.
+ const repaged=p.historyPage(id,`${2*rounds}.${gen}`,1000).messages;
+ const byContent=new Map(first.map(m=>[m.content,m.id]));
+ assert.ok(repaged.filter(m=>byContent.has(m.content)).every(m=>byContent.get(m.content)===m.id));
+});
+
+test('historyPage still reaches rows trimmed from memory after compaction removed their turns from the context',()=>{
+ const N1=600,N2=500,id='gap';
+ const f=fixture(Array.from({length:N1+N2},(_,i)=>reply(`answer ${i}`))),p=f.plugin;
+ withLogPrimitives(f);
+ f.host.fetch.async=(req,then)=>then({status:200,body:JSON.stringify(reply('GAP_SUMMARY'))});
+ openChat(p,id,'coding');
+ for(let i=0;i<N1;i++){p.sendMessage(id,`message ${i}`);p.pump(id)}
+ assert.equal(JSON.parse(JSON.stringify(p.compactSession(id))).compacted,true);
+ for(let i=N1;i<N1+N2;i++){p.sendMessage(id,`message ${i}`);p.pump(id)}
+ const rows=p.poll(id).messages;
+ assert.equal(rows[0].content,'message 101','rows are trimmed to the in-memory limit');
+ const page=p.historyPage(id,null,50);
+ assert.equal(page.messages.length,50);
+ assert.deepEqual(Array.from(page.messages.slice(-2),m=>m.content),['message 100','answer 100']);
+ assert.notEqual(page.cursor,null);
+ p.closeSession(id);
+});
+
+/** Streams one write_file call in 64-character argument fragments, one per poll; records every preview re-render. */
+function streamWriteCall(repeat) {
+ const f=fixture(),p=f.plugin,id=`pumped-${repeat}`;
+ const content='const value = "x"; // \\ path\n'.repeat(repeat),args=JSON.stringify({path:'big.txt',content});
+ const ev=x=>`data: ${JSON.stringify(x)}\n\n`,part=(text,first)=>ev({choices:[{index:0,delta:{tool_calls:[{index:0,...(first?{id:'w',type:'function'}:{}),function:{...(first?{name:'write_file'}:{}),arguments:text}}]},finish_reason:null}]});
+ const events=[];for(let i=0;i<args.length;i+=64)events.push(part(args.slice(i,i+64),i===0));
+ events.push(ev({choices:[{index:0,delta:{},finish_reason:'tool_calls'}]})+ev({choices:[],usage:{total_tokens:10}})+'data: [DONE]\n\n');
+ let streaming=true;
+ f.host.fetch.streamPoll=()=>{if(!streaming)return {done:true,status:200,chunks:[sseReply(reply('written'))]};const chunk=events.shift();streaming=events.length>0;return {done:!streaming,status:200,chunks:[chunk]}};
+ openChat(p,id,'coding');p.sendMessage(id,'write it');
+ const shown=[];let polls=0,lastInput;
+ while(streaming){p.pump(id);polls++;const row=p.poll(id).messages.find(m=>m.type==='tool_call');if(row&&row.toolArgs.length!==shown.at(-1)){shown.push(row.toolArgs.length);lastInput=row.toolInput}}
+ for(let i=0;i<4&&!p.poll(id).done;i++)p.pump(id);
+ return {f,p,id,content,args,polls,shown,lastInput,work:shown.reduce((n,len)=>n+len,0)};
+}
+
+test('a streaming tool call re-renders its preview on growth steps, so preview work stays linear in its size',()=>{
+ const small=streamWriteCall(1000),large=streamWriteCall(4000);
+ // Every argument character arrives in its own poll, yet the preview (a full parse and presentation) re-renders
+ // per poll only while small and then on geometric growth steps: total work is a constant multiple of the size.
+ assert.ok(large.polls>1900,`${large.polls} polls`);
+ assert.ok(large.work<=12*large.args.length,`preview work ${large.work} for ${large.args.length} argument bytes`);
+ assert.ok(large.shown.filter(len=>len>4096).length<40,`${large.shown.length} re-renders over ${large.polls} polls`);
+ const ratio=large.work/small.work;
+ assert.ok(ratio<6,`4x arguments cost ${ratio.toFixed(1)}x preview work (quadratic would be ~16x)`);
+ // The preview stays a faithful prefix while streaming, and the finished call carries the exact arguments.
+ assert.equal(large.lastInput.path,'big.txt');assert.ok(large.content.startsWith(large.lastInput.content));
+ const call=large.p.poll(large.id).messages.find(m=>m.type==='tool_call');
+ assert.equal(call.toolArgs,large.args);
+ const result=large.p.poll(large.id).messages.find(m=>m.type==='tool_result');
+ assert.ok(large.f.files.get('/project/big.txt')===large.content,`write_file result: ${String(result?.toolResult).slice(0,300)}`);
 });
 function countContinuations(f) {
  const io=f.host.io,run=io.run,counts=[];
@@ -1279,4 +1443,450 @@ test('built bundle compacts proactively at tool boundary, bounds compaction inpu
  assert.ok(toolWire(f.requests[2],'p1').content.startsWith(p.__test.ELIDED_TOOL_MARKER_PREFIX));
  assert.ok(toolWire(f.requests[2],'p2').content.includes('HEAD_B_'));
  assert.deepEqual(JSON.parse(JSON.stringify(p.closeSession('bundle-compact-fb'))),{sessionId:'bundle-compact-fb',processExited:true});
+});
+
+test('built bundle supports manual compactSession and vision image attachments + vision=false fallback via sendMessage and consumeInboundBoundary',()=>{
+ const pngB64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK1cAAAAASUVORK5CYII=';
+ const f=fixture([
+  reply('Red'),
+  reply('after manual compact'),
+  reply('saw saved path'),
+  reply('boundary vision ok'),
+  reply('boundary novis ok'),
+ ]);
+ f.config.endpoints[0].models=[
+  {id:'fixture',contextWindow:16384},
+  {id:'no-vis',contextWindow:16384,vision:false},
+ ];
+ f.host.fetch.async=(req,then)=>{
+  if(req.url==='http://localhost:1234/props') return then({status:200,body:JSON.stringify({modalities:{vision:true}})});
+  if(req.url.endsWith('/chat/completions')) return then({status:200,body:JSON.stringify(reply('BUNDLE_MANUAL_SUMMARY'))});
+  return then({status:404,body:'{}'});
+ };
+ const p=f.plugin;
+ openChat(p,'bundle-vis','coding');
+ p.sendMessage('bundle-vis','color?',[{id:'img1',mimeType:'image/png',data:pngB64}]);
+ for(let i=0;i<10&&!p.poll('bundle-vis').done;i++)p.pump('bundle-vis');
+ assert.equal(p.poll('bundle-vis').messages.at(-1).content,'Red');
+ assert.ok(Array.isArray(f.requests[0].messages[1].content));
+ assert.equal(f.requests[0].messages[1].content[1].type,'image_url');
+ assert.equal(f.requests[0].messages[1].content[1].image_url.url,`data:image/png;base64,${pngB64}`);
+ const cRes=JSON.parse(JSON.stringify(p.compactSession('bundle-vis')));
+ assert.deepEqual(Object.keys(cRes).sort(),['compacted','sessionId','summaryTokens']);
+ assert.equal(cRes.sessionId,'bundle-vis');
+ assert.equal(cRes.compacted,true);
+ assert.equal(Number.isInteger(cRes.summaryTokens)&&cRes.summaryTokens>=0,true);
+ p.sendMessage('bundle-vis','next');
+ for(let i=0;i<10&&!p.poll('bundle-vis').done;i++)p.pump('bundle-vis');
+ assert.equal(JSON.stringify(f.requests[1]).includes('image_url'),false);
+ assert.ok(f.requests[1].messages.some(m=>typeof m.content==='string'&&m.content.includes('BUNDLE_MANUAL_SUMMARY')));
+ p.setModel('bundle-vis','no-vis');
+ p.sendMessage('bundle-vis','look',[{id:'img2',mimeType:'image/png',data:pngB64}]);
+ for(let i=0;i<10&&!p.poll('bundle-vis').done;i++)p.pump('bundle-vis');
+ const polled=p.poll('bundle-vis');
+ assert.ok(polled.messages.some(m=>m.systemSubtype==='warning'&&/^this model cannot see images; saved as /.test(m.content)));
+ assert.equal(JSON.stringify(f.requests[2]).includes('image_url'),false);
+ assert.deepEqual(JSON.parse(JSON.stringify(p.closeSession('bundle-vis'))),{sessionId:'bundle-vis',processExited:true});
+
+ // Inbound boundary human composer attachment path (vision=true & vision=false with host-staged pad inbox path).
+ const staged='/instance/runtime/agent-pads/bundle-ib/inbox/image-b1-shot.png';
+ f.files.set(staged,'RAW_PNG_BYTES');
+ openBound(f,'bundle-ib');
+ const r1=p.inboundBoundary('bundle-ib');
+ const rec1=consume(p,'bundle-ib',r1,[{sendId:'ib-1',text:'see?',attachments:[{id:`attachment:${staged}`,mimeType:'image/png',path:staged,data:pngB64}]}]);
+ assert.equal(rec1.state,'consumed');
+ for(let i=0;i<10&&!p.poll('bundle-ib').done;i++)p.pump('bundle-ib');
+ assert.equal(p.poll('bundle-ib').messages.at(-1).content,'boundary vision ok');
+ assert.equal(f.requests[3].messages[1].content[1].type,'image_url');
+ p.setModel('bundle-ib','no-vis');
+ const r2=p.inboundBoundary('bundle-ib');
+ const rec2=consume(p,'bundle-ib',r2,[{sendId:'ib-2',text:'no vis?',attachments:[{id:`attachment:${staged}`,mimeType:'image/png',path:staged,data:pngB64}]}]);
+ assert.equal(rec2.state,'consumed');
+ for(let i=0;i<10&&!p.poll('bundle-ib').done;i++)p.pump('bundle-ib');
+ const ibPolled=p.poll('bundle-ib');
+ assert.equal(ibPolled.messages.at(-1).content,'boundary novis ok');
+ assert.equal(f.files.get(staged),'RAW_PNG_BYTES');
+ assert.ok(ibPolled.messages.some(m=>m.systemSubtype==='warning'&&m.content===`this model cannot see images; saved as ${staged}`));
+ assert.equal(JSON.stringify(f.requests[4]).includes('image_url'),false);
+ assert.deepEqual(JSON.parse(JSON.stringify(p.closeSession('bundle-ib'))),{sessionId:'bundle-ib',processExited:true});
+});
+
+test('a session read racing a save never rewrites the log: a turn saved during peek keeps every turn and the log generation',()=>{
+ const N=30,id='race';
+ const f=fixture(Array.from({length:N+2},(_,i)=>reply(`answer ${i}`))),p=f.plugin;
+ withLogPrimitives(f);
+ f.host.fetch.async=(req,then)=>then({status:200,body:JSON.stringify(reply('RACE_SUMMARY'))});
+ openChat(p,id,'coding');
+ for(let i=0;i<N;i++){p.sendMessage(id,`message ${i}`);p.pump(id)}
+ p.compactSession(id);
+ const header=historySegments(f,id)[0].split('\n')[0];
+ const before=p.__test.decodeTranscript(id,historySegments(f,id)).length;
+ // The host interleaves verbs at every IO step: a turn runs and saves while peek() is reading the log.
+ const real=f.host.io.fs.readFileRange;let armed=true;
+ f.host.io.fs.readFileRange=function*(path,o,m){if(armed){armed=false;p.sendMessage(id,'during peek');p.pump(id)}return yield* real(path,o,m)};
+ assert.throws(()=>p.inboundBoundaryStatus(id,'unknown-boundary'),/boundary status unknown/);
+ assert.equal(armed,false);
+ f.host.io.fs.readFileRange=real;
+ p.sendMessage(id,'after peek');p.pump(id);
+ const segs=historySegments(f,id);
+ assert.equal(segs[0].split('\n')[0],header,'segment 0 is never rewritten');
+ const after=Array.from(p.__test.decodeTranscript(id,segs),t=>t.content);
+ assert.equal(after.length,before+4);
+ assert.deepEqual(after.slice(-4),['during peek','answer 30','after peek','answer 31']);
+ p.closeSession(id);openChat(p,id,'coding');
+ const rows=p.poll(id).messages.map(m=>m.content);
+ for(const text of ['during peek','answer 30','after peek','answer 31'])assert.ok(rows.includes(text),text);
+ p.closeSession(id);
+});
+
+for (const mode of ['full','partial']) test(`a failed append whose bytes landed (${mode}) is reconciled by ordinal on the next save, never duplicated`,()=>{
+ const counted=r=>({...r,usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}});
+ const f=fixture([counted(reply('a')),counted(reply('b')),counted(reply('c'))]),p=f.plugin,id='dup-'+mode;
+ withLogPrimitives(f);
+ openChat(p,id,'coding');p.sendMessage(id,'one');p.pump(id);
+ const real=f.host.io.fs.appendFile;let fail=true;
+ f.host.io.fs.appendFile=function*(path,s){
+  if(fail){
+   fail=false;
+   // The host reports failure, yet the bytes (all, or all but a torn last record) are on disk.
+   const keep=mode==='full'?s:s.slice(0,s.lastIndexOf('\n',s.length-2)+1)+'{"t":"tor';
+   f.files.set(path,(f.files.get(path)??'')+keep);
+   return false;
+  }
+  return yield* real(path,s);
+ };
+ assert.throws(()=>{p.sendMessage(id,'two');p.pump(id)},/history persistence failed/);
+ for(let i=0;i<5;i++)p.pump(id);
+ p.sendMessage(id,'three');p.pump(id);
+ const log=()=>historySegments(f,id);
+ const expected=['user:one','assistant:a','user:two','assistant:b','user:three','assistant:c'];
+ assert.deepEqual(Array.from(p.__test.decodeTranscript(id,log()),t=>t.role+':'+t.content),expected);
+ const usageIds=log().join('').split('\n').filter(l=>l.startsWith('{"t":"usage"')).map(l=>JSON.parse(l).usage.response_id);
+ assert.equal(usageIds.length,3);
+ assert.equal(new Set(usageIds).size,3);
+ p.closeSession(id);
+ assert.deepEqual(Array.from(p.__test.decodeTranscript(id,log()),t=>t.role+':'+t.content),expected);
+ openChat(p,id,'coding');
+ assert.deepEqual(Array.from(p.__test.decodeHistoryLog(id,log()).turns,t=>t.role+':'+t.content),expected);
+ assert.deepEqual(Array.from(p.poll(id).messages,m=>m.content),['one','a','two','b','three','c']);
+ p.closeSession(id);
+});
+
+test('compaction retries an empty or reasoning-only summary once (strict, no thinking), then folds the turns into an extractive summary',()=>{
+ const reasoningOnly={choices:[{message:{content:'',reasoning_content:'Let me think about what to keep...'},finish_reason:'length'}],usage:{total_tokens:1100,prompt_tokens:76,completion_tokens:1024}};
+ const empty={choices:[{message:{content:''},finish_reason:'stop'}],usage:{total_tokens:80}};
+ const cases=[
+  {id:'cmp-retry',answers:[reasoningOnly,reply('STRICT_RETRY_SUMMARY')],summary:/^STRICT_RETRY_SUMMARY$/,warning:null,retryThinking:false},
+  {id:'cmp-extract',answers:[empty,empty],summary:/^Extractive summary of \d+ earlier turns/,warning:/no usable compaction summary \(compaction response returned an empty summary\)/,retryThinking:undefined},
+  {id:'cmp-inline',answers:[reply('<think>long deliberation</think>\nINLINE_SUMMARY')],summary:/^INLINE_SUMMARY$/,warning:null},
+ ];
+ for(const c of cases){
+  const f=fixture([reply('a1'),reply('a2'),reply('after compaction')]),p=f.plugin,id=c.id;
+  f.config.endpoints[0].models=[{id:'fixture',contextWindow:16384}];
+  const reqs=[];const answers=[...c.answers];
+  f.host.fetch.async=(req,then)=>{
+   if(!req.url.endsWith('/chat/completions'))return then({status:404,body:'{}'});
+   reqs.push(JSON.parse(req.body));
+   return then({status:200,body:JSON.stringify(answers.shift())});
+  };
+  openChat(p,id,'coding');
+  p.sendMessage(id,'goal: build the parser for notes.txt');p.pump(id);
+  p.sendMessage(id,'then wire it into the CLI');p.pump(id);
+  const receipt=JSON.parse(JSON.stringify(p.compactSession(id)));
+  assert.equal(receipt.compacted,true,c.id);
+  assert.equal(reqs.length,c.answers.length,c.id);
+  assert.equal(reqs[0].tools,undefined);
+  assert.equal(reqs[0].chat_template_kwargs,undefined,'thinking is only switched where the endpoint takes it');
+  if(reqs.length>1){
+   assert.equal(reqs[1].tools,undefined);
+   assert.ok(reqs[1].messages[0].content.includes('Goals, Decisions, Files, Open tasks'));
+   assert.equal(reqs[1].chat_template_kwargs?.enable_thinking,c.retryThinking);
+   assert.ok(reqs[1].messages[1].content.length<=reqs[0].messages[1].content.length);
+  }
+  const rows=p.poll(id).messages;
+  const summary=rows.filter(m=>m.systemSubtype==='compact_summary').at(-1);
+  assert.match(summary.content,c.summary,c.id);
+  if(c.id==='cmp-extract'){
+   assert.match(summary.content,/Goals and requests:\n- goal: build the parser for notes\.txt/);
+   assert.match(summary.content,/Open task \(latest request in this span\)/);
+  }
+  const warnings=rows.filter(m=>m.systemSubtype==='warning');
+  if(c.warning){assert.equal(warnings.length,1,c.id);assert.match(warnings[0].content,c.warning)}
+  else assert.equal(warnings.length,0,c.id);
+  p.sendMessage(id,'continue');p.pump(id);
+  assert.equal(p.poll(id).messages.at(-1).content,'after compaction');
+  const sent=JSON.stringify(f.requests.at(-1));
+  assert.ok(c.id==='cmp-extract'?sent.includes('Extractive summary of'):sent.includes(c.id==='cmp-retry'?'STRICT_RETRY_SUMMARY':'INLINE_SUMMARY'));
+  assert.equal(sent.includes('long deliberation'),false,'thinking is never kept as the summary');
+  p.closeSession(id);
+ }
+});
+
+test('a long streamed answer and its thinking re-render on growth steps, not every poll, and end exact',()=>{
+ const f=fixture(),p=f.plugin,id='text-throttle';
+ const thinking='  weigh the options; '.repeat(6000),answer='The answer, line by line.\n'.repeat(8000);
+ const ev=x=>`data: ${JSON.stringify(x)}\n\n`,chunk=(delta)=>ev({choices:[{index:0,delta,finish_reason:null}]});
+ const events=[];
+ for(let i=0;i<thinking.length;i+=64)events.push(chunk({reasoning_content:thinking.slice(i,i+64)}));
+ for(let i=0;i<answer.length;i+=64)events.push(chunk({content:answer.slice(i,i+64)}));
+ events.push(ev({choices:[{index:0,delta:{},finish_reason:'stop'}]})+ev({choices:[],usage:{total_tokens:10}})+'data: [DONE]\n\n');
+ let streaming=true;
+ f.host.fetch.streamPoll=()=>{const next=events.shift();streaming=events.length>0;return {done:!streaming,status:200,chunks:[next]}};
+ openChat(p,id,'coding');p.sendMessage(id,'think, then answer');
+ const shown={thinking:[],assistant:[]};let polls=0;
+ while(streaming){
+  p.pump(id);polls++;
+  for(const m of p.poll(id).messages){
+   const seen=shown[m.type];
+   if(seen&&m.content.length!==seen.at(-1))seen.push(m.content.length);
+  }
+ }
+ assert.ok(polls>5000,`${polls} polls`);
+ for(const [kind,full] of [['thinking',thinking.trim()],['assistant',answer]]){
+  const lens=shown[kind];
+  const work=lens.reduce((a,b)=>a+b,0);
+  // Every poll while small, then geometric steps: total re-rendered text is a constant multiple of its size.
+  assert.ok(lens.filter(len=>len>4096).length<40,`${kind}: ${lens.length} re-renders`);
+  assert.ok(work<=12*full.length,`${kind}: re-rendered ${work} chars for ${full.length}`);
+ }
+ const rows=p.poll(id).messages;
+ assert.equal(rows.find(m=>m.type==='thinking').content,thinking.trim());
+ assert.equal(rows.find(m=>m.type==='assistant').content,answer);
+ p.closeSession(id);
+});
+
+const largeTurn=i=>`message ${i} `+'x'.repeat(20000);
+/** The segments of the log's live generation (a stale segment of an older one ends it). */
+function liveSegments(f,id){const s=historySegments(f,id);const gen=JSON.parse(s[0].split('\n')[0]).gen;const out=[];for(const x of s){if(JSON.parse(x.split('\n')[0]).gen!==gen)break;out.push(x)}return out}
+function liveUserTurns(f,id){return Array.from(f.plugin.__test.decodeTranscript(id,liveSegments(f,id)).filter(t=>t.role==='user'),t=>t.content.split(' ').slice(0,2).join(' '))}
+
+for (const mode of ['append','rewrite-1.24.0']) test(`${mode}: an unreadable segment 0 is read again over ~2 s, then fails closed with a retry hint: no new log generation, no empty session`,()=>{
+ const n=30,f=fixture(Array.from({length:n+20},(_,i)=>reply(`answer ${i}`))),p=f.plugin,id='unreadable';
+ if(mode==='append')withLogPrimitives(f);
+ f.host.fetch.async=(req,then)=>then({status:200,body:JSON.stringify(reply('SUMMARY'))});
+ openChat(p,id,'coding');for(let i=0;i<n;i++){p.sendMessage(id,largeTurn(i));p.pump(id)}
+ assert.equal(p.compactSession(id).compacted,true);
+ for(let i=n;i<n+3;i++){p.sendMessage(id,largeTurn(i));p.pump(id)}
+ const before=liveUserTurns(f,id),t0=`/instance/rotterdom/session-${id}.t0.jsonl`,head0=f.files.get(t0).split('\n')[0];
+ // Host time passes 50 ms per host step; a locked segment 0 reads as nothing while headFails lasts.
+ const io=f.host.io.fs,realHead=io.readFileHead,realExists=io.fileExists;let now=100,headFails=0;const headReads=[];
+ f.host.unixNowMs=()=>now;
+ io.fileExists=function*(path){now+=50;return yield* realExists(path)};
+ io.readFileHead=function*(path,m){if(path===t0){headReads.push(now);if(headFails>0){headFails--;return null}}return yield* realHead(path,m)};
+ const wkey=mode==='append'?'appendFile':'writeFileAtomic',realWrite=io[wkey];let failWrite=false;
+ io[wkey]=function*(path,s){if(failWrite&&/\.t\d+\.jsonl$/.test(path)){failWrite=false;return false}return yield* realWrite(path,s)};
+ const run=(fn,out)=>{try{fn()}catch(e){out.push(e.message)}};
+ const stops=()=>Array.from(p.poll(id).messages.filter(m=>m.systemSubtype==='turn_stop_reason'),m=>m.content);
+ const spacing=reads=>reads.slice(1).map((at,i)=>at-reads[i]);
+ const hint=/history unreadable: session-unreadable\.t0\.jsonl exists but could not be read \(3 attempts over \d+ ms; .*retry once the file is readable/;
+
+ // A write fails, and the save after it re-reads the log while a lock makes segment 0 read as nothing twice:
+ // the third read, spaced in host time, succeeds and the session goes on.
+ failWrite=true;headFails=2;headReads.length=0;
+ const transient=[];const stopsBefore=stops().length;
+ run(()=>{p.sendMessage(id,largeTurn(100));p.pump(id)},transient);
+ for(let i=0;i<3;i++)run(()=>p.pump(id),transient);
+ assert.equal(headFails,0,'the save after the failed write re-read segment 0');
+ assert.equal([...transient,...stops().slice(stopsBefore)].some(m=>/history unreadable/.test(m)),false,JSON.stringify(transient));
+ const gaps=spacing(headReads.slice(0,3));
+ assert.ok(gaps.every(gap=>gap>=600&&gap<=800),`reads spaced over the window: ${gaps}`);
+ assert.equal(f.files.get(t0).split('\n')[0],head0,'segment 0 keeps its generation');
+
+ // A lock that outlasts the window: three reads within ~2 s, then the turn stops with a retry hint; nothing is
+ // written over the log.
+ failWrite=true;headFails=Infinity;headReads.length=0;
+ const persistent=[];
+ run(()=>{p.sendMessage(id,largeTurn(101));p.pump(id)},persistent);
+ for(let i=0;i<2;i++)run(()=>p.pump(id),persistent);
+ const seen=[...persistent,...stops()];
+ assert.ok(seen.some(m=>hint.test(m)),JSON.stringify(seen));
+ assert.ok(headReads.length>=3&&headReads[2]-headReads[0]<2000,`reads at ${headReads}`);
+ assert.equal(f.files.get(t0).split('\n')[0],head0,'segment 0 keeps its generation');
+ headFails=0;
+ run(()=>p.pump(id),[]);
+ p.sendMessage(id,largeTurn(102));p.pump(id);
+ p.closeSession(id);
+
+ // An open over a segment 0 locked past the window fails with the hint instead of starting an empty session; a
+ // shorter lock is read through; the open has every turn.
+ headFails=Infinity;
+ assert.throws(()=>openChat(p,id,'coding'),hint);
+ assert.equal(f.files.get(t0).split('\n')[0],head0);
+ headFails=2;
+ openChat(p,id,'coding');
+ assert.equal(headFails,0);
+ assert.ok(p.poll(id).messages.some(m=>m.type==='user'&&m.content.startsWith('message 102 ')));
+ const after=liveUserTurns(f,id);
+ assert.deepEqual(after.slice(0,before.length),before,'every earlier turn is kept');
+ assert.equal(after.at(-1),'message 102');
+ p.closeSession(id);
+});
+
+for (const mode of ['append','rewrite-1.24.0']) test(`${mode}: after a failed write only the next save re-reads the log, and no turn is lost or doubled`,()=>{
+ const f=fixture(Array.from({length:60},(_,i)=>reply(`answer ${i}`))),p=f.plugin,id='reread';
+ if(mode==='append')withLogPrimitives(f);
+ openChat(p,id,'coding');for(let i=0;i<10;i++){p.sendMessage(id,'m'+i);p.pump(id)}
+ const io=f.host.io.fs;let reads=0;
+ for(const k of ['readFileHead','readFileTail','readFileRange','readFile']){const r=io[k];if(!r)continue;io[k]=function*(...a){reads++;return yield* r(...a)}}
+ const turn=text=>{const r0=reads;p.sendMessage(id,text);p.pump(id);return reads-r0};
+ assert.deepEqual([turn('x1'),turn('x2')],[0,0]);
+ const wkey=mode==='append'?'appendFile':'writeFileAtomic',realWrite=io[wkey];let failWrite=true;
+ io[wkey]=function*(path,s){if(failWrite&&/\.t\d+\.jsonl$/.test(path)){failWrite=false;return false}return yield* realWrite(path,s)};
+ const r0=reads;
+ try{turn('x3')}catch{}
+ for(let i=0;i<5;i++)try{p.pump(id)}catch{}
+ assert.ok(reads>r0,'the save after the failure re-reads the log');
+ assert.deepEqual([turn('x4'),turn('x5'),turn('x6'),turn('x7')],[0,0,0,0]);
+ p.closeSession(id);
+ assert.deepEqual(Array.from(storedTranscript(f,id).filter(t=>t.role==='user'&&/^x/.test(t.content)),t=>t.content),['x1','x2','x3','x4','x5','x6','x7']);
+});
+
+for (const cut of ['up to the turn','half a turn','receipt without the turn']) test(`an inbound consume cut short (${cut}) never reports consumed without its user turn`,()=>{
+ const f=fixture([reply('answer')]),p=f.plugin,id='cut';withLogPrimitives(f);openBound(f,id);
+ const ready=p.inboundBoundary(id),io=f.host.io.fs,real=io.appendFile;let armed=true,written='';
+ io.appendFile=function*(path,s){
+  if(!armed)return yield* real(path,s);
+  armed=false;written=s;
+  const lines=s.split('\n'),turnAt=lines.findIndex(l=>l.startsWith('{"t":"turn"'));
+  const keep=cut==='up to the turn'?lines.slice(0,turnAt).join('\n')
+   :cut==='half a turn'?lines.slice(0,turnAt).join('\n')+lines[turnAt].slice(0,lines[turnAt].length>>1)
+   // What an append in the old record order (state first) could leave: the receipt, not the turn.
+   :lines.filter(l=>!l.startsWith('{"t":"turn"')).join('\n');
+  f.files.set(path,(f.files.get(path)??'')+keep);return false};
+ const outcome=consume(p,id,ready,[{sendId:'orig-1',text:'IMPORTANT USER MESSAGE'}]);
+ assert.equal(outcome.state,'unknown');
+ const types=written.split('\n').filter(Boolean).map(l=>JSON.parse(l).t);
+ assert.ok(types.indexOf('turn')>=0&&types.indexOf('turn')<types.indexOf('state'),`turns are written before the state that refers to them: ${types}`);
+ const status=p.inboundBoundaryStatus(id,ready.boundaryId);
+ assert.equal(status.state,'unknown');
+ assert.equal(p.poll(id).messages.some(r=>r.id==='orig-1'),false);
+});
+
+for (const end of ['done','cancelTurn','http500-next','transport-error','deadline']) test(`a long throttled answer ended by ${end} still shows all the text it received`,()=>{
+ const f=fixture([]),p=f.plugin,id='ended';openChat(p,id,'coding');
+ const sseData=o=>`data: ${JSON.stringify(o)}\n\n`;
+ const POLLS=120,CHUNK=700;let k=0,received='';
+ f.host.fetch.streamPoll=()=>{
+  k++;
+  if(k>POLLS){
+   if(end==='done')return {done:true,status:200,chunks:[sseData({choices:[{index:0,delta:{},finish_reason:'stop'}]}),sseData({choices:[],usage:{total_tokens:10}}),'data: [DONE]\n\n']};
+   if(end==='http500-next')return {done:true,status:500,chunks:[]};
+   if(end==='transport-error')return {done:false,status:200,error:'connection reset',chunks:[]};
+  }
+  const piece=`[${k}]`+'w'.repeat(CHUNK);received+=piece;
+  return {done:false,status:200,chunks:[sseData({choices:[{index:0,delta:{content:piece}}]})]};
+ };
+ p.sendMessage(id,'go');
+ for(let i=0;i<POLLS;i++)p.pump(id);
+ if(end==='cancelTurn')p.cancelTurn(id);
+ else if(end==='deadline'){for(let i=0;i<6;i++)f.advance();p.pump(id)}
+ else{try{p.pump(id)}catch{};try{p.pump(id)}catch{}}
+ const shown=p.poll(id).messages.find(r=>r.type==='assistant'&&r.content.startsWith('[1]'));
+ assert.equal(shown?.content.length,received.length);
+ assert.equal(shown.content,received);
+ p.closeSession(id);
+});
+
+// ---- Lone surrogates and malformed requests (Columbus, "invalid character") ----
+const LONE=/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const LONE_ESCAPE=/\\u[dD][89a-fA-F][0-9a-fA-F]{2}/;
+/** Records every raw streamed request body; `polls` answers them in order (default: a plain reply). */
+function rawStreams(f,polls=[]) {
+ const bodies=[];let job=0;
+ f.host.fetch.stream=opts=>{bodies.push(opts.body);f.requests.push(JSON.parse(opts.body));return {jobId:String(job++)}};
+ f.host.fetch.streamPoll=()=>polls.length?polls.shift():{done:true,status:200,chunks:[sseReply(reply('fine'))]};
+ return bodies;
+}
+const PARSE_ERROR=JSON.stringify({error:{code:500,message:"[json.exception.parse_error.101] parse error at line 1, column 2187: syntax error while parsing value - invalid string: surrogate U+DC00..U+DFFF must follow U+D800..U+DBFF; last read: '\"\\udfc6'",type:'server_error'}});
+
+test('a history holding a lone surrogate still sends a well-formed request; the history itself is not rewritten',()=>{
+ const f=fixture(),p=f.plugin,id='lone';const bodies=rawStreams(f);
+ openChat(p,id,'coding');
+ p.sendMessage(id,'before \uDFC6 after 🏆 and a cut \uD83C');p.pump(id);
+ assert.equal(bodies.length,1);
+ assert.equal(LONE_ESCAPE.test(bodies[0]),false,'no lone surrogate escape in the body');
+ const user=JSON.parse(bodies[0]).messages.find(m=>m.role==='user');
+ assert.equal(user.content,'before � after 🏆 and a cut �');
+ assert.equal(p.poll(id).messages.at(-1).content,'fine');
+ const stored=f.plugin.__test.decodeTranscript(id,historySegments(f,id)).find(t=>t.role==='user');
+ assert.equal(stored.content,'before \uDFC6 after 🏆 and a cut \uD83C','the persisted turn keeps its text');
+ p.closeSession(id);
+});
+
+for (const prefix of ['','x']) test(`a tool result cut to its cap never splits a surrogate pair (prefix ${JSON.stringify(prefix)})`,()=>{
+ const f=fixture([reply('',[call('r1','read_file',{path:'big.md'})]),reply('read')]),p=f.plugin,id='cut'+prefix.length;
+ const bodies=rawStreams(f,[{done:true,status:200,chunks:[sseReply(reply('',[call('r1','read_file',{path:'big.md'})]))]}]);
+ // ~45000 UTF-16 units (85 KB, under the read limit): its JSON result is cut at TOOL_RESULT_CHARS.
+ f.files.set('/project/big.md',prefix+'🏆⚔📋🗺\n'.repeat(5000));
+ openChat(p,id,'coding');p.sendMessage(id,'read it');for(let i=0;i<4;i++)p.pump(id);
+ const tool=f.plugin.__test.decodeTranscript(id,historySegments(f,id)).find(t=>t.role==='tool');
+ assert.ok(tool&&tool.content.length>1000,JSON.stringify(tool?.content.slice(0,200)));
+ assert.equal(LONE.test(tool.content),false,'the persisted tool result is well-formed');
+ assert.ok(bodies.length>=2&&bodies.every(b=>!LONE_ESCAPE.test(b)));
+ p.closeSession(id);
+});
+
+test('a request the server could not parse is retried once with repaired ASCII text, and the turn goes on',()=>{
+ const f=fixture(),p=f.plugin,id='repair';const diagnostics=[];f.host.log=(level,message)=>diagnostics.push(message);
+ const bodies=rawStreams(f,[{done:false,status:500,chunks:[PARSE_ERROR.slice(0,40)]},{done:true,status:500,chunks:[PARSE_ERROR.slice(40)]}]);
+ openChat(p,id,'coding');p.sendMessage(id,'привет 🏆 \u0001 bell');for(let i=0;i<4;i++)p.pump(id);
+ assert.equal(bodies.length,2,'one retry');
+ assert.match(bodies[1],/^[\x00-\x7F]*$/,'the retry is ASCII');
+ assert.equal(JSON.parse(bodies[1]).messages.find(m=>m.role==='user').content,'привет 🏆  bell');
+ const rows=p.poll(id).messages;
+ assert.ok(rows.some(m=>m.systemSubtype==='warning'&&/could not parse the request \(HTTP 500\); retrying once/.test(m.content)));
+ assert.equal(rows.some(m=>m.systemSubtype==='turn_stop_reason'),false);
+ assert.equal(rows.at(-1).content,'fine');
+ assert.ok(!diagnostics.some(m=>m.includes('surrogate')||m.includes('json.exception')),'the error body is never logged');
+ p.closeSession(id);
+});
+
+test('a server that still cannot parse the repaired request ends the turn with a clear reason, and the next turn works',()=>{
+ const f=fixture(),p=f.plugin,id='repair2';
+ const bodies=rawStreams(f,[{done:true,status:500,chunks:[PARSE_ERROR]},{done:true,status:500,chunks:[PARSE_ERROR]}]);
+ openChat(p,id,'coding');p.sendMessage(id,'one');for(let i=0;i<4;i++)p.pump(id);
+ assert.equal(bodies.length,2,'exactly one retry');
+ const stop=p.poll(id).messages.filter(m=>m.systemSubtype==='turn_stop_reason').at(-1);
+ assert.match(stop.content,/could not parse the request \(HTTP 500\), even after one retry with its text repaired/);
+ assert.ok(!stop.content.includes('json.exception'),'the server text is not shown');
+ p.sendMessage(id,'two');for(let i=0;i<3;i++)p.pump(id);
+ assert.equal(bodies.length,3);assert.equal(p.poll(id).messages.at(-1).content,'fine');
+ p.closeSession(id);
+});
+
+test('an ordinary server error is not retried and keeps its plain stop reason',()=>{
+ const f=fixture(),p=f.plugin,id='plain500';
+ const bodies=rawStreams(f,[{done:true,status:500,chunks:['{"error":{"message":"model overloaded"}}']}]);
+ openChat(p,id,'coding');p.sendMessage(id,'one');for(let i=0;i<3;i++)p.pump(id);
+ assert.equal(bodies.length,1);
+ assert.equal(p.poll(id).messages.filter(m=>m.systemSubtype==='turn_stop_reason').at(-1).content,'Response interrupted');
+ p.closeSession(id);
+});
+
+test('a compaction whose summary path fails unexpectedly falls back to trimming; the session goes on',()=>{
+ const n=30,f=fixture(Array.from({length:n+10},(_,i)=>reply(`answer ${i}`))),p=f.plugin,id='compact-crash';
+ openChat(p,id,'coding');for(let i=0;i<n;i++){p.sendMessage(id,largeTurn(i));p.pump(id)}
+ // The host hands the summary request back nothing: reading it throws a TypeError, not a compaction error.
+ f.host.fetch.async=(req,then)=>then(null);
+ let result;
+ assert.doesNotThrow(()=>{result=p.compactSession(id)});
+ assert.equal(result.compacted,true);
+ const rows=p.poll(id).messages;
+ assert.ok(rows.some(m=>m.systemSubtype==='warning'&&/compaction failed/i.test(m.content)),JSON.stringify(rows.slice(-3)));
+ p.sendMessage(id,'after');p.pump(id);
+ assert.equal(p.poll(id).messages.at(-1).content,`answer ${n}`);
+ p.closeSession(id);
+});
+
+test('a summary request whose host job was lost ("job not found") is tried once more before any fallback',()=>{
+ const n=30,f=fixture(Array.from({length:n+10},(_,i)=>reply(`answer ${i}`))),p=f.plugin,id='job-lost';
+ openChat(p,id,'coding');for(let i=0;i<n;i++){p.sendMessage(id,largeTurn(i));p.pump(id)}
+ const fetches=[];
+ f.host.fetch.async=(req,then)=>{fetches.push(req.body);return then(fetches.length===1?{error:'job not found'}:{status:200,body:JSON.stringify(reply('MODEL SUMMARY'))})};
+ assert.equal(p.compactSession(id).compacted,true);
+ assert.equal(fetches.length,2);
+ const rows=p.poll(id).messages;
+ assert.ok(rows.some(m=>m.systemSubtype==='compact_summary'&&m.content.includes('MODEL SUMMARY')),JSON.stringify(rows.slice(-3)));
+ assert.equal(rows.some(m=>m.systemSubtype==='warning'&&/compaction failed/i.test(m.content)),false);
+ p.closeSession(id);
 });

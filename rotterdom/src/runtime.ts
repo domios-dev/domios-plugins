@@ -5,6 +5,7 @@ import { applyEdits, globPattern, inside, permitted, relativePath } from "./poli
 import { EffectUnconfirmed } from "./history";
 import { startDomios } from "./domios";
 import { parseExternalToolRef } from "./specializations";
+import { headUnits, utf8Length } from "./textCut";
 
 export type Pending = { jobId: string; domios?: true };
 export const MAX_FILE = 128 * 1024;
@@ -94,7 +95,7 @@ function* searchWith(backend: "rg" | "git", q: SearchQuery): HostIoSteps<{ match
   if (backend === "git" && res.code !== 0 && res.code !== 1) return null;
   if (backend === "rg" && res.code !== 0 && res.code !== 1 && !stdout.trim()) {
     const detail = (res.stderr || "").trim().split(/\r?\n/)[0] || `exit ${res.code}`;
-    throw new Error(`search failed: ${detail.slice(0, 300)}`);
+    throw new Error(`search failed: ${headUnits(detail, 300)}`);
   }
   const windows = host.platform() === "windows";
   const prefix = `${q.normRoot}/`;
@@ -136,7 +137,7 @@ function* searchWith(backend: "rg" | "git", q: SearchQuery): HostIoSteps<{ match
     if (!q.pattern.test(path) || segments.slice(0, -1).some((seg) => q.skipped.includes(seg))) continue;
     let file = files.get(path);
     if (!file) files.set(path, (file = new Map()));
-    file.set(no, { text: text.slice(0, 500), hit });
+    file.set(no, { text: headUnits(text, 500), hit });
   }
   const matches: SearchMatch[] = [];
   let truncated = clipped;
@@ -225,7 +226,7 @@ export function* confinedPath(profile: Profile, name: string, writing = false): 
 function* read(path: string): HostIoSteps<string> {
   const content = yield* host.io.fs.readFileHead(path, MAX_FILE + 1);
   if (content === null) throw new Error("read unavailable or denied by host");
-  if (content.length > MAX_FILE || unescape(encodeURIComponent(content)).length > MAX_FILE) {
+  if (content.length > MAX_FILE || utf8Length(content) > MAX_FILE) {
     throw new Error("file exceeds read limit");
   }
   return content;
@@ -300,7 +301,7 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
     } else {
       next = a.content;
     }
-    if (unescape(encodeURIComponent(next)).length > MAX_FILE) throw new Error("write exceeds limit");
+    if (utf8Length(next) > MAX_FILE) throw new Error("write exceeds limit");
     const windows = host.platform() === "windows";
     const lockPath = windows ? `${path}.rotterdom.lock` : path;
     const lock = yield* host.io.fs.lockFile(lockPath);
@@ -421,11 +422,11 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
           const hit: { path: string; line: number; text: string; before?: string[]; after?: string[] } = {
             path: file,
             line: i + 1,
-            text: lines[i].slice(0, 500),
+            text: headUnits(lines[i], 500),
           };
           if (ctxLines > 0) {
-            hit.before = lines.slice(Math.max(0, i - ctxLines), i).map((l) => l.slice(0, 500));
-            hit.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + ctxLines)).map((l) => l.slice(0, 500));
+            hit.before = lines.slice(Math.max(0, i - ctxLines), i).map((l) => headUnits(l, 500));
+            hit.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + ctxLines)).map((l) => headUnits(l, 500));
           }
           matches.push(hit);
           if (matches.length >= 200) return { matches, truncated: true };

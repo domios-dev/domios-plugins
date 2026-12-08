@@ -13,7 +13,12 @@ import {
   claim,
   complete,
   createHistory,
+  HISTORY_CONTEXT_LOAD_BYTES,
+  HISTORY_FIRST_PAGE_ROWS,
+  HISTORY_REWRITE_SEGMENT_BYTES,
+  HISTORY_SEGMENT_BYTES,
   decodeHistoryLog,
+  decodeTranscript,
   digestCallSignature,
   encodeHistoryLog,
   recover,
@@ -35,14 +40,16 @@ import {
   resolveMaxOutputTokens,
 } from "./context";
 import { MAX_CONSECUTIVE_TRUNCATIONS } from "./loop";
-import { finishToolCalls, toolCallScope } from "./toolwire";
+import { finishToolCalls, openAiMessage, partialJsonObject, toolCallScope } from "./toolwire";
+import { dropTurnImageParts } from "./images";
+import { parseEndpointPropsVision, propsUrlForEndpoint } from "./providers";
 import { formatStatusLine, shrinkShellValue, spillText, truncateMiddle } from "./meter";
 import { predefinedProfiles } from "./profiles";
 import { composedPrompt } from "./prompt";
 import { BUILTIN_TOOL_NAMES, BUILTIN_WRITER_NAMES, TOOL_SPECS, openAiTools } from "./toolspec";
 import { domiosCommand, nativeOutcome } from "./domios";
 import { runAgentTask, abortAgentTask } from "./agent";
-import { listCatalog, listPluginModels, clearCatalogCache } from "./catalog";
+import { listCatalog, listPluginModels, clearCatalogCache, resolveModelVision } from "./catalog";
 import { clearBalanceCache, isDeepseekEndpoint, listModelGroupUsage, parseDeepseekBalanceCents } from "./balance";
 import {
   loadProfileRevisions,
@@ -151,8 +158,10 @@ export default defineProviderIo({
   },
 
   sendMessage: harness.send,
+  compactSession: harness.compact,
   pump: harness.pump,
   poll: harness.poll,
+  historyPage: harness.historyPage,
   cancelTurn: harness.cancelTurn,
   closeSession: harness.close,
   sessionInfo: harness.info,
@@ -242,8 +251,14 @@ export default defineProviderIo({
       digestCallSignature,
       recover,
       decodeHistoryLog,
+      decodeTranscript,
       encodeHistoryLog: (history: Parameters<typeof encodeHistoryLog>[0]) => encodeHistoryLog(history).text,
       HISTORY_VERSION,
+      HISTORY_SEGMENT_BYTES,
+      HISTORY_REWRITE_SEGMENT_BYTES,
+      HISTORY_CONTEXT_LOAD_BYTES,
+      HISTORY_FIRST_PAGE_ROWS,
+      partialJsonObject,
       LEDGER_RECENT_LIMIT,
       CALL_FINGERPRINT_LIMIT,
       DEFAULT_MAX_OUTPUT_TOKENS,
@@ -262,7 +277,12 @@ export default defineProviderIo({
       planCompactionPartition,
       planLimitedWindow,
       finishToolCalls,
+      openAiMessage,
       toolCallScope,
+      dropTurnImageParts,
+      propsUrlForEndpoint,
+      parseEndpointPropsVision,
+      resolveModelVision,
       formatStatusLine,
       truncateMiddle,
       shrinkShellValue,

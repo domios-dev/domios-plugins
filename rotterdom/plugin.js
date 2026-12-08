@@ -285,6 +285,66 @@ var profiles_data_default = {
   ]
 };
 
+// rotterdom/src/textCut.ts
+var isHigh = (unit) => unit >= 55296 && unit <= 56319;
+var isLow = (unit) => unit >= 56320 && unit <= 57343;
+function headUnits(text, units) {
+  if (units >= text.length) return text;
+  const end = Math.max(0, Math.floor(units));
+  return end > 0 && isHigh(text.charCodeAt(end - 1)) && isLow(text.charCodeAt(end)) ? text.slice(0, end - 1) : text.slice(0, end);
+}
+function tailUnits(text, units) {
+  if (units >= text.length) return text;
+  if (units <= 0) return "";
+  const start = text.length - Math.floor(units);
+  return isLow(text.charCodeAt(start)) && isHigh(text.charCodeAt(start - 1)) ? text.slice(start + 1) : text.slice(start);
+}
+var LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+function wellFormed(text) {
+  return text.replace(LONE_SURROGATE, "\uFFFD");
+}
+function utf8Length(text) {
+  try {
+    return unescape(encodeURIComponent(text)).length;
+  } catch {
+    return unescape(encodeURIComponent(wellFormed(text))).length;
+  }
+}
+function mapStrings(value, fix) {
+  if (typeof value === "string") return fix(value);
+  if (Array.isArray(value)) return value.map((item) => mapStrings(item, fix));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) out[fix(key)] = mapStrings(item, fix);
+    return out;
+  }
+  return value;
+}
+function wellFormedJson(body) {
+  if (!/\\u[dD][89a-fA-F]/.test(body) && wellFormed(body) === body) return body;
+  try {
+    return JSON.stringify(mapStrings(JSON.parse(body), wellFormed));
+  } catch {
+    return wellFormed(body);
+  }
+}
+function malformedBodyRejection(status, body) {
+  if (status !== 400 && status !== 422 && status !== 500) return false;
+  return /parse[_ ]error|json\.exception|surrogate|malformed|utf-?8|invalid (?:json|string|unicode|character|escape)|unexpected (?:token|character|end of)|(?:failed to|cannot|could not|unable to) parse/i.test(
+    body ?? ""
+  );
+}
+var UNSAFE_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
+function repairJsonBody(body) {
+  let json;
+  try {
+    json = JSON.stringify(mapStrings(JSON.parse(body), (text) => wellFormed(text).replace(UNSAFE_CHARS, "")));
+  } catch {
+    return wellFormed(body).replace(UNSAFE_CHARS, "");
+  }
+  return json.replace(/[\u007F-\uFFFF]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 // rotterdom/src/specializations.ts
 var ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 var BUILTIN_TOOL_RE = /^[a-z][a-z0-9_]{0,63}$/;
@@ -354,7 +414,7 @@ var EDITABLE_PATCH_KEYS = /* @__PURE__ */ new Set([
   "budgets",
   "targets"
 ]);
-var byteLength = (text) => unescape(encodeURIComponent(text)).length;
+var byteLength = utf8Length;
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -999,7 +1059,7 @@ function canonicalToolArgs(name, raw, ownTabId) {
 }
 
 // rotterdom/src/prompt.ts
-var byteLength2 = (text) => unescape(encodeURIComponent(text)).length;
+var byteLength2 = utf8Length;
 function withPromptSettings(profile, settings2) {
   const next = { ...profile, ...settings2 };
   if (next.promptMode !== void 0 && next.promptMode !== "normal" && next.promptMode !== "full_custom") {
@@ -1168,6 +1228,22 @@ function extractMaxOutputTokens(raw) {
   }
   return null;
 }
+function propsUrlForEndpoint(baseUrl) {
+  const base = validateEndpointUrl(baseUrl);
+  const root = base.replace(/\/v1$/i, "");
+  return `${root}/props`;
+}
+function parseEndpointPropsVision(body) {
+  try {
+    const parsed = JSON.parse(body || "{}");
+    if (typeof parsed?.modalities?.vision === "boolean") {
+      return parsed.modalities.vision;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 function parseDiscoveredModelsPayload(body) {
   try {
     const parsed = JSON.parse(body || "{}");
@@ -1186,6 +1262,13 @@ function parseDiscoveredModelsPayload(body) {
       if (typeof item.supports_tools === "boolean") capabilities.toolCalls = item.supports_tools;
       if (typeof item.supports_streaming === "boolean") capabilities.streaming = item.supports_streaming;
       if (typeof item.supports_reasoning === "boolean") capabilities.reasoning = item.supports_reasoning;
+      if (typeof item.supports_vision === "boolean") capabilities.vision = item.supports_vision;
+      if (typeof item.vision === "boolean") capabilities.vision = item.vision;
+      const rawModalities = item.modalities;
+      if (rawModalities && typeof rawModalities === "object" && !Array.isArray(rawModalities)) {
+        const m = rawModalities;
+        if (typeof m.vision === "boolean") capabilities.vision = m.vision;
+      }
       const rawCaps = item.capabilities;
       if (rawCaps && typeof rawCaps === "object" && !Array.isArray(rawCaps)) {
         const c = rawCaps;
@@ -1193,6 +1276,7 @@ function parseDiscoveredModelsPayload(body) {
         if (typeof c.tool_calls === "boolean") capabilities.toolCalls = c.tool_calls;
         if (typeof c.streaming === "boolean") capabilities.streaming = c.streaming;
         if (typeof c.reasoning === "boolean") capabilities.reasoning = c.reasoning;
+        if (typeof c.vision === "boolean") capabilities.vision = c.vision;
       }
       out.push({
         id: item.id,
@@ -1323,6 +1407,2512 @@ function parseOpenAiDecisionUsage(raw) {
   return { input_tokens: u.prompt_tokens, output_tokens: u.completion_tokens };
 }
 
+// rotterdom/src/history.ts
+var HISTORY_VERSION = 4;
+var LEDGER_RECENT_LIMIT = 64;
+var LEDGER_RECENT_MAX_BYTES = 256 * 1024;
+var CALL_FINGERPRINT_LIMIT = 2048;
+var MAX_PERSISTED_EVENTS = 64;
+var EffectUnconfirmed = class extends Error {
+  constructor() {
+    super("tool effect outcome unconfirmed; never replayed");
+  }
+};
+var CallLedgerLimitError = class extends Error {
+  constructor() {
+    super("call ledger fingerprint limit reached; open a fresh session");
+  }
+};
+var SHA256_K = [
+  1116352408,
+  1899447441,
+  3049323471,
+  3921009573,
+  961987163,
+  1508970993,
+  2453635748,
+  2870763221,
+  3624381080,
+  310598401,
+  607225278,
+  1426881987,
+  1925078388,
+  2162078206,
+  2614888103,
+  3248222580,
+  3835390401,
+  4022224774,
+  264347078,
+  604807628,
+  770255983,
+  1249150122,
+  1555081692,
+  1996064986,
+  2554220882,
+  2821834349,
+  2952996808,
+  3210313671,
+  3336571891,
+  3584528711,
+  113926993,
+  338241895,
+  666307205,
+  773529912,
+  1294757372,
+  1396182291,
+  1695183700,
+  1986661051,
+  2177026350,
+  2456956037,
+  2730485921,
+  2820302411,
+  3259730800,
+  3345764771,
+  3516065817,
+  3600352804,
+  4094571909,
+  275423344,
+  430227734,
+  506948616,
+  659060556,
+  883997877,
+  958139571,
+  1322822218,
+  1537002063,
+  1747873779,
+  1955562222,
+  2024104815,
+  2227730452,
+  2361852424,
+  2428436474,
+  2756734187,
+  3204031479,
+  3329325298
+];
+function utf8Bytes(text) {
+  const encoded = unescape(encodeURIComponent(wellFormed(text)));
+  const out = new Array(encoded.length);
+  for (let i = 0; i < encoded.length; i++) out[i] = encoded.charCodeAt(i);
+  return out;
+}
+function sha256Fallback(text) {
+  const bytes = utf8Bytes(text);
+  const bitLen = bytes.length * 8;
+  bytes.push(128);
+  while (bytes.length % 64 !== 56) bytes.push(0);
+  const hi = Math.floor(bitLen / 4294967296);
+  const lo = bitLen >>> 0;
+  bytes.push(hi >>> 24 & 255, hi >>> 16 & 255, hi >>> 8 & 255, hi & 255);
+  bytes.push(lo >>> 24 & 255, lo >>> 16 & 255, lo >>> 8 & 255, lo & 255);
+  let h0 = 1779033703, h1 = 3144134277, h2 = 1013904242, h3 = 2773480762;
+  let h4 = 1359893119, h5 = 2600822924, h6 = 528734635, h7 = 1541459225;
+  const w = new Array(64);
+  const rotr = (v, n) => v >>> n | v << 32 - n;
+  for (let offset = 0; offset < bytes.length; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      const j = offset + i * 4;
+      w[i] = (bytes[j] << 24 | bytes[j + 1] << 16 | bytes[j + 2] << 8 | bytes[j + 3]) >>> 0;
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ w[i - 15] >>> 3;
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ w[i - 2] >>> 10;
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1 >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = e & f ^ ~e & g;
+      const temp1 = h + s1 + ch + SHA256_K[i] + w[i] >>> 0;
+      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = a & b ^ a & c ^ b & c;
+      const temp2 = s0 + maj >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = d + temp1 >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = temp1 + temp2 >>> 0;
+    }
+    h0 = h0 + a >>> 0;
+    h1 = h1 + b >>> 0;
+    h2 = h2 + c >>> 0;
+    h3 = h3 + d >>> 0;
+    h4 = h4 + e >>> 0;
+    h5 = h5 + f >>> 0;
+    h6 = h6 + g >>> 0;
+    h7 = h7 + h >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
+}
+function digestCallSignature(signature) {
+  if (typeof host !== "undefined" && typeof host.sha256 === "function") {
+    const hash = host.sha256(signature);
+    if (typeof hash === "string" && /^[a-f0-9]{64}$/i.test(hash)) return hash.toLowerCase();
+  }
+  return sha256Fallback(signature);
+}
+function canonicalValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  if (value && typeof value === "object") {
+    const record = value;
+    return Object.fromEntries(
+      Object.keys(record).sort().map((key) => [key, canonicalValue(record[key])])
+    );
+  }
+  return value;
+}
+function callSignature(name, argumentsText, profile) {
+  try {
+    const parsed = JSON.parse(argumentsText);
+    if (isEffectful(name, profile)) {
+      if (parseExternalToolRef(name)?.kind === "plugin") {
+        return `${name}:${JSON.stringify(buildExternalPluginArgs(name, parsed))}`;
+      }
+      return `${name}:${JSON.stringify(canonicalToolArgs(name, parsed, profile?.ownTab?.id))}`;
+    }
+    return `${name}:${JSON.stringify(canonicalValue(parsed))}`;
+  } catch {
+    return `${name}:${argumentsText}`;
+  }
+}
+function createHistory(id, profile, turns = [], run = 0) {
+  return {
+    version: HISTORY_VERSION,
+    id,
+    profile,
+    turns,
+    ledger: {},
+    callFingerprints: [],
+    run
+  };
+}
+function ownRecord(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : void 0;
+}
+var byteLength3 = utf8Length2;
+function resolveBounds(bounds) {
+  return {
+    recentLimit: bounds?.recentLimit ?? LEDGER_RECENT_LIMIT,
+    recentMaxBytes: bounds?.recentMaxBytes ?? LEDGER_RECENT_MAX_BYTES,
+    fingerprintLimit: bounds?.fingerprintLimit ?? CALL_FINGERPRINT_LIMIT
+  };
+}
+function selectFoldCandidates(ledger, neededCount, recentMaxBytes, protectedIds) {
+  const keys = Object.keys(ledger);
+  const ordered = keys.filter((k) => !protectedIds?.has(k));
+  const toFold = [];
+  const foldedSet = /* @__PURE__ */ new Set();
+  for (const key of ordered) {
+    if (toFold.length >= neededCount) break;
+    toFold.push(key);
+    foldedSet.add(key);
+  }
+  let remainingBytes = 0;
+  for (const key of keys) {
+    if (foldedSet.has(key)) continue;
+    remainingBytes += byteLength3(JSON.stringify(ledger[key])) + byteLength3(key) + 4;
+  }
+  if (remainingBytes > recentMaxBytes) {
+    for (const key of ordered) {
+      if (foldedSet.has(key)) continue;
+      if (remainingBytes <= recentMaxBytes) break;
+      remainingBytes -= byteLength3(JSON.stringify(ledger[key])) + byteLength3(key) + 4;
+      toFold.push(key);
+      foldedSet.add(key);
+    }
+  }
+  return toFold;
+}
+function claim(history, id, signature, bounds, protectedIds) {
+  const old = ownRecord(history.ledger, id);
+  if (old) {
+    if (old.signature !== signature) return JSON.stringify({ error: "call id reused with different arguments" });
+    return old.state === "completed" ? old.result : JSON.stringify({ error: "call outcome unconfirmed; never replayed" });
+  }
+  const argsDigest = digestCallSignature(signature);
+  const fingerprints = history.callFingerprints ?? [];
+  const existingFp = fingerprints.find((fp) => fp.id === id);
+  if (existingFp) {
+    if (existingFp.argsDigest !== argsDigest) {
+      return JSON.stringify({ error: "call id reused with different arguments" });
+    }
+    return existingFp.state === "uncertain" ? JSON.stringify({ error: "call outcome unconfirmed; never replayed" }) : JSON.stringify({ error: "call already settled; never replayed" });
+  }
+  const toolName = signature.split(":", 1)[0];
+  const fullTool = signature.startsWith("plugin:") ? signature.split(":", 3).join(":") : toolName;
+  if (isEffectful(fullTool, history.profile)) {
+    const hasUncertainLedger = Object.values(history.ledger).some(
+      (record) => record.signature === signature && record.state === "claimed"
+    );
+    const hasUncertainFingerprint = fingerprints.some(
+      (fp) => fp.argsDigest === argsDigest && fp.state === "uncertain"
+    );
+    if (hasUncertainLedger || hasUncertainFingerprint) {
+      return JSON.stringify({ error: "same effect remains unconfirmed; never replayed" });
+    }
+  }
+  const { recentLimit, recentMaxBytes, fingerprintLimit } = resolveBounds(bounds);
+  const currentKeys = Object.keys(history.ledger);
+  const neededCount = Math.max(0, currentKeys.length - recentLimit + 1);
+  const toFold = selectFoldCandidates(history.ledger, neededCount, recentMaxBytes, protectedIds);
+  if (currentKeys.length - toFold.length >= recentLimit) {
+    throw new CallLedgerLimitError();
+  }
+  if (fingerprints.length + toFold.length > fingerprintLimit) {
+    throw new CallLedgerLimitError();
+  }
+  if (toFold.length > 0) {
+    if (!history.callFingerprints) history.callFingerprints = [];
+    for (const key of toFold) {
+      const rec = history.ledger[key];
+      history.callFingerprints.push({
+        id: key,
+        argsDigest: digestCallSignature(rec.signature),
+        state: rec.state === "completed" ? "settled" : "uncertain"
+      });
+      delete history.ledger[key];
+    }
+  }
+  history.ledger[id] = { signature, state: "claimed" };
+  return null;
+}
+function complete(history, id, result, unconfirmed2 = false) {
+  const existing = ownRecord(history.ledger, id);
+  if (existing) {
+    history.ledger[id] = { ...existing, state: unconfirmed2 ? "claimed" : "completed", result };
+    return;
+  }
+  const fp = history.callFingerprints?.find((entry) => entry.id === id);
+  if (fp) {
+    fp.state = unconfirmed2 ? "uncertain" : "settled";
+    return;
+  }
+  history.ledger[id] = { signature: "", state: unconfirmed2 ? "claimed" : "completed", result };
+}
+function appendPersistedEvent(history, event) {
+  const events = history.events ?? (history.events = []);
+  events.push(event);
+  if (events.length > MAX_PERSISTED_EVENTS) {
+    history.events = events.slice(-MAX_PERSISTED_EVENTS);
+  }
+}
+function recover(history) {
+  const answered = new Set(history.turns.filter((t) => t.role === "tool").map((t) => t.toolCallId));
+  const fingerprints = history.callFingerprints ?? [];
+  let nextSeq = history.nextRow ?? 0;
+  for (const turn of history.turns) {
+    if (turn.rowSeq !== void 0 && turn.rowSeq >= nextSeq) nextSeq = turn.rowSeq + 1;
+  }
+  for (const event of history.events ?? []) {
+    if (event.seq >= nextSeq) nextSeq = event.seq + 1;
+  }
+  let appended = false;
+  for (const turn of [...history.turns]) {
+    for (const call of turn.toolCalls || []) {
+      if (answered.has(call.id)) continue;
+      const result = ownRecord(history.ledger, call.id);
+      if (result) {
+        history.turns.push({
+          role: "tool",
+          toolCallId: call.id,
+          content: result.state === "completed" ? result.result : JSON.stringify({ error: "call outcome unconfirmed; never replayed" }),
+          rowSeq: nextSeq++
+        });
+      } else {
+        const fp = fingerprints.find((entry) => entry.id === call.id);
+        history.turns.push({
+          role: "tool",
+          toolCallId: call.id,
+          content: fp?.state === "settled" ? JSON.stringify({ error: "call already settled; never replayed" }) : JSON.stringify({ error: "call outcome unconfirmed; never replayed" }),
+          rowSeq: nextSeq++
+        });
+      }
+      answered.add(call.id);
+      appended = true;
+    }
+  }
+  if (appended) history.nextRow = Math.max(history.nextRow ?? 0, nextSeq);
+}
+function* basePath(id, create = true) {
+  if (!/^[A-Za-z0-9_-]{1,120}$/.test(id)) throw new Error("invalid session id");
+  const manifest = host.manifestJson();
+  const pluginId = manifest ? JSON.parse(manifest).id : null;
+  if (typeof pluginId !== "string") throw new Error("Host plugin identity is unavailable");
+  const dir = stateDir(host.dataDir(), pluginId);
+  if (!dir || create && !(yield* host.io.fs.makeDirs(dir))) throw new Error("history directory unavailable");
+  return `${dir}/session-${id}`;
+}
+function segmentPath(base, seg) {
+  return `${base}.t${seg}.jsonl`;
+}
+function checkpointPath(base, seg) {
+  return `${base}.t${seg}.ckpt.json`;
+}
+function legacySegmentPath(base, seg) {
+  return seg === 0 ? `${base}.jsonl` : `${base}.${seg}.jsonl`;
+}
+function validateFingerprints(raw) {
+  if (raw === void 0) return;
+  if (!Array.isArray(raw) || raw.length > CALL_FINGERPRINT_LIMIT) {
+    throw new Error("invalid persisted call fingerprints");
+  }
+  const seen = /* @__PURE__ */ new Set();
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || typeof item.id !== "string" || !item.id || typeof item.argsDigest !== "string" || !item.argsDigest || item.state !== "uncertain" && item.state !== "settled" || seen.has(item.id)) {
+      throw new Error("invalid persisted call fingerprints");
+    }
+    seen.add(item.id);
+  }
+}
+var STATE_KEYS = ["run", "nextRow", "occupancy", "taskResult", "inbound"];
+var LEGACY_HISTORY_VERSION = 3;
+var HISTORY_SEGMENT_BYTES = 256 * 1024;
+var HISTORY_REWRITE_SEGMENT_BYTES = 128 * 1024;
+function segmentCap() {
+  return canAppend() ? HISTORY_SEGMENT_BYTES : HISTORY_REWRITE_SEGMENT_BYTES;
+}
+var HISTORY_CONTEXT_LOAD_BYTES = 4 * 1024 * 1024;
+var HISTORY_FIRST_PAGE_ROWS = 300;
+var READ_CHUNK_BYTES = 1024 * 1024;
+var TAIL_READ_LIMIT = 4 * 1024 * 1024;
+var HEAD_READ_LIMIT = 1024 * 1024;
+var HEADER_PROBE_BYTES = 4096;
+var PERSISTED_USAGE_LIMIT = 1024;
+var cursors = /* @__PURE__ */ new Map();
+var saving = /* @__PURE__ */ new Set();
+var writeCounts = /* @__PURE__ */ new Map();
+var unconfirmed = /* @__PURE__ */ new Map();
+var commitObservers = /* @__PURE__ */ new Map();
+var generation = 0;
+var SAVE_WAIT_MS = 6e4;
+var SAVE_WAIT_MAX_STEPS = 1 << 20;
+var CHECKPOINTS_KEPT = 4;
+var LOCATE_GAP_PROBES = 8;
+function observeCommits(id, observer) {
+  if (observer) commitObservers.set(id, observer);
+  else commitObservers.delete(id);
+}
+function bumpWrites(id) {
+  writeCounts.set(id, (writeCounts.get(id) ?? 0) + 1);
+}
+function* awaitSaves(id, base) {
+  if (!saving.has(id)) return;
+  const until = host.unixNowMs() + SAVE_WAIT_MS;
+  for (let step = 0; saving.has(id); step++) {
+    if (host.unixNowMs() >= until || step >= SAVE_WAIT_MAX_STEPS) throw new Error("history persistence busy; execution stopped");
+    yield* logFs().fileExists(segmentPath(base, 0));
+  }
+}
+var UNREADABLE_ATTEMPTS = 3;
+var UNREADABLE_WINDOW_MS = 2e3;
+var UNREADABLE_GAP_MAX_STEPS = 1 << 16;
+function unreadable(path, attempts, elapsed) {
+  const elapsedMs = Math.round(elapsed);
+  const name = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
+  logWarning(`${path} exists but could not be read (${attempts} attempts over ${elapsedMs} ms)`);
+  return new Error(
+    `history unreadable: ${name} exists but could not be read (${attempts} attempts over ${elapsedMs} ms; another process, such as an antivirus scan, may be holding it). Nothing was written; retry once the file is readable; execution stopped`
+  );
+}
+function* readExisting(path, read2) {
+  const started = host.unixNowMs();
+  for (let attempt = 1; ; attempt++) {
+    const value = yield* read2();
+    if (value !== null) return value;
+    if (!(yield* logFs().fileExists(path))) return null;
+    const elapsed = host.unixNowMs() - started;
+    if (attempt >= UNREADABLE_ATTEMPTS || elapsed >= UNREADABLE_WINDOW_MS) throw unreadable(path, attempt, elapsed);
+    const next = started + attempt * UNREADABLE_WINDOW_MS / UNREADABLE_ATTEMPTS;
+    for (let step = 0; step < UNREADABLE_GAP_MAX_STEPS && host.unixNowMs() < next; step++) {
+      if (!(yield* logFs().fileExists(path))) break;
+    }
+  }
+}
+function logFs() {
+  return host.io.fs;
+}
+function canAppend() {
+  return typeof logFs().appendFile === "function";
+}
+function utf8Length2(text) {
+  let n = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 128) n += 1;
+    else if (c < 2048) n += 2;
+    else if (c >= 55296 && c <= 56319 && i + 1 < text.length) {
+      const d = text.charCodeAt(i + 1);
+      if (d >= 56320 && d <= 57343) {
+        n += 4;
+        i++;
+      } else n += 3;
+    } else n += 3;
+  }
+  return n;
+}
+function logWarning(message) {
+  try {
+    host.log("warn", `[rotterdom.history] ${message}`);
+  } catch {
+  }
+}
+function emptyState() {
+  return {
+    ctx: { pin: [], from: 0 },
+    ctxTurns: /* @__PURE__ */ new Map(),
+    complete: true,
+    loadedFrom: 0,
+    usage: [],
+    events: [],
+    ledger: /* @__PURE__ */ new Map(),
+    fps: [],
+    nextTx: 0
+  };
+}
+function line(record) {
+  return `${JSON.stringify(record)}
+`;
+}
+function headerLine(id, gen, seg, tx, ckpt = false) {
+  return line({ t: "header", v: HISTORY_VERSION, id, gen, seg, tx, ...ckpt ? { ckpt: true } : {} });
+}
+function recordJson(value) {
+  return JSON.stringify(value.tx === void 0 ? value : { ...value, tx: void 0 });
+}
+function shallowFields(value) {
+  if (!value) return void 0;
+  const record = value;
+  return new Map(Object.keys(record).map((key) => [key, record[key]]));
+}
+function sameShallow(value, ref, fields) {
+  if (value !== ref) return false;
+  if (!value || !fields) return value === ref;
+  const record = value;
+  const keys = Object.keys(record);
+  return keys.length === fields.size && keys.every((key) => fields.has(key) && fields.get(key) === record[key]);
+}
+function diffLedger(prev, cur, out) {
+  const next = /* @__PURE__ */ new Map();
+  const order = /* @__PURE__ */ new Map();
+  let n = 0;
+  for (const key of prev.keys()) order.set(key, n++);
+  let last = -1;
+  let moved = false;
+  for (const key of Object.keys(cur)) {
+    const rec = cur[key];
+    next.set(key, rec);
+    const at = order.get(key);
+    if (at !== void 0 && !moved && at > last) {
+      last = at;
+      if (prev.get(key) !== rec) out.push(line({ t: "ledger", id: key, rec }));
+      continue;
+    }
+    moved = true;
+    if (at !== void 0) out.push(line({ t: "ledger", id: key, del: true }));
+    out.push(line({ t: "ledger", id: key, rec }));
+  }
+  for (const key of prev.keys()) {
+    if (!next.has(key)) out.push(line({ t: "ledger", id: key, del: true }));
+  }
+  return next;
+}
+function diffFingerprints(prev, cur, out) {
+  let prefix = cur.length >= prev.length;
+  for (let i = 0; prefix && i < prev.length; i++) {
+    if (cur[i].id !== prev[i].id || cur[i].argsDigest !== prev[i].argsDigest) prefix = false;
+  }
+  if (!prefix) out.push(line({ t: "fpreset" }));
+  let changed = !prefix;
+  for (let i = 0; i < cur.length; i++) {
+    if (prefix && i < prev.length && cur[i].state === prev[i].state) continue;
+    const { id, argsDigest, state } = cur[i];
+    out.push(line({ t: "fp", fp: { id, argsDigest, state } }));
+    changed = true;
+  }
+  return changed ? () => cur.map(({ id, argsDigest, state }) => ({ id, argsDigest, state })) : () => prev;
+}
+function nextContext(prev, ctxTx, kept, foreign) {
+  if (prev.complete && foreign === 0 && kept === prev.ctxTurns.size) return prev.ctx;
+  let excludedMax = Math.max(prev.ctx.from, prev.loadedFrom) - 1;
+  const current = new Set(ctxTx);
+  for (const tx of prev.ctxTurns.keys()) {
+    if (!current.has(tx) && tx > excludedMax) excludedMax = tx;
+  }
+  const from = excludedMax + 1;
+  const pin = ctxTx.filter((tx) => tx < from).sort((a, b) => a - b);
+  if (from === prev.ctx.from && pin.length === prev.ctx.pin.length && pin.every((tx, i) => tx === prev.ctx.pin[i])) {
+    return prev.ctx;
+  }
+  return { pin, from };
+}
+function diff(prev, h) {
+  const head = [];
+  let profileJson = prev.profileJson;
+  if (h.profile !== prev.profileRef) {
+    profileJson = JSON.stringify(h.profile);
+    if (profileJson !== prev.profileJson) head.push(`{"t":"profile","profile":${profileJson}}
+`);
+  }
+  const set = {};
+  const unset = [];
+  const assign = (key, value) => {
+    if (value === void 0) unset.push(key);
+    else set[key] = value;
+  };
+  if (h.run !== prev.run) assign("run", h.run);
+  if (h.nextRow !== prev.nextRow) assign("nextRow", h.nextRow);
+  const occupancyJson = JSON.stringify(h.occupancy);
+  if (occupancyJson !== prev.occupancyJson) assign("occupancy", h.occupancy);
+  let taskResultJson = prev.taskResultJson;
+  if (h.taskResult !== prev.taskResultRef) {
+    taskResultJson = JSON.stringify(h.taskResult);
+    if (taskResultJson !== prev.taskResultJson) assign("taskResult", h.taskResult);
+  }
+  const inboundSame = sameShallow(h.inbound, prev.inbound, prev.inboundFields);
+  if (!inboundSame) assign("inbound", h.inbound);
+  if (Object.keys(set).length || unset.length) head.push(line({ t: "state", ...set, ...unset.length ? { unset } : {} }));
+  let compactionJson = prev.compactionJson;
+  if (h.compaction !== prev.compactionRef) {
+    compactionJson = JSON.stringify(h.compaction);
+    if (compactionJson !== prev.compactionJson) head.push(`{"t":"compaction","compaction":${compactionJson ?? "null"}}
+`);
+  }
+  const ledger = diffLedger(prev.ledger, h.ledger, head);
+  const fps = diffFingerprints(prev.fps, h.callFingerprints ?? [], head);
+  const knownUsage = new Set(prev.usage.map((item) => item.response_id));
+  for (const item of h.usage ?? []) {
+    if (!knownUsage.has(item.response_id)) {
+      knownUsage.add(item.response_id);
+      head.push(line({ t: "usage", usage: item }));
+    }
+  }
+  const body = [];
+  const tail = [];
+  const stamped = [];
+  const ctxTx = [];
+  const at = host.unixNowMs();
+  const persisted = (value) => typeof value.tx === "number" && value.tx < prev.nextTx;
+  const events = h.events ?? [];
+  const fresh = events.filter((event) => !persisted(event));
+  let next = prev.nextTx;
+  let e = 0;
+  const pushEvent = (event) => {
+    body.push(`{"t":"event","tx":${next},"at":${at},"event":${recordJson(event)}}
+`);
+    stamped.push([event, next++]);
+  };
+  let kept = 0;
+  let foreign = 0;
+  for (const turn of h.turns) {
+    if (persisted(turn)) {
+      ctxTx.push(turn.tx);
+      const ref = prev.ctxTurns.get(turn.tx);
+      if (!ref) foreign++;
+      else {
+        kept++;
+        if (ref !== turn && (ref.meter ?? null) !== (turn.meter ?? null)) {
+          tail.push(line({ t: "meter", tx: turn.tx, meter: turn.meter ?? null }));
+        }
+      }
+      continue;
+    }
+    const seq = turn.rowSeq;
+    while (e < fresh.length && seq !== void 0 && fresh[e].seq < seq) pushEvent(fresh[e++]);
+    body.push(`{"t":"turn","tx":${next},"at":${at},"turn":${recordJson(turn)}}
+`);
+    stamped.push([turn, next]);
+    ctxTx.push(next++);
+  }
+  while (e < fresh.length) pushEvent(fresh[e++]);
+  const ctx = nextContext(prev, ctxTx, kept, foreign);
+  if (ctx !== prev.ctx) tail.push(line({ t: "ctx", pin: ctx.pin, from: ctx.from }));
+  return {
+    head,
+    body,
+    tail,
+    stamped,
+    commit: () => {
+      for (const [target, tx] of stamped) target.tx = tx;
+      if (stamped.length) commitObservers.get(h.id)?.(stamped);
+      const ctxTurns = /* @__PURE__ */ new Map();
+      for (const turn of h.turns) if (typeof turn.tx === "number") ctxTurns.set(turn.tx, turn);
+      return {
+        profileRef: h.profile,
+        profileJson,
+        run: h.run,
+        nextRow: h.nextRow,
+        occupancyJson,
+        taskResultRef: h.taskResult,
+        taskResultJson,
+        compactionRef: h.compaction,
+        compactionJson,
+        inbound: h.inbound,
+        inboundFields: inboundSame ? prev.inboundFields : shallowFields(h.inbound),
+        ctx,
+        ctxTurns,
+        complete: true,
+        loadedFrom: ctx.from,
+        usage: (h.usage ?? []).slice(-PERSISTED_USAGE_LIMIT),
+        events: events.slice(-MAX_PERSISTED_EVENTS),
+        ledger,
+        fps: fps(),
+        nextTx: next
+      };
+    }
+  };
+}
+function checkpointText(id, gen, seg, s) {
+  const state = {};
+  if (s.run !== void 0) state.run = s.run;
+  if (s.nextRow !== void 0) state.nextRow = s.nextRow;
+  if (s.inbound !== void 0) state.inbound = s.inbound;
+  const parts = [`{"t":"ckpt","v":${HISTORY_VERSION},"id":${JSON.stringify(id)},"gen":${JSON.stringify(gen)},"seg":${seg},"tx":${s.nextTx}`];
+  if (s.profileJson !== void 0) parts.push(`"profile":${s.profileJson}`);
+  if (s.occupancyJson !== void 0) parts.push(`"occupancy":${s.occupancyJson}`);
+  if (s.taskResultJson !== void 0) parts.push(`"taskResult":${s.taskResultJson}`);
+  if (s.compactionJson !== void 0) parts.push(`"compaction":${s.compactionJson}`);
+  parts.push(
+    `"state":${JSON.stringify(state)}`,
+    `"ctx":${JSON.stringify(s.ctx)}`,
+    `"ledger":${JSON.stringify([...s.ledger])}`,
+    `"fps":${JSON.stringify(s.fps)}`,
+    `"usage":${JSON.stringify(s.usage)}`,
+    `"events":${JSON.stringify(s.events)}`
+  );
+  return `${parts.join(",")}}
+`;
+}
+function newGeneration() {
+  generation = (generation + 1) % 2147483647;
+  return `${host.unixNowMs().toString(36)}-${generation.toString(36)}-${Math.floor(Math.random() * 2147483647).toString(36)}`;
+}
+function* durable(cursor, steps) {
+  let written = false;
+  try {
+    written = yield* steps;
+  } finally {
+    if (!written && cursor) cursor.broken = true;
+  }
+  if (!written) throw new Error("history persistence failed; execution stopped");
+}
+function encodeHistoryLog(history, gen = newGeneration()) {
+  const delta = diff(emptyState(), history);
+  return {
+    text: headerLine(history.id, gen, 0, 0) + delta.head.join("") + delta.body.join("") + delta.tail.join(""),
+    commit: delta.commit
+  };
+}
+function* startLog(history, base) {
+  const id = history.id;
+  const fs = logFs();
+  if (yield* fs.fileExists(segmentPath(base, 0))) throw new Error("history log changed on disk; execution stopped");
+  const gen = newGeneration();
+  const delta = diff(emptyState(), history);
+  const first = delta.head.join("") + delta.tail.join("");
+  const segments = [{ tx: 0, lines: [first], bytes: utf8Length2(first) }];
+  const cap = segmentCap();
+  delta.body.forEach((text, tx) => {
+    const bytes = utf8Length2(text);
+    let seg = segments[segments.length - 1];
+    if (seg.bytes + bytes > cap && seg.bytes > 0 && (segments.length > 1 || seg.lines.length > 1)) {
+      seg = { tx, lines: [], bytes: 0 };
+      segments.push(seg);
+    }
+    seg.lines.push(text);
+    seg.bytes += bytes;
+  });
+  const state = delta.commit();
+  const headers = /* @__PURE__ */ new Map();
+  let lastText = "";
+  for (let n = segments.length - 1; n >= 0; n--) {
+    const seg = segments[n];
+    const ckpt = n > 0 && n >= segments.length - CHECKPOINTS_KEPT;
+    if (ckpt) {
+      const snapshot = {
+        ...state,
+        nextTx: seg.tx,
+        events: state.events.filter((event) => (event.tx ?? 0) < seg.tx)
+      };
+      yield* durable(null, fs.writeFileAtomic(checkpointPath(base, n), checkpointText(id, gen, n, snapshot)));
+    }
+    const text = headerLine(id, gen, n, seg.tx, ckpt) + seg.lines.join("");
+    yield* durable(null, fs.writeFileAtomic(segmentPath(base, n), text));
+    headers.set(n, { v: HISTORY_VERSION, id, gen, seg: n, tx: seg.tx, ...ckpt ? { ckpt: true } : {} });
+    if (n === segments.length - 1) lastText = text;
+  }
+  cursors.set(id, {
+    base,
+    gen,
+    seg: segments.length - 1,
+    segBytes: utf8Length2(lastText),
+    ...canAppend() ? {} : { tail: lastText },
+    headers,
+    state
+  });
+}
+function sameRecord(target, found) {
+  const t = target;
+  if (found.turn) {
+    const turn = found.turn;
+    return t.role === turn.role && t.sourceId === turn.sourceId && t.rowSeq === turn.rowSeq && t.content === turn.content;
+  }
+  return Boolean(found.event) && t.role === void 0 && t.id === found.event.id;
+}
+function* resync(history) {
+  const id = history.id;
+  const failed = cursors.get(id)?.broken === true;
+  const pending = unconfirmed.get(id);
+  unconfirmed.delete(id);
+  cursors.delete(id);
+  const loaded = yield* readLog(id, 0, false);
+  const cursor = loaded?.cursor;
+  if (!cursor) return void 0;
+  const { ctx, nextTx } = cursor.state;
+  if (pending?.length) {
+    const onDisk = /* @__PURE__ */ new Map();
+    for (const record of loaded.replayed) {
+      const tx = (record.turn ?? record.event)?.tx;
+      if (typeof tx === "number") onDisk.set(tx, record);
+    }
+    const landed = [];
+    for (const [target, tx] of pending) {
+      if (typeof target.tx === "number" || tx >= nextTx) continue;
+      const found = onDisk.get(tx);
+      if (found && sameRecord(target, found)) {
+        target.tx = tx;
+        landed.push([target, tx]);
+      }
+    }
+    if (landed.length) commitObservers.get(id)?.(landed);
+  }
+  const pins = new Set(ctx.pin);
+  const ctxTurns = /* @__PURE__ */ new Map();
+  for (const turn of history.turns) {
+    if (typeof turn.tx === "number" && turn.tx < nextTx && (turn.tx >= ctx.from || pins.has(turn.tx))) ctxTurns.set(turn.tx, turn);
+  }
+  cursor.state = { ...cursor.state, ctxTurns, complete: false, loadedFrom: ctx.from };
+  if (failed) cursor.rotate = true;
+  return cursor;
+}
+function* save(history) {
+  const id = history.id;
+  const base = yield* basePath(id);
+  yield* awaitSaves(id, base);
+  saving.add(id);
+  try {
+    yield* saveLocked(history, base);
+  } finally {
+    saving.delete(id);
+  }
+}
+function* saveLocked(history, base) {
+  const id = history.id;
+  let cursor = cursors.get(id);
+  if (!cursor || cursor.broken) {
+    cursor = yield* resync(history);
+    if (cursor) cursors.set(id, cursor);
+  }
+  if (!cursor) {
+    bumpWrites(id);
+    yield* startLog(history, base);
+    return;
+  }
+  const delta = diff(cursor.state, history);
+  const text = delta.body.join("") + delta.head.join("") + delta.tail.join("");
+  if (!text) return;
+  const bytes = utf8Length2(text);
+  const fs = logFs();
+  const append = canAppend();
+  bumpWrites(id);
+  try {
+    if (cursor.rotate || cursor.segBytes + bytes > segmentCap() || !append && cursor.tail === void 0) {
+      const seg = cursor.seg + 1;
+      const blocked = /* @__PURE__ */ new Map();
+      if ((yield* probeHeader(base, id, cursor.gen, seg, /* @__PURE__ */ new Map(), blocked)) || blocked.size) {
+        cursor.broken = true;
+        throw blocked.get(seg) ?? new Error("history log changed on disk; execution stopped");
+      }
+      const head = headerLine(id, cursor.gen, seg, cursor.state.nextTx, true);
+      yield* durable(cursor, fs.writeFileAtomic(checkpointPath(base, seg), checkpointText(id, cursor.gen, seg, cursor.state)));
+      yield* durable(cursor, fs.writeFileAtomic(segmentPath(base, seg), head + text));
+      cursor.headers.set(seg, { v: HISTORY_VERSION, id, gen: cursor.gen, seg, tx: cursor.state.nextTx, ckpt: true });
+      cursor.seg = seg;
+      cursor.segBytes = utf8Length2(head) + bytes;
+      cursor.tail = append ? void 0 : head + text;
+      cursor.rotate = false;
+      cursor.page = void 0;
+      cursor.state = delta.commit();
+      const stale = seg - CHECKPOINTS_KEPT;
+      if (stale >= 1) {
+        try {
+          yield* fs.removeFile(checkpointPath(base, stale));
+        } catch {
+        }
+      }
+      return;
+    }
+    const path = segmentPath(base, cursor.seg);
+    if (append) yield* durable(cursor, fs.appendFile(path, text));
+    else yield* durable(cursor, fs.writeFileAtomic(path, cursor.tail + text));
+  } catch (error) {
+    if (delta.stamped.length) unconfirmed.set(id, [...unconfirmed.get(id) ?? [], ...delta.stamped]);
+    throw error;
+  }
+  cursor.segBytes += bytes;
+  if (!append) cursor.tail += text;
+  cursor.page = void 0;
+  cursor.state = delta.commit();
+}
+function forget(id) {
+  cursors.delete(id);
+  unconfirmed.delete(id);
+  commitObservers.delete(id);
+}
+function isObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function isOrdinal(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+function parseHeader(raw) {
+  const end = raw.indexOf("\n");
+  if (end < 0) return null;
+  try {
+    const record = JSON.parse(raw.slice(0, end));
+    return isObject(record) && record.t === "header" ? record : null;
+  } catch {
+    return null;
+  }
+}
+function* readWhole(path) {
+  const fs = logFs();
+  if (typeof fs.readFileRange === "function") {
+    const parts = [];
+    let offset = 0;
+    for (; ; ) {
+      const range = yield* fs.readFileRange(path, offset, READ_CHUNK_BYTES);
+      if (!range) return offset === 0 ? null : { text: parts.join(""), complete: false };
+      parts.push(range.text);
+      if (range.eof) break;
+      if (range.bytes <= 0) return { text: parts.join(""), complete: false };
+      offset = range.offset + range.bytes;
+    }
+    return { text: parts.join(""), complete: true };
+  }
+  const tail = yield* fs.readFileTail(path, TAIL_READ_LIMIT);
+  if (tail === null) return null;
+  if (utf8Length2(tail) < TAIL_READ_LIMIT - 4) return { text: tail, complete: true };
+  const head = yield* fs.readFileHead(path, HEAD_READ_LIMIT);
+  logWarning(`${path} exceeds the ${TAIL_READ_LIMIT}-byte read window; its middle is unread (host readFileRange unavailable)`);
+  return { text: `${head ?? ""}
+${tail}`, complete: false };
+}
+function parseLines(raw, where) {
+  const lines = raw.split("\n");
+  const last = lines.length - 1;
+  const records = [];
+  const sizes = [];
+  for (let i = 1; i < last; i++) {
+    const text = lines[i];
+    if (!text) continue;
+    try {
+      const record = JSON.parse(text);
+      if (!isObject(record) || typeof record.t !== "string") throw new Error("not a record");
+      records.push(record);
+      sizes.push(text.length + 1);
+    } catch {
+      logWarning(`skipped a corrupt line ${i + 1} of ${where}`);
+    }
+  }
+  const torn = lines[last] !== "";
+  if (torn && last > 0) {
+    try {
+      const record = JSON.parse(lines[last]);
+      if (isObject(record) && typeof record.t === "string") {
+        records.push(record);
+        sizes.push(lines[last].length + 1);
+      }
+    } catch {
+    }
+  }
+  return { records, sizes, complete: torn ? raw.slice(0, raw.length - lines[last].length) : raw, torn };
+}
+function* readSegment(base, id, gen, seg, mustRead = false) {
+  const path = segmentPath(base, seg);
+  const raw = mustRead ? yield* readExisting(path, () => readWhole(path)) : yield* readWhole(path);
+  if (!raw) return null;
+  const header = parseHeader(raw.text);
+  if (!header || header.v !== HISTORY_VERSION || header.id !== id || header.gen !== gen || header.seg !== seg || !isOrdinal(header.tx)) {
+    logWarning(`${path} has no matching segment header; skipped`);
+    return null;
+  }
+  const parsed = parseLines(raw.text, path);
+  return {
+    header,
+    records: parsed.records,
+    sizes: parsed.sizes,
+    bytes: utf8Length2(parsed.complete),
+    text: parsed.complete,
+    torn: parsed.torn || !raw.complete
+  };
+}
+function* readCheckpoint(base, id, gen, seg) {
+  const path = checkpointPath(base, seg);
+  const raw = yield* readWhole(path);
+  if (!raw) return null;
+  try {
+    const ckpt = JSON.parse(raw.text);
+    if (isObject(ckpt) && ckpt.t === "ckpt" && ckpt.v === HISTORY_VERSION && ckpt.id === id && ckpt.gen === gen && ckpt.seg === seg && isOrdinal(ckpt.tx)) {
+      return ckpt;
+    }
+  } catch {
+  }
+  logWarning(`${path} is not a valid checkpoint; replaying from an earlier one`);
+  return null;
+}
+function newReplay(id) {
+  return {
+    h: { version: HISTORY_VERSION, id, turns: [], ledger: {}, callFingerprints: [], run: 0 },
+    ctx: { pin: [], from: 0 },
+    nextTx: 0,
+    usage: [],
+    events: [],
+    fpIndex: /* @__PURE__ */ new Map(),
+    turns: /* @__PURE__ */ new Map(),
+    turnBytes: /* @__PURE__ */ new Map(),
+    meters: /* @__PURE__ */ new Map(),
+    records: []
+  };
+}
+function setLedger(h, key, rec) {
+  Object.defineProperty(h.ledger, key, { value: rec, enumerable: true, writable: true, configurable: true });
+}
+function validContextSpec(value) {
+  return isObject(value) && isOrdinal(value.from) && Array.isArray(value.pin) && value.pin.every(isOrdinal);
+}
+function applyCheckpoint(r, c) {
+  if (isObject(c.profile)) r.h.profile = c.profile;
+  const state = isObject(c.state) ? c.state : {};
+  for (const key of STATE_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(state, key)) r.h[key] = state[key];
+  }
+  if (c.occupancy !== void 0) r.h.occupancy = c.occupancy;
+  if (c.taskResult !== void 0) r.h.taskResult = c.taskResult;
+  if (isObject(c.compaction)) r.h.compaction = c.compaction;
+  if (validContextSpec(c.ctx)) r.ctx = { pin: [...c.ctx.pin], from: c.ctx.from };
+  if (Array.isArray(c.ledger)) {
+    for (const entry of c.ledger) {
+      if (Array.isArray(entry) && typeof entry[0] === "string" && isObject(entry[1])) setLedger(r.h, entry[0], entry[1]);
+    }
+  }
+  if (Array.isArray(c.fps)) {
+    for (const fp of c.fps) {
+      if (isObject(fp) && typeof fp.id === "string") {
+        r.fpIndex.set(fp.id, r.h.callFingerprints.length);
+        r.h.callFingerprints.push(fp);
+      }
+    }
+  }
+  if (Array.isArray(c.usage)) r.usage = c.usage.filter(isObject);
+  if (Array.isArray(c.events)) r.events = c.events.filter(isObject);
+  r.nextTx = Math.max(r.nextTx, c.tx);
+}
+function replaySegment(r, seg, opts) {
+  const where = `segment ${seg.header.seg}`;
+  if (opts.state) r.nextTx = Math.max(r.nextTx, seg.header.tx);
+  const skip = (record) => logWarning(`skipped an invalid ${String(record.t)} record in ${where}`);
+  seg.records.forEach((rec, i) => {
+    switch (rec.t) {
+      case "turn": {
+        if (!isOrdinal(rec.tx) || !isObject(rec.turn)) return skip(rec);
+        if (opts.state) r.nextTx = Math.max(r.nextTx, rec.tx + 1);
+        if (opts.want && !opts.want(rec.tx)) return;
+        const turn = rec.turn;
+        turn.tx = rec.tx;
+        r.turns.set(rec.tx, turn);
+        r.turnBytes.set(rec.tx, seg.sizes[i]);
+        if (opts.rows) r.records.push(isOrdinal(rec.at) ? { turn, at: rec.at } : { turn });
+        return;
+      }
+      case "event": {
+        if (!isOrdinal(rec.tx) || !isObject(rec.event)) return skip(rec);
+        const event = rec.event;
+        event.tx = rec.tx;
+        if (opts.state) {
+          r.nextTx = Math.max(r.nextTx, rec.tx + 1);
+          r.events.push(event);
+          if (r.events.length > MAX_PERSISTED_EVENTS * 2) r.events = r.events.slice(-MAX_PERSISTED_EVENTS);
+        }
+        if (opts.rows) r.records.push(isOrdinal(rec.at) ? { event, at: rec.at } : { event });
+        return;
+      }
+      case "meter":
+        if (!isOrdinal(rec.tx) || rec.meter !== null && typeof rec.meter !== "string") return skip(rec);
+        r.meters.set(rec.tx, rec.meter);
+        return;
+    }
+    if (!opts.state) return;
+    switch (rec.t) {
+      case "profile":
+        if (!isObject(rec.profile)) return skip(rec);
+        r.h.profile = rec.profile;
+        return;
+      case "state": {
+        if (rec.unset !== void 0 && (!Array.isArray(rec.unset) || rec.unset.some((key) => !STATE_KEYS.some((allowed) => allowed === key)))) {
+          return skip(rec);
+        }
+        for (const key of STATE_KEYS) {
+          if (Object.prototype.hasOwnProperty.call(rec, key)) r.h[key] = rec[key];
+        }
+        for (const key of rec.unset ?? []) delete r.h[key];
+        return;
+      }
+      case "compaction":
+        if (rec.compaction === null) delete r.h.compaction;
+        else if (isObject(rec.compaction)) r.h.compaction = rec.compaction;
+        else skip(rec);
+        return;
+      case "ctx":
+        if (!validContextSpec(rec)) return skip(rec);
+        r.ctx = { pin: [...rec.pin], from: rec.from };
+        return;
+      case "usage":
+        if (!isObject(rec.usage)) return skip(rec);
+        r.usage.push(rec.usage);
+        if (r.usage.length > PERSISTED_USAGE_LIMIT * 2) r.usage = r.usage.slice(-PERSISTED_USAGE_LIMIT);
+        return;
+      case "ledger":
+        if (typeof rec.id !== "string") return skip(rec);
+        if (rec.del === true) delete r.h.ledger[rec.id];
+        else if (isObject(rec.rec)) setLedger(r.h, rec.id, rec.rec);
+        else skip(rec);
+        return;
+      case "fp": {
+        const fp = rec.fp;
+        if (!isObject(fp) || typeof fp.id !== "string") return skip(rec);
+        const at = r.fpIndex.get(fp.id);
+        if (at === void 0) {
+          r.fpIndex.set(fp.id, r.h.callFingerprints.length);
+          r.h.callFingerprints.push(fp);
+        } else r.h.callFingerprints[at] = fp;
+        return;
+      }
+      case "fpreset":
+        r.h.callFingerprints = [];
+        r.fpIndex = /* @__PURE__ */ new Map();
+        return;
+      default:
+        skip(rec);
+    }
+  });
+}
+function finishReplay(r) {
+  const usage = r.usage.slice(-PERSISTED_USAGE_LIMIT);
+  const events = r.events.slice(-MAX_PERSISTED_EVENTS);
+  if (usage.length) r.h.usage = usage;
+  else delete r.h.usage;
+  if (events.length) r.h.events = events;
+  else delete r.h.events;
+}
+function contextTurns(r, txs) {
+  return txs.map((tx) => {
+    const turn = r.turns.get(tx);
+    const meter = r.meters.get(tx);
+    if (meter === null) delete turn.meter;
+    else if (meter !== void 0) turn.meter = meter;
+    return turn;
+  });
+}
+function transcriptRowCount(record) {
+  if (record.event) return 1;
+  const turn = record.turn;
+  return (turn.synthetic ? 0 : 1) + (turn.toolCalls?.length ?? 0);
+}
+function recordTx(record) {
+  return (record.turn ?? record.event).tx ?? Number.MAX_SAFE_INTEGER;
+}
+function newestRecords(records, maxRows) {
+  if (maxRows <= 0) return [];
+  let rows = 0;
+  let start = records.length;
+  while (start > 0 && rows < maxRows) rows += transcriptRowCount(records[--start]);
+  return records.slice(start);
+}
+function mergeBySeq(turns, events) {
+  const out = [];
+  const pending = [...events].sort((a, b) => a.seq - b.seq);
+  let e = 0;
+  for (const turn of turns) {
+    while (e < pending.length && turn.rowSeq !== void 0 && pending[e].seq < turn.rowSeq) out.push({ event: pending[e++] });
+    out.push({ turn });
+  }
+  while (e < pending.length) out.push({ event: pending[e++] });
+  return out;
+}
+function* probeHeader(base, id, gen, seg, headers, blocked) {
+  const known = headers.get(seg);
+  if (known) return known;
+  const path = segmentPath(base, seg);
+  const head = () => logFs().readFileHead(path, HEADER_PROBE_BYTES);
+  let raw = null;
+  if (!blocked) raw = yield* head();
+  else {
+    try {
+      raw = yield* readExisting(path, head);
+    } catch (error) {
+      blocked.set(seg, error);
+    }
+  }
+  const header = raw === null ? null : parseHeader(raw);
+  if (!header || header.v !== HISTORY_VERSION || header.id !== id || header.gen !== gen || header.seg !== seg || !isOrdinal(header.tx)) {
+    return null;
+  }
+  const found = header;
+  headers.set(seg, found);
+  return found;
+}
+function* locateLog(id, base) {
+  const first = segmentPath(base, 0);
+  const raw = yield* readExisting(first, () => logFs().readFileHead(first, HEADER_PROBE_BYTES));
+  if (raw === null) return null;
+  const header = parseHeader(raw);
+  if (!header) throw new Error("invalid persisted history");
+  if (header.v !== HISTORY_VERSION) {
+    throw new Error(`unsupported persisted history version: ${String(header.v)} (expected ${HISTORY_VERSION})`);
+  }
+  if (header.id !== id || header.seg !== 0 || typeof header.gen !== "string" || !isOrdinal(header.tx)) {
+    throw new Error("invalid persisted history");
+  }
+  const gen = header.gen;
+  const headers = /* @__PURE__ */ new Map([[0, header]]);
+  const blocked = /* @__PURE__ */ new Map();
+  let lo = 0;
+  for (; ; ) {
+    let step = 1;
+    while (yield* probeHeader(base, id, gen, lo + step, headers, blocked)) {
+      lo += step;
+      step *= 2;
+    }
+    let hi = lo + step;
+    while (hi - lo > 1) {
+      const mid = lo + hi >> 1;
+      if (yield* probeHeader(base, id, gen, mid, headers, blocked)) lo = mid;
+      else hi = mid;
+    }
+    let next = -1;
+    for (let seg = lo + 2; seg <= lo + LOCATE_GAP_PROBES; seg++) {
+      if (yield* probeHeader(base, id, gen, seg, headers, blocked)) {
+        next = seg;
+        break;
+      }
+    }
+    if (next < 0) {
+      for (let seg = lo + 1; seg <= lo + LOCATE_GAP_PROBES; seg++) if (blocked.has(seg)) throw blocked.get(seg);
+      return { gen, last: lo, headers };
+    }
+    logWarning(`segment ${lo + 1} of session ${id} is missing or unreadable; continuing from segment ${next}`);
+    lo = next;
+  }
+}
+function* segmentOfTx(base, id, loc, tx, hi) {
+  let lo = 0;
+  let found = null;
+  while (lo <= hi) {
+    const mid = lo + hi >> 1;
+    const header = yield* probeHeader(base, id, loc.gen, mid, loc.headers);
+    if (!header) return found;
+    if (header.tx <= tx) {
+      found = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  return found;
+}
+function* load(id) {
+  return (yield* loadSession(id, 0))?.history ?? null;
+}
+function* peek(id) {
+  const loaded = yield* loadSession(id, 0);
+  return loaded ? { history: loaded.history, adopt: loaded.adopt } : null;
+}
+function* loadSession(id, maxRows = HISTORY_FIRST_PAGE_ROWS) {
+  const read2 = yield* readLog(id, maxRows, true);
+  if (!read2) return null;
+  return {
+    history: read2.history,
+    records: read2.records,
+    adopt: () => {
+      unconfirmed.delete(id);
+      if (!read2.cursor) {
+        cursors.delete(id);
+        return;
+      }
+      if ((writeCounts.get(id) ?? 0) !== read2.writes) read2.cursor.broken = true;
+      cursors.set(id, read2.cursor);
+    }
+  };
+}
+function* readLog(id, maxRows, wait) {
+  const base = yield* basePath(id, false);
+  if (wait) yield* awaitSaves(id, base);
+  const writes = writeCounts.get(id) ?? 0;
+  const loc = yield* locateLog(id, base);
+  if (!loc) return yield* loadLegacy(id, base, maxRows, writes);
+  const segments = /* @__PURE__ */ new Map();
+  const read2 = function* (seg) {
+    if (!segments.has(seg)) segments.set(seg, yield* readSegment(base, id, loc.gen, seg, true));
+    return segments.get(seg) ?? null;
+  };
+  let start = loc.last;
+  let ckpt = null;
+  for (; ; ) {
+    const seg = yield* read2(start);
+    if (start === 0) break;
+    if (seg?.header.ckpt) {
+      ckpt = yield* readCheckpoint(base, id, loc.gen, start);
+      if (ckpt) break;
+    }
+    start--;
+  }
+  const r = newReplay(id);
+  if (ckpt) applyCheckpoint(r, ckpt);
+  for (let seg = start; seg <= loc.last; seg++) {
+    const parsed = segments.get(seg);
+    if (parsed) replaySegment(r, parsed, { state: true, rows: true });
+  }
+  const inWindow = (tx) => tx >= r.ctx.from;
+  let windowBytes = 0;
+  for (const [tx, bytes2] of r.turnBytes) if (inWindow(tx)) windowBytes += bytes2;
+  const rowCount = () => r.records.reduce((n, record) => n + transcriptRowCount(record), 0);
+  let low = start;
+  let budgetCut = false;
+  while (low > 0) {
+    const lowTx = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
+    const needWindow = lowTx > r.ctx.from;
+    if (needWindow && windowBytes >= HISTORY_CONTEXT_LOAD_BYTES) budgetCut = true;
+    if (!(needWindow && !budgetCut) && rowCount() >= maxRows) break;
+    low--;
+    const parsed = yield* read2(low);
+    if (!parsed) continue;
+    const before = new Set(r.turnBytes.keys());
+    replaySegment(r, parsed, { state: false, rows: true });
+    for (const [tx, bytes2] of r.turnBytes) if (!before.has(tx) && inWindow(tx)) windowBytes += bytes2;
+  }
+  for (const pin of r.ctx.pin) {
+    if (r.turns.has(pin) || pin >= r.ctx.from) continue;
+    const seg = yield* segmentOfTx(base, id, loc, pin, Math.max(0, low - 1));
+    if (seg === null) continue;
+    const parsed = yield* read2(seg);
+    if (parsed) replaySegment(r, parsed, { state: false, rows: false, want: (tx) => tx === pin });
+  }
+  const window = [...r.turns.keys()].filter(inWindow).sort((a, b) => a - b);
+  let bytes = 0;
+  let cut = 0;
+  for (let i = window.length - 1; i >= 0; i--) {
+    bytes += r.turnBytes.get(window[i]) ?? 0;
+    if (bytes > HISTORY_CONTEXT_LOAD_BYTES) {
+      cut = i + 1;
+      budgetCut = true;
+      break;
+    }
+  }
+  let kept = window.slice(cut);
+  if (budgetCut) {
+    while (kept.length && r.turns.get(kept[0]).role === "tool") kept = kept.slice(1);
+  }
+  const pins = r.ctx.pin.filter((tx) => tx < r.ctx.from && r.turns.has(tx));
+  const turns = contextTurns(r, [...pins, ...kept]);
+  finishReplay(r);
+  const h = r.h;
+  h.turns = turns;
+  validated(id, h);
+  if (h.occupancy) h.occupancy = { ...h.occupancy, measured: false };
+  let nextRow = h.nextRow ?? 0;
+  for (const turn of r.turns.values()) if (turn.rowSeq !== void 0 && turn.rowSeq >= nextRow) nextRow = turn.rowSeq + 1;
+  for (const event of r.events) if (event.seq >= nextRow) nextRow = event.seq + 1;
+  if (nextRow > (h.nextRow ?? 0)) h.nextRow = nextRow;
+  const state = {
+    profileRef: h.profile,
+    profileJson: JSON.stringify(h.profile),
+    run: h.run,
+    nextRow: h.nextRow,
+    occupancyJson: JSON.stringify(h.occupancy),
+    taskResultRef: h.taskResult,
+    taskResultJson: JSON.stringify(h.taskResult),
+    compactionRef: h.compaction,
+    compactionJson: JSON.stringify(h.compaction),
+    inbound: h.inbound,
+    inboundFields: shallowFields(h.inbound),
+    ctx: r.ctx,
+    ctxTurns: new Map(turns.map((turn) => [turn.tx, turn])),
+    complete: !budgetCut && pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length,
+    loadedFrom: budgetCut ? kept[0] ?? r.nextTx : r.ctx.from,
+    usage: (h.usage ?? []).slice(),
+    events: (h.events ?? []).slice(),
+    ledger: new Map(Object.keys(h.ledger).map((key) => [key, h.ledger[key]])),
+    fps: (h.callFingerprints ?? []).map(({ id: fpId, argsDigest, state: fpState }) => ({ id: fpId, argsDigest, state: fpState })),
+    nextTx: r.nextTx
+  };
+  const tail = segments.get(loc.last) ?? null;
+  const cursor = {
+    base,
+    gen: loc.gen,
+    seg: loc.last,
+    segBytes: tail?.bytes ?? 0,
+    // A tail read whole and ending in a complete line is the rewrite base on hosts without appendFile.
+    ...canAppend() || !tail || tail.torn ? {} : { tail: tail.text },
+    // After a torn, partly read or unread tail a save opens a new segment: never append to or rewrite it.
+    rotate: !tail || tail.torn,
+    headers: loc.headers,
+    state
+  };
+  const replayed = r.records.slice();
+  const answered = h.turns.length;
+  recover(h);
+  for (const turn of h.turns.slice(answered)) r.records.push({ turn });
+  if (budgetCut) {
+    const seq = h.nextRow ?? 0;
+    h.nextRow = seq + 1;
+    const event = {
+      id: `row_${id}_${seq}`,
+      type: "system",
+      content: `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.`,
+      systemSubtype: "warning",
+      seq
+    };
+    appendPersistedEvent(h, event);
+    r.records.push({ event });
+  }
+  r.records.sort((a, b) => recordTx(a) - recordTx(b));
+  return { history: h, records: newestRecords(r.records, maxRows), replayed, cursor, writes };
+}
+function* loadLegacy(id, base, maxRows, writes) {
+  const legacyPath = legacySegmentPath(base, 0);
+  const first = yield* readExisting(legacyPath, () => readWhole(legacyPath));
+  if (first === null) return null;
+  const raws = [first.text];
+  const header = parseHeader(first.text);
+  if (!header) throw new Error("invalid persisted history");
+  if (header.v !== LEGACY_HISTORY_VERSION) {
+    throw new Error(`unsupported persisted history version: ${String(header.v)} (expected ${HISTORY_VERSION})`);
+  }
+  if (header.id !== id || header.seg !== 0 || typeof header.gen !== "string") throw new Error("invalid persisted history");
+  for (let seg = 1; ; seg++) {
+    const raw = yield* readWhole(legacySegmentPath(base, seg));
+    const next = raw === null ? null : parseHeader(raw.text);
+    if (!next || next.v !== LEGACY_HISTORY_VERSION || next.id !== id || next.gen !== header.gen || next.seg !== seg) break;
+    raws.push(raw.text);
+  }
+  const h = validated(id, legacyReplay(id, raws));
+  if (h.occupancy) h.occupancy = { ...h.occupancy, measured: false };
+  recover(h);
+  return { history: h, records: newestRecords(mergeBySeq(h.turns, h.events ?? []), maxRows), replayed: [], writes };
+}
+function keepRanges(list, ranges) {
+  if (!Array.isArray(ranges)) return null;
+  const kept = [];
+  let last = 0;
+  for (const range of ranges) {
+    if (!Array.isArray(range) || range.length !== 2) return null;
+    const [start, end] = range;
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < last || end <= start || end > list.length) {
+      return null;
+    }
+    for (let i = start; i < end; i++) kept.push(list[i]);
+    last = end;
+  }
+  return kept;
+}
+function legacyReplay(id, segments) {
+  const h = { version: HISTORY_VERSION, id, turns: [], ledger: {}, callFingerprints: [], run: 0 };
+  let usage = [];
+  let events = [];
+  let fpIndex = /* @__PURE__ */ new Map();
+  segments.forEach((raw, s) => {
+    const where = `legacy segment ${s}`;
+    const skip = (record) => logWarning(`skipped an invalid ${String(record.t)} record in ${where}`);
+    for (const r of parseLines(raw, where).records) {
+      switch (r.t) {
+        case "profile":
+          if (!isObject(r.profile)) skip(r);
+          else h.profile = r.profile;
+          break;
+        case "state":
+          if (r.unset !== void 0 && (!Array.isArray(r.unset) || r.unset.some((key) => !STATE_KEYS.some((allowed) => allowed === key)))) {
+            skip(r);
+            break;
+          }
+          for (const key of STATE_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(r, key)) h[key] = r[key];
+          }
+          for (const key of r.unset ?? []) delete h[key];
+          break;
+        case "compaction":
+          if (r.compaction === null) delete h.compaction;
+          else if (isObject(r.compaction)) h.compaction = r.compaction;
+          else skip(r);
+          break;
+        case "keep": {
+          const lists = { turns: h.turns, usage, events, fps: h.callFingerprints };
+          const list = typeof r.list === "string" ? lists[r.list] : void 0;
+          const kept = list ? keepRanges(list, r.ranges) : null;
+          if (!kept) {
+            skip(r);
+            break;
+          }
+          if (r.list === "turns") h.turns = kept;
+          else if (r.list === "usage") usage = kept;
+          else if (r.list === "events") events = kept;
+          else {
+            h.callFingerprints = kept;
+            fpIndex = new Map(h.callFingerprints.map((fp, i) => [fp.id, i]));
+          }
+          break;
+        }
+        case "turn":
+          if (!isObject(r.turn)) skip(r);
+          else h.turns.push(r.turn);
+          break;
+        case "usage":
+          if (!isObject(r.usage)) skip(r);
+          else usage.push(r.usage);
+          break;
+        case "event":
+          if (!isObject(r.event)) skip(r);
+          else events.push(r.event);
+          break;
+        case "ledger":
+          if (typeof r.id !== "string") skip(r);
+          else if (r.del === true) delete h.ledger[r.id];
+          else if (isObject(r.rec)) setLedger(h, r.id, r.rec);
+          else skip(r);
+          break;
+        case "fp": {
+          const fp = r.fp;
+          if (!isObject(fp) || typeof fp.id !== "string") {
+            skip(r);
+            break;
+          }
+          const at = fpIndex.get(fp.id);
+          if (at === void 0) {
+            fpIndex.set(fp.id, h.callFingerprints.length);
+            h.callFingerprints.push(fp);
+          } else h.callFingerprints[at] = fp;
+          break;
+        }
+        default:
+          skip(r);
+      }
+    }
+  });
+  if (usage.length) h.usage = usage.slice(-PERSISTED_USAGE_LIMIT);
+  if (events.length) h.events = events.slice(-MAX_PERSISTED_EVENTS);
+  return h;
+}
+function decodeHistoryLog(id, raws) {
+  const decoded = decodeLog(id, raws);
+  return decoded ? decoded.history : null;
+}
+function decodeTranscript(id, raws) {
+  const decoded = decodeLog(id, raws);
+  return decoded ? decoded.transcript : [];
+}
+function decodeLog(id, raws) {
+  const first = raws[0];
+  if (first === null || first === void 0) return null;
+  const header = parseHeader(first);
+  if (!header) throw new Error("invalid persisted history");
+  if (header.v === LEGACY_HISTORY_VERSION) {
+    const legacy = [first];
+    for (let seg = 1; seg < raws.length; seg++) {
+      const next = raws[seg] ? parseHeader(raws[seg]) : null;
+      if (!next || next.gen !== header.gen || next.seg !== seg) break;
+      legacy.push(raws[seg]);
+    }
+    const h = validated(id, legacyReplay(id, legacy));
+    return { history: h, transcript: h.turns.slice() };
+  }
+  if (header.v !== HISTORY_VERSION) {
+    throw new Error(`unsupported persisted history version: ${String(header.v)} (expected ${HISTORY_VERSION})`);
+  }
+  if (header.id !== id || header.seg !== 0 || typeof header.gen !== "string") throw new Error("invalid persisted history");
+  const r = newReplay(id);
+  for (let seg = 0; seg < raws.length; seg++) {
+    const raw = raws[seg];
+    const segHeader = raw ? parseHeader(raw) : null;
+    if (!segHeader || segHeader.gen !== header.gen || segHeader.seg !== seg || !isOrdinal(segHeader.tx)) break;
+    const parsed = parseLines(raw, `segment ${seg}`);
+    replaySegment(r, {
+      header: segHeader,
+      records: parsed.records,
+      sizes: parsed.sizes,
+      bytes: 0,
+      text: "",
+      torn: parsed.torn
+    }, { state: true, rows: false });
+  }
+  const all = [...r.turns.keys()].sort((a, b) => a - b);
+  const pins = new Set(r.ctx.pin);
+  const turns = contextTurns(r, all.filter((tx) => tx >= r.ctx.from || pins.has(tx)));
+  finishReplay(r);
+  r.h.turns = turns;
+  return { history: validated(id, r.h), transcript: all.map((tx) => r.turns.get(tx)) };
+}
+function* readTranscriptPage(id, beforeTx, maxRows, gen) {
+  const cursor = cursors.get(id);
+  if (!cursor) throw new Error("session is not open");
+  if (gen !== void 0 && (gen !== cursor.gen || !isOrdinal(beforeTx) || beforeTx > cursor.state.nextTx)) {
+    throw new Error("invalid cursor");
+  }
+  if (!isOrdinal(beforeTx) || beforeTx === 0) return { records: [], cursor: null, gen: cursor.gen };
+  const loc = { gen: cursor.gen, last: cursor.seg, headers: cursor.headers };
+  let seg = yield* segmentOfTx(cursor.base, id, loc, beforeTx - 1, cursor.seg);
+  const collected = [];
+  let rows = 0;
+  let full = false;
+  let retry = null;
+  while (seg !== null && seg >= 0 && !full) {
+    let records;
+    if (cursor.page?.seg === seg) records = cursor.page.records;
+    else {
+      const parsed = yield* readSegment(cursor.base, id, cursor.gen, seg);
+      if (!parsed) {
+        retry = collected.length ? recordTx(collected[collected.length - 1]) : beforeTx;
+        break;
+      }
+      const r = newReplay(id);
+      replaySegment(r, parsed, { state: false, rows: true });
+      records = r.records.sort((a, b) => recordTx(a) - recordTx(b));
+      if (seg !== cursor.seg) cursor.page = { seg, records };
+    }
+    for (let i = records.length - 1; i >= 0; i--) {
+      const record = records[i];
+      if (recordTx(record) >= beforeTx) continue;
+      const n = transcriptRowCount(record);
+      if (collected.length && rows + n > maxRows) {
+        full = true;
+        break;
+      }
+      collected.push(record);
+      rows += n;
+    }
+    seg--;
+  }
+  collected.reverse();
+  if (retry !== null) return { records: collected, cursor: retry, gen: cursor.gen };
+  const oldest = collected.length ? recordTx(collected[0]) : 0;
+  return { records: collected, cursor: oldest > 0 ? oldest : null, gen: cursor.gen };
+}
+function validated(id, h) {
+  if (h.id !== id || !Array.isArray(h.turns) || !h.ledger || typeof h.ledger !== "object" || Array.isArray(h.ledger) || !h.profile) {
+    throw new Error("invalid persisted history");
+  }
+  validateFingerprints(h.callFingerprints);
+  if (h.profile.context !== void 0) {
+    if (typeof h.profile.context === "string") {
+      if (h.profile.context.length > 16384) throw new Error("invalid persisted history context");
+    } else {
+      validateSpecializationContext(h.profile.context);
+    }
+  }
+  if (h.events !== void 0 && !Array.isArray(h.events)) {
+    throw new Error("invalid persisted history events");
+  }
+  return h;
+}
+
+// rotterdom/src/policy.ts
+function permitted(profile, name, rootWritable = true) {
+  if (profile.decisionOnly) return false;
+  if (!profile.allow.includes(name) || profile.deny.includes(name) || profile.deny.includes("*")) return false;
+  const spec = TOOL_SPECS.find((tool) => tool.name === name);
+  if (spec) {
+    if (spec.effect === "write" && profile.readOnly) return false;
+    if (!rootWritable && (name === "shell" || name === "write_file" || name === "edit_file")) return false;
+    if (spec.domios) {
+      if (!profile.ownTab?.bindingNonce) return false;
+      if (spec.target && !profile.targets?.[spec.target]?.length) return false;
+      if (spec.effect === "write" && (!rootWritable || profile.deny.includes("shell"))) return false;
+    }
+    return true;
+  }
+  const ref = parseExternalToolRef(name);
+  if (ref?.kind === "plugin") {
+    if (!profile.ownTab?.bindingNonce) return false;
+    const verb = indexPluginVerbs(profile.pluginVerbs).get(name);
+    if (!verb) return false;
+    if (profile.readOnly && !verb.readOnly) return false;
+    return true;
+  }
+  return false;
+}
+function offeredTools(profile, rootWritable = true) {
+  if (profile.decisionOnly) return [];
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  if (profile.toolPolicy === "exclusive") {
+    for (const name of profile.allow) {
+      if (seen.has(name)) continue;
+      if (permitted(profile, name, rootWritable)) {
+        seen.add(name);
+        out.push(name);
+      }
+    }
+    return out;
+  }
+  for (const spec of TOOL_SPECS) {
+    if (permitted(profile, spec.name, rootWritable)) {
+      seen.add(spec.name);
+      out.push(spec.name);
+    }
+  }
+  for (const name of profile.allow) {
+    if (seen.has(name)) continue;
+    if (parseExternalToolRef(name)?.kind === "plugin" && permitted(profile, name, rootWritable)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+}
+function inside(root, path, windows = false) {
+  const norm = (s) => {
+    const value = s.replace(/\\/g, "/").replace(/\/+$/, "");
+    return windows ? value.toLowerCase() : value;
+  };
+  const r = norm(root), p = norm(path);
+  return p === r || p.startsWith(`${r}/`);
+}
+function relativePath(root, path) {
+  if (!path || /[\x00-\x1f]/.test(path) || /^[\\/]|^[A-Za-z]:/.test(path)) throw new Error("path must be root-relative");
+  const parts = path.replace(/\\/g, "/").split("/");
+  if (parts.some((p) => !p || p === "." || p === ".." || /[:]/.test(p) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p) || /[. ]$/.test(p))) throw new Error("unsafe path");
+  return `${root.replace(/[\\/]+$/, "")}/${parts.join("/")}`;
+}
+function edited(content, expected, old, replacement) {
+  if (content !== expected) throw new Error("stale content");
+  if (!old || content.indexOf(old) < 0 || content.indexOf(old) !== content.lastIndexOf(old)) throw new Error("edit requires one unique match");
+  return content.replace(old, () => replacement);
+}
+function applyEdits(content, expected, ops) {
+  if (content !== expected) throw new Error("stale content");
+  let current = content;
+  let replacements = 0;
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (!op.old) throw new Error(`edit[${i}] requires non-empty old text`);
+    if (op.replace_all) {
+      const parts = current.split(op.old);
+      if (parts.length < 2) throw new Error(`edit[${i}] target not found`);
+      replacements += parts.length - 1;
+      current = parts.join(op.new);
+    } else {
+      const first = current.indexOf(op.old);
+      if (first < 0) throw new Error(`edit[${i}] target not found`);
+      if (first !== current.lastIndexOf(op.old)) throw new Error(`edit[${i}] requires one unique match (or set replace_all: true)`);
+      current = current.slice(0, first) + op.new + current.slice(first + op.old.length);
+      replacements += 1;
+    }
+  }
+  return { next: current, replacements };
+}
+function globPattern(pattern) {
+  if (pattern.length > 256) throw new Error("glob too long");
+  let out = "^";
+  for (let i = 0; i < pattern.length; i++) {
+    if (pattern[i] === "*" && pattern[i + 1] === "*") {
+      i++;
+      if (pattern[i + 1] === "/") {
+        i++;
+        out += "(?:.*/)?";
+      } else out += ".*";
+    } else if (pattern[i] === "*") out += "[^/]*";
+    else if (pattern[i] === "?") out += "[^/]";
+    else if (pattern[i] === "{") {
+      const close2 = pattern.indexOf("}", i + 1);
+      if (close2 > i + 1 && !pattern.slice(i + 1, close2).includes("{")) {
+        const alts = pattern.slice(i + 1, close2).split(",").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+        out += `(?:${alts.join("|")})`;
+        i = close2;
+        continue;
+      }
+      out += "\\{";
+    } else out += pattern[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(out + "$");
+}
+
+// rotterdom/src/instanceCli.ts
+function instanceBinDir() {
+  try {
+    const dir = stateDir(host.dataDir(), "bin");
+    if (!dir) return null;
+    return dir;
+  } catch {
+    return null;
+  }
+}
+
+// rotterdom/src/domios.ts
+function domiosCommand(profile, tool, raw) {
+  const externalRef = parseExternalToolRef(tool);
+  if (externalRef?.kind === "plugin") {
+    if (!permitted(profile, tool)) throw new Error("external plugin action refused before acceptance");
+    return buildExternalPluginArgs(tool, raw);
+  }
+  const spec = TOOL_SPECS.find((entry) => entry.name === tool && entry.domios);
+  if (!spec) return null;
+  const a = canonicalToolArgs(tool, raw, profile.ownTab?.id);
+  if (!permitted(profile, tool)) throw new Error("native Domios action refused before acceptance");
+  const scoped = (kind, value) => {
+    if (!value || value.startsWith("-") || !(profile.targets?.[kind]?.includes(value) || kind === "tabs" && value === profile.ownTab?.id && profile.targets?.tabs?.includes("self"))) {
+      throw new Error(`target outside profile ${kind} scope`);
+    }
+    return value;
+  };
+  const id = (value) => {
+    if (!value || value.length > 256 || !/^[A-Za-z0-9_.:-]+$/.test(value) || value.startsWith("-")) {
+      throw new Error("invalid native identity");
+    }
+    return value;
+  };
+  switch (tool) {
+    case "identify":
+      return { args: ["identify", "--json"] };
+    case "tab_list":
+      return { args: ["tab", "list", "--json"] };
+    case "plan_list":
+      return { args: ["plan", "list", "--workspace", "--json"] };
+    case "plan_get":
+      return { args: ["plan", "get", id(scoped("plans", a.plan)), "--json"] };
+    case "mem_search":
+      return { args: ["mem", "search", "--json", "--", a.query] };
+    case "mem_get":
+      return { args: ["mem", "get", id(a.id), "--json"] };
+    case "mem_save":
+      return { args: ["mem", "save", "--kind", a.kind, "--area", scoped("memoryAreas", a.area), `--title=${a.title}`, "--json", "-"], stdin: a.text };
+    case "blueprint_list":
+      return { args: ["blueprint", "list", "--json"] };
+    case "tab_read":
+      return { args: ["tab", "get-text", "--tab", id(scoped("tabs", a.tab))] };
+    case "agent_list":
+      return { args: ["agent", "ledger", "--json"] };
+    case "agent_inspect":
+      return { args: ["tab", "inspect", "--tab", id(scoped("tabs", a.tab)), "--json"] };
+    case "agent_compact":
+      return { args: ["agent", "compact", "--tab", id(scoped("tabs", a.tab)), "--json"] };
+    case "agent_spawn":
+      return { args: ["agent", "spawn", id(scoped("providers", a.provider)), "--parent-tab", id(profile.ownTab.id), `--description=${a.description}`, "--task-file", "-", ...a.model ? [`--model=${a.model}`] : [], "--json"], stdin: a.task };
+    case "tab_describe":
+      return { args: ["tab", "describe", "--tab", id(scoped("tabs", a.tab)), "--", a.description] };
+    case "send":
+      return { args: ["send", "--tab", id(scoped("tabs", a.tab)), "--require-agent", "--from-pad", "-", "--json"], stdin: a.text };
+    case "report":
+      return { args: ["agent", "report", "--from-pad", "-", "--json"], stdin: a.text };
+    case "plan_report":
+      return { args: ["agent", "report", "--plan", id(scoped("plans", a.plan)), "--from-pad", "-", "--json"], stdin: a.text };
+    case "blueprint_input":
+      return { args: ["blueprint", "input", id(scoped("blueprints", a.blueprint)), "--from-pad", "-", "--json"], stdin: a.text };
+    case "blueprint_stop":
+      return { args: ["blueprint", "stop", id(scoped("blueprints", a.blueprint)), "--json"] };
+    case "notify":
+      return { args: ["notify", "send", "--from-pad", "-", "--level", a.level, "--severity", a.severity, "--json", "--", a.title], stdin: a.text };
+    default:
+      return null;
+  }
+}
+function* startDomios(profile, name, rawArgs, deadline) {
+  const command = domiosCommand(profile, name, rawArgs);
+  if (!command) return null;
+  const dir = instanceBinDir();
+  if (!dir) throw new Error("instance CLI directory unavailable");
+  const bin = `${dir.replace(/[\\/]+$/, "")}/${host.platform() === "windows" ? "codeterm.exe" : "codeterm"}`;
+  let result;
+  try {
+    result = yield* ioValue({
+      op: "execStart",
+      options: {
+        bin,
+        args: command.args,
+        ...command.stdin === void 0 ? {} : { stdin: command.stdin },
+        timeoutMs: Math.max(1, Math.min(3e4, deadline - host.unixNowMs()))
+      }
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const preStartRefusal = /not allowed|permission|denied|grant|blocked|disabled/i.test(msg);
+    if (!isEffectful(name, profile) || preStartRefusal) {
+      throw err instanceof Error ? err : new Error(msg);
+    }
+    throw new EffectUnconfirmed();
+  }
+  if (!result.jobId) throw new EffectUnconfirmed();
+  return { jobId: result.jobId, domios: true };
+}
+function nativeOutcome(name, raw) {
+  if (!raw || typeof raw !== "object") return "unconfirmed";
+  const result = raw;
+  if (result.code !== 0 || result.error) return "unconfirmed";
+  if (name !== "send") return "confirmed";
+  try {
+    const envelope = JSON.parse(result.stdout || "null");
+    const receipt2 = envelope?.result ?? envelope;
+    return receipt2?.ok === true && receipt2.bytes_written === true && receipt2.delivery === "sent" ? "confirmed" : "unconfirmed";
+  } catch {
+    return "unconfirmed";
+  }
+}
+
+// rotterdom/src/runtime.ts
+var MAX_FILE = 128 * 1024;
+var IO_BUDGET = 160;
+var SEARCH_WALK_BUDGET = 64;
+var SEARCH_TIMEOUT_MS = 3e4;
+var MAX_MATCHES = 200;
+var SKIP_DIRS = ["node_modules", ".git", "target", "dist", ".next", ".turbo", ".venv", "__pycache__"];
+var IoBudget = class {
+  constructor(limit) {
+    this.limit = limit;
+    this.used = 0;
+  }
+  left() {
+    return this.limit - this.used;
+  }
+  *run(steps) {
+    let next = steps.next();
+    while (!next.done) {
+      this.used++;
+      let reply;
+      try {
+        reply = yield next.value;
+      } catch (error) {
+        next = steps.throw(error);
+        continue;
+      }
+      next = steps.next(reply);
+    }
+    return next.value;
+  }
+};
+function searchArgs(backend, q) {
+  const mode = q.regex ? [] : ["-F"];
+  const ci = q.ci ? ["-i"] : [];
+  const context = q.context ? ["-C", String(q.context)] : [];
+  if (backend === "rg") {
+    const globs = [
+      ...q.rawPattern === "**/*" ? [] : ["-g", q.rawPattern],
+      ...q.skipped.flatMap((dir) => ["-g", `!${dir}/`])
+    ];
+    return [
+      "--no-config",
+      "--null",
+      "--line-number",
+      "--column",
+      "--no-heading",
+      "--color",
+      "never",
+      "--hidden",
+      "--max-filesize",
+      `${MAX_FILE / 1024}K`,
+      "--max-columns",
+      "500",
+      "--max-columns-preview",
+      "--max-count",
+      String(MAX_MATCHES),
+      ...mode,
+      ...ci,
+      ...context,
+      ...globs,
+      "-e",
+      q.text,
+      "--",
+      q.normRoot
+    ];
+  }
+  return [
+    "-c",
+    "core.quotepath=off",
+    "-C",
+    q.normRoot,
+    "grep",
+    "-z",
+    "-n",
+    "--column",
+    "-I",
+    "--untracked",
+    "--no-color",
+    ...q.regex ? ["-E"] : mode,
+    ...ci,
+    ...context,
+    "-e",
+    q.text,
+    "--",
+    `:(glob)${q.rawPattern}`
+  ];
+}
+function* searchWith(backend, q) {
+  let res;
+  try {
+    res = yield* host.io.exec({ bin: backend, args: searchArgs(backend, q), timeoutMs: q.timeoutMs });
+  } catch {
+    return null;
+  }
+  if (!res || typeof res.code !== "number") return null;
+  const clipped = Boolean(res.outputTooLarge || res.truncated);
+  if (res.error && !clipped) return null;
+  const stdout = res.stdout || "";
+  if (backend === "git" && res.code !== 0 && res.code !== 1) return null;
+  if (backend === "rg" && res.code !== 0 && res.code !== 1 && !stdout.trim()) {
+    const detail = (res.stderr || "").trim().split(/\r?\n/)[0] || `exit ${res.code}`;
+    throw new Error(`search failed: ${headUnits(detail, 300)}`);
+  }
+  const windows = host.platform() === "windows";
+  const prefix = `${q.normRoot}/`;
+  const files = /* @__PURE__ */ new Map();
+  const lines = stdout.split("\n");
+  if (clipped && !stdout.endsWith("\n")) lines.pop();
+  for (const raw of lines) {
+    const line2 = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    const cut = line2.indexOf("\0");
+    if (cut < 0) continue;
+    let path = line2.slice(0, cut);
+    const rest = line2.slice(cut + 1);
+    let no;
+    let text;
+    let hit;
+    if (backend === "rg") {
+      const m = /^(\d+):\d+:/.exec(rest) || /^(\d+)-/.exec(rest);
+      if (!m) continue;
+      no = Number(m[1]);
+      text = rest.slice(m[0].length);
+      hit = m[0].endsWith(":");
+      if (windows) path = path.replace(/\\/g, "/");
+      const head = path.slice(0, prefix.length);
+      if (!(windows ? head.toLowerCase() === prefix.toLowerCase() : head === prefix)) continue;
+      path = path.slice(prefix.length);
+    } else {
+      const parts = rest.split("\0");
+      if (parts.length < 2 || !/^\d+$/.test(parts[0])) continue;
+      no = Number(parts[0]);
+      hit = parts.length >= 3;
+      text = hit ? parts.slice(2).join("\0") : parts[1];
+    }
+    try {
+      relativePath(q.root, path);
+    } catch {
+      continue;
+    }
+    const segments = path.split("/");
+    if (!q.pattern.test(path) || segments.slice(0, -1).some((seg) => q.skipped.includes(seg))) continue;
+    let file = files.get(path);
+    if (!file) files.set(path, file = /* @__PURE__ */ new Map());
+    file.set(no, { text: headUnits(text, 500), hit });
+  }
+  const matches = [];
+  let truncated = clipped;
+  for (const path of [...files.keys()].sort()) {
+    const file = files.get(path);
+    for (const no of [...file.keys()].sort((x, y) => x - y)) {
+      if (!file.get(no).hit) continue;
+      if (matches.length >= MAX_MATCHES) {
+        truncated = true;
+        break;
+      }
+      const hit = { path, line: no, text: file.get(no).text };
+      if (q.context > 0) {
+        hit.before = [];
+        for (let n = Math.max(1, no - q.context); n < no; n++) if (file.has(n)) hit.before.push(file.get(n).text);
+        hit.after = [];
+        for (let n = no + 1; n <= no + q.context && file.has(n); n++) hit.after.push(file.get(n).text);
+      }
+      matches.push(hit);
+    }
+    if (truncated && matches.length >= MAX_MATCHES) break;
+  }
+  return { matches, truncated };
+}
+function ownPadDir(profile) {
+  const tabId = profile.ownTab?.id || profile.identity?.tabId;
+  if (!tabId || !/^[A-Za-z0-9_-]{4,64}$/.test(tabId)) return null;
+  const dataDir = typeof host.dataDir === "function" ? host.dataDir() : "";
+  if (!dataDir) return null;
+  return `${dataDir.replace(/[\\/]+$/, "")}/runtime/agent-pads/${tabId}`;
+}
+function matchOwnPadRelative(padRoot, name, windows) {
+  if (name.startsWith("pad:")) return name.slice(4).replace(/^[\\/]+/, "");
+  const norm = (s) => s.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const pNorm = windows ? norm(padRoot).toLowerCase() : norm(padRoot);
+  const nNorm = windows ? norm(name).toLowerCase() : norm(name);
+  if (nNorm.startsWith(`${pNorm}/`)) return norm(name).slice(norm(padRoot).length + 1);
+  return null;
+}
+function* confinedPath(profile, name, writing = false) {
+  const windows = host.platform() === "windows";
+  const padDir = ownPadDir(profile);
+  const padRel = padDir ? matchOwnPadRelative(padDir, name, windows) : null;
+  let root;
+  let relName;
+  if (padDir && padRel !== null) {
+    if (writing) yield* host.io.fs.makeDirs(padDir);
+    root = yield* host.io.fs.canonicalPath(padDir);
+    if (!root) throw new Error("agent pad unavailable or denied by host");
+    relName = padRel;
+  } else {
+    root = yield* host.io.fs.canonicalPath(profile.root);
+    if (!root) throw new Error("root unavailable or denied by host");
+    relName = name;
+  }
+  const path = relativePath(root, relName);
+  const parts = path.slice(root.length + 1).split("/");
+  let current = root;
+  for (let i = 0; i < parts.length; i++) {
+    current += `/${parts[i]}`;
+    const canonical = yield* host.io.fs.canonicalPath(current);
+    if (!canonical) {
+      if (writing && !(yield* host.io.fs.fileExists(current))) {
+        if (i < parts.length - 1) {
+          yield* host.io.fs.makeDirs(current);
+          const created = yield* host.io.fs.canonicalPath(current);
+          if (!created || !inside(root, created, windows) || (yield* host.io.fs.isSymlink(current)) !== false) {
+            throw new Error("symlink or root escape refused");
+          }
+          continue;
+        }
+        return current;
+      }
+      throw new Error("path unavailable or denied by host");
+    }
+    if (!inside(root, canonical, windows) || (yield* host.io.fs.isSymlink(current)) !== false) {
+      throw new Error("symlink or root escape refused");
+    }
+  }
+  return current;
+}
+function* read(path) {
+  const content = yield* host.io.fs.readFileHead(path, MAX_FILE + 1);
+  if (content === null) throw new Error("read unavailable or denied by host");
+  if (content.length > MAX_FILE || utf8Length(content) > MAX_FILE) {
+    throw new Error("file exceeds read limit");
+  }
+  return content;
+}
+function* execute(profile, name, raw, deadline) {
+  if (!permitted(profile, name, yield* ioValue({ op: "projectWriteAllowed", root: profile.root }))) {
+    throw new Error(`tool refused: ${name}`);
+  }
+  if (parseExternalToolRef(name)?.kind === "plugin") {
+    const ext = yield* startDomios(profile, name, raw, deadline);
+    if (ext) return ext;
+  }
+  const a = checkToolArgs(name, raw);
+  const domios = yield* startDomios(profile, name, a, deadline);
+  if (domios) return domios;
+  if (name === "shell") {
+    if (!a.command || a.command.length > 32768) throw new Error("invalid shell command");
+    const workdir = a.cwd ? yield* confinedPath(profile, a.cwd) : yield* host.io.fs.canonicalPath(profile.root);
+    if (!workdir) throw new Error("root unavailable or denied by host");
+    const windows = host.platform() === "windows";
+    const cmd = windows ? `Set-Location -LiteralPath ${host.shell.quoteFor(workdir, "windows")}; if (!$?) { exit 1 }; ${a.command}` : `cd ${host.shell.quoteFor(workdir, host.platform())} && ${a.command}`;
+    const reqTimeout = typeof a.timeout_ms === "number" ? Math.max(1e3, Math.min(3e5, a.timeout_ms)) : 12e4;
+    let result;
+    try {
+      result = yield* ioValue({
+        op: "execStart",
+        options: {
+          bin: windows ? "powershell" : "sh",
+          args: windows ? ["-NoProfile", "-NonInteractive", "-Command", cmd] : ["-c", cmd],
+          timeoutMs: Math.max(1, Math.min(reqTimeout, deadline - host.unixNowMs()))
+        }
+      });
+    } catch {
+      throw new EffectUnconfirmed();
+    }
+    if (!result.jobId) throw new EffectUnconfirmed();
+    return { jobId: result.jobId };
+  }
+  if (name === "read_file") {
+    const rawContent = yield* read(yield* confinedPath(profile, a.path));
+    const lines = rawContent.split(/\r?\n/);
+    const totalLines = lines.length;
+    const hasRange = a.offset !== void 0 || a.limit !== void 0 || a.numbered !== void 0;
+    if (!hasRange) return { content: rawContent, totalLines };
+    const startLine = Math.max(1, Math.min(totalLines, typeof a.offset === "number" ? a.offset : 1));
+    const maxLines = Math.max(1, Math.min(2e3, typeof a.limit === "number" ? a.limit : 400));
+    const endLine = Math.min(totalLines, startLine + maxLines - 1);
+    const slice = lines.slice(startLine - 1, endLine);
+    const numbered = a.numbered !== false;
+    const content = numbered ? slice.map((line2, idx) => `${startLine + idx}: ${line2}`).join("\n") : slice.join("\n");
+    return { content, startLine, endLine, totalLines, truncated: endLine < totalLines };
+  }
+  if (name === "write_file" || name === "edit_file") {
+    const path = yield* confinedPath(profile, a.path, name === "write_file");
+    const before = (yield* host.io.fs.fileExists(path)) ? yield* read(path) : "";
+    const expected = a.expected !== void 0 ? a.expected : before;
+    if (before !== expected) throw new Error("stale content");
+    let next;
+    let replacements = 0;
+    if (name === "edit_file") {
+      const ops = Array.isArray(a.edits) ? a.edits : [{ old: a.old, new: a.new, ...a.replace_all ? { replace_all: true } : {} }];
+      const applied = applyEdits(before, expected, ops);
+      next = applied.next;
+      replacements = applied.replacements;
+    } else {
+      next = a.content;
+    }
+    if (utf8Length(next) > MAX_FILE) throw new Error("write exceeds limit");
+    const windows = host.platform() === "windows";
+    const lockPath = windows ? `${path}.rotterdom.lock` : path;
+    const lock = yield* host.io.fs.lockFile(lockPath);
+    if (!lock) throw new Error("file lock unavailable or denied by host");
+    let attempted = false;
+    try {
+      const content = (yield* host.io.fs.fileExists(path)) ? yield* read(path) : "";
+      if (content !== expected) throw new Error("stale content");
+      attempted = true;
+      if (!(yield* host.io.fs.writeFileAtomic(path, next))) throw new Error("write failed or denied by host");
+      return name === "edit_file" ? { path: a.path, written: true, replacements } : { path: a.path, written: true };
+    } catch (error) {
+      if (attempted) throw new EffectUnconfirmed();
+      throw error;
+    } finally {
+      try {
+        yield* host.io.fs.unlockFile(lock);
+        if (windows) yield* host.io.fs.removeFile(lockPath);
+      } catch (error) {
+        if (attempted) throw new EffectUnconfirmed();
+        throw error;
+      }
+    }
+  }
+  if (name === "glob" || name === "search") {
+    const rawPattern = a.pattern || "**/*";
+    const pattern = globPattern(rawPattern);
+    if (name === "search" && (!a.text || a.text.length > 4096)) throw new Error("invalid search text");
+    const budget = new IoBudget(IO_BUDGET);
+    const root = yield* budget.run(host.io.fs.canonicalPath(profile.root));
+    if (!root) throw new Error("root unavailable or denied by host");
+    const normRoot = root.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").replace(/\/+$/, "");
+    const skipped = SKIP_DIRS.filter((dir) => !rawPattern.includes(dir));
+    if (name === "search") {
+      const query = {
+        text: a.text,
+        regex: a.regex === true,
+        ci: a.case_insensitive === true,
+        context: typeof a.context === "number" ? Math.max(0, Math.min(5, a.context)) : 0,
+        rawPattern,
+        pattern,
+        skipped,
+        root,
+        normRoot,
+        timeoutMs: Math.max(1e3, Math.min(SEARCH_TIMEOUT_MS, deadline - host.unixNowMs()))
+      };
+      for (const backend of ["rg", "git"]) {
+        const found = yield* budget.run(searchWith(backend, query));
+        if (found) return found;
+      }
+    }
+    const maxDepth = rawPattern.includes("**") ? 8 : Math.min(8, rawPattern.split("/").length - 1);
+    const files = [];
+    const queue = [{ path: root, depth: 0 }];
+    let visited = 0;
+    let budgetExceeded = false;
+    const walkLimit = name === "glob" ? IO_BUDGET : SEARCH_WALK_BUDGET;
+    while (queue.length && !budgetExceeded) {
+      if (budget.used >= walkLimit) {
+        budgetExceeded = true;
+        break;
+      }
+      const dir = queue.shift();
+      const entries = yield* budget.run(host.io.fs.readDir(dir.path));
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries.sort((x, y) => x.path.localeCompare(y.path))) {
+        const normEntry = entry.path.replace(/^\\\\\?\\/, "").replace(/\\/g, "/");
+        const rel = normEntry.startsWith(`${normRoot}/`) ? normEntry.slice(normRoot.length + 1) : normEntry.slice(normRoot.length + 1);
+        const seg = entry.name || rel.split("/").pop() || "";
+        if (entry.isDir && skipped.includes(seg)) continue;
+        if (++visited > 2e3) {
+          budgetExceeded = true;
+          break;
+        }
+        try {
+          relativePath(root, rel);
+        } catch {
+          continue;
+        }
+        if (entry.isDir && dir.depth < maxDepth) queue.push({ path: entry.path, depth: dir.depth + 1 });
+        if (entry.isFile && pattern.test(rel)) files.push(rel);
+      }
+    }
+    if (name === "glob") return { files: files.sort().slice(0, 200), truncated: budgetExceeded || files.length > 200 };
+    const useRegex = a.regex === true;
+    const ci = a.case_insensitive === true;
+    const ctxLines = typeof a.context === "number" ? Math.max(0, Math.min(5, a.context)) : 0;
+    let matcher;
+    if (useRegex) {
+      let re;
+      try {
+        re = new RegExp(a.text, ci ? "i" : "");
+      } catch (err) {
+        throw new Error(`invalid regex: ${String(err)}`);
+      }
+      matcher = (line2) => re.test(line2);
+    } else if (ci) {
+      const needle = a.text.toLowerCase();
+      matcher = (line2) => line2.toLowerCase().includes(needle);
+    } else {
+      matcher = (line2) => line2.includes(a.text);
+    }
+    const matches = [];
+    for (const file of files.sort()) {
+      if (budget.left() < 2 * file.split("/").length + 2) return { matches, truncated: true };
+      let content;
+      try {
+        content = yield* budget.run(read(yield* budget.run(confinedPath(profile, file))));
+      } catch {
+        continue;
+      }
+      const lines = content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        if (matcher(lines[i])) {
+          const hit = {
+            path: file,
+            line: i + 1,
+            text: headUnits(lines[i], 500)
+          };
+          if (ctxLines > 0) {
+            hit.before = lines.slice(Math.max(0, i - ctxLines), i).map((l) => headUnits(l, 500));
+            hit.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + ctxLines)).map((l) => headUnits(l, 500));
+          }
+          matches.push(hit);
+          if (matches.length >= 200) return { matches, truncated: true };
+        }
+      }
+    }
+    return { matches, truncated: budgetExceeded };
+  }
+  throw new Error(`unknown tool: ${name}`);
+}
+
+// rotterdom/src/images.ts
+var MAX_IMAGE_ATTACHMENTS_PER_TURN = 16;
+var MAX_INBOUND_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+var IMAGE_ATTACHMENT_ESTIMATED_TOKENS = 1024;
+var MIME_BY_EXT = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  bmp: "image/bmp",
+  avif: "image/avif",
+  svg: "image/svg+xml"
+};
+var EXT_BY_MIME = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+  "image/bmp": "bmp",
+  "image/avif": "avif",
+  "image/svg+xml": "svg"
+};
+function parseDataUri(raw) {
+  const match = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(raw.trim());
+  if (!match) return null;
+  return {
+    mimeType: match[1].toLowerCase(),
+    base64: match[2].replace(/\s+/g, "")
+  };
+}
+function normalizeImageMimeType(rawMime, path) {
+  const cleaned = typeof rawMime === "string" ? rawMime.split(";")[0].trim().toLowerCase() : "";
+  if (cleaned.startsWith("image/")) {
+    return cleaned === "image/jpg" ? "image/jpeg" : cleaned;
+  }
+  if (cleaned) return null;
+  if (typeof path === "string" && path) {
+    const ext = path.split(/[\\/]/).pop()?.split(".").pop()?.toLowerCase() ?? "";
+    if (ext && MIME_BY_EXT[ext]) return MIME_BY_EXT[ext];
+  }
+  return null;
+}
+function isImageAttachment(raw) {
+  const mime = raw.mimeType ?? raw.mime_type;
+  if (typeof raw.data === "string") {
+    const parsed = parseDataUri(raw.data);
+    if (parsed) return parsed.mimeType.startsWith("image/");
+  }
+  if (typeof raw.url === "string") {
+    const parsed = parseDataUri(raw.url);
+    if (parsed) return parsed.mimeType.startsWith("image/");
+  }
+  return normalizeImageMimeType(mime, raw.path) !== null;
+}
+function imageRefCacheKey(ref) {
+  return ref.path || ref.sha256 || ref.url || ref.id;
+}
+function imageRefLabel(ref) {
+  if (ref.path) return ref.path;
+  if (ref.url && !ref.url.startsWith("data:")) return ref.url;
+  if (ref.sha256) return `sha256:${ref.sha256.slice(0, 12)}`;
+  return ref.id;
+}
+function formatImagePlaceholder(ref) {
+  return `[image: ${imageRefLabel(ref)}]`;
+}
+function dropTurnImageParts(turn) {
+  if (!turn.attachments?.length) return turn;
+  const markers = turn.attachments.map(formatImagePlaceholder).join("\n");
+  const content = turn.content ? `${turn.content}
+${markers}` : markers;
+  const { attachments: _dropped, ...rest } = turn;
+  return { ...rest, content };
+}
+function safeFileSegment(raw) {
+  return raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48) || "image";
+}
+function extensionForMime(mimeType) {
+  return EXT_BY_MIME[mimeType.toLowerCase()] ?? "png";
+}
+function isPathInWorkingArea(profile, candidatePath) {
+  const windows = host.platform() === "windows";
+  const padDir = ownPadDir(profile);
+  if (padDir && inside(padDir, candidatePath, windows)) return true;
+  if (profile.root && inside(profile.root, candidatePath, windows)) return true;
+  return false;
+}
+function extractIncomingImageBytes(raw) {
+  const declaredMime = normalizeImageMimeType(raw.mimeType ?? raw.mime_type, raw.path);
+  if (typeof raw.data === "string" && raw.data.trim()) {
+    const uri = parseDataUri(raw.data);
+    if (uri) {
+      if (!uri.mimeType.startsWith("image/")) return null;
+      return uri;
+    }
+    const base64 = raw.data.replace(/\s+/g, "");
+    if (!base64) return null;
+    return { mimeType: declaredMime ?? "image/png", base64 };
+  }
+  if (typeof raw.url === "string" && raw.url.trim()) {
+    const uri = parseDataUri(raw.url);
+    if (uri && uri.mimeType.startsWith("image/")) return uri;
+  }
+  return null;
+}
+function* writeWorkingAreaImage(profile, sessionId, fileName, mimeType, base64) {
+  const payload = `data:${mimeType};base64,${base64}`;
+  if (ownPadDir(profile)) {
+    try {
+      const target = yield* confinedPath(profile, `pad:attachments/${fileName}`, true);
+      if (yield* host.io.fs.writeFileAtomic(target, payload)) {
+        return target;
+      }
+    } catch {
+    }
+  }
+  try {
+    const writable = yield* ioValue({ op: "projectWriteAllowed", root: profile.root });
+    if (writable) {
+      const target = yield* confinedPath(profile, `.rotterdom-attachments/${fileName}`, true);
+      if (yield* host.io.fs.writeFileAtomic(target, payload)) {
+        return target;
+      }
+    }
+  } catch {
+  }
+  const manifest = typeof host.manifestJson === "function" ? host.manifestJson() : null;
+  const parsedId = manifest ? JSON.parse(manifest).id : null;
+  const pluginId = typeof parsedId === "string" && /^[a-z][a-z0-9-]*$/.test(parsedId) ? parsedId : "rotterdom";
+  const dir = `${stateDir(host.dataDir(), pluginId)}/attachments/${safeFileSegment(sessionId)}`;
+  yield* host.io.fs.makeDirs(dir);
+  const fallbackTarget = `${dir}/${fileName}`;
+  yield* host.io.fs.writeFileAtomic(fallbackTarget, payload);
+  return fallbackTarget;
+}
+function* prepareIncomingImages(params) {
+  const { profile, sessionId, run, attachments, vision, imageCache } = params;
+  const refs = [];
+  const savedPaths = [];
+  const limited = attachments.slice(0, MAX_IMAGE_ATTACHMENTS_PER_TURN);
+  for (let i = 0; i < limited.length; i++) {
+    const raw = limited[i];
+    if (!raw || typeof raw !== "object" || !isImageAttachment(raw)) continue;
+    const extracted = extractIncomingImageBytes(raw);
+    const mimeType = extracted?.mimeType ?? normalizeImageMimeType(raw.mimeType ?? raw.mime_type, raw.path) ?? "image/png";
+    const id = typeof raw.id === "string" && raw.id.trim() ? headUnits(raw.id.trim(), 256) : `img_${run}_${i}`;
+    const sha256 = extracted ? digestCallSignature(extracted.base64) : void 0;
+    const rawPath = typeof raw.path === "string" && raw.path.trim() ? raw.path.trim() : void 0;
+    const rawUrl = typeof raw.url === "string" && raw.url.trim() && !raw.url.trim().toLowerCase().startsWith("data:") ? raw.url.trim() : void 0;
+    let persistedPath = rawPath;
+    const ext = extensionForMime(mimeType);
+    const fileName = `${safeFileSegment(id)}-${(sha256 ?? safeFileSegment(`${run}_${i}`)).slice(0, 12)}.${ext}`;
+    if (!vision) {
+      const hostStaged = Boolean(persistedPath) && (isPathInWorkingArea(profile, persistedPath) || (yield* host.io.fs.fileExists(persistedPath)));
+      if (!hostStaged) {
+        if (extracted) {
+          persistedPath = yield* writeWorkingAreaImage(profile, sessionId, fileName, mimeType, extracted.base64);
+        } else if (!persistedPath && rawUrl) {
+          persistedPath = yield* writeWorkingAreaImage(profile, sessionId, `${safeFileSegment(id)}.txt`, "text/plain", rawUrl);
+        }
+      }
+      if (persistedPath) savedPaths.push(persistedPath);
+    } else if (!persistedPath && extracted) {
+      persistedPath = yield* writeWorkingAreaImage(profile, sessionId, fileName, mimeType, extracted.base64);
+    }
+    const ref = {
+      id,
+      mimeType,
+      ...persistedPath ? { path: persistedPath } : {},
+      ...sha256 ? { sha256 } : {},
+      ...rawUrl ? { url: rawUrl } : {}
+    };
+    if (extracted) {
+      imageCache.set(imageRefCacheKey(ref), { mimeType, base64: extracted.base64 });
+      if (sha256) imageCache.set(sha256, { mimeType, base64: extracted.base64 });
+      if (persistedPath) imageCache.set(persistedPath, { mimeType, base64: extracted.base64 });
+    }
+    refs.push(ref);
+  }
+  return { refs, savedPaths };
+}
+function resolveImageUrlForWire(ref, vision, imageCache) {
+  if (!vision) return null;
+  if (imageCache) {
+    const hit = imageCache.get(imageRefCacheKey(ref)) ?? (ref.path ? imageCache.get(ref.path) : void 0) ?? (ref.sha256 ? imageCache.get(ref.sha256) : void 0) ?? imageCache.get(ref.id);
+    if (hit) {
+      return `data:${hit.mimeType};base64,${hit.base64}`;
+    }
+  }
+  if (ref.url && /^https?:\/\//i.test(ref.url)) {
+    return ref.url;
+  }
+  return null;
+}
+function* hydrateCachedImages(turns, vision, imageCache) {
+  if (!vision) return;
+  for (const turn of turns) {
+    if (turn.role !== "user" || !turn.attachments?.length) continue;
+    for (const ref of turn.attachments) {
+      if (resolveImageUrlForWire(ref, true, imageCache)) continue;
+      if (!ref.path) continue;
+      try {
+        const text = yield* host.io.fs.readFile(ref.path);
+        if (!text) continue;
+        const parsed = parseDataUri(text);
+        if (parsed) {
+          imageCache.set(imageRefCacheKey(ref), parsed);
+          imageCache.set(ref.path, parsed);
+          if (ref.sha256) imageCache.set(ref.sha256, parsed);
+        }
+      } catch {
+      }
+    }
+  }
+}
+
 // rotterdom/src/toolwire.ts
 var TOOL_NAME_RE = /^(?:[A-Za-z0-9_-]{1,128}|plugin:[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63})$/;
 var TOOL_ID_RE = /^[A-Za-z0-9_.:-]+$/;
@@ -1378,7 +3968,7 @@ function finishToolCalls(parts, scope) {
     return { id, name: part.name, arguments: part.args };
   });
 }
-function openAiMessage(t) {
+function openAiMessage(t, resolveImageUrl) {
   if (t.role === "tool") {
     return { role: "tool", tool_call_id: t.toolCallId, content: t.meter ? `${t.content}
 ${t.meter}` : t.content };
@@ -1390,20 +3980,43 @@ ${t.meter}` : t.content };
       tool_calls: t.toolCalls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.arguments } }))
     };
   }
+  if (t.role === "user" && t.attachments && t.attachments.length > 0) {
+    const parts = [];
+    const textPieces = [];
+    let hasImagePart = false;
+    if (t.content) {
+      parts.push({ type: "text", text: t.content });
+      textPieces.push(t.content);
+    }
+    for (const att of t.attachments) {
+      const url = resolveImageUrl ? resolveImageUrl(att) : null;
+      if (url) {
+        hasImagePart = true;
+        parts.push({ type: "image_url", image_url: { url } });
+      } else {
+        const placeholder = formatImagePlaceholder(att);
+        parts.push({ type: "text", text: placeholder });
+        textPieces.push(placeholder);
+      }
+    }
+    if (!hasImagePart) {
+      return { role: "user", content: textPieces.join("\n") };
+    }
+    return { role: "user", content: parts };
+  }
   return { role: t.role, content: t.content };
 }
-function partialJsonObject(text) {
-  const asObject = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
-  try {
-    return asObject(JSON.parse(text));
-  } catch {
-  }
-  let body = "";
-  const closers = [];
-  let inString = false;
-  let escaped = false;
-  for (const ch of text) {
-    body += ch;
+function newPartialJsonScan() {
+  return { scanned: 0, inString: false, escaped: false, closers: [], seps: [] };
+}
+var REPAIR_SEPARATORS = 9;
+function scanPartialJson(scan, text) {
+  if (text.length < scan.scanned || !scan.seps) Object.assign(scan, newPartialJsonScan());
+  let { inString, escaped } = scan;
+  const closers = scan.closers;
+  const seps = scan.seps;
+  for (let i = scan.scanned; i < text.length; i++) {
+    const ch = text[i];
     if (inString) {
       if (escaped) escaped = false;
       else if (ch === "\\") escaped = true;
@@ -1411,24 +4024,46 @@ function partialJsonObject(text) {
       continue;
     }
     if (ch === '"') inString = true;
-    else if (ch === "{") closers.push("}");
-    else if (ch === "[") closers.push("]");
+    else if (ch === "{") {
+      closers.push("}");
+      seps.push(i);
+    } else if (ch === "[") closers.push("]");
     else if (ch === "}" || ch === "]") closers.pop();
+    else if (ch === ",") seps.push(i);
+    if (seps.length > REPAIR_SEPARATORS * 2) seps.splice(0, seps.length - REPAIR_SEPARATORS);
   }
-  if (inString) {
-    if (escaped) body = body.slice(0, -1);
-    body = body.replace(/\\u[0-9a-fA-F]{0,3}$/, "") + '"';
+  if (seps.length > REPAIR_SEPARATORS) seps.splice(0, seps.length - REPAIR_SEPARATORS);
+  scan.scanned = text.length;
+  scan.inString = inString;
+  scan.escaped = escaped;
+  return scan;
+}
+var PARTIAL_REPAIR_WINDOW = 4096;
+function partialJsonObject(text, scan) {
+  const asObject = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+  try {
+    return asObject(JSON.parse(text));
+  } catch {
   }
-  const close2 = closers.slice().reverse().join("");
-  let candidate = body;
+  const state = scanPartialJson(scan ?? newPartialJsonScan(), text);
+  const seps = state.seps;
+  const reach = seps.length < REPAIR_SEPARATORS ? 0 : seps[0];
+  const cut = Math.max(0, Math.min(text.length - PARTIAL_REPAIR_WINDOW, reach));
+  const head = text.slice(0, cut);
+  let end = text.slice(cut);
+  if (state.inString) {
+    if (state.escaped) end = end.slice(0, -1);
+    end = end.replace(/\\u[0-9a-fA-F]{0,3}$/, "") + '"';
+  }
+  const close2 = state.closers.slice().reverse().join("");
   for (let attempt = 0; attempt < 4; attempt += 1) {
     try {
-      return asObject(JSON.parse(candidate + close2));
+      return asObject(JSON.parse(head + end + close2));
     } catch {
     }
-    const trimmed = candidate.replace(/\s+$/, "").replace(/,$/, "").replace(/(?:,|\{)\s*"(?:[^"\\]|\\.)*"\s*:?$/, (match) => match.startsWith("{") ? "{" : "").replace(/:\s*$/, ": null");
-    if (trimmed === candidate) break;
-    candidate = trimmed;
+    const trimmed = end.trimEnd().replace(/,$/, "").replace(/(?:,|\{)\s*"(?:[^"\\]|\\.)*"\s*:?$/, (match) => match.startsWith("{") ? "{" : "").replace(/:\s*$/, ": null");
+    if (trimmed === end) break;
+    end = trimmed;
   }
   return void 0;
 }
@@ -1618,7 +4253,7 @@ function* executeOpenAiDecision(input, batch, decode) {
       type: "json_schema",
       json_schema: { name: "domios_decision", strict: true, schema: responseSchema }
     };
-    req.body = JSON.stringify(body);
+    req.body = wellFormedJson(JSON.stringify(body));
     req.timeoutMs = Math.floor(deadline - host.unixNowMs());
     if (req.timeoutMs < 1) return { error: "timeout" };
     return yield* ioThen(host.io.fetch(req), (result) => {
@@ -1724,7 +4359,7 @@ var openaiChatAdapter = {
       max_tokens: Math.max(1, Math.min(1e7, Math.floor(input.maxTokens))),
       messages: [
         { role: "system", content: input.systemPrompt },
-        ...pairToolCalls(input.turns).map(openAiMessage)
+        ...pairToolCalls(input.turns).map((turn) => openAiMessage(turn, input.resolveImageUrl))
       ],
       ...input.tools.length ? { tools: input.tools, tool_choice: "auto" } : {},
       // Opt-in only: OpenAI routes requests sharing a key to the same prompt-cache worker, while strict
@@ -1734,7 +4369,8 @@ var openaiChatAdapter = {
     return {
       ...base,
       method: "POST",
-      body: JSON.stringify(body),
+      // Every chat request is well-formed: a lone surrogate anywhere in the history becomes U+FFFD here.
+      body: wellFormedJson(JSON.stringify(body)),
       timeoutMs: input.timeoutMs
     };
   },
@@ -1861,7 +4497,7 @@ function* executeSystemOne(input, questions) {
   if (timeoutMs < 1) return { error: "timeout" };
   try {
     const req = buildEndpointRequest(input.endpoint, input.endpoint.decisionPath ?? "", input.key);
-    const body = JSON.stringify(buildSystemOneRequestBody(input.model, input.state, questions));
+    const body = wellFormedJson(JSON.stringify(buildSystemOneRequestBody(input.model, input.state, questions)));
     return yield* ioThen(
       host.io.fetch({ ...req, method: "POST", body, timeoutMs }),
       (result) => {
@@ -1960,8 +4596,10 @@ function assertChatCapableEndpoint(endpoint, modelId) {
 var CACHE_TTL_MS = 6e4;
 var CACHE_MAX_ENTRIES = 16;
 var discoveryCache = /* @__PURE__ */ new Map();
+var propsVisionCache = /* @__PURE__ */ new Map();
 function clearCatalogCache() {
   discoveryCache.clear();
+  propsVisionCache.clear();
 }
 function normalizeModelDeclaration(entry, endpoint) {
   const kind = resolveEndpointKind(endpoint);
@@ -1978,17 +4616,23 @@ function normalizeModelDeclaration(entry, endpoint) {
   if (entry.maxOutputTokens !== void 0 && entry.maxOutputTokens !== null && (typeof entry.maxOutputTokens !== "number" || !Number.isSafeInteger(entry.maxOutputTokens) || entry.maxOutputTokens <= 0)) {
     throw new Error(`invalid maxOutputTokens for model ${entry.id}`);
   }
+  if (entry.vision !== void 0 && typeof entry.vision !== "boolean") {
+    throw new Error(`invalid vision for model ${entry.id}`);
+  }
+  if (kind === "decision_only" && entry.vision === true) {
+    throw new Error(`decision_only model ${entry.id} cannot enable chat or tool capabilities`);
+  }
   if (entry.capabilities !== void 0) {
     if (!entry.capabilities || typeof entry.capabilities !== "object" || Array.isArray(entry.capabilities)) {
       throw new Error(`invalid capabilities for model ${entry.id}`);
     }
-    for (const key of ["toolCalls", "streaming", "reasoning", "decisionOnly"]) {
+    for (const key of ["toolCalls", "streaming", "reasoning", "vision", "decisionOnly"]) {
       const value = entry.capabilities[key];
       if (value !== void 0 && typeof value !== "boolean") {
         throw new Error(`invalid capability ${key} for model ${entry.id}`);
       }
     }
-    if (kind === "decision_only" && (entry.capabilities.toolCalls === true || entry.capabilities.streaming === true || entry.capabilities.reasoning === true || entry.capabilities.decisionOnly === false)) {
+    if (kind === "decision_only" && (entry.capabilities.toolCalls === true || entry.capabilities.streaming === true || entry.capabilities.reasoning === true || entry.capabilities.vision === true || entry.capabilities.decisionOnly === false)) {
       throw new Error(`decision_only model ${entry.id} cannot enable chat or tool capabilities`);
     }
   }
@@ -2020,6 +4664,7 @@ function catalogFingerprint(endpoints, extraFingerprint) {
         displayName: m.displayName ?? null,
         contextWindow: m.contextWindow ?? null,
         maxOutputTokens: m.maxOutputTokens ?? null,
+        vision: m.vision ?? null,
         capabilities: m.capabilities ?? null,
         group: m.group ?? null,
         description: m.description ?? null,
@@ -2044,7 +4689,7 @@ function getOrCreateCacheBucket(fingerprint) {
   discoveryCache.set(fingerprint, created);
   return created;
 }
-function mergeCapabilities(defaults, providerKind, discovered, declared) {
+function mergeCapabilities(defaults, providerKind, discovered, declared, declaredVision) {
   if (providerKind === "decision_only") {
     return { toolCalls: false, streaming: false, reasoning: false, decisionOnly: true };
   }
@@ -2053,6 +4698,8 @@ function mergeCapabilities(defaults, providerKind, discovered, declared) {
     streaming: declared?.streaming ?? discovered?.streaming ?? defaults.streaming,
     reasoning: declared?.reasoning ?? discovered?.reasoning ?? defaults.reasoning
   };
+  const vision = declaredVision ?? declared?.vision ?? discovered?.vision ?? defaults.vision;
+  if (vision !== void 0) merged.vision = vision;
   const decisionOnly = declared?.decisionOnly ?? discovered?.decisionOnly ?? defaults.decisionOnly;
   if (decisionOnly !== void 0) merged.decisionOnly = decisionOnly;
   return merged;
@@ -2074,7 +4721,7 @@ function buildEndpointSpecs(endpoint, discovered, secretAvailable) {
     const live = discoveredById.get(decl.id);
     const contextWindow = decl.contextWindow !== void 0 ? decl.contextWindow : live?.contextWindow ?? null;
     const maxOutputTokens = decl.maxOutputTokens !== void 0 ? decl.maxOutputTokens : live?.maxOutputTokens ?? null;
-    const capabilities = mergeCapabilities(defaults, providerKind, live?.capabilities, decl.capabilities);
+    const capabilities = mergeCapabilities(defaults, providerKind, live?.capabilities, decl.capabilities, decl.vision);
     const group = decl.group ?? live?.group ?? endpoint.group ?? endpoint.id;
     const description = decl.description ?? live?.description;
     specs.push({
@@ -2158,6 +4805,7 @@ function formatModelDescription(spec) {
     if (spec.capabilities.toolCalls) caps.push("tools");
     if (spec.capabilities.streaming) caps.push("streaming");
     if (spec.capabilities.reasoning) caps.push("reasoning");
+    if (spec.capabilities.vision) caps.push("vision");
     facts.push(caps.length ? caps.join(", ") : "chat");
   }
   const summary = facts.join(" \xB7 ");
@@ -2253,6 +4901,57 @@ function resolveModelMaxOutputTokens(endpoint, modelId, allEndpoints) {
   }
   const cached = cachedDiscoveredMaxOutputTokens(endpoint, modelId, allEndpoints);
   return cached ?? null;
+}
+function cachedDiscoveredVision(endpoint, modelId, allEndpoints) {
+  const now = host.unixNowMs();
+  const buckets = allEndpoints ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) : [...discoveryCache.values()];
+  for (const bucket of buckets) {
+    const cached = bucket.byEndpoint.get(endpoint.id);
+    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
+    const found = cached.models.find((m) => m.id === modelId);
+    if (found && typeof found.capabilities?.vision === "boolean") return found.capabilities.vision;
+  }
+  return void 0;
+}
+function* resolveModelVision(endpoint, modelId, allEndpoints) {
+  if (resolveEndpointKind(endpoint) === "decision_only") return false;
+  const declared = findDeclaredModel(endpoint, modelId);
+  if (declared?.vision !== void 0) return declared.vision;
+  if (declared?.capabilities?.vision !== void 0) return declared.capabilities.vision;
+  const cachedModelVision = cachedDiscoveredVision(endpoint, modelId, allEndpoints);
+  if (cachedModelVision !== void 0) return cachedModelVision;
+  const cacheKey = `${endpoint.id}|${endpoint.baseUrl}`;
+  const now = host.unixNowMs();
+  const cachedProps = propsVisionCache.get(cacheKey);
+  if (cachedProps && now - cachedProps.discoveredAtMs >= 0 && now - cachedProps.discoveredAtMs < CACHE_TTL_MS) {
+    return cachedProps.vision;
+  }
+  try {
+    const adapter = resolveProviderAdapter(endpoint);
+    const key = yield* adapter.endpointKey(endpoint);
+    const url = propsUrlForEndpoint(endpoint.baseUrl);
+    const headers = {
+      accept: "application/json",
+      ...key ? { authorization: `Bearer ${key}` } : {}
+    };
+    const discovered = yield* ioThen(
+      host.io.fetch({ url, method: "GET", headers, timeoutMs: 3e3 }),
+      (result) => {
+        if (result.error || !result.status || result.status < 200 || result.status >= 300) return null;
+        return parseEndpointPropsVision(result.body);
+      }
+    );
+    if (discovered !== null) {
+      if (propsVisionCache.size >= CACHE_MAX_ENTRIES) {
+        const oldest = propsVisionCache.keys().next().value;
+        if (oldest !== void 0) propsVisionCache.delete(oldest);
+      }
+      propsVisionCache.set(cacheKey, { discoveredAtMs: now, vision: discovered });
+      return discovered;
+    }
+  } catch {
+  }
+  return false;
 }
 function* resolveCatalogContextWindow(endpoint, modelId, allEndpoints) {
   const declared = findDeclaredModel(endpoint, modelId);
@@ -2636,1448 +5335,6 @@ var decisionModel = {
 };
 var decision_default = decisionModel;
 
-// rotterdom/src/history.ts
-var HISTORY_VERSION = 3;
-var HISTORY_STORAGE_LIMIT = 1024 * 1024;
-var HISTORY_SEGMENT_BYTES = 128 * 1024;
-var HISTORY_MAX_SEGMENTS = 64;
-var LOG_COMPACT_MIN_BYTES = 512 * 1024;
-var LEDGER_RECENT_LIMIT = 64;
-var LEDGER_RECENT_MAX_BYTES = 256 * 1024;
-var CALL_FINGERPRINT_LIMIT = 2048;
-var MAX_PERSISTED_EVENTS = 64;
-var EffectUnconfirmed = class extends Error {
-  constructor() {
-    super("tool effect outcome unconfirmed; never replayed");
-  }
-};
-var CallLedgerLimitError = class extends Error {
-  constructor() {
-    super("call ledger fingerprint limit reached; open a fresh session");
-  }
-};
-var SHA256_K = [
-  1116352408,
-  1899447441,
-  3049323471,
-  3921009573,
-  961987163,
-  1508970993,
-  2453635748,
-  2870763221,
-  3624381080,
-  310598401,
-  607225278,
-  1426881987,
-  1925078388,
-  2162078206,
-  2614888103,
-  3248222580,
-  3835390401,
-  4022224774,
-  264347078,
-  604807628,
-  770255983,
-  1249150122,
-  1555081692,
-  1996064986,
-  2554220882,
-  2821834349,
-  2952996808,
-  3210313671,
-  3336571891,
-  3584528711,
-  113926993,
-  338241895,
-  666307205,
-  773529912,
-  1294757372,
-  1396182291,
-  1695183700,
-  1986661051,
-  2177026350,
-  2456956037,
-  2730485921,
-  2820302411,
-  3259730800,
-  3345764771,
-  3516065817,
-  3600352804,
-  4094571909,
-  275423344,
-  430227734,
-  506948616,
-  659060556,
-  883997877,
-  958139571,
-  1322822218,
-  1537002063,
-  1747873779,
-  1955562222,
-  2024104815,
-  2227730452,
-  2361852424,
-  2428436474,
-  2756734187,
-  3204031479,
-  3329325298
-];
-function utf8Bytes(text) {
-  const encoded = unescape(encodeURIComponent(text));
-  const out = new Array(encoded.length);
-  for (let i = 0; i < encoded.length; i++) out[i] = encoded.charCodeAt(i);
-  return out;
-}
-function sha256Fallback(text) {
-  const bytes = utf8Bytes(text);
-  const bitLen = bytes.length * 8;
-  bytes.push(128);
-  while (bytes.length % 64 !== 56) bytes.push(0);
-  const hi = Math.floor(bitLen / 4294967296);
-  const lo = bitLen >>> 0;
-  bytes.push(hi >>> 24 & 255, hi >>> 16 & 255, hi >>> 8 & 255, hi & 255);
-  bytes.push(lo >>> 24 & 255, lo >>> 16 & 255, lo >>> 8 & 255, lo & 255);
-  let h0 = 1779033703, h1 = 3144134277, h2 = 1013904242, h3 = 2773480762;
-  let h4 = 1359893119, h5 = 2600822924, h6 = 528734635, h7 = 1541459225;
-  const w = new Array(64);
-  const rotr = (v, n) => v >>> n | v << 32 - n;
-  for (let offset = 0; offset < bytes.length; offset += 64) {
-    for (let i = 0; i < 16; i++) {
-      const j = offset + i * 4;
-      w[i] = (bytes[j] << 24 | bytes[j + 1] << 16 | bytes[j + 2] << 8 | bytes[j + 3]) >>> 0;
-    }
-    for (let i = 16; i < 64; i++) {
-      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ w[i - 15] >>> 3;
-      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ w[i - 2] >>> 10;
-      w[i] = w[i - 16] + s0 + w[i - 7] + s1 >>> 0;
-    }
-    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
-    for (let i = 0; i < 64; i++) {
-      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      const ch = e & f ^ ~e & g;
-      const temp1 = h + s1 + ch + SHA256_K[i] + w[i] >>> 0;
-      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      const maj = a & b ^ a & c ^ b & c;
-      const temp2 = s0 + maj >>> 0;
-      h = g;
-      g = f;
-      f = e;
-      e = d + temp1 >>> 0;
-      d = c;
-      c = b;
-      b = a;
-      a = temp1 + temp2 >>> 0;
-    }
-    h0 = h0 + a >>> 0;
-    h1 = h1 + b >>> 0;
-    h2 = h2 + c >>> 0;
-    h3 = h3 + d >>> 0;
-    h4 = h4 + e >>> 0;
-    h5 = h5 + f >>> 0;
-    h6 = h6 + g >>> 0;
-    h7 = h7 + h >>> 0;
-  }
-  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
-}
-function digestCallSignature(signature) {
-  if (typeof host !== "undefined" && typeof host.sha256 === "function") {
-    const hash = host.sha256(signature);
-    if (typeof hash === "string" && /^[a-f0-9]{64}$/i.test(hash)) return hash.toLowerCase();
-  }
-  return sha256Fallback(signature);
-}
-function canonicalValue(value) {
-  if (Array.isArray(value)) return value.map(canonicalValue);
-  if (value && typeof value === "object") {
-    const record = value;
-    return Object.fromEntries(
-      Object.keys(record).sort().map((key) => [key, canonicalValue(record[key])])
-    );
-  }
-  return value;
-}
-function callSignature(name, argumentsText, profile) {
-  try {
-    const parsed = JSON.parse(argumentsText);
-    if (isEffectful(name, profile)) {
-      if (parseExternalToolRef(name)?.kind === "plugin") {
-        return `${name}:${JSON.stringify(buildExternalPluginArgs(name, parsed))}`;
-      }
-      return `${name}:${JSON.stringify(canonicalToolArgs(name, parsed, profile?.ownTab?.id))}`;
-    }
-    return `${name}:${JSON.stringify(canonicalValue(parsed))}`;
-  } catch {
-    return `${name}:${argumentsText}`;
-  }
-}
-function createHistory(id, profile, turns = [], run = 0) {
-  return {
-    version: HISTORY_VERSION,
-    id,
-    profile,
-    turns,
-    ledger: {},
-    callFingerprints: [],
-    run
-  };
-}
-function ownRecord(obj, key) {
-  return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : void 0;
-}
-function byteLength3(text) {
-  return unescape(encodeURIComponent(text)).length;
-}
-function resolveBounds(bounds) {
-  return {
-    recentLimit: bounds?.recentLimit ?? LEDGER_RECENT_LIMIT,
-    recentMaxBytes: bounds?.recentMaxBytes ?? LEDGER_RECENT_MAX_BYTES,
-    fingerprintLimit: bounds?.fingerprintLimit ?? CALL_FINGERPRINT_LIMIT
-  };
-}
-function selectFoldCandidates(ledger, neededCount, recentMaxBytes, protectedIds) {
-  const keys = Object.keys(ledger);
-  const ordered = keys.filter((k) => !protectedIds?.has(k));
-  const toFold = [];
-  const foldedSet = /* @__PURE__ */ new Set();
-  for (const key of ordered) {
-    if (toFold.length >= neededCount) break;
-    toFold.push(key);
-    foldedSet.add(key);
-  }
-  let remainingBytes = 0;
-  for (const key of keys) {
-    if (foldedSet.has(key)) continue;
-    remainingBytes += byteLength3(JSON.stringify(ledger[key])) + byteLength3(key) + 4;
-  }
-  if (remainingBytes > recentMaxBytes) {
-    for (const key of ordered) {
-      if (foldedSet.has(key)) continue;
-      if (remainingBytes <= recentMaxBytes) break;
-      remainingBytes -= byteLength3(JSON.stringify(ledger[key])) + byteLength3(key) + 4;
-      toFold.push(key);
-      foldedSet.add(key);
-    }
-  }
-  return toFold;
-}
-function claim(history, id, signature, bounds, protectedIds) {
-  const old = ownRecord(history.ledger, id);
-  if (old) {
-    if (old.signature !== signature) return JSON.stringify({ error: "call id reused with different arguments" });
-    return old.state === "completed" ? old.result : JSON.stringify({ error: "call outcome unconfirmed; never replayed" });
-  }
-  const argsDigest = digestCallSignature(signature);
-  const fingerprints = history.callFingerprints ?? [];
-  const existingFp = fingerprints.find((fp) => fp.id === id);
-  if (existingFp) {
-    if (existingFp.argsDigest !== argsDigest) {
-      return JSON.stringify({ error: "call id reused with different arguments" });
-    }
-    return existingFp.state === "uncertain" ? JSON.stringify({ error: "call outcome unconfirmed; never replayed" }) : JSON.stringify({ error: "call already settled; never replayed" });
-  }
-  const toolName = signature.split(":", 1)[0];
-  const fullTool = signature.startsWith("plugin:") ? signature.split(":", 3).join(":") : toolName;
-  if (isEffectful(fullTool, history.profile)) {
-    const hasUncertainLedger = Object.values(history.ledger).some(
-      (record) => record.signature === signature && record.state === "claimed"
-    );
-    const hasUncertainFingerprint = fingerprints.some(
-      (fp) => fp.argsDigest === argsDigest && fp.state === "uncertain"
-    );
-    if (hasUncertainLedger || hasUncertainFingerprint) {
-      return JSON.stringify({ error: "same effect remains unconfirmed; never replayed" });
-    }
-  }
-  const { recentLimit, recentMaxBytes, fingerprintLimit } = resolveBounds(bounds);
-  const currentKeys = Object.keys(history.ledger);
-  const neededCount = Math.max(0, currentKeys.length - recentLimit + 1);
-  const toFold = selectFoldCandidates(history.ledger, neededCount, recentMaxBytes, protectedIds);
-  if (currentKeys.length - toFold.length >= recentLimit) {
-    throw new CallLedgerLimitError();
-  }
-  if (fingerprints.length + toFold.length > fingerprintLimit) {
-    throw new CallLedgerLimitError();
-  }
-  if (toFold.length > 0) {
-    if (!history.callFingerprints) history.callFingerprints = [];
-    for (const key of toFold) {
-      const rec = history.ledger[key];
-      history.callFingerprints.push({
-        id: key,
-        argsDigest: digestCallSignature(rec.signature),
-        state: rec.state === "completed" ? "settled" : "uncertain"
-      });
-      delete history.ledger[key];
-    }
-  }
-  history.ledger[id] = { signature, state: "claimed" };
-  return null;
-}
-function complete(history, id, result, unconfirmed = false) {
-  const existing = ownRecord(history.ledger, id);
-  if (existing) {
-    history.ledger[id] = { ...existing, state: unconfirmed ? "claimed" : "completed", result };
-    return;
-  }
-  const fp = history.callFingerprints?.find((entry) => entry.id === id);
-  if (fp) {
-    fp.state = unconfirmed ? "uncertain" : "settled";
-    return;
-  }
-  history.ledger[id] = { signature: "", state: unconfirmed ? "claimed" : "completed", result };
-}
-function appendPersistedEvent(history, event) {
-  const events = history.events ?? (history.events = []);
-  events.push(event);
-  if (events.length > MAX_PERSISTED_EVENTS) {
-    history.events = events.slice(-MAX_PERSISTED_EVENTS);
-  }
-}
-function recover(history) {
-  const answered = new Set(history.turns.filter((t) => t.role === "tool").map((t) => t.toolCallId));
-  const fingerprints = history.callFingerprints ?? [];
-  let nextSeq = history.nextRow ?? 0;
-  for (const turn of history.turns) {
-    if (turn.rowSeq !== void 0 && turn.rowSeq >= nextSeq) nextSeq = turn.rowSeq + 1;
-  }
-  for (const event of history.events ?? []) {
-    if (event.seq >= nextSeq) nextSeq = event.seq + 1;
-  }
-  let appended = false;
-  for (const turn of [...history.turns]) {
-    for (const call of turn.toolCalls || []) {
-      if (answered.has(call.id)) continue;
-      const result = ownRecord(history.ledger, call.id);
-      if (result) {
-        history.turns.push({
-          role: "tool",
-          toolCallId: call.id,
-          content: result.state === "completed" ? result.result : JSON.stringify({ error: "call outcome unconfirmed; never replayed" }),
-          rowSeq: nextSeq++
-        });
-      } else {
-        const fp = fingerprints.find((entry) => entry.id === call.id);
-        history.turns.push({
-          role: "tool",
-          toolCallId: call.id,
-          content: fp?.state === "settled" ? JSON.stringify({ error: "call already settled; never replayed" }) : JSON.stringify({ error: "call outcome unconfirmed; never replayed" }),
-          rowSeq: nextSeq++
-        });
-      }
-      answered.add(call.id);
-      appended = true;
-    }
-  }
-  if (appended) history.nextRow = Math.max(history.nextRow ?? 0, nextSeq);
-}
-function* basePath(id, create = true) {
-  if (!/^[A-Za-z0-9_-]{1,120}$/.test(id)) throw new Error("invalid session id");
-  const manifest = host.manifestJson();
-  const pluginId = manifest ? JSON.parse(manifest).id : null;
-  if (typeof pluginId !== "string") throw new Error("Host plugin identity is unavailable");
-  const dir = stateDir(host.dataDir(), pluginId);
-  if (!dir || create && !(yield* host.io.fs.makeDirs(dir))) throw new Error("history directory unavailable");
-  return `${dir}/session-${id}`;
-}
-function segmentPath(base, seg) {
-  return seg === 0 ? `${base}.jsonl` : `${base}.${seg}.jsonl`;
-}
-function validateFingerprints(raw) {
-  if (raw === void 0) return;
-  if (!Array.isArray(raw) || raw.length > CALL_FINGERPRINT_LIMIT) {
-    throw new Error("invalid persisted call fingerprints");
-  }
-  const seen = /* @__PURE__ */ new Set();
-  for (const item of raw) {
-    if (!item || typeof item !== "object" || typeof item.id !== "string" || !item.id || typeof item.argsDigest !== "string" || !item.argsDigest || item.state !== "uncertain" && item.state !== "settled" || seen.has(item.id)) {
-      throw new Error("invalid persisted call fingerprints");
-    }
-    seen.add(item.id);
-  }
-}
-var STATE_KEYS = ["run", "nextRow", "occupancy", "taskResult", "inbound"];
-var cursors = /* @__PURE__ */ new Map();
-var generation = 0;
-function emptyState() {
-  return { turns: [], usage: [], events: [], ledger: /* @__PURE__ */ new Map(), fps: [] };
-}
-function line(record) {
-  return `${JSON.stringify(record)}
-`;
-}
-function headerLine(id, gen, seg) {
-  return line({ t: "header", v: HISTORY_VERSION, id, gen, seg });
-}
-function shallowFields(value) {
-  if (!value) return void 0;
-  const record = value;
-  return new Map(Object.keys(record).map((key) => [key, record[key]]));
-}
-function sameShallow(value, ref, fields) {
-  if (value !== ref) return false;
-  if (!value || !fields) return value === ref;
-  const record = value;
-  const keys = Object.keys(record);
-  return keys.length === fields.size && keys.every((key) => fields.has(key) && fields.get(key) === record[key]);
-}
-function listDelta(prev, cur) {
-  if (cur.length >= prev.length) {
-    let i = 0;
-    while (i < prev.length && cur[i] === prev[i]) i++;
-    if (i === prev.length) return { ranges: null, added: cur.slice(i) };
-  }
-  const index = /* @__PURE__ */ new Map();
-  prev.forEach((item, i) => {
-    if (!index.has(item)) index.set(item, i);
-  });
-  const ranges = [];
-  let last = -1;
-  let k = 0;
-  for (; k < cur.length; k++) {
-    const at = index.get(cur[k]);
-    if (at === void 0 || at <= last) break;
-    const range = ranges[ranges.length - 1];
-    if (range && range[1] === at) range[1] = at + 1;
-    else ranges.push([at, at + 1]);
-    last = at;
-  }
-  return { ranges, added: cur.slice(k) };
-}
-function diffList(name, record, prev, cur, out) {
-  const { ranges, added } = listDelta(prev, cur);
-  if (ranges) out.push(line({ t: "keep", list: name, ranges }));
-  for (const item of added) out.push(line({ t: record, [record]: item }));
-  if (ranges) return () => cur.slice();
-  if (!added.length) return () => prev;
-  return () => {
-    for (const item of added) prev.push(item);
-    return prev;
-  };
-}
-function diffLedger(prev, cur, out) {
-  const next = /* @__PURE__ */ new Map();
-  const order = /* @__PURE__ */ new Map();
-  let n = 0;
-  for (const key of prev.keys()) order.set(key, n++);
-  let last = -1;
-  let moved = false;
-  for (const key of Object.keys(cur)) {
-    const rec = cur[key];
-    next.set(key, rec);
-    const at = order.get(key);
-    if (at !== void 0 && !moved && at > last) {
-      last = at;
-      if (prev.get(key) !== rec) out.push(line({ t: "ledger", id: key, rec }));
-      continue;
-    }
-    moved = true;
-    if (at !== void 0) out.push(line({ t: "ledger", id: key, del: true }));
-    out.push(line({ t: "ledger", id: key, rec }));
-  }
-  for (const key of prev.keys()) {
-    if (!next.has(key)) out.push(line({ t: "ledger", id: key, del: true }));
-  }
-  return next;
-}
-function diffFingerprints(prev, cur, out) {
-  let prefix = cur.length >= prev.length;
-  for (let i = 0; prefix && i < prev.length; i++) {
-    if (cur[i].id !== prev[i].id || cur[i].argsDigest !== prev[i].argsDigest) prefix = false;
-  }
-  if (!prefix) out.push(line({ t: "keep", list: "fps", ranges: [] }));
-  let changed = !prefix;
-  for (let i = 0; i < cur.length; i++) {
-    if (prefix && i < prev.length && cur[i].state === prev[i].state) continue;
-    const { id, argsDigest, state } = cur[i];
-    out.push(line({ t: "fp", fp: { id, argsDigest, state } }));
-    changed = true;
-  }
-  return changed ? () => cur.map(({ id, argsDigest, state }) => ({ id, argsDigest, state })) : () => prev;
-}
-function diff(prev, h) {
-  const out = [];
-  const profileJson = JSON.stringify(h.profile);
-  if (profileJson !== prev.profileJson) out.push(`{"t":"profile","profile":${profileJson}}
-`);
-  const set = {};
-  const unset = [];
-  const assign = (key, value) => {
-    if (value === void 0) unset.push(key);
-    else set[key] = value;
-  };
-  if (h.run !== prev.run) assign("run", h.run);
-  if (h.nextRow !== prev.nextRow) assign("nextRow", h.nextRow);
-  const occupancyJson = JSON.stringify(h.occupancy);
-  if (occupancyJson !== prev.occupancyJson) assign("occupancy", h.occupancy);
-  const taskResultJson = JSON.stringify(h.taskResult);
-  if (taskResultJson !== prev.taskResultJson) assign("taskResult", h.taskResult);
-  const inboundSame = sameShallow(h.inbound, prev.inbound, prev.inboundFields);
-  if (!inboundSame) assign("inbound", h.inbound);
-  if (Object.keys(set).length || unset.length) out.push(line({ t: "state", ...set, ...unset.length ? { unset } : {} }));
-  const compactionJson = JSON.stringify(h.compaction);
-  if (compactionJson !== prev.compactionJson) out.push(`{"t":"compaction","compaction":${compactionJson ?? "null"}}
-`);
-  const turns = diffList("turns", "turn", prev.turns, h.turns, out);
-  const ledger = diffLedger(prev.ledger, h.ledger, out);
-  const fps = diffFingerprints(prev.fps, h.callFingerprints ?? [], out);
-  const usage = diffList("usage", "usage", prev.usage, h.usage ?? [], out);
-  const events = diffList("events", "event", prev.events, h.events ?? [], out);
-  return {
-    lines: out,
-    commit: () => ({
-      profileJson,
-      run: h.run,
-      nextRow: h.nextRow,
-      occupancyJson,
-      taskResultJson,
-      compactionJson,
-      inbound: h.inbound,
-      inboundFields: inboundSame ? prev.inboundFields : shallowFields(h.inbound),
-      turns: turns(),
-      ledger,
-      fps: fps(),
-      usage: usage(),
-      events: events()
-    })
-  };
-}
-function stateOf(h) {
-  return {
-    profileJson: JSON.stringify(h.profile),
-    run: h.run,
-    nextRow: h.nextRow,
-    occupancyJson: JSON.stringify(h.occupancy),
-    taskResultJson: JSON.stringify(h.taskResult),
-    compactionJson: JSON.stringify(h.compaction),
-    inbound: h.inbound,
-    inboundFields: shallowFields(h.inbound),
-    turns: h.turns.slice(),
-    usage: (h.usage ?? []).slice(),
-    events: (h.events ?? []).slice(),
-    ledger: new Map(Object.keys(h.ledger).map((key) => [key, h.ledger[key]])),
-    fps: (h.callFingerprints ?? []).map(({ id, argsDigest, state }) => ({ id, argsDigest, state }))
-  };
-}
-function newGeneration() {
-  generation = (generation + 1) % 2147483647;
-  return `${host.unixNowMs().toString(36)}-${generation.toString(36)}-${Math.floor(Math.random() * 2147483647).toString(36)}`;
-}
-function* writeSegment(id, target, contents) {
-  let written = false;
-  try {
-    written = yield* host.io.fs.writeFileAtomic(target, contents);
-  } finally {
-    if (!written) cursors.delete(id);
-  }
-  if (!written) throw new Error("history persistence failed; execution stopped");
-}
-function encodeHistoryLog(history, gen = newGeneration()) {
-  const delta = diff(emptyState(), history);
-  return { text: headerLine(history.id, gen, 0) + delta.lines.join(""), commit: delta.commit };
-}
-function* checkpoint(history, base) {
-  const gen = newGeneration();
-  const { text, commit } = encodeHistoryLog(history, gen);
-  const bytes = byteLength3(text);
-  if (bytes >= HISTORY_STORAGE_LIMIT) throw new Error("history exceeds storage limit");
-  yield* writeSegment(history.id, segmentPath(base, 0), text);
-  cursors.set(history.id, { gen, seg: 0, tail: text, tailBytes: bytes, logBytes: bytes, checkpointBytes: bytes, state: commit() });
-}
-function* save(history) {
-  const base = yield* basePath(history.id);
-  const cursor = cursors.get(history.id);
-  if (cursor) {
-    const delta = diff(cursor.state, history);
-    if (!delta.lines.length) return;
-    const text = delta.lines.join("");
-    const bytes = byteLength3(text);
-    const compactAt = Math.max(LOG_COMPACT_MIN_BYTES, 2 * cursor.checkpointBytes);
-    const roll = cursor.tailBytes + bytes > HISTORY_SEGMENT_BYTES;
-    const seg = roll ? cursor.seg + 1 : cursor.seg;
-    const head = roll ? headerLine(history.id, cursor.gen, seg) : "";
-    const headBytes = roll ? byteLength3(head) : 0;
-    const contentBytes = (roll ? headBytes : cursor.tailBytes) + bytes;
-    if (cursor.logBytes + headBytes + bytes <= compactAt && seg < HISTORY_MAX_SEGMENTS && contentBytes < HISTORY_STORAGE_LIMIT) {
-      const contents = (roll ? head : cursor.tail) + text;
-      yield* writeSegment(history.id, segmentPath(base, seg), contents);
-      cursors.set(history.id, {
-        ...cursor,
-        seg,
-        tail: contents,
-        tailBytes: contentBytes,
-        logBytes: cursor.logBytes + headBytes + bytes,
-        state: delta.commit()
-      });
-      return;
-    }
-  }
-  yield* checkpoint(history, base);
-}
-function forget(id) {
-  cursors.delete(id);
-}
-function segmentHeader(raw) {
-  const end = raw.indexOf("\n");
-  if (end < 0) return null;
-  try {
-    const record = JSON.parse(raw.slice(0, end));
-    return record && typeof record === "object" && record.t === "header" ? record : null;
-  } catch {
-    return null;
-  }
-}
-function isObject(value) {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-function keepRanges(list, ranges) {
-  if (!Array.isArray(ranges)) throw new Error("invalid persisted history");
-  const kept = [];
-  let last = 0;
-  for (const range of ranges) {
-    if (!Array.isArray(range) || range.length !== 2) throw new Error("invalid persisted history");
-    const [start, end] = range;
-    if (!Number.isInteger(start) || !Number.isInteger(end) || start < last || end <= start || end > list.length) {
-      throw new Error("invalid persisted history");
-    }
-    for (let i = start; i < end; i++) kept.push(list[i]);
-    last = end;
-  }
-  return kept;
-}
-function replay(id, segments) {
-  const h = { version: HISTORY_VERSION, id, turns: [], ledger: {}, callFingerprints: [], run: 0 };
-  let usage = [];
-  let events = [];
-  let fpIndex = /* @__PURE__ */ new Map();
-  let tail = "";
-  segments.forEach((raw, s) => {
-    const lines = raw.split("\n");
-    const complete2 = lines.length - 1;
-    for (let j = 1; j < complete2; j++) {
-      let r;
-      try {
-        r = JSON.parse(lines[j]);
-      } catch {
-        throw new Error("invalid persisted history");
-      }
-      if (!isObject(r)) throw new Error("invalid persisted history");
-      switch (r.t) {
-        case "profile":
-          if (!isObject(r.profile)) throw new Error("invalid persisted history");
-          h.profile = r.profile;
-          break;
-        case "state":
-          for (const key of STATE_KEYS) {
-            if (Object.prototype.hasOwnProperty.call(r, key)) h[key] = r[key];
-          }
-          if (r.unset !== void 0) {
-            if (!Array.isArray(r.unset)) throw new Error("invalid persisted history");
-            for (const key of r.unset) {
-              if (!STATE_KEYS.some((allowed) => allowed === key)) throw new Error("invalid persisted history");
-              delete h[key];
-            }
-          }
-          break;
-        case "compaction":
-          if (r.compaction === null) delete h.compaction;
-          else if (isObject(r.compaction)) h.compaction = r.compaction;
-          else throw new Error("invalid persisted history");
-          break;
-        case "keep":
-          if (r.list === "turns") h.turns = keepRanges(h.turns, r.ranges);
-          else if (r.list === "usage") usage = keepRanges(usage, r.ranges);
-          else if (r.list === "events") events = keepRanges(events, r.ranges);
-          else if (r.list === "fps") {
-            h.callFingerprints = keepRanges(h.callFingerprints, r.ranges);
-            fpIndex = new Map(h.callFingerprints.map((fp, i) => [fp.id, i]));
-          } else throw new Error("invalid persisted history");
-          break;
-        case "turn":
-          if (!isObject(r.turn)) throw new Error("invalid persisted history");
-          h.turns.push(r.turn);
-          break;
-        case "usage":
-          if (!isObject(r.usage)) throw new Error("invalid persisted history");
-          usage.push(r.usage);
-          break;
-        case "event":
-          if (!isObject(r.event)) throw new Error("invalid persisted history");
-          events.push(r.event);
-          break;
-        case "ledger":
-          if (typeof r.id !== "string") throw new Error("invalid persisted history");
-          if (r.del === true) delete h.ledger[r.id];
-          else if (isObject(r.rec)) {
-            Object.defineProperty(h.ledger, r.id, { value: r.rec, enumerable: true, writable: true, configurable: true });
-          } else throw new Error("invalid persisted history");
-          break;
-        case "fp": {
-          const fp = r.fp;
-          if (!isObject(fp) || typeof fp.id !== "string") throw new Error("invalid persisted history");
-          const at = fpIndex.get(fp.id);
-          if (at === void 0) {
-            fpIndex.set(fp.id, h.callFingerprints.length);
-            h.callFingerprints.push(fp);
-          } else h.callFingerprints[at] = fp;
-          break;
-        }
-        default:
-          throw new Error("invalid persisted history");
-      }
-    }
-    if (s === segments.length - 1) tail = lines.slice(0, complete2).join("\n") + "\n";
-    else if (lines[complete2] !== "") throw new Error("invalid persisted history");
-  });
-  if (usage.length) h.usage = usage;
-  if (events.length) h.events = events;
-  return { history: h, tail };
-}
-function logSegments(id, raws) {
-  const first = raws[0];
-  if (first === null || first === void 0) return null;
-  const header = segmentHeader(first);
-  if (!header) throw new Error("invalid persisted history");
-  if (header.v !== HISTORY_VERSION) {
-    throw new Error(`unsupported persisted history version: ${String(header.v)} (expected ${HISTORY_VERSION})`);
-  }
-  if (header.id !== id || header.seg !== 0 || typeof header.gen !== "string") throw new Error("invalid persisted history");
-  const segments = [first];
-  for (let seg = 1; seg < raws.length; seg++) {
-    const raw = raws[seg];
-    const next = raw === null || raw === void 0 ? null : segmentHeader(raw);
-    if (!next || next.v !== HISTORY_VERSION || next.id !== id || next.gen !== header.gen || next.seg !== seg) break;
-    segments.push(raw);
-  }
-  return segments;
-}
-function decodeHistoryLog(id, raws) {
-  const segments = logSegments(id, raws);
-  return segments ? validated(id, replay(id, segments).history) : null;
-}
-function* readSegment(target) {
-  const raw = yield* host.io.fs.readFileHead(target, HISTORY_STORAGE_LIMIT);
-  if (raw !== null && byteLength3(raw) >= HISTORY_STORAGE_LIMIT) throw new Error("history exceeds storage limit");
-  return raw;
-}
-function* load(id) {
-  const base = yield* basePath(id, false);
-  cursors.delete(id);
-  const first = yield* readSegment(segmentPath(base, 0));
-  if (first === null) return null;
-  const raws = [first];
-  const gen = segmentHeader(first)?.gen;
-  for (let seg = 1; seg < HISTORY_MAX_SEGMENTS; seg++) {
-    const raw = yield* readSegment(segmentPath(base, seg));
-    if (raw === null || segmentHeader(raw)?.gen !== gen) break;
-    raws.push(raw);
-  }
-  const segments = logSegments(id, raws);
-  const { history: h, tail } = replay(id, segments);
-  validated(id, h);
-  const prior = segments.slice(0, -1).reduce((sum, raw) => sum + byteLength3(raw), 0);
-  const tailBytes = byteLength3(tail);
-  cursors.set(id, {
-    gen,
-    seg: segments.length - 1,
-    tail,
-    tailBytes,
-    logBytes: prior + tailBytes,
-    checkpointBytes: byteLength3(segments[0]),
-    state: stateOf(h)
-  });
-  recover(h);
-  return h;
-}
-function validated(id, h) {
-  if (h.id !== id || !Array.isArray(h.turns) || !h.ledger || typeof h.ledger !== "object" || Array.isArray(h.ledger) || !h.profile) {
-    throw new Error("invalid persisted history");
-  }
-  validateFingerprints(h.callFingerprints);
-  if (h.profile.context !== void 0) {
-    if (typeof h.profile.context === "string") {
-      if (h.profile.context.length > 16384) throw new Error("invalid persisted history context");
-    } else {
-      validateSpecializationContext(h.profile.context);
-    }
-  }
-  if (h.events !== void 0 && !Array.isArray(h.events)) {
-    throw new Error("invalid persisted history events");
-  }
-  return h;
-}
-
-// rotterdom/src/policy.ts
-function permitted(profile, name, rootWritable = true) {
-  if (profile.decisionOnly) return false;
-  if (!profile.allow.includes(name) || profile.deny.includes(name) || profile.deny.includes("*")) return false;
-  const spec = TOOL_SPECS.find((tool) => tool.name === name);
-  if (spec) {
-    if (spec.effect === "write" && profile.readOnly) return false;
-    if (!rootWritable && (name === "shell" || name === "write_file" || name === "edit_file")) return false;
-    if (spec.domios) {
-      if (!profile.ownTab?.bindingNonce) return false;
-      if (spec.target && !profile.targets?.[spec.target]?.length) return false;
-      if (spec.effect === "write" && (!rootWritable || profile.deny.includes("shell"))) return false;
-    }
-    return true;
-  }
-  const ref = parseExternalToolRef(name);
-  if (ref?.kind === "plugin") {
-    if (!profile.ownTab?.bindingNonce) return false;
-    const verb = indexPluginVerbs(profile.pluginVerbs).get(name);
-    if (!verb) return false;
-    if (profile.readOnly && !verb.readOnly) return false;
-    return true;
-  }
-  return false;
-}
-function offeredTools(profile, rootWritable = true) {
-  if (profile.decisionOnly) return [];
-  const out = [];
-  const seen = /* @__PURE__ */ new Set();
-  if (profile.toolPolicy === "exclusive") {
-    for (const name of profile.allow) {
-      if (seen.has(name)) continue;
-      if (permitted(profile, name, rootWritable)) {
-        seen.add(name);
-        out.push(name);
-      }
-    }
-    return out;
-  }
-  for (const spec of TOOL_SPECS) {
-    if (permitted(profile, spec.name, rootWritable)) {
-      seen.add(spec.name);
-      out.push(spec.name);
-    }
-  }
-  for (const name of profile.allow) {
-    if (seen.has(name)) continue;
-    if (parseExternalToolRef(name)?.kind === "plugin" && permitted(profile, name, rootWritable)) {
-      seen.add(name);
-      out.push(name);
-    }
-  }
-  return out;
-}
-function inside(root, path, windows = false) {
-  const norm = (s) => {
-    const value = s.replace(/\\/g, "/").replace(/\/+$/, "");
-    return windows ? value.toLowerCase() : value;
-  };
-  const r = norm(root), p = norm(path);
-  return p === r || p.startsWith(`${r}/`);
-}
-function relativePath(root, path) {
-  if (!path || /[\x00-\x1f]/.test(path) || /^[\\/]|^[A-Za-z]:/.test(path)) throw new Error("path must be root-relative");
-  const parts = path.replace(/\\/g, "/").split("/");
-  if (parts.some((p) => !p || p === "." || p === ".." || /[:]/.test(p) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p) || /[. ]$/.test(p))) throw new Error("unsafe path");
-  return `${root.replace(/[\\/]+$/, "")}/${parts.join("/")}`;
-}
-function edited(content, expected, old, replacement) {
-  if (content !== expected) throw new Error("stale content");
-  if (!old || content.indexOf(old) < 0 || content.indexOf(old) !== content.lastIndexOf(old)) throw new Error("edit requires one unique match");
-  return content.replace(old, () => replacement);
-}
-function applyEdits(content, expected, ops) {
-  if (content !== expected) throw new Error("stale content");
-  let current = content;
-  let replacements = 0;
-  for (let i = 0; i < ops.length; i++) {
-    const op = ops[i];
-    if (!op.old) throw new Error(`edit[${i}] requires non-empty old text`);
-    if (op.replace_all) {
-      const parts = current.split(op.old);
-      if (parts.length < 2) throw new Error(`edit[${i}] target not found`);
-      replacements += parts.length - 1;
-      current = parts.join(op.new);
-    } else {
-      const first = current.indexOf(op.old);
-      if (first < 0) throw new Error(`edit[${i}] target not found`);
-      if (first !== current.lastIndexOf(op.old)) throw new Error(`edit[${i}] requires one unique match (or set replace_all: true)`);
-      current = current.slice(0, first) + op.new + current.slice(first + op.old.length);
-      replacements += 1;
-    }
-  }
-  return { next: current, replacements };
-}
-function globPattern(pattern) {
-  if (pattern.length > 256) throw new Error("glob too long");
-  let out = "^";
-  for (let i = 0; i < pattern.length; i++) {
-    if (pattern[i] === "*" && pattern[i + 1] === "*") {
-      i++;
-      if (pattern[i + 1] === "/") {
-        i++;
-        out += "(?:.*/)?";
-      } else out += ".*";
-    } else if (pattern[i] === "*") out += "[^/]*";
-    else if (pattern[i] === "?") out += "[^/]";
-    else if (pattern[i] === "{") {
-      const close2 = pattern.indexOf("}", i + 1);
-      if (close2 > i + 1 && !pattern.slice(i + 1, close2).includes("{")) {
-        const alts = pattern.slice(i + 1, close2).split(",").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-        out += `(?:${alts.join("|")})`;
-        i = close2;
-        continue;
-      }
-      out += "\\{";
-    } else out += pattern[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  }
-  return new RegExp(out + "$");
-}
-
-// rotterdom/src/instanceCli.ts
-function instanceBinDir() {
-  try {
-    const dir = stateDir(host.dataDir(), "bin");
-    if (!dir) return null;
-    return dir;
-  } catch {
-    return null;
-  }
-}
-
-// rotterdom/src/domios.ts
-function domiosCommand(profile, tool, raw) {
-  const externalRef = parseExternalToolRef(tool);
-  if (externalRef?.kind === "plugin") {
-    if (!permitted(profile, tool)) throw new Error("external plugin action refused before acceptance");
-    return buildExternalPluginArgs(tool, raw);
-  }
-  const spec = TOOL_SPECS.find((entry) => entry.name === tool && entry.domios);
-  if (!spec) return null;
-  const a = canonicalToolArgs(tool, raw, profile.ownTab?.id);
-  if (!permitted(profile, tool)) throw new Error("native Domios action refused before acceptance");
-  const scoped = (kind, value) => {
-    if (!value || value.startsWith("-") || !(profile.targets?.[kind]?.includes(value) || kind === "tabs" && value === profile.ownTab?.id && profile.targets?.tabs?.includes("self"))) {
-      throw new Error(`target outside profile ${kind} scope`);
-    }
-    return value;
-  };
-  const id = (value) => {
-    if (!value || value.length > 256 || !/^[A-Za-z0-9_.:-]+$/.test(value) || value.startsWith("-")) {
-      throw new Error("invalid native identity");
-    }
-    return value;
-  };
-  switch (tool) {
-    case "identify":
-      return { args: ["identify", "--json"] };
-    case "tab_list":
-      return { args: ["tab", "list", "--json"] };
-    case "plan_list":
-      return { args: ["plan", "list", "--workspace", "--json"] };
-    case "plan_get":
-      return { args: ["plan", "get", id(scoped("plans", a.plan)), "--json"] };
-    case "mem_search":
-      return { args: ["mem", "search", "--json", "--", a.query] };
-    case "mem_get":
-      return { args: ["mem", "get", id(a.id), "--json"] };
-    case "mem_save":
-      return { args: ["mem", "save", "--kind", a.kind, "--area", scoped("memoryAreas", a.area), `--title=${a.title}`, "--json", "-"], stdin: a.text };
-    case "blueprint_list":
-      return { args: ["blueprint", "list", "--json"] };
-    case "tab_read":
-      return { args: ["tab", "get-text", "--tab", id(scoped("tabs", a.tab))] };
-    case "agent_list":
-      return { args: ["agent", "ledger", "--json"] };
-    case "agent_inspect":
-      return { args: ["tab", "inspect", "--tab", id(scoped("tabs", a.tab)), "--json"] };
-    case "agent_compact":
-      return { args: ["agent", "compact", "--tab", id(scoped("tabs", a.tab)), "--json"] };
-    case "agent_spawn":
-      return { args: ["agent", "spawn", id(scoped("providers", a.provider)), "--parent-tab", id(profile.ownTab.id), `--description=${a.description}`, "--task-file", "-", ...a.model ? [`--model=${a.model}`] : [], "--json"], stdin: a.task };
-    case "tab_describe":
-      return { args: ["tab", "describe", "--tab", id(scoped("tabs", a.tab)), "--", a.description] };
-    case "send":
-      return { args: ["send", "--tab", id(scoped("tabs", a.tab)), "--require-agent", "--from-pad", "-", "--json"], stdin: a.text };
-    case "report":
-      return { args: ["agent", "report", "--from-pad", "-", "--json"], stdin: a.text };
-    case "plan_report":
-      return { args: ["agent", "report", "--plan", id(scoped("plans", a.plan)), "--from-pad", "-", "--json"], stdin: a.text };
-    case "blueprint_input":
-      return { args: ["blueprint", "input", id(scoped("blueprints", a.blueprint)), "--from-pad", "-", "--json"], stdin: a.text };
-    case "blueprint_stop":
-      return { args: ["blueprint", "stop", id(scoped("blueprints", a.blueprint)), "--json"] };
-    case "notify":
-      return { args: ["notify", "send", "--from-pad", "-", "--level", a.level, "--severity", a.severity, "--json", "--", a.title], stdin: a.text };
-    default:
-      return null;
-  }
-}
-function* startDomios(profile, name, rawArgs, deadline) {
-  const command = domiosCommand(profile, name, rawArgs);
-  if (!command) return null;
-  const dir = instanceBinDir();
-  if (!dir) throw new Error("instance CLI directory unavailable");
-  const bin = `${dir.replace(/[\\/]+$/, "")}/${host.platform() === "windows" ? "codeterm.exe" : "codeterm"}`;
-  let result;
-  try {
-    result = yield* ioValue({
-      op: "execStart",
-      options: {
-        bin,
-        args: command.args,
-        ...command.stdin === void 0 ? {} : { stdin: command.stdin },
-        timeoutMs: Math.max(1, Math.min(3e4, deadline - host.unixNowMs()))
-      }
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    const preStartRefusal = /not allowed|permission|denied|grant|blocked|disabled/i.test(msg);
-    if (!isEffectful(name, profile) || preStartRefusal) {
-      throw err instanceof Error ? err : new Error(msg);
-    }
-    throw new EffectUnconfirmed();
-  }
-  if (!result.jobId) throw new EffectUnconfirmed();
-  return { jobId: result.jobId, domios: true };
-}
-function nativeOutcome(name, raw) {
-  if (!raw || typeof raw !== "object") return "unconfirmed";
-  const result = raw;
-  if (result.code !== 0 || result.error) return "unconfirmed";
-  if (name !== "send") return "confirmed";
-  try {
-    const envelope = JSON.parse(result.stdout || "null");
-    const receipt2 = envelope?.result ?? envelope;
-    return receipt2?.ok === true && receipt2.bytes_written === true && receipt2.delivery === "sent" ? "confirmed" : "unconfirmed";
-  } catch {
-    return "unconfirmed";
-  }
-}
-
-// rotterdom/src/runtime.ts
-var MAX_FILE = 128 * 1024;
-var IO_BUDGET = 160;
-var SEARCH_WALK_BUDGET = 64;
-var SEARCH_TIMEOUT_MS = 3e4;
-var MAX_MATCHES = 200;
-var SKIP_DIRS = ["node_modules", ".git", "target", "dist", ".next", ".turbo", ".venv", "__pycache__"];
-var IoBudget = class {
-  constructor(limit) {
-    this.limit = limit;
-    this.used = 0;
-  }
-  left() {
-    return this.limit - this.used;
-  }
-  *run(steps) {
-    let next = steps.next();
-    while (!next.done) {
-      this.used++;
-      let reply;
-      try {
-        reply = yield next.value;
-      } catch (error) {
-        next = steps.throw(error);
-        continue;
-      }
-      next = steps.next(reply);
-    }
-    return next.value;
-  }
-};
-function searchArgs(backend, q) {
-  const mode = q.regex ? [] : ["-F"];
-  const ci = q.ci ? ["-i"] : [];
-  const context = q.context ? ["-C", String(q.context)] : [];
-  if (backend === "rg") {
-    const globs = [
-      ...q.rawPattern === "**/*" ? [] : ["-g", q.rawPattern],
-      ...q.skipped.flatMap((dir) => ["-g", `!${dir}/`])
-    ];
-    return [
-      "--no-config",
-      "--null",
-      "--line-number",
-      "--column",
-      "--no-heading",
-      "--color",
-      "never",
-      "--hidden",
-      "--max-filesize",
-      `${MAX_FILE / 1024}K`,
-      "--max-columns",
-      "500",
-      "--max-columns-preview",
-      "--max-count",
-      String(MAX_MATCHES),
-      ...mode,
-      ...ci,
-      ...context,
-      ...globs,
-      "-e",
-      q.text,
-      "--",
-      q.normRoot
-    ];
-  }
-  return [
-    "-c",
-    "core.quotepath=off",
-    "-C",
-    q.normRoot,
-    "grep",
-    "-z",
-    "-n",
-    "--column",
-    "-I",
-    "--untracked",
-    "--no-color",
-    ...q.regex ? ["-E"] : mode,
-    ...ci,
-    ...context,
-    "-e",
-    q.text,
-    "--",
-    `:(glob)${q.rawPattern}`
-  ];
-}
-function* searchWith(backend, q) {
-  let res;
-  try {
-    res = yield* host.io.exec({ bin: backend, args: searchArgs(backend, q), timeoutMs: q.timeoutMs });
-  } catch {
-    return null;
-  }
-  if (!res || typeof res.code !== "number") return null;
-  const clipped = Boolean(res.outputTooLarge || res.truncated);
-  if (res.error && !clipped) return null;
-  const stdout = res.stdout || "";
-  if (backend === "git" && res.code !== 0 && res.code !== 1) return null;
-  if (backend === "rg" && res.code !== 0 && res.code !== 1 && !stdout.trim()) {
-    const detail = (res.stderr || "").trim().split(/\r?\n/)[0] || `exit ${res.code}`;
-    throw new Error(`search failed: ${detail.slice(0, 300)}`);
-  }
-  const windows = host.platform() === "windows";
-  const prefix = `${q.normRoot}/`;
-  const files = /* @__PURE__ */ new Map();
-  const lines = stdout.split("\n");
-  if (clipped && !stdout.endsWith("\n")) lines.pop();
-  for (const raw of lines) {
-    const line2 = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-    const cut = line2.indexOf("\0");
-    if (cut < 0) continue;
-    let path = line2.slice(0, cut);
-    const rest = line2.slice(cut + 1);
-    let no;
-    let text;
-    let hit;
-    if (backend === "rg") {
-      const m = /^(\d+):\d+:/.exec(rest) || /^(\d+)-/.exec(rest);
-      if (!m) continue;
-      no = Number(m[1]);
-      text = rest.slice(m[0].length);
-      hit = m[0].endsWith(":");
-      if (windows) path = path.replace(/\\/g, "/");
-      const head = path.slice(0, prefix.length);
-      if (!(windows ? head.toLowerCase() === prefix.toLowerCase() : head === prefix)) continue;
-      path = path.slice(prefix.length);
-    } else {
-      const parts = rest.split("\0");
-      if (parts.length < 2 || !/^\d+$/.test(parts[0])) continue;
-      no = Number(parts[0]);
-      hit = parts.length >= 3;
-      text = hit ? parts.slice(2).join("\0") : parts[1];
-    }
-    try {
-      relativePath(q.root, path);
-    } catch {
-      continue;
-    }
-    const segments = path.split("/");
-    if (!q.pattern.test(path) || segments.slice(0, -1).some((seg) => q.skipped.includes(seg))) continue;
-    let file = files.get(path);
-    if (!file) files.set(path, file = /* @__PURE__ */ new Map());
-    file.set(no, { text: text.slice(0, 500), hit });
-  }
-  const matches = [];
-  let truncated = clipped;
-  for (const path of [...files.keys()].sort()) {
-    const file = files.get(path);
-    for (const no of [...file.keys()].sort((x, y) => x - y)) {
-      if (!file.get(no).hit) continue;
-      if (matches.length >= MAX_MATCHES) {
-        truncated = true;
-        break;
-      }
-      const hit = { path, line: no, text: file.get(no).text };
-      if (q.context > 0) {
-        hit.before = [];
-        for (let n = Math.max(1, no - q.context); n < no; n++) if (file.has(n)) hit.before.push(file.get(n).text);
-        hit.after = [];
-        for (let n = no + 1; n <= no + q.context && file.has(n); n++) hit.after.push(file.get(n).text);
-      }
-      matches.push(hit);
-    }
-    if (truncated && matches.length >= MAX_MATCHES) break;
-  }
-  return { matches, truncated };
-}
-function ownPadDir(profile) {
-  const tabId = profile.ownTab?.id || profile.identity?.tabId;
-  if (!tabId || !/^[A-Za-z0-9_-]{4,64}$/.test(tabId)) return null;
-  const dataDir = typeof host.dataDir === "function" ? host.dataDir() : "";
-  if (!dataDir) return null;
-  return `${dataDir.replace(/[\\/]+$/, "")}/runtime/agent-pads/${tabId}`;
-}
-function matchOwnPadRelative(padRoot, name, windows) {
-  if (name.startsWith("pad:")) return name.slice(4).replace(/^[\\/]+/, "");
-  const norm = (s) => s.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").replace(/\/+$/, "");
-  const pNorm = windows ? norm(padRoot).toLowerCase() : norm(padRoot);
-  const nNorm = windows ? norm(name).toLowerCase() : norm(name);
-  if (nNorm.startsWith(`${pNorm}/`)) return norm(name).slice(norm(padRoot).length + 1);
-  return null;
-}
-function* confinedPath(profile, name, writing = false) {
-  const windows = host.platform() === "windows";
-  const padDir = ownPadDir(profile);
-  const padRel = padDir ? matchOwnPadRelative(padDir, name, windows) : null;
-  let root;
-  let relName;
-  if (padDir && padRel !== null) {
-    if (writing) yield* host.io.fs.makeDirs(padDir);
-    root = yield* host.io.fs.canonicalPath(padDir);
-    if (!root) throw new Error("agent pad unavailable or denied by host");
-    relName = padRel;
-  } else {
-    root = yield* host.io.fs.canonicalPath(profile.root);
-    if (!root) throw new Error("root unavailable or denied by host");
-    relName = name;
-  }
-  const path = relativePath(root, relName);
-  const parts = path.slice(root.length + 1).split("/");
-  let current = root;
-  for (let i = 0; i < parts.length; i++) {
-    current += `/${parts[i]}`;
-    const canonical = yield* host.io.fs.canonicalPath(current);
-    if (!canonical) {
-      if (writing && !(yield* host.io.fs.fileExists(current))) {
-        if (i < parts.length - 1) {
-          yield* host.io.fs.makeDirs(current);
-          const created = yield* host.io.fs.canonicalPath(current);
-          if (!created || !inside(root, created, windows) || (yield* host.io.fs.isSymlink(current)) !== false) {
-            throw new Error("symlink or root escape refused");
-          }
-          continue;
-        }
-        return current;
-      }
-      throw new Error("path unavailable or denied by host");
-    }
-    if (!inside(root, canonical, windows) || (yield* host.io.fs.isSymlink(current)) !== false) {
-      throw new Error("symlink or root escape refused");
-    }
-  }
-  return current;
-}
-function* read(path) {
-  const content = yield* host.io.fs.readFileHead(path, MAX_FILE + 1);
-  if (content === null) throw new Error("read unavailable or denied by host");
-  if (content.length > MAX_FILE || unescape(encodeURIComponent(content)).length > MAX_FILE) {
-    throw new Error("file exceeds read limit");
-  }
-  return content;
-}
-function* execute(profile, name, raw, deadline) {
-  if (!permitted(profile, name, yield* ioValue({ op: "projectWriteAllowed", root: profile.root }))) {
-    throw new Error(`tool refused: ${name}`);
-  }
-  if (parseExternalToolRef(name)?.kind === "plugin") {
-    const ext = yield* startDomios(profile, name, raw, deadline);
-    if (ext) return ext;
-  }
-  const a = checkToolArgs(name, raw);
-  const domios = yield* startDomios(profile, name, a, deadline);
-  if (domios) return domios;
-  if (name === "shell") {
-    if (!a.command || a.command.length > 32768) throw new Error("invalid shell command");
-    const workdir = a.cwd ? yield* confinedPath(profile, a.cwd) : yield* host.io.fs.canonicalPath(profile.root);
-    if (!workdir) throw new Error("root unavailable or denied by host");
-    const windows = host.platform() === "windows";
-    const cmd = windows ? `Set-Location -LiteralPath ${host.shell.quoteFor(workdir, "windows")}; if (!$?) { exit 1 }; ${a.command}` : `cd ${host.shell.quoteFor(workdir, host.platform())} && ${a.command}`;
-    const reqTimeout = typeof a.timeout_ms === "number" ? Math.max(1e3, Math.min(3e5, a.timeout_ms)) : 12e4;
-    let result;
-    try {
-      result = yield* ioValue({
-        op: "execStart",
-        options: {
-          bin: windows ? "powershell" : "sh",
-          args: windows ? ["-NoProfile", "-NonInteractive", "-Command", cmd] : ["-c", cmd],
-          timeoutMs: Math.max(1, Math.min(reqTimeout, deadline - host.unixNowMs()))
-        }
-      });
-    } catch {
-      throw new EffectUnconfirmed();
-    }
-    if (!result.jobId) throw new EffectUnconfirmed();
-    return { jobId: result.jobId };
-  }
-  if (name === "read_file") {
-    const rawContent = yield* read(yield* confinedPath(profile, a.path));
-    const lines = rawContent.split(/\r?\n/);
-    const totalLines = lines.length;
-    const hasRange = a.offset !== void 0 || a.limit !== void 0 || a.numbered !== void 0;
-    if (!hasRange) return { content: rawContent, totalLines };
-    const startLine = Math.max(1, Math.min(totalLines, typeof a.offset === "number" ? a.offset : 1));
-    const maxLines = Math.max(1, Math.min(2e3, typeof a.limit === "number" ? a.limit : 400));
-    const endLine = Math.min(totalLines, startLine + maxLines - 1);
-    const slice = lines.slice(startLine - 1, endLine);
-    const numbered = a.numbered !== false;
-    const content = numbered ? slice.map((line2, idx) => `${startLine + idx}: ${line2}`).join("\n") : slice.join("\n");
-    return { content, startLine, endLine, totalLines, truncated: endLine < totalLines };
-  }
-  if (name === "write_file" || name === "edit_file") {
-    const path = yield* confinedPath(profile, a.path, name === "write_file");
-    const before = (yield* host.io.fs.fileExists(path)) ? yield* read(path) : "";
-    const expected = a.expected !== void 0 ? a.expected : before;
-    if (before !== expected) throw new Error("stale content");
-    let next;
-    let replacements = 0;
-    if (name === "edit_file") {
-      const ops = Array.isArray(a.edits) ? a.edits : [{ old: a.old, new: a.new, ...a.replace_all ? { replace_all: true } : {} }];
-      const applied = applyEdits(before, expected, ops);
-      next = applied.next;
-      replacements = applied.replacements;
-    } else {
-      next = a.content;
-    }
-    if (unescape(encodeURIComponent(next)).length > MAX_FILE) throw new Error("write exceeds limit");
-    const windows = host.platform() === "windows";
-    const lockPath = windows ? `${path}.rotterdom.lock` : path;
-    const lock = yield* host.io.fs.lockFile(lockPath);
-    if (!lock) throw new Error("file lock unavailable or denied by host");
-    let attempted = false;
-    try {
-      const content = (yield* host.io.fs.fileExists(path)) ? yield* read(path) : "";
-      if (content !== expected) throw new Error("stale content");
-      attempted = true;
-      if (!(yield* host.io.fs.writeFileAtomic(path, next))) throw new Error("write failed or denied by host");
-      return name === "edit_file" ? { path: a.path, written: true, replacements } : { path: a.path, written: true };
-    } catch (error) {
-      if (attempted) throw new EffectUnconfirmed();
-      throw error;
-    } finally {
-      try {
-        yield* host.io.fs.unlockFile(lock);
-        if (windows) yield* host.io.fs.removeFile(lockPath);
-      } catch (error) {
-        if (attempted) throw new EffectUnconfirmed();
-        throw error;
-      }
-    }
-  }
-  if (name === "glob" || name === "search") {
-    const rawPattern = a.pattern || "**/*";
-    const pattern = globPattern(rawPattern);
-    if (name === "search" && (!a.text || a.text.length > 4096)) throw new Error("invalid search text");
-    const budget = new IoBudget(IO_BUDGET);
-    const root = yield* budget.run(host.io.fs.canonicalPath(profile.root));
-    if (!root) throw new Error("root unavailable or denied by host");
-    const normRoot = root.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").replace(/\/+$/, "");
-    const skipped = SKIP_DIRS.filter((dir) => !rawPattern.includes(dir));
-    if (name === "search") {
-      const query = {
-        text: a.text,
-        regex: a.regex === true,
-        ci: a.case_insensitive === true,
-        context: typeof a.context === "number" ? Math.max(0, Math.min(5, a.context)) : 0,
-        rawPattern,
-        pattern,
-        skipped,
-        root,
-        normRoot,
-        timeoutMs: Math.max(1e3, Math.min(SEARCH_TIMEOUT_MS, deadline - host.unixNowMs()))
-      };
-      for (const backend of ["rg", "git"]) {
-        const found = yield* budget.run(searchWith(backend, query));
-        if (found) return found;
-      }
-    }
-    const maxDepth = rawPattern.includes("**") ? 8 : Math.min(8, rawPattern.split("/").length - 1);
-    const files = [];
-    const queue = [{ path: root, depth: 0 }];
-    let visited = 0;
-    let budgetExceeded = false;
-    const walkLimit = name === "glob" ? IO_BUDGET : SEARCH_WALK_BUDGET;
-    while (queue.length && !budgetExceeded) {
-      if (budget.used >= walkLimit) {
-        budgetExceeded = true;
-        break;
-      }
-      const dir = queue.shift();
-      const entries = yield* budget.run(host.io.fs.readDir(dir.path));
-      if (!Array.isArray(entries)) continue;
-      for (const entry of entries.sort((x, y) => x.path.localeCompare(y.path))) {
-        const normEntry = entry.path.replace(/^\\\\\?\\/, "").replace(/\\/g, "/");
-        const rel = normEntry.startsWith(`${normRoot}/`) ? normEntry.slice(normRoot.length + 1) : normEntry.slice(normRoot.length + 1);
-        const seg = entry.name || rel.split("/").pop() || "";
-        if (entry.isDir && skipped.includes(seg)) continue;
-        if (++visited > 2e3) {
-          budgetExceeded = true;
-          break;
-        }
-        try {
-          relativePath(root, rel);
-        } catch {
-          continue;
-        }
-        if (entry.isDir && dir.depth < maxDepth) queue.push({ path: entry.path, depth: dir.depth + 1 });
-        if (entry.isFile && pattern.test(rel)) files.push(rel);
-      }
-    }
-    if (name === "glob") return { files: files.sort().slice(0, 200), truncated: budgetExceeded || files.length > 200 };
-    const useRegex = a.regex === true;
-    const ci = a.case_insensitive === true;
-    const ctxLines = typeof a.context === "number" ? Math.max(0, Math.min(5, a.context)) : 0;
-    let matcher;
-    if (useRegex) {
-      let re;
-      try {
-        re = new RegExp(a.text, ci ? "i" : "");
-      } catch (err) {
-        throw new Error(`invalid regex: ${String(err)}`);
-      }
-      matcher = (line2) => re.test(line2);
-    } else if (ci) {
-      const needle = a.text.toLowerCase();
-      matcher = (line2) => line2.toLowerCase().includes(needle);
-    } else {
-      matcher = (line2) => line2.includes(a.text);
-    }
-    const matches = [];
-    for (const file of files.sort()) {
-      if (budget.left() < 2 * file.split("/").length + 2) return { matches, truncated: true };
-      let content;
-      try {
-        content = yield* budget.run(read(yield* budget.run(confinedPath(profile, file))));
-      } catch {
-        continue;
-      }
-      const lines = content.split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        if (matcher(lines[i])) {
-          const hit = {
-            path: file,
-            line: i + 1,
-            text: lines[i].slice(0, 500)
-          };
-          if (ctxLines > 0) {
-            hit.before = lines.slice(Math.max(0, i - ctxLines), i).map((l) => l.slice(0, 500));
-            hit.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + ctxLines)).map((l) => l.slice(0, 500));
-          }
-          matches.push(hit);
-          if (matches.length >= 200) return { matches, truncated: true };
-        }
-      }
-    }
-    return { matches, truncated: budgetExceeded };
-  }
-  throw new Error(`unknown tool: ${name}`);
-}
-
 // rotterdom/src/meter.ts
 var TOOL_RESULT_CHARS = 32768;
 var count = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
@@ -4108,16 +5365,15 @@ function statusLineParts(turn, usage, windowTokens, elapsedMs) {
 function truncateMiddle(text, budget) {
   if (text.length <= budget) return text;
   const keep = Math.max(0, Math.floor(budget));
-  const head = Math.floor(keep / 2);
-  const tail = keep - head;
-  const omitted = text.slice(head, text.length - tail);
+  const head = headUnits(text, Math.floor(keep / 2));
+  const tail = tailUnits(text, keep - Math.floor(keep / 2));
+  const omittedChars = text.length - head.length - tail.length;
   let lines = 0;
-  for (let i = 0; i < omitted.length; i++) if (omitted.charCodeAt(i) === 10) lines++;
-  return `${text.slice(0, head)}
-\u2026[${omitted.length} chars, ${lines} lines omitted]\u2026
-${tail ? text.slice(-tail) : ""}`;
+  for (let i = head.length; i < text.length - tail.length; i++) if (text.charCodeAt(i) === 10) lines++;
+  return `${head}
+\u2026[${omittedChars} chars, ${lines} lines omitted]\u2026
+${tail}`;
 }
-var utf8Length = (text) => unescape(encodeURIComponent(text)).length;
 function isShellValue(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const v = value;
@@ -4212,7 +5468,7 @@ var CompactionError = class extends Error {
     this.name = "CompactionError";
   }
 };
-var byteLength4 = (text) => unescape(encodeURIComponent(text)).length;
+var byteLength4 = utf8Length;
 function clampReportedTokens(value) {
   if (!Number.isFinite(value) || value <= 0) return 0;
   return Math.min(MAX_REPORTED_TOKENS, Math.round(value));
@@ -4343,6 +5599,7 @@ function estimateTurnTokens(turn) {
   let tokens = 6 + estimateTextTokens(turn.content);
   if (turn.meter) tokens += estimateTextTokens(turn.meter) + 1;
   if (turn.toolCallId) tokens += estimateTextTokens(turn.toolCallId);
+  if (turn.attachments?.length) tokens += turn.attachments.length * IMAGE_ATTACHMENT_ESTIMATED_TOKENS;
   for (const call of turn.toolCalls ?? []) {
     tokens += 8 + estimateTextTokens(call.id) + estimateTextTokens(call.name) + estimateTextTokens(call.arguments);
   }
@@ -4569,7 +5826,9 @@ function formatTurnEntryForSummary(turn, caps) {
     return `TOOL(${turn.toolCallId ?? ""}): ${content2}`;
   }
   const content = caps ? truncateMiddle(turn.content, caps.textChars) : turn.content;
-  return `${turn.role.toUpperCase()}: ${content}`;
+  const images = turn.attachments?.length ? turn.attachments.map(formatImagePlaceholder).join(" ") : "";
+  const combined = content && images ? `${content} ${images}` : content || images;
+  return `${turn.role.toUpperCase()}: ${combined}`;
 }
 function formatTurnsForSummary(priorSummary, groups) {
   const parts = [];
@@ -4602,7 +5861,7 @@ function clampToTokenBudget(text, tokenBudget) {
     const ratio = tokenBudget * 0.9 / Math.max(1, est);
     const nextChars = Math.max(32, Math.floor(result.length * ratio) - 48);
     if (nextChars >= result.length) {
-      result = result.slice(0, Math.max(1, Math.floor(result.length * 0.8)));
+      result = headUnits(result, Math.max(1, Math.floor(result.length * 0.8)));
     } else {
       result = truncateMiddle(result, nextChars);
     }
@@ -4612,10 +5871,10 @@ function clampToTokenBudget(text, tokenBudget) {
     let hi = result.length;
     while (lo < hi) {
       const mid = lo + hi + 1 >> 1;
-      if (estimateTextTokens(result.slice(0, mid)) <= tokenBudget) lo = mid;
+      if (estimateTextTokens(headUnits(result, mid)) <= tokenBudget) lo = mid;
       else hi = mid - 1;
     }
-    result = result.slice(0, lo);
+    result = headUnits(result, lo);
   }
   return result;
 }
@@ -4702,6 +5961,7 @@ function allocateEvent(history, spec) {
   return event;
 }
 var DEFAULT_COMPACTION_SYSTEM_PROMPT = "Produce one concise, factual continuation summary for this session. Preserve active goals, decisions, touched file paths and edits, command/Domios outcomes, and open items. Do not invent facts or call tools.";
+var STRICT_COMPACTION_SYSTEM_PROMPT = "Write the continuation summary of the conversation below now. Output only short plain bullet points under the headings Goals, Decisions, Files, Open tasks; at most 250 words. No preamble, no reasoning, no tool calls.";
 function buildCompactionSystemPrompt(compactInstructions) {
   const custom = compactInstructions?.trim();
   if (!custom) return DEFAULT_COMPACTION_SYSTEM_PROMPT;
@@ -4710,12 +5970,37 @@ function buildCompactionSystemPrompt(compactInstructions) {
 Domain-specific compaction instructions:
 ${custom}`;
 }
-function* runSummarizationRequest(endpoint, profile, key, priorSummary, groups, maxTokens, timeoutMs, contextWindow, compactInstructions) {
+var SummaryFailure = class extends CompactionError {
+  constructor(message, answered, reasoned = false, tokens = 0, usage) {
+    super(message);
+    this.answered = answered;
+    this.reasoned = reasoned;
+    this.tokens = tokens;
+    this.usage = usage;
+  }
+};
+function stripThinking(text) {
+  return text.replace(/<think>[\s\S]*?<\/think>/g, "").replace(/<think>[\s\S]*$/, "").trim();
+}
+function responseShape(body) {
+  try {
+    const data = JSON.parse(body);
+    const choice = data.choices?.[0];
+    const message = choice?.message ?? {};
+    const reasoning = [message.reasoning_content, message.reasoning].some((value) => typeof value === "string" && value.trim() !== "");
+    return { reasoning, finish: typeof choice?.finish_reason === "string" ? choice.finish_reason : null };
+  } catch {
+    return { reasoning: false, finish: null };
+  }
+}
+function* runSummarizationRequest(endpoint, profile, key, priorSummary, groups, maxTokens, timeoutMs, contextWindow, compactInstructions, strict) {
   const adapter = assertChatCapableEndpoint(endpoint, profile.model);
-  const systemPrompt = buildCompactionSystemPrompt(compactInstructions);
+  const systemPrompt = strict ? STRICT_COMPACTION_SYSTEM_PROMPT : buildCompactionSystemPrompt(compactInstructions);
   const effectiveMaxTokens = Math.max(1, Math.min(MAX_COMPACTION_OUTPUT_TOKENS, maxTokens));
-  const inputBudget = computeCompactionInputBudget(contextWindow, systemPrompt, effectiveMaxTokens);
+  const fullBudget = computeCompactionInputBudget(contextWindow, systemPrompt, effectiveMaxTokens);
+  const inputBudget = strict ? Math.max(64, Math.floor(fullBudget / 2)) : fullBudget;
   const userContent = formatTurnsForSummaryBounded(priorSummary, groups, inputBudget);
+  const noThinking = strict?.noThinking || profile.params?.enable_thinking !== void 0;
   const req = adapter.buildChatRequest({
     endpoint,
     model: profile.model,
@@ -4725,34 +6010,163 @@ function* runSummarizationRequest(endpoint, profile, key, priorSummary, groups, 
     maxTokens: effectiveMaxTokens,
     timeoutMs: Math.max(1, Math.min(MAX_COMPACTION_TIMEOUT_MS, timeoutMs)),
     stream: false,
-    params: { temperature: 0 },
+    params: { temperature: 0, ...noThinking ? { enable_thinking: false } : {} },
     key
   });
+  if (strict) req.body = repairJsonBody(req.body);
   let result;
   try {
     result = yield* ioThen(host.io.fetch(req), (reply) => reply);
   } catch (error) {
-    throw new CompactionError(`compaction request failed: ${String(error)}`);
+    throw new SummaryFailure(`compaction request failed: ${String(error)}`, false);
   }
   if (result.error || !result.status || result.status < 200 || result.status >= 300) {
-    throw new CompactionError(
-      result.error ? `compaction failed: ${result.error}` : `compaction failed with HTTP ${result.status ?? "unknown"}`
+    const retryable = result.error ? /^job not found$/i.test(result.error.trim()) : result.status === 400 || result.status === 413 || result.status === 422 || malformedBodyRejection(result.status, result.body);
+    throw new SummaryFailure(
+      result.error ? `compaction failed: ${result.error}` : `compaction failed with HTTP ${result.status ?? "unknown"}`,
+      retryable
     );
   }
+  const shape = responseShape(result.body || "");
   let parsed;
   try {
     parsed = adapter.parseChatResponse(result.body || "");
   } catch (error) {
-    throw new CompactionError(`compaction response invalid: ${String(error)}`);
+    throw new SummaryFailure(`compaction response invalid: ${String(error)}`, true, shape.reasoning);
   }
   if (parsed.turn.toolCalls?.length) {
-    throw new CompactionError("compaction response unexpectedly emitted tool calls");
+    throw new SummaryFailure("compaction response unexpectedly emitted tool calls", true, shape.reasoning, parsed.tokens, parsed.usage);
   }
-  const summary = parsed.turn.content.trim().slice(0, MAX_SUMMARY_CHARS);
+  const raw = parsed.turn.content ?? "";
+  const reasoned = shape.reasoning || raw.includes("<think>");
+  const summary = headUnits(stripThinking(raw), MAX_SUMMARY_CHARS);
   if (!summary) {
-    throw new CompactionError("compaction response returned an empty summary");
+    const why = reasoned ? `only reasoning${shape.finish === "length" ? " before the output limit" : ""}` : shape.finish === "length" ? "nothing before the output limit" : "an empty summary";
+    throw new SummaryFailure(`compaction response returned ${why}`, true, reasoned, parsed.tokens, parsed.usage);
   }
   return { summary, tokens: parsed.tokens, usage: parsed.usage };
+}
+var EXTRACT_TEXT_CHARS = 280;
+var EXTRACT_ITEMS = 8;
+var EXTRACT_FILES = 40;
+var EXTRACT_PRIOR_CHARS = MAX_SUMMARY_CHARS;
+var EXTRACT_MAX_CHARS = 8e3;
+var EXTRACT_MIN_NEW_TOKENS = 128;
+var EXTRACT_HEAD_TOKENS = 32;
+var FALLBACK_SUMMARY_MIN_TOKENS = 64;
+var PATH_ARG_KEYS = ["path", "file_path", "filePath", "file", "target", "cwd"];
+function oneLine(text, chars) {
+  return truncateMiddle(text.replace(/\s+/g, " ").trim(), chars);
+}
+function extractiveSummary(priorSummary, groups, maxTokens = MAX_COMPACTION_OUTPUT_TOKENS) {
+  const turns = groups.flatMap((group) => group.turns);
+  const asks = turns.filter((turn) => turn.role === "user" && !turn.synthetic && turn.content.trim());
+  const answers = turns.filter((turn) => turn.role === "assistant" && turn.content.trim());
+  const files = /* @__PURE__ */ new Map();
+  const commands = [];
+  const failures = [];
+  const names = /* @__PURE__ */ new Map();
+  for (const turn of turns) {
+    for (const call of turn.toolCalls ?? []) {
+      names.set(call.id, call.name);
+      let args;
+      try {
+        args = JSON.parse(call.arguments);
+      } catch {
+        continue;
+      }
+      if (!args || typeof args !== "object") continue;
+      const record = args;
+      for (const key of PATH_ARG_KEYS) {
+        const value = record[key];
+        if (typeof value === "string" && value.trim() && value.length <= 400) {
+          if (!files.has(value)) files.set(value, /* @__PURE__ */ new Set());
+          files.get(value).add(call.name);
+        }
+      }
+      for (const key of ["command", "cmd"]) {
+        const value = record[key];
+        if (typeof value === "string" && value.trim()) commands.push(oneLine(value, 160));
+      }
+    }
+    if (turn.role === "tool" && turn.toolCallId && /^\s*\{\s*"error"/.test(turn.content)) {
+      failures.push(`${names.get(turn.toolCallId) ?? "tool"}: ${oneLine(turn.content, 160)}`);
+    }
+  }
+  const parts = [];
+  if (asks.length) {
+    const picked = asks.length > EXTRACT_ITEMS ? [asks[0], ...asks.slice(-(EXTRACT_ITEMS - 1))] : asks;
+    parts.push(`Goals and requests:
+${picked.map((turn) => `- ${oneLine(turn.content, EXTRACT_TEXT_CHARS)}`).join("\n")}`);
+  }
+  if (answers.length) {
+    parts.push(`Decisions and findings:
+${answers.slice(-EXTRACT_ITEMS).map((turn) => `- ${oneLine(turn.content, EXTRACT_TEXT_CHARS)}`).join("\n")}`);
+  }
+  if (files.size) {
+    const listed = [...files].slice(-EXTRACT_FILES).map(([path, tools]) => `- ${path} (${[...tools].join(", ")})`);
+    parts.push(`Files touched:
+${listed.join("\n")}`);
+  }
+  if (commands.length) parts.push(`Commands run:
+${commands.slice(-EXTRACT_ITEMS).map((command) => `- ${command}`).join("\n")}`);
+  if (failures.length) parts.push(`Failed tool calls:
+${failures.slice(-EXTRACT_ITEMS).map((line2) => `- ${line2}`).join("\n")}`);
+  const last = asks[asks.length - 1];
+  if (last) parts.push(`Open task (latest request in this span): ${oneLine(last.content, EXTRACT_TEXT_CHARS * 2)}`);
+  const head = `Extractive summary of ${turns.length} earlier turns (the model returned no summary).`;
+  const prior = priorSummary?.trim();
+  const fixed = prior ? `${head}
+
+Earlier summary:
+${truncateMiddle(prior, EXTRACT_PRIOR_CHARS)}` : head;
+  const room = maxTokens - estimateTextTokens(fixed) - 1;
+  if (!parts.length || room < 8) return clampToTokenBudget(fixed, Math.max(1, maxTokens));
+  return `${fixed}
+
+${clampToTokenBudget(truncateMiddle(parts.join("\n\n"), EXTRACT_MAX_CHARS), room)}`;
+}
+function extractiveBudget(priorSummary, maxTokens) {
+  const limit = Math.max(1, Math.min(MAX_COMPACTION_OUTPUT_TOKENS, maxTokens));
+  const prior = priorSummary?.trim();
+  return prior ? Math.max(limit, estimateTextTokens(prior) + EXTRACT_MIN_NEW_TOKENS) : limit;
+}
+function* summarizeWithFallback(args, budget) {
+  let first;
+  try {
+    const done = yield* runSummarizationRequest(...args);
+    return { summary: done.summary, tokens: done.tokens, usage: done.usage ? [done.usage] : [] };
+  } catch (error) {
+    if (!(error instanceof SummaryFailure)) throw error;
+    first = error;
+  }
+  if (!first.answered) throw first;
+  let tokens = first.tokens;
+  const usage = first.usage ? [first.usage] : [];
+  const extractive = (failure) => ({
+    summary: extractiveSummary(args[3], args[4], extractiveBudget(args[3], args[5])),
+    tokens,
+    usage,
+    failure
+  });
+  const tokensLeft = budget.tokens === null ? null : budget.tokens - tokens;
+  const msLeft = budget.deadline === null ? args[6] : budget.deadline - host.unixNowMs();
+  if (tokensLeft !== null && tokensLeft <= 0 || msLeft <= 0) {
+    return extractive(`${first.message}; no ${msLeft <= 0 ? "time" : "tokens"} left for a retry`);
+  }
+  const strictArgs = [...args];
+  if (tokensLeft !== null) strictArgs[5] = Math.min(args[5], tokensLeft);
+  strictArgs[6] = Math.min(args[6], msLeft);
+  strictArgs[9] = { noThinking: first.reasoned };
+  try {
+    const done = yield* runSummarizationRequest(...strictArgs);
+    return { summary: done.summary, tokens: tokens + done.tokens, usage: done.usage ? [...usage, done.usage] : usage };
+  } catch (error) {
+    if (!(error instanceof SummaryFailure)) throw error;
+    tokens += error.tokens;
+    if (error.usage) usage.push(error.usage);
+    return extractive(error.answered ? error.message : first.message);
+  }
 }
 function elideToolOutput(turn) {
   if (turn.role !== "tool") return { turn, elided: false };
@@ -4802,6 +6216,35 @@ function truncateOversizedTailTools(turns, resolved, compaction, promptText, too
   truncatedCount = touched.size;
   return { turns: candidate, postFull, truncatedCount };
 }
+function planManualUnknownWindowPartition(groups, resolved) {
+  const hasPinnedInitial = resolved.pinInitialUserTurn && groups.length > 0 && groups[0].turns.length === 1 && groups[0].turns[0].role === "user";
+  const pinnedInitial = hasPinnedInitial ? groups[0] : null;
+  const rest = hasPinnedInitial ? groups.slice(1) : [...groups];
+  if (!rest.length) {
+    return { pinnedInitial, droppedGroups: [], keptTail: [] };
+  }
+  const mandatoryStart = findMandatoryTailStart(rest);
+  const keepTarget = Math.max(resolved.keepRecentTurns ?? DEFAULT_KEEP_RECENT_TURNS, rest.length - mandatoryStart);
+  let keptStart = Math.max(0, rest.length - keepTarget);
+  if (keptStart > mandatoryStart) keptStart = mandatoryStart;
+  if (keptStart === 0 && mandatoryStart > 0) {
+    keptStart = Math.max(1, Math.ceil(mandatoryStart / 2));
+  }
+  return {
+    pinnedInitial,
+    droppedGroups: rest.slice(0, keptStart),
+    keptTail: rest.slice(keptStart)
+  };
+}
+function mergeCompactInstructions(base, extra) {
+  const a = base?.trim();
+  const b = extra?.trim();
+  if (!a && !b) return void 0;
+  if (!b) return a;
+  if (!a) return headUnits(b, 4096);
+  return headUnits(`${a}
+${b}`, 4096);
+}
 function* applyDeterministicFallbackTrimming(params) {
   const { history, groups, plan, resolved, promptText, tools, densityScale, reason, onHistoryCommit } = params;
   const usableWindow = resolved.usableWindow;
@@ -4821,10 +6264,22 @@ function* applyDeterministicFallbackTrimming(params) {
     ...history.compaction?.evictedTurnCount !== void 0 ? { evictedTurnCount: history.compaction.evictedTurnCount, evictedAt: history.compaction.evictedAt } : {}
   };
   let elidedCount = 0;
+  let droppedImagesCount = 0;
   const newlyElidedPerGroup = [];
+  const pinnedInitialTurns = plan.pinnedInitial ? plan.pinnedInitial.turns.map((turn) => {
+    if (turn.attachments?.length) {
+      droppedImagesCount += turn.attachments.length;
+      return dropTurnImageParts(turn);
+    }
+    return turn;
+  }) : [];
   const elidedOlderGroups = olderBeforeMandatory.map((group) => {
     let groupElided = 0;
     const turns = group.turns.map((turn) => {
+      if (turn.attachments?.length) {
+        droppedImagesCount += turn.attachments.length;
+        return dropTurnImageParts(turn);
+      }
       const res = elideToolOutput(turn);
       if (res.elided) {
         elidedCount++;
@@ -4836,7 +6291,7 @@ function* applyDeterministicFallbackTrimming(params) {
     return { ...group, turns };
   });
   const buildCandidateTurns = (dropBefore) => [
-    ...plan.pinnedInitial ? plan.pinnedInitial.turns : [],
+    ...pinnedInitialTurns,
     ...elidedOlderGroups.slice(dropBefore).flatMap((g) => g.turns),
     ...mandatoryTail.flatMap((g) => g.turns)
   ];
@@ -4846,7 +6301,8 @@ function* applyDeterministicFallbackTrimming(params) {
   let postFull = estimateFullPromptTokens(promptText, buildWireTurns(candidateTurns, resolved, baseCompaction), tools);
   const targetTokens = resolved.compactionThresholdTokens !== null ? Math.max(1, Math.floor(resolved.compactionThresholdTokens * 0.85)) : usableWindow;
   const scale = Number.isFinite(densityScale) && densityScale > 1 ? densityScale : 1;
-  if (olderBeforeMandatory.length > 0 && (elidedCount === 0 || Math.ceil(postFull.total * scale) > targetTokens || postFull.total > usableWindow)) {
+  const exceedsTarget = () => targetTokens !== null && Math.ceil(postFull.total * scale) > targetTokens || usableWindow !== null && postFull.total > usableWindow;
+  if (olderBeforeMandatory.length > 0 && (elidedCount + droppedImagesCount === 0 || exceedsTarget())) {
     const initialDrop = Math.min(mandatoryStart, plan.droppedGroups.length);
     if (initialDrop > 0) {
       dropEnd = initialDrop;
@@ -4854,29 +6310,42 @@ function* applyDeterministicFallbackTrimming(params) {
       candidateTurns = buildCandidateTurns(dropEnd);
       postFull = estimateFullPromptTokens(promptText, buildWireTurns(candidateTurns, resolved, baseCompaction), tools);
     }
-    while (dropEnd < mandatoryStart && (Math.ceil(postFull.total * scale) > targetTokens || postFull.total > usableWindow)) {
+    while (dropEnd < mandatoryStart && exceedsTarget()) {
       droppedCount += olderBeforeMandatory[dropEnd].turns.length;
       dropEnd++;
       candidateTurns = buildCandidateTurns(dropEnd);
       postFull = estimateFullPromptTokens(promptText, buildWireTurns(candidateTurns, resolved, baseCompaction), tools);
     }
   }
-  const tailTrim = truncateOversizedTailTools(candidateTurns, resolved, baseCompaction, promptText, tools, usableWindow);
-  candidateTurns = tailTrim.turns;
-  postFull = tailTrim.postFull;
-  const truncatedTailTools = tailTrim.truncatedCount;
-  if (postFull.total > usableWindow) {
-    throw new ContextWindowError(
-      `context window exceeded after fallback trimming (~${postFull.total} > ${usableWindow})`
-    );
-  }
-  const nextCompaction = {
+  const droppedGroups = elidedOlderGroups.slice(0, dropEnd);
+  const priorTokens = estimateTextTokens(baseCompaction.summary?.trim() ?? "");
+  const spare = targetTokens === null ? MAX_COMPACTION_OUTPUT_TOKENS : targetTokens - postFull.total;
+  const summaryTokens = priorTokens + EXTRACT_HEAD_TOKENS + Math.min(MAX_COMPACTION_OUTPUT_TOKENS, Math.max(FALLBACK_SUMMARY_MIN_TOKENS, spare));
+  const summarized = (tokens) => droppedCount === 0 ? baseCompaction : {
     ...baseCompaction,
-    ...droppedCount > 0 ? {
-      evictedTurnCount: (history.compaction?.evictedTurnCount ?? 0) + droppedCount,
-      evictedAt: now
-    } : {}
+    summary: extractiveSummary(baseCompaction.summary, droppedGroups, tokens),
+    compactedTurnCount: (baseCompaction.compactedTurnCount ?? 0) + droppedCount,
+    compactedAt: now
   };
+  let nextCompaction = summarized(summaryTokens);
+  let truncatedTailTools = 0;
+  if (usableWindow !== null) {
+    const tailTrim = truncateOversizedTailTools(candidateTurns, resolved, nextCompaction, promptText, tools, usableWindow);
+    candidateTurns = tailTrim.turns;
+    postFull = tailTrim.postFull;
+    truncatedTailTools = tailTrim.truncatedCount;
+    let tokens = summaryTokens;
+    for (let attempt = 0; attempt < 4 && droppedCount > 0 && postFull.total > usableWindow && tokens > EXTRACT_HEAD_TOKENS; attempt++) {
+      tokens = Math.max(EXTRACT_HEAD_TOKENS, tokens - (postFull.total - usableWindow) - 8);
+      nextCompaction = summarized(tokens);
+      postFull = estimateFullPromptTokens(promptText, buildWireTurns(candidateTurns, resolved, nextCompaction), tools);
+    }
+    if (postFull.total > usableWindow) {
+      throw new ContextWindowError(
+        `context window exceeded after fallback trimming (~${postFull.total} > ${usableWindow})`
+      );
+    }
+  }
   const nextWireTurns = buildWireTurns(candidateTurns, resolved, nextCompaction);
   const finalFull = estimateFullPromptTokens(promptText, nextWireTurns, tools);
   const keptElidedCount = newlyElidedPerGroup.slice(dropEnd).reduce((sum, n) => sum + n, 0);
@@ -4885,7 +6354,7 @@ function* applyDeterministicFallbackTrimming(params) {
     actions.push(`elided ${keptElidedCount} older tool ${keptElidedCount === 1 ? "output" : "outputs"}`);
   }
   if (droppedCount > 0) {
-    actions.push(`dropped ${droppedCount} older ${droppedCount === 1 ? "turn" : "turns"}`);
+    actions.push(`folded ${droppedCount} older ${droppedCount === 1 ? "turn" : "turns"} into an extractive summary`);
   }
   if (truncatedTailTools > 0) {
     actions.push(
@@ -4920,7 +6389,437 @@ function* applyDeterministicFallbackTrimming(params) {
     history: nextHistory,
     wireTurns: nextWireTurns,
     estimatedPromptTokens: finalFull.total,
-    systemPromptTokens: finalFull.systemPromptTokens
+    systemPromptTokens: finalFull.systemPromptTokens,
+    droppedCount,
+    elidedCount: keptElidedCount
+  };
+}
+function* runCompactModeStep(params) {
+  const {
+    endpoint,
+    key,
+    deadline,
+    round,
+    completedUsageLimit,
+    unlimitedBudgets,
+    resolved,
+    groups,
+    baseOverheadTokens,
+    promptText,
+    tools,
+    manual,
+    extraInstructions,
+    onHistoryCommit,
+    onTokensSpent
+  } = params;
+  let history = params.history;
+  let wireTurns = params.wireTurns;
+  let estimate = params.estimate;
+  let tokensUsed = params.tokensUsed;
+  const plan = resolved.usableWindow !== null ? planCompactionPartition(groups, resolved, baseOverheadTokens, estimate.densityScale) : planManualUnknownWindowPartition(groups, resolved);
+  if (plan.droppedGroups.length > 0) {
+    const remainingTokens = unlimitedBudgets ? resolved.reserveOutputTokens : history.profile.budgets.tokens - tokensUsed;
+    if (!unlimitedBudgets && remainingTokens <= 0) {
+      throw new CompactionError("token budget exhausted before compaction");
+    }
+    const remainingMs = unlimitedBudgets ? history.profile.budgets.deadlineMs : deadline - host.unixNowMs();
+    if (!unlimitedBudgets && remainingMs <= 0) {
+      throw new CompactionError("deadline budget exhausted before compaction");
+    }
+    let summarized = null;
+    let compactionFailureReason = null;
+    try {
+      summarized = yield* summarizeWithFallback(
+        [
+          endpoint,
+          history.profile,
+          key,
+          history.compaction?.summary,
+          plan.droppedGroups,
+          Math.min(remainingTokens, resolved.reserveOutputTokens),
+          remainingMs,
+          resolved.contextWindow,
+          mergeCompactInstructions(resolved.compactInstructions, extraInstructions)
+        ],
+        unlimitedBudgets ? { tokens: null, deadline: null } : { tokens: remainingTokens, deadline }
+      );
+    } catch (error) {
+      compactionFailureReason = error instanceof CompactionError ? error.message : `compaction failed: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    if (compactionFailureReason !== null || summarized === null) {
+      const trimmed = yield* applyDeterministicFallbackTrimming({
+        history,
+        groups,
+        plan,
+        resolved,
+        promptText,
+        tools,
+        densityScale: estimate.densityScale,
+        reason: compactionFailureReason ?? "compaction failed",
+        onHistoryCommit
+      });
+      return {
+        history: trimmed.history,
+        wireTurns: trimmed.wireTurns,
+        estimate: {
+          estimatedPromptTokens: trimmed.estimatedPromptTokens,
+          systemPromptTokens: trimmed.systemPromptTokens,
+          deltaTokens: 0,
+          densityScale: 1
+        },
+        tokensUsed,
+        compacted: true,
+        fallbackTrimmed: true,
+        compactedTurnCount: 0,
+        droppedTurnCount: trimmed.droppedCount
+      };
+    }
+    tokensUsed += summarized.tokens;
+    onTokensSpent?.(summarized.tokens);
+    const updatedUsage = [...history.usage ?? []];
+    const usageId = `${history.run}:${round}:compact:${(history.compaction?.epoch ?? 0) + 1}`;
+    summarized.usage.forEach((tokens, attempt) => {
+      updatedUsage.push({
+        response_id: attempt ? `${usageId}:${attempt + 1}` : usageId,
+        timestamp: Math.floor(host.unixNowMs() / 1e3),
+        model: history.profile.model,
+        tokens
+      });
+    });
+    const boundedUsage = updatedUsage.slice(-completedUsageLimit);
+    if (!unlimitedBudgets && tokensUsed > history.profile.budgets.tokens) {
+      if (summarized.usage.length) {
+        const withUsage = { ...history, usage: boundedUsage };
+        yield* save(withUsage);
+        onHistoryCommit?.(withUsage, []);
+      }
+      throw new CompactionError("token budget exhausted during compaction");
+    }
+    const compactedCount = plan.droppedGroups.reduce((acc, g) => acc + g.turns.length, 0);
+    const restAll = plan.pinnedInitial ? groups.slice(1) : [...groups];
+    const mandatoryStartInRest = findMandatoryTailStart(restAll);
+    const mandatoryCount = restAll.length - mandatoryStartInRest;
+    const keptOlderCount = Math.max(0, plan.keptTail.length - mandatoryCount);
+    let nextTurns = [
+      ...plan.pinnedInitial ? plan.pinnedInitial.turns.map(dropTurnImageParts) : [],
+      ...plan.keptTail.slice(0, keptOlderCount).flatMap((g) => g.turns.map(dropTurnImageParts)),
+      ...plan.keptTail.slice(keptOlderCount).flatMap((g) => g.turns)
+    ];
+    const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
+    const now = host.unixNowMs();
+    const nextCompaction = {
+      mode: "compact",
+      epoch: nextEpoch,
+      summary: summarized.summary,
+      compactedTurnCount: (history.compaction?.compactedTurnCount ?? 0) + compactedCount,
+      compactedAt: now,
+      ...history.compaction?.evictedTurnCount !== void 0 ? { evictedTurnCount: history.compaction.evictedTurnCount, evictedAt: history.compaction.evictedAt } : {}
+    };
+    let nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
+    let postFull = estimateFullPromptTokens(promptText, nextWireTurns, tools);
+    let shortenedTailTools = 0;
+    if (resolved.usableWindow !== null && postFull.total > resolved.usableWindow) {
+      const tailTrim = truncateOversizedTailTools(
+        nextTurns,
+        resolved,
+        nextCompaction,
+        promptText,
+        tools,
+        resolved.usableWindow
+      );
+      if (tailTrim.truncatedCount > 0 && tailTrim.postFull.total <= resolved.usableWindow) {
+        nextTurns = tailTrim.turns;
+        nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
+        postFull = estimateFullPromptTokens(promptText, nextWireTurns, tools);
+        shortenedTailTools = tailTrim.truncatedCount;
+      }
+    }
+    if (resolved.usableWindow !== null && postFull.total > resolved.usableWindow) {
+      if (summarized.usage.length) {
+        const withUsage = { ...history, usage: boundedUsage };
+        yield* save(withUsage);
+        onHistoryCommit?.(withUsage, []);
+      }
+      throw new ContextWindowError(
+        `context window exceeded after compaction (~${postFull.total} > ${resolved.usableWindow})`
+      );
+    }
+    const nextHistory = {
+      ...history,
+      turns: nextTurns,
+      compaction: nextCompaction,
+      occupancy: {
+        usedTokens: postFull.total,
+        windowTokens: resolved.contextWindow,
+        compactionThresholdTokens: resolved.compactionThresholdTokens,
+        mode: "compact",
+        updatedAt: now,
+        atTurnCount: nextTurns.length,
+        compactionEpoch: nextEpoch,
+        measured: false,
+        systemPromptTokens: postFull.systemPromptTokens
+      },
+      ...boundedUsage.length ? { usage: boundedUsage } : {},
+      events: [...history.events ?? []]
+    };
+    const dividerEvent = allocateEvent(nextHistory, {
+      content: `Context compacted (${compactedCount} turns summarized)`,
+      systemSubtype: "contextCompaction",
+      timelineMarker: { kind: "context_compaction" }
+    });
+    const summaryEvent = allocateEvent(nextHistory, {
+      content: summarized.summary,
+      systemSubtype: "compact_summary"
+    });
+    const committedEvents = [dividerEvent, summaryEvent];
+    if (summarized.failure) {
+      committedEvents.push(
+        allocateEvent(nextHistory, {
+          content: `The model returned no usable compaction summary (${summarized.failure}), even on a stricter retry; ${compactedCount} older turns were compacted into an extractive summary (goals, decisions, files, open tasks).`,
+          systemSubtype: "warning"
+        })
+      );
+    }
+    if (shortenedTailTools > 0) {
+      committedEvents.push(
+        allocateEvent(nextHistory, {
+          content: `Shortened ${shortenedTailTools} oversized recent tool ${shortenedTailTools === 1 ? "output" : "outputs"} after compaction to fit within the context window.`,
+          systemSubtype: "warning"
+        })
+      );
+    }
+    yield* save(nextHistory);
+    onHistoryCommit?.(nextHistory, committedEvents);
+    return {
+      history: nextHistory,
+      wireTurns: nextWireTurns,
+      estimate: {
+        estimatedPromptTokens: postFull.total,
+        systemPromptTokens: postFull.systemPromptTokens,
+        deltaTokens: 0,
+        densityScale: 1
+      },
+      tokensUsed,
+      compacted: true,
+      fallbackTrimmed: false,
+      compactedTurnCount: compactedCount,
+      droppedTurnCount: 0
+    };
+  }
+  if (resolved.usableWindow !== null && estimate.estimatedPromptTokens > resolved.usableWindow) {
+    const full = estimateFullPromptTokens(promptText, wireTurns, tools);
+    if (full.total > resolved.usableWindow) {
+      const tailTrim = truncateOversizedTailTools(
+        history.turns,
+        resolved,
+        history.compaction,
+        promptText,
+        tools,
+        resolved.usableWindow
+      );
+      if (tailTrim.truncatedCount > 0 && tailTrim.postFull.total <= resolved.usableWindow) {
+        const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
+        const now = host.unixNowMs();
+        const nextCompaction = {
+          mode: "compact",
+          epoch: nextEpoch,
+          ...history.compaction?.summary !== void 0 ? { summary: history.compaction.summary } : {},
+          compactedTurnCount: history.compaction?.compactedTurnCount ?? 0,
+          ...history.compaction?.compactedAt !== void 0 ? { compactedAt: history.compaction.compactedAt } : {},
+          ...history.compaction?.evictedTurnCount !== void 0 ? { evictedTurnCount: history.compaction.evictedTurnCount, evictedAt: history.compaction.evictedAt } : {}
+        };
+        const nextWireTurns = buildWireTurns(tailTrim.turns, resolved, nextCompaction);
+        const nextFull = estimateFullPromptTokens(promptText, nextWireTurns, tools);
+        const nextHistory = {
+          ...history,
+          turns: tailTrim.turns,
+          compaction: nextCompaction,
+          occupancy: {
+            usedTokens: nextFull.total,
+            windowTokens: resolved.contextWindow,
+            compactionThresholdTokens: resolved.compactionThresholdTokens,
+            mode: "compact",
+            updatedAt: now,
+            atTurnCount: tailTrim.turns.length,
+            compactionEpoch: nextEpoch,
+            measured: false,
+            systemPromptTokens: nextFull.systemPromptTokens
+          },
+          events: [...history.events ?? []]
+        };
+        const warningEvent = allocateEvent(nextHistory, {
+          content: `Recent tool outputs exceeded the context window; shortened ${tailTrim.truncatedCount} oversized tool ${tailTrim.truncatedCount === 1 ? "output" : "outputs"} to stay within the window and continue.`,
+          systemSubtype: "warning"
+        });
+        yield* save(nextHistory);
+        onHistoryCommit?.(nextHistory, [warningEvent]);
+        return {
+          history: nextHistory,
+          wireTurns: nextWireTurns,
+          estimate: {
+            estimatedPromptTokens: nextFull.total,
+            systemPromptTokens: nextFull.systemPromptTokens,
+            deltaTokens: 0,
+            densityScale: 1
+          },
+          tokensUsed,
+          compacted: true,
+          fallbackTrimmed: true,
+          compactedTurnCount: 0,
+          droppedTurnCount: 0
+        };
+      }
+      throw new ContextWindowError(
+        `context window exceeded with no older completed turns to compact (~${full.total} > ${resolved.usableWindow})`
+      );
+    }
+    estimate = {
+      estimatedPromptTokens: full.total,
+      systemPromptTokens: full.systemPromptTokens,
+      deltaTokens: 0,
+      densityScale: 1
+    };
+  }
+  return {
+    history,
+    wireTurns,
+    estimate,
+    tokensUsed,
+    compacted: false,
+    fallbackTrimmed: false,
+    compactedTurnCount: 0,
+    droppedTurnCount: 0,
+    ...manual ? { reason: "nothing older to compact" } : {}
+  };
+}
+function* compactContextNow(input) {
+  const { endpoint, key, deadline, round, completedUsageLimit, unlimitedBudgets, instructions } = input;
+  const history = input.history;
+  const resolved = resolveContextSettings(history.profile, endpoint, input.contextWindow);
+  assertContextConfiguration(resolved);
+  const rootWritable = yield* ioValue({ op: "projectWriteAllowed", root: history.profile.root });
+  const offeredNames = offeredTools(history.profile, rootWritable);
+  const tools = openAiTools(offeredNames, history.profile);
+  const prompt = composedPrompt(history.profile, offeredNames);
+  const baseOverheadTokens = 8 + estimateTextTokens(prompt.text) + estimateToolsTokens(tools) + (resolved.pinnedState ? estimateTurnTokens({ role: "user", content: `[Pinned session state]
+${resolved.pinnedState}` }) : 0);
+  const wireTurns = buildWireTurns(history.turns, resolved, history.compaction);
+  const estimate = estimateRequestPromptTokens(prompt.text, wireTurns, tools, history);
+  const groups = groupAtomicTurns(history.turns);
+  if (groups.some((g) => g.hasUnresolvedToolCalls)) {
+    throw new CompactionError("cannot compact while tool calls are unresolved");
+  }
+  if (!history.turns.length) {
+    return {
+      compacted: false,
+      fallbackTrimmed: false,
+      usedTokens: estimate.estimatedPromptTokens,
+      windowTokens: resolved.contextWindow,
+      compactedTurnCount: 0,
+      droppedTurnCount: 0,
+      reason: "nothing older to compact"
+    };
+  }
+  if (resolved.mode === "limited") {
+    const plan = planLimitedWindow(groups, resolved, baseOverheadTokens);
+    const hasPinnedInitial = plan.pinnedInitial !== null;
+    const rest = hasPinnedInitial ? groups.slice(1) : [...groups];
+    const mandatoryStart = findMandatoryTailStart(rest);
+    const droppedGroups = plan.droppedGroups.length > 0 ? plan.droppedGroups : mandatoryStart > 0 ? rest.slice(0, Math.max(1, Math.ceil(mandatoryStart / 2))) : [];
+    if (!droppedGroups.length) {
+      return {
+        compacted: false,
+        fallbackTrimmed: false,
+        usedTokens: estimate.estimatedPromptTokens,
+        windowTokens: resolved.contextWindow,
+        compactedTurnCount: 0,
+        droppedTurnCount: 0,
+        reason: "nothing older to compact"
+      };
+    }
+    const keptTail = rest.slice(droppedGroups.length);
+    const evictedCount = droppedGroups.reduce((acc, g) => acc + g.turns.length, 0);
+    const nextTurns = [
+      ...plan.pinnedInitial ? plan.pinnedInitial.turns.map(dropTurnImageParts) : [],
+      ...keptTail.flatMap((g) => g.turns)
+    ];
+    const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
+    const now = host.unixNowMs();
+    const nextCompaction = {
+      mode: "limited",
+      epoch: nextEpoch,
+      compactedTurnCount: history.compaction?.compactedTurnCount ?? 0,
+      evictedTurnCount: (history.compaction?.evictedTurnCount ?? 0) + evictedCount,
+      evictedAt: now
+    };
+    const nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
+    const postFull = estimateFullPromptTokens(prompt.text, nextWireTurns, tools);
+    if (resolved.usableWindow !== null && postFull.total > resolved.usableWindow) {
+      throw new ContextWindowError(
+        `context window exceeded after eviction (~${postFull.total} > ${resolved.usableWindow})`
+      );
+    }
+    const nextHistory = {
+      ...history,
+      turns: nextTurns,
+      compaction: nextCompaction,
+      occupancy: {
+        usedTokens: postFull.total,
+        windowTokens: resolved.contextWindow,
+        compactionThresholdTokens: null,
+        mode: "limited",
+        updatedAt: now,
+        atTurnCount: nextTurns.length,
+        compactionEpoch: nextEpoch,
+        measured: false,
+        systemPromptTokens: postFull.systemPromptTokens
+      },
+      events: [...history.events ?? []]
+    };
+    const event = allocateEvent(nextHistory, {
+      content: `Context trimmed (${evictedCount} older turns evicted without summarization)`,
+      systemSubtype: "context_epoch_boundary"
+    });
+    yield* save(nextHistory);
+    input.onHistoryCommit?.(nextHistory, [event]);
+    return {
+      compacted: true,
+      fallbackTrimmed: true,
+      usedTokens: postFull.total,
+      windowTokens: resolved.contextWindow,
+      compactedTurnCount: 0,
+      droppedTurnCount: evictedCount
+    };
+  }
+  const out = yield* runCompactModeStep({
+    history,
+    endpoint,
+    key,
+    deadline,
+    tokensUsed: input.tokensUsed,
+    round,
+    completedUsageLimit,
+    unlimitedBudgets,
+    resolved,
+    groups,
+    baseOverheadTokens,
+    promptText: prompt.text,
+    tools,
+    wireTurns,
+    estimate,
+    manual: true,
+    extraInstructions: instructions,
+    onHistoryCommit: input.onHistoryCommit,
+    onTokensSpent: input.onTokensSpent
+  });
+  return {
+    compacted: out.compacted,
+    fallbackTrimmed: out.fallbackTrimmed,
+    usedTokens: out.estimate.estimatedPromptTokens,
+    windowTokens: resolved.contextWindow,
+    compactedTurnCount: out.compactedTurnCount,
+    droppedTurnCount: out.droppedTurnCount,
+    ...out.reason ? { reason: out.reason } : {}
   };
 }
 function* prepareContextForRequest(input) {
@@ -4944,7 +6843,7 @@ ${resolved.pinnedState}` }) : 0);
     if (plan.droppedGroups.length > 0) {
       const evictedCount = plan.droppedGroups.reduce((acc, g) => acc + g.turns.length, 0);
       const nextTurns = [
-        ...plan.pinnedInitial ? plan.pinnedInitial.turns : [],
+        ...plan.pinnedInitial ? plan.pinnedInitial.turns.map(dropTurnImageParts) : [],
         ...plan.keptTail.flatMap((g) => g.turns)
       ];
       const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
@@ -5008,239 +6907,32 @@ ${resolved.pinnedState}` }) : 0);
         densityScale: 1
       };
     }
-  } else if (resolved.contextWindow !== null && resolved.compactionThresholdTokens !== null && !groups.some((g) => g.hasUnresolvedToolCalls) && (estimate.estimatedPromptTokens >= resolved.compactionThresholdTokens || estimate.estimatedPromptTokens + resolved.reserveOutputTokens > resolved.contextWindow)) {
-    const plan = planCompactionPartition(groups, resolved, baseOverheadTokens, estimate.densityScale);
-    if (plan.droppedGroups.length > 0) {
-      const remainingTokens = input.unlimitedBudgets ? resolved.reserveOutputTokens : history.profile.budgets.tokens - tokensUsed;
-      if (!input.unlimitedBudgets && remainingTokens <= 0) {
-        throw new CompactionError("token budget exhausted before compaction");
-      }
-      const remainingMs = input.unlimitedBudgets ? history.profile.budgets.deadlineMs : deadline - host.unixNowMs();
-      if (!input.unlimitedBudgets && remainingMs <= 0) {
-        throw new CompactionError("deadline budget exhausted before compaction");
-      }
-      let summarized = null;
-      let compactionFailureReason = null;
-      try {
-        summarized = yield* runSummarizationRequest(
-          endpoint,
-          history.profile,
-          key,
-          history.compaction?.summary,
-          plan.droppedGroups,
-          Math.min(remainingTokens, resolved.reserveOutputTokens),
-          remainingMs,
-          resolved.contextWindow,
-          resolved.compactInstructions
-        );
-      } catch (error) {
-        if (error instanceof CompactionError) {
-          compactionFailureReason = error.message;
-        } else {
-          throw error;
-        }
-      }
-      if (compactionFailureReason !== null || summarized === null) {
-        const trimmed = yield* applyDeterministicFallbackTrimming({
-          history,
-          groups,
-          plan,
-          resolved,
-          promptText: prompt.text,
-          tools,
-          densityScale: estimate.densityScale,
-          reason: compactionFailureReason ?? "compaction failed",
-          onHistoryCommit: input.onHistoryCommit
-        });
-        history = trimmed.history;
-        wireTurns = trimmed.wireTurns;
-        estimate = {
-          estimatedPromptTokens: trimmed.estimatedPromptTokens,
-          systemPromptTokens: trimmed.systemPromptTokens,
-          deltaTokens: 0,
-          densityScale: 1
-        };
-      } else {
-        tokensUsed += summarized.tokens;
-        input.onTokensSpent?.(summarized.tokens);
-        const updatedUsage = [...history.usage ?? []];
-        if (summarized.usage) {
-          updatedUsage.push({
-            response_id: `${history.run}:${round}:compact`,
-            timestamp: Math.floor(host.unixNowMs() / 1e3),
-            model: history.profile.model,
-            tokens: summarized.usage
-          });
-        }
-        const boundedUsage = updatedUsage.slice(-completedUsageLimit);
-        if (!input.unlimitedBudgets && tokensUsed > history.profile.budgets.tokens) {
-          if (summarized.usage) {
-            const withUsage = { ...history, usage: boundedUsage };
-            yield* save(withUsage);
-            input.onHistoryCommit?.(withUsage, []);
-          }
-          throw new CompactionError("token budget exhausted during compaction");
-        }
-        const compactedCount = plan.droppedGroups.reduce((acc, g) => acc + g.turns.length, 0);
-        let nextTurns = [
-          ...plan.pinnedInitial ? plan.pinnedInitial.turns : [],
-          ...plan.keptTail.flatMap((g) => g.turns)
-        ];
-        const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
-        const now = host.unixNowMs();
-        const nextCompaction = {
-          mode: "compact",
-          epoch: nextEpoch,
-          summary: summarized.summary,
-          compactedTurnCount: (history.compaction?.compactedTurnCount ?? 0) + compactedCount,
-          compactedAt: now,
-          ...history.compaction?.evictedTurnCount !== void 0 ? { evictedTurnCount: history.compaction.evictedTurnCount, evictedAt: history.compaction.evictedAt } : {}
-        };
-        let nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
-        let postFull = estimateFullPromptTokens(prompt.text, nextWireTurns, tools);
-        let shortenedTailTools = 0;
-        if (postFull.total > resolved.usableWindow) {
-          const tailTrim = truncateOversizedTailTools(
-            nextTurns,
-            resolved,
-            nextCompaction,
-            prompt.text,
-            tools,
-            resolved.usableWindow
-          );
-          if (tailTrim.truncatedCount > 0 && tailTrim.postFull.total <= resolved.usableWindow) {
-            nextTurns = tailTrim.turns;
-            nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
-            postFull = estimateFullPromptTokens(prompt.text, nextWireTurns, tools);
-            shortenedTailTools = tailTrim.truncatedCount;
-          }
-        }
-        if (postFull.total > resolved.usableWindow) {
-          if (summarized.usage) {
-            const withUsage = { ...history, usage: boundedUsage };
-            yield* save(withUsage);
-            input.onHistoryCommit?.(withUsage, []);
-          }
-          throw new ContextWindowError(
-            `context window exceeded after compaction (~${postFull.total} > ${resolved.usableWindow})`
-          );
-        }
-        const nextHistory = {
-          ...history,
-          turns: nextTurns,
-          compaction: nextCompaction,
-          occupancy: {
-            usedTokens: postFull.total,
-            windowTokens: resolved.contextWindow,
-            compactionThresholdTokens: resolved.compactionThresholdTokens,
-            mode: "compact",
-            updatedAt: now,
-            atTurnCount: nextTurns.length,
-            compactionEpoch: nextEpoch,
-            measured: false,
-            systemPromptTokens: postFull.systemPromptTokens
-          },
-          ...boundedUsage.length ? { usage: boundedUsage } : {},
-          events: [...history.events ?? []]
-        };
-        const dividerEvent = allocateEvent(nextHistory, {
-          content: `Context compacted (${compactedCount} turns summarized)`,
-          systemSubtype: "contextCompaction",
-          timelineMarker: { kind: "context_compaction" }
-        });
-        const summaryEvent = allocateEvent(nextHistory, {
-          content: summarized.summary,
-          systemSubtype: "compact_summary"
-        });
-        const committedEvents = [dividerEvent, summaryEvent];
-        if (shortenedTailTools > 0) {
-          committedEvents.push(
-            allocateEvent(nextHistory, {
-              content: `Shortened ${shortenedTailTools} oversized recent tool ${shortenedTailTools === 1 ? "output" : "outputs"} after compaction to fit within the context window.`,
-              systemSubtype: "warning"
-            })
-          );
-        }
-        yield* save(nextHistory);
-        history = nextHistory;
-        input.onHistoryCommit?.(nextHistory, committedEvents);
-        wireTurns = nextWireTurns;
-        estimate = {
-          estimatedPromptTokens: postFull.total,
-          systemPromptTokens: postFull.systemPromptTokens,
-          deltaTokens: 0,
-          densityScale: 1
-        };
-      }
-    } else if (estimate.estimatedPromptTokens > resolved.usableWindow) {
-      const full = estimateFullPromptTokens(prompt.text, wireTurns, tools);
-      if (full.total > resolved.usableWindow) {
-        const tailTrim = truncateOversizedTailTools(
-          history.turns,
-          resolved,
-          history.compaction,
-          prompt.text,
-          tools,
-          resolved.usableWindow
-        );
-        if (tailTrim.truncatedCount > 0 && tailTrim.postFull.total <= resolved.usableWindow) {
-          const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
-          const now = host.unixNowMs();
-          const nextCompaction = {
-            mode: "compact",
-            epoch: nextEpoch,
-            ...history.compaction?.summary !== void 0 ? { summary: history.compaction.summary } : {},
-            compactedTurnCount: history.compaction?.compactedTurnCount ?? 0,
-            ...history.compaction?.compactedAt !== void 0 ? { compactedAt: history.compaction.compactedAt } : {},
-            ...history.compaction?.evictedTurnCount !== void 0 ? { evictedTurnCount: history.compaction.evictedTurnCount, evictedAt: history.compaction.evictedAt } : {}
-          };
-          const nextWireTurns = buildWireTurns(tailTrim.turns, resolved, nextCompaction);
-          const nextFull = estimateFullPromptTokens(prompt.text, nextWireTurns, tools);
-          const nextHistory = {
-            ...history,
-            turns: tailTrim.turns,
-            compaction: nextCompaction,
-            occupancy: {
-              usedTokens: nextFull.total,
-              windowTokens: resolved.contextWindow,
-              compactionThresholdTokens: resolved.compactionThresholdTokens,
-              mode: "compact",
-              updatedAt: now,
-              atTurnCount: tailTrim.turns.length,
-              compactionEpoch: nextEpoch,
-              measured: false,
-              systemPromptTokens: nextFull.systemPromptTokens
-            },
-            events: [...history.events ?? []]
-          };
-          const warningEvent = allocateEvent(nextHistory, {
-            content: `Recent tool outputs exceeded the context window; shortened ${tailTrim.truncatedCount} oversized tool ${tailTrim.truncatedCount === 1 ? "output" : "outputs"} to stay within the window and continue.`,
-            systemSubtype: "warning"
-          });
-          yield* save(nextHistory);
-          history = nextHistory;
-          input.onHistoryCommit?.(nextHistory, [warningEvent]);
-          wireTurns = nextWireTurns;
-          estimate = {
-            estimatedPromptTokens: nextFull.total,
-            systemPromptTokens: nextFull.systemPromptTokens,
-            deltaTokens: 0,
-            densityScale: 1
-          };
-        } else {
-          throw new ContextWindowError(
-            `context window exceeded with no older completed turns to compact (~${full.total} > ${resolved.usableWindow})`
-          );
-        }
-      } else {
-        estimate = {
-          estimatedPromptTokens: full.total,
-          systemPromptTokens: full.systemPromptTokens,
-          deltaTokens: 0,
-          densityScale: 1
-        };
-      }
-    }
+  } else if (!groups.some((g) => g.hasUnresolvedToolCalls) && (Boolean(input.forceCompact) || resolved.contextWindow !== null && resolved.compactionThresholdTokens !== null && (estimate.estimatedPromptTokens >= resolved.compactionThresholdTokens || estimate.estimatedPromptTokens + resolved.reserveOutputTokens > resolved.contextWindow))) {
+    const out = yield* runCompactModeStep({
+      history,
+      endpoint,
+      key,
+      deadline,
+      tokensUsed,
+      round,
+      completedUsageLimit,
+      unlimitedBudgets: input.unlimitedBudgets,
+      resolved,
+      groups,
+      baseOverheadTokens,
+      promptText: prompt.text,
+      tools,
+      wireTurns,
+      estimate,
+      manual: Boolean(input.forceCompact),
+      extraInstructions: input.forceCompact?.instructions,
+      onHistoryCommit: input.onHistoryCommit,
+      onTokensSpent: input.onTokensSpent
+    });
+    history = out.history;
+    wireTurns = out.wireTurns;
+    estimate = out.estimate;
+    tokensUsed = out.tokensUsed;
   }
   const remainingRunBudget = input.unlimitedBudgets ? Number.MAX_SAFE_INTEGER : history.profile.budgets.tokens - tokensUsed;
   if (!input.unlimitedBudgets && remainingRunBudget <= 0) {
@@ -5266,7 +6958,7 @@ ${resolved.pinnedState}` }) : 0);
 function* endpointKey(endpoint) {
   return yield* resolveEndpointKey(endpoint);
 }
-function buildPreparedRequest(endpoint, profile, key, prepared, stream = false, sessionId) {
+function buildPreparedRequest(endpoint, profile, key, prepared, stream = false, sessionId, resolveImageUrl) {
   const adapter = assertChatCapableEndpoint(endpoint, profile.model);
   assertModelChatCapable(endpoint, profile.model);
   host.log(
@@ -5285,7 +6977,8 @@ function buildPreparedRequest(endpoint, profile, key, prepared, stream = false, 
     stream,
     params: profile.params,
     key,
-    ...sessionId ? { sessionId } : {}
+    ...sessionId ? { sessionId } : {},
+    ...resolveImageUrl ? { resolveImageUrl } : {}
   });
 }
 function* request(endpoint, profile, turns, key, remainingTokens, enableTools = true, stream = false) {
@@ -5391,6 +7084,8 @@ function* prepareModelRequest(state, stream) {
   assertChatCapableEndpoint(state.endpoint, state.history.profile.model);
   assertModelChatCapable(state.endpoint, state.history.profile.model);
   attachStatusLine(state, completedRound);
+  const forceCompact = state.forceCompact;
+  state.forceCompact = void 0;
   const key = yield* endpointKey(state.endpoint);
   const prepared = yield* prepareContextForRequest({
     history: state.history,
@@ -5402,6 +7097,7 @@ function* prepareModelRequest(state, stream) {
     round: state.rounds,
     completedUsageLimit: COMPLETED_USAGE_LIMIT,
     unlimitedBudgets: state.unlimitedBudgets,
+    ...forceCompact ? { forceCompact } : {},
     onHistoryCommit: (next, events) => {
       state.history = next;
       state.onHistoryCommit?.(next, events);
@@ -5414,7 +7110,25 @@ function* prepareModelRequest(state, stream) {
   if (!state.unlimitedBudgets && state.history.profile.budgets.tokens - state.tokens <= 0) {
     throw new Error("token budget exhausted");
   }
-  const opts = buildPreparedRequest(state.endpoint, state.history.profile, key, prepared, stream, state.history.id);
+  const hasImageAttachments = prepared.wireTurns.some((t) => t.role === "user" && Boolean(t.attachments?.length));
+  let resolveImageUrl;
+  if (hasImageAttachments) {
+    const vision = yield* resolveModelVision(state.endpoint, state.history.profile.model, state.allEndpoints);
+    const cache = state.imageCache ?? (state.imageCache = /* @__PURE__ */ new Map());
+    if (vision) {
+      yield* hydrateCachedImages(prepared.wireTurns, true, cache);
+    }
+    resolveImageUrl = (ref) => resolveImageUrlForWire(ref, vision, cache);
+  }
+  const opts = buildPreparedRequest(
+    state.endpoint,
+    state.history.profile,
+    key,
+    prepared,
+    stream,
+    state.history.id,
+    resolveImageUrl
+  );
   opts.timeoutMs = Math.max(1, Math.min(opts.timeoutMs, state.deadline - host.unixNowMs()));
   const scope = toolCallScope(state.history.id, state.history.run, state.rounds);
   return { opts, scope, maxOutputTokens: prepared.maxOutputTokens };
@@ -5482,11 +7196,11 @@ function* finalizeToolOutcome(state, call, value, opts) {
     `[rotterdom.executor] result=${outcome.error || typeof outcome.code === "number" && outcome.code !== 0 ? "failed" : "returned"}`
   );
   const bounded = call.name === "shell" && opts.process && !opts.domios ? yield* boundShellResult(state.history.profile, state.rounds, call.id, value) : value;
-  const raw = JSON.stringify(bounded).slice(0, TOOL_RESULT_CHARS);
+  const raw = headUnits(JSON.stringify(bounded), TOOL_RESULT_CHARS);
   const confirmedNative = opts.domios && nativeOutcome(call.name, value) === "confirmed";
-  const unconfirmed = isEffectful(call.name, state.history.profile) && (opts.effectUnconfirmed || opts.process && (opts.domios ? !confirmedNative : outcome.code !== 0 || Boolean(outcome.error)));
-  complete(state.history, call.id, raw, unconfirmed);
-  const rowMeta = opts.onRow ? opts.onRow(raw, unconfirmed) : void 0;
+  const unconfirmed2 = isEffectful(call.name, state.history.profile) && (opts.effectUnconfirmed || opts.process && (opts.domios ? !confirmedNative : outcome.code !== 0 || Boolean(outcome.error)));
+  complete(state.history, call.id, raw, unconfirmed2);
+  const rowMeta = opts.onRow ? opts.onRow(raw, unconfirmed2) : void 0;
   state.history.turns.push({
     role: "tool",
     toolCallId: call.id,
@@ -5494,7 +7208,7 @@ function* finalizeToolOutcome(state, call, value, opts) {
     ...rowMeta ? { sourceId: rowMeta.id, rowSeq: rowMeta.seq } : {}
   });
   yield* save(state.history);
-  return { raw, confirmedNative, unconfirmed };
+  return { raw, confirmedNative, unconfirmed: unconfirmed2 };
 }
 function recoverLoopHistory(history) {
   recover(history);
@@ -5530,21 +7244,63 @@ function* pauseForResult(s, callId, resultId) {
   s.history = next;
   s.boundary = ready;
 }
+var ATTACHMENT_KEYS = /* @__PURE__ */ new Set(["id", "mimeType", "data", "url", "path"]);
+function validateAttachments(raw, budget) {
+  if (raw === void 0) return [];
+  if (!Array.isArray(raw) || raw.length > MAX_IMAGE_ATTACHMENTS_PER_TURN) {
+    throw new Error("invalid inbound attachments");
+  }
+  const tokens = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("invalid inbound attachment");
+    }
+    const rec = item;
+    if (Object.keys(rec).some((k) => !ATTACHMENT_KEYS.has(k))) {
+      throw new Error("invalid inbound attachment field");
+    }
+    if (typeof rec.id !== "string" || !rec.id || rec.id.length > 2048) {
+      throw new Error("invalid inbound attachment id");
+    }
+    if (typeof rec.mimeType !== "string" || !rec.mimeType || rec.mimeType.length > 128) {
+      throw new Error("invalid inbound attachment mimeType");
+    }
+    for (const opt of ["data", "url", "path"]) {
+      if (rec[opt] !== void 0 && typeof rec[opt] !== "string") {
+        throw new Error(`invalid inbound attachment ${opt}`);
+      }
+    }
+    let dataHash = "";
+    if (typeof rec.data === "string" && rec.data.length > 0) {
+      budget.attachmentBytes += rec.data.length;
+      if (budget.attachmentBytes > MAX_INBOUND_ATTACHMENT_BYTES) {
+        throw new Error("inbound attachment budget exceeded");
+      }
+      dataHash = host.sha256(rec.data);
+    }
+    tokens.push(`${rec.id}|${rec.mimeType}|${typeof rec.path === "string" ? rec.path : ""}|${typeof rec.url === "string" ? rec.url : ""}|${dataHash}`);
+  }
+  return tokens;
+}
 function hashes(claims) {
   if (!Array.isArray(claims) || claims.length > 32 || claims.length > 0 && !host.sha256) throw new Error("invalid inbound batch");
   const values = /* @__PURE__ */ new Map();
   let bytes = 0;
+  const budget = { attachmentBytes: 0 };
   for (const claim2 of claims) {
-    if (!claim2 || Object.keys(claim2).some((key) => key !== "sendId" && key !== "text") || typeof claim2.sendId !== "string" || !claim2.sendId || claim2.sendId.length > 256 || typeof claim2.text !== "string" || !claim2.text || claim2.text.length > 32768 || values.has(claim2.sendId)) throw new Error("invalid inbound claim");
-    bytes += unescape(encodeURIComponent(claim2.text)).length;
+    if (!claim2 || Object.keys(claim2).some((key) => key !== "sendId" && key !== "text" && key !== "attachments") || typeof claim2.sendId !== "string" || !claim2.sendId || claim2.sendId.length > 256 || typeof claim2.text !== "string" || claim2.text.length > 32768 || values.has(claim2.sendId)) throw new Error("invalid inbound claim");
+    const attTokens = validateAttachments(claim2.attachments, budget);
+    if (!claim2.text && attTokens.length === 0) throw new Error("invalid inbound claim");
+    bytes += utf8Length(claim2.text);
     if (bytes > 32 * 1024) throw new Error("inbound batch exceeds limit");
-    const hash = host.sha256(claim2.text);
+    const hashInput = attTokens.length ? `${claim2.text}\0att:${attTokens.join("\0")}` : claim2.text;
+    const hash = host.sha256(hashInput);
     if (!/^[a-f0-9]{64}$/i.test(hash)) throw new Error("claim identity unavailable");
     values.set(claim2.sendId, hash);
   }
   return values;
 }
-function* consumeInboundBoundary(s, request2) {
+function* consumeInboundBoundary(s, request2, prepareTurns) {
   const sendIds = Array.isArray(request2?.claims) ? request2.claims.map((claim2) => claim2?.sendId).filter((id) => typeof id === "string") : [];
   const ready = inboundBoundary(s);
   const identity = { ...request2, sessionId: s.history.id };
@@ -5569,9 +7325,27 @@ function* consumeInboundBoundary(s, request2) {
   const accepted = receipt(ready, sendIds, sendIds.length ? "consumed" : "released");
   const nextInbound = { ...inbound, ready: void 0, claims: { ...inbound.claims }, receipts: { ...inbound.receipts, [ready.boundaryId]: accepted } };
   for (const [id, hash] of digests) Object.defineProperty(nextInbound.claims, id, { value: { hash, boundaryId: ready.boundaryId }, enumerable: true, writable: true, configurable: true });
+  const nextRun = ready.kind === "idle" ? ready.run : s.history.run;
   let nextRowSeq = s.history.nextRow ?? 0;
-  const appendedTurns = request2.claims.map((claim2) => ({ role: "user", content: claim2.text, sourceId: claim2.sendId, rowSeq: nextRowSeq++ }));
-  const next = { ...s.history, run: ready.kind === "idle" ? ready.run : s.history.run, nextRow: nextRowSeq, turns: [...s.history.turns, ...appendedTurns], inbound: nextInbound };
+  let appendedTurns;
+  let appendedEvents = [];
+  if (prepareTurns) {
+    const built = yield* prepareTurns(request2.claims, nextRowSeq, nextRun);
+    appendedTurns = built.turns;
+    appendedEvents = built.events;
+    nextRowSeq = built.nextRowSeq;
+  } else {
+    appendedTurns = request2.claims.map((claim2) => ({ role: "user", content: claim2.text, sourceId: claim2.sendId, rowSeq: nextRowSeq++ }));
+  }
+  const next = {
+    ...s.history,
+    run: nextRun,
+    nextRow: nextRowSeq,
+    turns: [...s.history.turns, ...appendedTurns],
+    inbound: nextInbound,
+    ...s.history.events ? { events: [...s.history.events] } : {}
+  };
+  for (const event of appendedEvents) appendPersistedEvent(next, event);
   try {
     yield* save(next);
   } catch {
@@ -5589,10 +7363,13 @@ function* consumeInboundBoundary(s, request2) {
   return accepted;
 }
 function* inboundBoundaryStatus(s, boundaryId) {
-  const persisted = yield* load(s.history.id);
+  const peeked = yield* peek(s.history.id);
+  const persisted = peeked?.history;
   const held = persisted?.inbound && own(persisted.inbound.receipts, boundaryId);
   if (held) {
     if (s.frozen?.boundaryId === boundaryId && sameIdentity(s.frozen, held)) {
+      if (held.state === "consumed" && held.sendIds.some((id) => !persisted.turns.some((turn) => turn.role === "user" && turn.sourceId === id))) return s.frozen;
+      peeked.adopt();
       s.history = persisted;
       s.frozen = void 0;
       s.boundary = void 0;
@@ -5612,6 +7389,10 @@ function* inboundBoundaryStatus(s, boundaryId) {
 }
 
 // rotterdom/src/harness.ts
+var REJECTION_BODY_CHARS = 4096;
+var PREVIEW_EVERY_POLL_CHARS = 4096;
+var PREVIEW_GROWTH = 1.125;
+var PREVIEW_MS_PER_CHAR = 1 / 32;
 var sessions = /* @__PURE__ */ new Map();
 function makeEditFileDiff(path, pairs, isAdd = false) {
   const hunks = [];
@@ -5643,7 +7424,7 @@ function makeEditFileDiff(path, pairs, isAdd = false) {
 function toolPresentation(name, input) {
   const obj = input && typeof input === "object" && !Array.isArray(input) ? input : null;
   if (name === "shell") {
-    const desc = typeof obj?.description === "string" && obj.description.trim() ? obj.description.trim() : typeof obj?.command === "string" && obj.command.trim() ? obj.command.trim().slice(0, 120) : void 0;
+    const desc = typeof obj?.description === "string" && obj.description.trim() ? obj.description.trim() : typeof obj?.command === "string" && obj.command.trim() ? headUnits(obj.command.trim(), 120) : void 0;
     return { toolKind: "command", ...desc ? { toolDescription: desc, toolTitle: desc } : {} };
   }
   const path = typeof obj?.path === "string" && obj.path.trim() ? obj.path.trim() : void 0;
@@ -5726,7 +7507,7 @@ function liveOutput(s, pending, polled, clear = false) {
   if (!chunk && !clear) return;
   const before = pending.live ?? "";
   const grown = chunk.startsWith(before) ? chunk : before + chunk;
-  pending.live = grown.length > LIVE_OUTPUT_CHARS ? grown.slice(-LIVE_OUTPUT_CHARS) : grown;
+  pending.live = grown.length > LIVE_OUTPUT_CHARS ? tailUnits(grown, LIVE_OUTPUT_CHARS) : grown;
   if (pending.live === before && !clear) return;
   for (let i = s.rows.length - 1; i >= 0; i--) {
     const entry = s.rows[i];
@@ -5739,14 +7520,44 @@ function liveOutput(s, pending, polled, clear = false) {
   }
 }
 var MAX_IN_MEMORY_ROWS = 2e3;
+function noteCommitted(s, stamps) {
+  for (const [target, tx] of stamps) {
+    const entry = target;
+    if (entry.role === void 0) {
+      if (entry.id !== void 0) s.rowTx.set(entry.id, tx);
+      continue;
+    }
+    if (entry.sourceId !== void 0) s.rowTx.set(entry.sourceId, tx);
+    for (const call of entry.toolCalls ?? []) if (call.sourceId !== void 0) s.rowTx.set(call.sourceId, tx);
+  }
+}
 function trimRowsInMemory(s) {
   if (s.rows.length <= MAX_IN_MEMORY_ROWS) return;
   const drop = s.rows.length - MAX_IN_MEMORY_ROWS;
+  let dropped;
+  for (let i = 0; i < drop; i++) {
+    const tx = s.rowTx.get(s.rows[i].id);
+    s.rowTx.delete(s.rows[i].id);
+    if (tx !== void 0) dropped = Math.max(dropped ?? 0, tx);
+  }
   s.rows.splice(0, drop);
   s.revisions.splice(0, drop);
   if (s.request?.row !== void 0) {
     s.request.row = s.request.row >= drop ? s.request.row - drop : void 0;
   }
+  if (s.request?.thinkingRow !== void 0) {
+    s.request.thinkingRow = s.request.thinkingRow >= drop ? s.request.thinkingRow - drop : void 0;
+  }
+  if (dropped === void 0) return;
+  let floor = dropped + 1;
+  for (const entry of s.rows) {
+    const tx = s.rowTx.get(entry.id);
+    if (tx !== void 0) {
+      floor = tx > dropped ? tx : dropped + 1;
+      break;
+    }
+  }
+  s.pageFloor = Math.max(s.pageFloor ?? 0, floor);
 }
 function addRow(s, type, content, extra = {}) {
   const seq = extra.seq ?? (s.history.nextRow ?? 0);
@@ -5794,60 +7605,131 @@ function emitWarningEvent(s, content) {
     systemSubtype: event.systemSubtype
   });
 }
-function restoredRows(s) {
-  const items = [];
-  let maxSeq = (s.history.nextRow ?? 0) - 1;
-  const events = s.history.events ?? [];
-  for (const turn of s.history.turns) {
-    if (turn.rowSeq !== void 0 && turn.rowSeq > maxSeq) maxSeq = turn.rowSeq;
+function toRowAttachments(refs) {
+  if (!refs?.length) return void 0;
+  return refs.map((ref) => ({
+    id: ref.id,
+    mimeType: ref.mimeType,
+    ...ref.path ? { path: ref.path } : {},
+    ...ref.url ? { url: ref.url } : {}
+  }));
+}
+function emitRecordRows(records, maxSeqStart, emit) {
+  let maxSeq = maxSeqStart;
+  for (const record of records) {
+    const seq = record.event ? record.event.seq : record.turn.rowSeq;
+    if (seq !== void 0 && seq > maxSeq) maxSeq = seq;
   }
-  for (const event of events) {
-    if (event.seq > maxSeq) maxSeq = event.seq;
-  }
-  for (let i = 0; i < s.history.turns.length; i++) {
-    const turn = s.history.turns[i];
-    const seq = turn.rowSeq !== void 0 ? turn.rowSeq : ++maxSeq;
-    items.push({ kind: "turn", seq, order: i, turn });
-  }
-  for (let j = 0; j < events.length; j++) {
-    const event = events[j];
-    items.push({ kind: "event", seq: event.seq, order: s.history.turns.length + j, event });
-  }
+  const items = records.map((record, order) => ({
+    record,
+    order,
+    seq: record.event ? record.event.seq : record.turn.rowSeq !== void 0 ? record.turn.rowSeq : ++maxSeq
+  }));
   items.sort((a, b) => a.seq - b.seq || a.order - b.order);
-  for (const item of items) {
-    if (item.kind === "event") {
-      const event = item.event;
-      addRow(s, event.type, event.content, {
+  for (const { record, seq } of items) {
+    if (record.event) {
+      const event = record.event;
+      emit(event.type, event.content, {
         id: event.id,
-        seq: event.seq,
+        seq,
         systemSubtype: event.systemSubtype,
         ...event.timelineMarker ? { timelineMarker: event.timelineMarker } : {}
-      });
+      }, record, 0);
       continue;
     }
-    const turn = item.turn;
+    const turn = record.turn;
     if (turn.synthetic) continue;
-    const replyId = row(s, turn.role === "tool" ? "tool_result" : turn.role, turn.content, {
-      id: turn.sourceId ?? `${s.history.id}-${s.rows.length}`,
-      seq: item.seq,
+    const rowAttachments = turn.role === "user" ? toRowAttachments(turn.attachments) : void 0;
+    const replyId = emit(turn.role === "tool" ? "tool_result" : turn.role, turn.content, {
+      ...turn.sourceId !== void 0 ? { id: turn.sourceId } : {},
+      seq,
       toolId: turn.toolCallId,
-      ...turn.role === "tool" ? { toolResult: turn.content } : {}
-    });
-    for (const c of turn.toolCalls || []) {
-      const parsedInput = JSON.parse(c.arguments);
-      row(s, "tool_call", c.arguments, {
-        id: c.sourceId ?? `${s.history.id}-${s.rows.length}`,
-        seq: item.seq,
+      ...turn.role === "tool" ? { toolResult: turn.content } : {},
+      ...rowAttachments ? { attachments: rowAttachments } : {}
+    }, record, 0);
+    (turn.toolCalls || []).forEach((c, i) => {
+      let parsedInput;
+      try {
+        parsedInput = JSON.parse(c.arguments);
+      } catch {
+        parsedInput = void 0;
+      }
+      emit("tool_call", c.arguments, {
+        ...c.sourceId !== void 0 ? { id: c.sourceId } : {},
+        seq,
         toolId: c.id,
         toolName: c.name,
         toolArgs: c.arguments,
         toolInput: parsedInput,
         ...toolPresentation(c.name, parsedInput),
         replyId
-      });
-    }
+      }, record, i + 1);
+    });
   }
+  return maxSeq;
+}
+function stableRowId(sessionId, record, index, seq) {
+  const tx = (record.turn ?? record.event).tx;
+  return tx !== void 0 ? `${sessionId}-tx${tx}-${index}` : `${sessionId}-s${seq ?? 0}-${index}`;
+}
+function recordTimes(records) {
+  const times = /* @__PURE__ */ new Map();
+  let next = host.unixNowMs();
+  for (let i = records.length - 1; i >= 0; i--) {
+    const at = records[i].at;
+    if (at !== void 0 && at <= next) next = at;
+    times.set(records[i], new Date(next).toISOString());
+  }
+  return times;
+}
+function restoredRows(s, records) {
+  const seen = /* @__PURE__ */ new Set();
+  const times = recordTimes(records);
+  const maxSeq = emitRecordRows(records, (s.history.nextRow ?? 0) - 1, (type, content, extra, record, index) => {
+    const id = extra.id ?? stableRowId(s.history.id, record, index, extra.seq);
+    if (seen.has(id)) return id;
+    seen.add(id);
+    row(s, type, content, { ...extra, id, timestamp: times.get(record) });
+    const source = record.turn ?? record.event;
+    if (source.tx !== void 0) s.rowTx.set(id, source.tx);
+    else if (record.turn) {
+      if (index === 0) record.turn.sourceId = id;
+      else record.turn.toolCalls[index - 1].sourceId = id;
+    }
+    return id;
+  });
+  const oldest = records.length ? (records[0].turn ?? records[0].event).tx : void 0;
+  if (oldest !== void 0) s.pageFloor = oldest;
   s.history.nextRow = Math.max(s.history.nextRow ?? 0, maxSeq + 1);
+}
+var PAGE_CURSOR = /^([0-9]{1,15})\.([A-Za-z0-9-]{1,64})$/;
+function* historyPage(id, cursor, limit) {
+  const s = session(id);
+  const max = typeof limit === "number" && Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : 50;
+  let before;
+  let gen;
+  if (cursor === null || cursor === void 0) before = s.pageFloor;
+  else {
+    const parsed = typeof cursor === "string" ? PAGE_CURSOR.exec(cursor) : null;
+    if (!parsed) throw new Error("invalid cursor");
+    before = Number(parsed[1]);
+    gen = parsed[2];
+  }
+  if (before === void 0 || gen === void 0 && before <= 0) return { messages: [], cursor: null };
+  const page = yield* readTranscriptPage(id, before, max, gen);
+  const messages = [];
+  const seen = /* @__PURE__ */ new Set();
+  const times = recordTimes(page.records);
+  emitRecordRows(page.records, -1, (type, content, extra, record, index) => {
+    const { seq, ...rest } = extra;
+    const rowId = rest.id ?? stableRowId(s.history.id, record, index, seq);
+    if (!seen.has(rowId)) {
+      seen.add(rowId);
+      messages.push({ ...rest, id: rowId, type, content, timestamp: times.get(record) });
+    }
+    return rowId;
+  });
+  return { messages, cursor: page.cursor === null ? null : `${page.cursor}.${page.gen}` };
 }
 function session(id) {
   const s = sessions.get(id);
@@ -5858,7 +7740,8 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
   if (sessions.has(id)) throw new Error("session already open");
   assertChatCapableEndpoint(endpoint, profile.model);
   assertModelChatCapable(endpoint, profile.model);
-  const old = resume ? yield* load(id) : null;
+  const loaded = resume ? yield* loadSession(id) : null;
+  const old = loaded?.history ?? null;
   if (resume === true && !old) throw new Error("persisted session not found");
   if (old && (old.profile.id !== profile.id || old.profile.root !== profile.root)) {
     throw new Error("resume profile or root changed");
@@ -5935,9 +7818,11 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
   const s = {
     history,
     allEndpoints,
+    imageCache: /* @__PURE__ */ new Map(),
     rows: [],
     revisions: [],
     revision: 0,
+    rowTx: /* @__PURE__ */ new Map(),
     endpoint,
     contextWindow,
     deadline: 0,
@@ -5952,7 +7837,7 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
       emitCommittedEvents(s, events);
     }
   };
-  restoredRows(s);
+  restoredRows(s, loaded?.records ?? []);
   if (ownTab && history.inbound?.ready) {
     const ready = { ...history.inbound.ready, bindingNonce: ownTab.bindingNonce };
     history.inbound.ready = ready;
@@ -5964,6 +7849,8 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
     s.tokens = saved.tokens;
     s.deadline = saved.deadline;
   }
+  loaded?.adopt();
+  observeCommits(id, (stamps) => noteCommitted(s, stamps));
   yield* save(history);
   sessions.set(id, s);
   return id;
@@ -5985,6 +7872,13 @@ function abandonProvisional(s, provisional) {
   }
 }
 function* stop(s, reason, systemRow = false) {
+  if (s.request) {
+    try {
+      partial(s, s.request, true);
+    } catch (error) {
+      host.log("debug", `[rotterdom.stream] final render failed: ${String(error)}`);
+    }
+  }
   abandonProvisional(s, s.request?.provisional);
   yield* cancel(s);
   recoverLoopHistory(s.history);
@@ -6002,30 +7896,63 @@ var StreamInterrupted = class extends Error {
     this.classification = classification;
   }
 };
-function partial(s, current) {
+function textDue(shown, len, now, final) {
+  if (len === shown.len) return false;
+  return final || len <= PREVIEW_EVERY_POLL_CHARS || len >= shown.len * PREVIEW_GROWTH || now - shown.at >= len * PREVIEW_MS_PER_CHAR;
+}
+function partial(s, current, final = false) {
+  var _a;
   if (current.firstTokenAt === void 0 && (current.stream.reasoning || current.stream.content || current.stream.inflightCalls().length > 0)) {
     current.firstTokenAt = host.unixNowMs();
   }
-  const reasoning = current.stream.reasoning.trim();
-  if (reasoning && current.thinkingRow === void 0 && current.row === void 0) {
-    addRow(s, "thinking", reasoning);
-    current.thinkingRow = s.rows.length - 1;
-  } else if (reasoning && current.thinkingRow !== void 0 && s.rows[current.thinkingRow]?.content !== reasoning) {
-    s.rows[current.thinkingRow].content = reasoning;
-    s.revisions[current.thinkingRow] = ++s.revision;
+  const now = host.unixNowMs();
+  const shown = current.shown ?? (current.shown = { reasoning: { len: 0, at: now }, content: { len: 0, at: now } });
+  const reasoning = current.stream.reasoning;
+  if (reasoning.length !== shown.reasoning.len) {
+    if (current.thinkingRow === void 0) {
+      if (current.row === void 0 && /\S/.test(reasoning)) {
+        addRow(s, "thinking", reasoning.trim());
+        current.thinkingRow = s.rows.length - 1;
+        shown.reasoning = { len: reasoning.length, at: now };
+      }
+    } else if (textDue(shown.reasoning, reasoning.length, now, final)) {
+      const text = reasoning.trim();
+      const at = current.thinkingRow;
+      if (s.rows[at] && s.rows[at].content !== text) {
+        s.rows[at].content = text;
+        s.revisions[at] = ++s.revision;
+      }
+      shown.reasoning = { len: reasoning.length, at: now };
+    }
   }
-  if (current.stream.content && current.row === void 0) {
-    const meta = addRow(s, "assistant", current.stream.content);
+  const content = current.stream.content;
+  if (content && current.row === void 0) {
+    const meta = addRow(s, "assistant", content);
     current.row = s.rows.length - 1;
     current.rowSeq = meta.seq;
-  } else if (current.row !== void 0 && s.rows[current.row].content !== current.stream.content) {
-    s.rows[current.row].content = current.stream.content;
-    s.revisions[current.row] = ++s.revision;
+    shown.content = { len: content.length, at: now };
+  } else if (current.row !== void 0 && textDue(shown.content, content.length, now, final)) {
+    if (s.rows[current.row].content !== content) {
+      s.rows[current.row].content = content;
+      s.revisions[current.row] = ++s.revision;
+    }
+    shown.content = { len: content.length, at: now };
   }
   for (const part of current.stream.inflightCalls()) {
-    const input = partialJsonObject(part.args);
-    const fields = { toolName: part.name, toolArgs: part.args, ...input ? { toolInput: input, ...toolPresentation(part.name, input) } : {} };
     const rowId = current.provisional?.[part.index];
+    const previews = current.presented ?? (current.presented = {});
+    const preview = previews[_a = part.index] ?? (previews[_a] = { len: -1, scan: newPartialJsonScan(), shownLen: 0, shownAt: now });
+    if (rowId && part.args.length === preview.shownLen) continue;
+    if (part.args.length !== preview.len) {
+      preview.len = part.args.length;
+      scanPartialJson(preview.scan, part.args);
+    }
+    const due = !rowId || final || preview.len <= PREVIEW_EVERY_POLL_CHARS || preview.len >= preview.shownLen * PREVIEW_GROWTH || now - preview.shownAt >= preview.len * PREVIEW_MS_PER_CHAR;
+    if (!due) continue;
+    preview.shownLen = preview.len;
+    preview.shownAt = now;
+    const input = partialJsonObject(part.args, preview.scan);
+    const fields = { toolName: part.name, toolArgs: part.args, ...input ? { toolInput: input, ...toolPresentation(part.name, input) } : {} };
     if (!rowId) {
       const meta = addRow(s, "tool_call", part.args, { toolId: part.id || `rotterdom_pending_${part.index}`, ...fields, toolStatus: "running" });
       (current.provisional ?? (current.provisional = {}))[part.index] = meta.id;
@@ -6038,19 +7965,139 @@ function partial(s, current) {
     }
   }
 }
-function* startRequest(s) {
-  const { opts, scope, maxOutputTokens } = yield* prepareModelRequest(s, true);
+function* startRequest(s, repair = false) {
+  const prepared = yield* prepareModelRequest(s, true);
+  const { scope, maxOutputTokens } = prepared;
+  const opts = repair ? { ...prepared.opts, body: repairJsonBody(prepared.opts.body) } : prepared.opts;
   const job = yield* ioValue({ op: "fetchStreamStart", options: opts });
   if (!job.jobId) throw new Error(job.error || "request start failed");
-  s.request = { job: job.jobId, stream: new CompletionStream(scope), scope, maxOutputTokens, startedAt: host.unixNowMs() };
+  s.request = {
+    job: job.jobId,
+    stream: new CompletionStream(scope),
+    scope,
+    maxOutputTokens,
+    startedAt: host.unixNowMs(),
+    ...repair ? { repaired: true } : {}
+  };
 }
-function* send(id, text) {
+function* compact(id, instructions) {
+  const s = session(id);
+  if (s.frozen) throw new Error("session has an unresolved inbound boundary");
+  const normalizedInstructions = typeof instructions === "string" && instructions.trim() ? instructions.trim() : void 0;
+  if (!s.done || s.boundary) {
+    s.forceCompact = normalizedInstructions ? { instructions: normalizedInstructions } : {};
+    const currentTokens = s.history.occupancy?.usedTokens;
+    return {
+      sessionId: id,
+      compacted: false,
+      ...typeof currentTokens === "number" && Number.isFinite(currentTokens) ? { summaryTokens: Math.max(0, Math.round(currentTokens)) } : {}
+    };
+  }
+  assertChatCapableEndpoint(s.endpoint, s.history.profile.model);
+  assertModelChatCapable(s.endpoint, s.history.profile.model);
+  const key = yield* endpointKey(s.endpoint);
+  const result = yield* compactContextNow({
+    history: s.history,
+    endpoint: s.endpoint,
+    key,
+    contextWindow: s.contextWindow,
+    deadline: host.unixNowMs() + s.history.profile.budgets.deadlineMs,
+    tokensUsed: s.tokens,
+    round: Math.max(1, s.rounds),
+    completedUsageLimit: COMPLETED_USAGE_LIMIT,
+    unlimitedBudgets: true,
+    ...normalizedInstructions ? { instructions: normalizedInstructions } : {},
+    onHistoryCommit: (next, events) => {
+      s.history = next;
+      emitCommittedEvents(s, events);
+    },
+    onTokensSpent: (spent) => {
+      s.tokens += spent;
+    }
+  });
+  return {
+    sessionId: id,
+    compacted: result.compacted,
+    ...Number.isFinite(result.usedTokens) ? { summaryTokens: Math.max(0, Math.round(result.usedTokens)) } : {}
+  };
+}
+function* prepareUserTurnInput(s, text, rawAttachments, run) {
+  const validAttachments = rawAttachments.filter((att) => att && typeof att === "object");
+  const nonImagePaths = validAttachments.filter((att) => !isImageAttachment(att) && typeof att.path === "string" && att.path.trim()).map((att) => att.path.trim()).filter((p) => !text.includes(p));
+  const baseText = nonImagePaths.length ? text ? `${text}
+${nonImagePaths.map((p) => `[file: ${p}]`).join("\n")}` : nonImagePaths.map((p) => `[file: ${p}]`).join("\n") : text;
+  const imageAttachments = validAttachments.filter((att) => isImageAttachment(att));
+  if (imageAttachments.length === 0) {
+    return { turnText: baseText };
+  }
+  const vision = yield* resolveModelVision(s.endpoint, s.history.profile.model, s.allEndpoints);
+  const prepared = yield* prepareIncomingImages({
+    profile: s.history.profile,
+    sessionId: s.history.id,
+    run,
+    attachments: imageAttachments,
+    vision,
+    imageCache: s.imageCache
+  });
+  if (vision) {
+    return {
+      turnText: baseText,
+      ...prepared.refs.length ? { turnAttachments: prepared.refs } : {}
+    };
+  }
+  if (prepared.refs.length > 0) {
+    const missingPlaceholders = prepared.refs.filter((ref) => !ref.path || !baseText.includes(ref.path)).map(formatImagePlaceholder);
+    const turnText = missingPlaceholders.length ? baseText ? `${baseText}
+${missingPlaceholders.join("\n")}` : missingPlaceholders.join("\n") : baseText;
+    const savedList = prepared.savedPaths.length ? prepared.savedPaths.join(", ") : prepared.refs.map((r) => r.path || r.id).join(", ");
+    return {
+      turnText,
+      noticeText: `this model cannot see images; saved as ${savedList}`
+    };
+  }
+  return { turnText: baseText };
+}
+function* send(id, textOrInput, attachmentsArg) {
   const s = session(id);
   if (!s.done || s.boundary || s.frozen) throw new Error("session is busy");
-  if (!text || text.length > 32768) throw new Error("invalid message size");
+  const text = typeof textOrInput === "string" ? textOrInput : typeof textOrInput?.text === "string" ? textOrInput.text : "";
+  const rawAttachments = Array.isArray(attachmentsArg) ? attachmentsArg : typeof textOrInput === "object" && textOrInput !== null && Array.isArray(textOrInput.attachments) ? textOrInput.attachments : [];
+  const validAttachments = rawAttachments.filter((att) => att && typeof att === "object");
+  if (!text && validAttachments.length === 0 || text.length > 32768) {
+    throw new Error("invalid message size");
+  }
+  const compactMatch = validAttachments.length === 0 ? /^\/compact(?:\s+([\s\S]+))?$/i.exec(text.trim()) : null;
+  if (compactMatch) {
+    try {
+      const res = yield* compact(id, compactMatch[1]?.trim() || void 0);
+      if (!res.compacted) {
+        emitWarningEvent(s, "Nothing older to compact yet.");
+        yield* save(s.history);
+      }
+    } catch (e) {
+      yield* stop(s, e instanceof Error ? e.message : String(e), true);
+    }
+    return;
+  }
   s.history.run++;
-  const meta = addRow(s, "user", text);
-  s.history.turns.push({ role: "user", content: text, sourceId: meta.id, rowSeq: meta.seq });
+  const { turnText, turnAttachments, noticeText } = yield* prepareUserTurnInput(
+    s,
+    text,
+    rawAttachments,
+    s.history.run
+  );
+  const rowAttachments = toRowAttachments(turnAttachments);
+  const meta = addRow(s, "user", turnText, rowAttachments ? { attachments: rowAttachments } : {});
+  s.history.turns.push({
+    role: "user",
+    content: turnText,
+    ...turnAttachments ? { attachments: turnAttachments } : {},
+    sourceId: meta.id,
+    rowSeq: meta.seq
+  });
+  if (noticeText) {
+    emitWarningEvent(s, noticeText);
+  }
   s.deadline = host.unixNowMs() + s.history.profile.budgets.deadlineMs;
   s.candidate = void 0;
   s.rounds = 0;
@@ -6072,10 +8119,10 @@ function* recordResult(s, call, value, domios = false, effectUnconfirmed = false
     domios,
     effectUnconfirmed,
     process,
-    onRow: (raw, unconfirmed) => {
+    onRow: (raw, unconfirmed2) => {
       const displayResult = call.name === "shell" ? formatShellDisplayResult(value, raw) : raw;
       const actuallyInterrupted = Boolean(
-        effectUnconfirmed || domios && unconfirmed || process && typeof observed.code !== "number"
+        effectUnconfirmed || domios && unconfirmed2 || process && typeof observed.code !== "number"
       );
       const isError = Boolean(observed.error || actuallyInterrupted || typeof observed.code === "number" && observed.code !== 0);
       const finalStatus = actuallyInterrupted ? "unknown" : isError ? "failed" : "completed";
@@ -6120,14 +8167,33 @@ function* pump(id) {
       const current = s.request;
       const pollResult = yield* ioValue({ op: "fetchStreamPoll", job: current.job });
       if (pollResult.status && (pollResult.status < 200 || pollResult.status >= 300)) {
-        throw new StreamInterrupted(`http_${pollResult.status}`);
+        const rejected = current.rejected ?? (current.rejected = { status: pollResult.status, body: "" });
+        rejected.body = headUnits(rejected.body + (pollResult.chunks ?? []).join(""), REJECTION_BODY_CHARS);
+        if (!pollResult.done && !pollResult.error && rejected.body.length < REJECTION_BODY_CHARS) return;
+        const malformed = malformedBodyRejection(rejected.status, rejected.body);
+        host.log("debug", `[rotterdom.stream] http_${rejected.status}${malformed ? " malformed_request" : ""}`);
+        if (malformed && !current.repaired) {
+          yield* ioValue({ op: "fetchStreamClose", job: current.job });
+          s.request = void 0;
+          abandonProvisional(s, current.provisional);
+          emitWarningEvent(
+            s,
+            `The model server could not parse the request (HTTP ${rejected.status}); retrying once with its text repaired.`
+          );
+          yield* startRequest(s, true);
+          return;
+        }
+        throw new StreamInterrupted(
+          `http_${rejected.status}`,
+          malformed ? `The model server could not parse the request (HTTP ${rejected.status}), even after one retry with its text repaired.` : void 0
+        );
       }
       try {
         for (const chunk of pollResult.chunks || []) current.stream.push(chunk);
       } catch {
         throw new StreamInterrupted("invalid_sse");
       } finally {
-        partial(s, current);
+        partial(s, current, Boolean(pollResult.done || pollResult.error));
       }
       if (pollResult.error) {
         throw new StreamInterrupted(
@@ -6373,6 +8439,30 @@ function* pump(id) {
       if (!reuse) abandonProvisional(s, provisional);
       yield* save(s.history);
       if (!s.calls.length) {
+        if (s.forceCompact) {
+          const queued = s.forceCompact;
+          s.forceCompact = void 0;
+          const key = yield* endpointKey(s.endpoint);
+          yield* compactContextNow({
+            history: s.history,
+            endpoint: s.endpoint,
+            key,
+            contextWindow: s.contextWindow,
+            deadline: s.deadline,
+            tokensUsed: s.tokens,
+            round: Math.max(1, s.rounds),
+            completedUsageLimit: COMPLETED_USAGE_LIMIT,
+            unlimitedBudgets: true,
+            ...queued.instructions ? { instructions: queued.instructions } : {},
+            onHistoryCommit: (next, events) => {
+              s.history = next;
+              emitCommittedEvents(s, events);
+            },
+            onTokensSpent: (spent) => {
+              s.tokens += spent;
+            }
+          });
+        }
         s.done = true;
         return;
       }
@@ -6540,25 +8630,71 @@ function inboundBoundary2(id) {
   return inboundBoundary(session(id));
 }
 function publishConsumed(s, receipt2) {
-  if (receipt2.state !== "consumed") return;
+  if (receipt2.state !== "consumed") return receipt2;
+  const pending = [];
   for (const id of receipt2.sendIds) {
     if (s.rows.some((entry) => entry.id === id)) continue;
     const turn = s.history.turns.find((t) => t.role === "user" && t.sourceId === id);
-    if (!turn) throw new Error("persisted consumed source row unavailable");
-    row(s, "user", turn.content, { id, ...turn.rowSeq !== void 0 ? { seq: turn.rowSeq } : {} });
+    if (!turn) {
+      host.log("warn", `[rotterdom.inbound] receipt ${receipt2.boundaryId} has no persisted user turn for ${id}`);
+      return { ...receipt2, state: "unknown" };
+    }
+    pending.push(turn);
   }
+  let minSeq;
+  for (const turn of pending) {
+    const id = turn.sourceId;
+    if (turn.rowSeq !== void 0) {
+      minSeq = minSeq === void 0 ? turn.rowSeq : Math.min(minSeq, turn.rowSeq);
+    }
+    const rowAttachments = toRowAttachments(turn.attachments);
+    row(s, "user", turn.content, {
+      id,
+      ...turn.rowSeq !== void 0 ? { seq: turn.rowSeq } : {},
+      ...rowAttachments ? { attachments: rowAttachments } : {}
+    });
+  }
+  if (minSeq !== void 0 && s.history.events?.length) {
+    const recentEvents = s.history.events.filter((e) => e.seq >= minSeq);
+    if (recentEvents.length) emitCommittedEvents(s, recentEvents);
+  }
+  return receipt2;
 }
 function* consumeInboundBoundary2(id, request2) {
   const s = session(id);
-  const receipt2 = yield* consumeInboundBoundary(s, request2);
-  publishConsumed(s, receipt2);
-  return receipt2;
+  const receipt2 = yield* consumeInboundBoundary(s, request2, function* (claims, startSeq, run) {
+    let seq = startSeq;
+    const turns = [];
+    const events = [];
+    for (const claim2 of claims) {
+      const prepared = yield* prepareUserTurnInput(s, claim2.text, claim2.attachments ?? [], run);
+      const turnSeq = seq++;
+      turns.push({
+        role: "user",
+        content: prepared.turnText,
+        ...prepared.turnAttachments ? { attachments: prepared.turnAttachments } : {},
+        sourceId: claim2.sendId,
+        rowSeq: turnSeq
+      });
+      if (prepared.noticeText) {
+        const noticeSeq = seq++;
+        events.push({
+          id: `row_${s.history.id}_${noticeSeq}`,
+          type: "system",
+          content: prepared.noticeText,
+          systemSubtype: "warning",
+          seq: noticeSeq
+        });
+      }
+    }
+    return { turns, events, nextRowSeq: seq };
+  });
+  return publishConsumed(s, receipt2);
 }
 function* inboundBoundaryStatus2(id, boundaryId) {
   const s = session(id);
   const receipt2 = yield* inboundBoundaryStatus(s, boundaryId);
-  publishConsumed(s, receipt2);
-  return receipt2;
+  return publishConsumed(s, receipt2);
 }
 function* setSessionPrompt(id, promptSettings) {
   const s = session(id);
@@ -6907,7 +9043,7 @@ function* listModelGroupUsage(endpoints) {
 }
 
 // rotterdom/src/profileCommands.ts
-var byteLength5 = (text) => unescape(encodeURIComponent(text)).length;
+var byteLength5 = utf8Length;
 function applyRevisionPatch(base, stored) {
   const p = stored.patch;
   return {
@@ -7212,8 +9348,10 @@ var plugin_default = defineProviderIo({
     };
   },
   sendMessage: send,
+  compactSession: compact,
   pump,
   poll,
+  historyPage,
   cancelTurn,
   closeSession: close,
   sessionInfo: info,
@@ -7297,8 +9435,14 @@ var plugin_default = defineProviderIo({
       digestCallSignature,
       recover,
       decodeHistoryLog,
+      decodeTranscript,
       encodeHistoryLog: (history) => encodeHistoryLog(history).text,
       HISTORY_VERSION,
+      HISTORY_SEGMENT_BYTES,
+      HISTORY_REWRITE_SEGMENT_BYTES,
+      HISTORY_CONTEXT_LOAD_BYTES,
+      HISTORY_FIRST_PAGE_ROWS,
+      partialJsonObject,
       LEDGER_RECENT_LIMIT,
       CALL_FINGERPRINT_LIMIT,
       DEFAULT_MAX_OUTPUT_TOKENS,
@@ -7317,7 +9461,12 @@ var plugin_default = defineProviderIo({
       planCompactionPartition,
       planLimitedWindow,
       finishToolCalls,
+      openAiMessage,
       toolCallScope,
+      dropTurnImageParts,
+      propsUrlForEndpoint,
+      parseEndpointPropsVision,
+      resolveModelVision,
       formatStatusLine,
       truncateMiddle,
       shrinkShellValue,

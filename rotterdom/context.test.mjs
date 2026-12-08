@@ -19,9 +19,16 @@ import {
   complete,
   createHistory,
   decodeHistoryLog,
+  HISTORY_CONTEXT_LOAD_BYTES,
+  HISTORY_FIRST_PAGE_ROWS,
+  decodeTranscript,
   digestCallSignature,
   encodeHistoryLog,
+  forget,
+  loadSession,
+  readTranscriptPage,
   recover,
+  save,
 } from "./src/history.ts";
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
@@ -34,28 +41,46 @@ import {
   estimateRequestPromptTokens,
   estimateTextTokens,
   formatTurnsForSummaryBounded,
+  extractiveSummary,
   groupAtomicTurns,
   planLimitedWindow,
   resolveContextSettings,
   resolveContextWindow,
   resolveMaxOutputTokens,
+  summarizeWithFallback,
 } from "./src/context.ts";
+import { truncateMiddle } from "./src/meter.ts";
+import { parseEndpointPropsVision, propsUrlForEndpoint } from "./src/providers/types.ts";
 import { MAX_CONSECUTIVE_TRUNCATIONS } from "./src/loop.ts";
 import { validateSpecializationContext } from "./src/specializations.ts";
 
-function readHistory(env, id) {
+function historySegments(env, id) {
   const base = `/instance/rotterdom/session-${id}`;
   const raws = [];
-  for (let n = 0; n < 64; n++) {
-    const raw = env.files.get(n ? `${base}.${n}.jsonl` : `${base}.jsonl`);
+  for (let n = 0; ; n++) {
+    const raw = env.files.get(`${base}.t${n}.jsonl`);
     if (raw === undefined) break;
     raws.push(raw);
   }
-  return decodeHistoryLog(id, raws);
+  return raws;
+}
+
+/** The persisted model context and state, without the transcript ordinals the log stamps on turns and events. */
+function readHistory(env, id) {
+  const h = decodeHistoryLog(id, historySegments(env, id));
+  if (!h) return h;
+  h.turns = h.turns.map(({ tx, ...turn }) => turn);
+  if (h.events) h.events = h.events.map(({ tx, ...event }) => event);
+  return h;
+}
+
+/** Every turn the stored transcript holds (compaction never removes one). */
+function readTranscript(env, id) {
+  return decodeTranscript(id, historySegments(env, id)).map(({ tx, ...turn }) => turn);
 }
 
 function writeHistory(env, history) {
-  env.files.set(`/instance/rotterdom/session-${history.id}.jsonl`, encodeHistoryLog(history).text);
+  env.files.set(`/instance/rotterdom/session-${history.id}.t0.jsonl`, encodeHistoryLog(history).text);
 }
 
 function sseReply(value) {
@@ -131,6 +156,7 @@ function installRuntime(config, opts = {}) {
     fileExists: (p) => files.has(p),
     readFile: (p) => files.get(p) ?? null,
     readFileHead: (p, n) => (files.has(p) ? files.get(p).slice(0, n) : null),
+    readFileTail: (p, n) => (files.has(p) ? files.get(p).slice(-n) : null),
     writeFileAtomic: (p, s) => {
       files.set(p, s);
       return true;
@@ -588,9 +614,11 @@ test("5. Compaction failure falls back to deterministic trimming with a warning 
   assert.ok(wireTool, "pending tool result must stay on the wire after fallback trim");
   assert.equal(JSON.parse(wireTool.content.split("\n")[0]).written, true);
 
-  // Persisted history stays uncorrupted, has no fabricated summary, and preserves pending tool result & settled ledger!
+  // Persisted history stays uncorrupted; the turns trimming dropped are folded into an extractive summary (never a
+  // model-fabricated one), and the pending tool result & settled ledger are preserved!
   const persisted = readHistory(env, "fail-sess");
-  assert.equal(persisted.compaction.summary, undefined);
+  assert.match(persisted.compaction.summary, /^Extractive summary of \d+ earlier turns/);
+  assert.match(persisted.compaction.summary, /first message/);
   assert.equal(persisted.ledger["call-write-once"].state, "completed");
   const pendingToolTurn = persisted.turns.find((t) => t.role === "tool" && t.toolCallId === "call-write-once");
   assert.ok(pendingToolTurn, "pending tool result must not be lost on compaction failure");
@@ -1072,8 +1100,9 @@ test("10. compactInstructions (default vs custom, <= 4 KiB cap, strictly tool-le
     config: { profile: "coding" },
   });
 
-  // Send another message after reload (turn 2 reported 2860 occupancy -> crosses 2800 threshold -> triggers compaction #2!).
-  plugin.sendMessage("studio-sess", "bounce stems " + "w".repeat(120));
+  // A reload re-estimates occupancy (the measured 2860 described a past request): a message whose own estimate
+  // crosses the 2800 threshold triggers compaction #2.
+  plugin.sendMessage("studio-sess", "bounce stems " + "w".repeat(8_500));
   const afterReload = drain("studio-sess");
   assert.equal(afterReload.done, true);
 
@@ -2209,4 +2238,1074 @@ test("23. closeSession returns ChatBackendCloseReceipt for idle and active sessi
   plugin.sendMessage("close-busy", "in-flight request");
   const busyReceipt = plugin.closeSession("close-busy");
   assert.deepEqual(busyReceipt, { sessionId: "close-busy", processExited: true });
+});
+
+test("24. Manual compaction (compactSession and /compact) works at any occupancy (low, 100%, over-window) with bounded request and trimming fallback", () => {
+  const config = {
+    endpoints: [
+      {
+        id: "local",
+        baseUrl: "http://127.0.0.1:18084/v1",
+        discoverModels: false,
+        models: [{ id: "m-4k", contextWindow: 4_000 }],
+      },
+    ],
+    profiles: [
+      {
+        ...baseProfile,
+        id: "manual-compact",
+        model: "m-4k",
+        context: { mode: "compact", compactThreshold: 0.8, reserveOutputTokens: 500, keepRecentTurns: 1 },
+      },
+    ],
+    defaultProfile: "manual-compact",
+  };
+
+  // 24a. Manual compact at LOW occupancy (well below 80% threshold) succeeds via compactSession().
+  const lowSummaryReqs = [];
+  const lowEnv = installRuntime(config, {
+    fetchHandler: (req) => {
+      lowSummaryReqs.push(JSON.parse(req.body));
+      return {
+        status: 200,
+        body: JSON.stringify(makeReply("LOW_OCC_MANUAL_SUMMARY", { promptTokens: 200, completionTokens: 25 })),
+      };
+    },
+    streamReplies: [
+      makeReply("reply 1", { promptTokens: 400, completionTokens: 20 }),
+      makeReply("reply 2", { promptTokens: 600, completionTokens: 20 }),
+      makeReply("after manual compact", { promptTokens: 350, completionTokens: 20 }),
+    ],
+  });
+  plugin.openSession({ tabId: "manual-low", config: { profile: "manual-compact" } });
+  plugin.sendMessage("manual-low", "msg 1");
+  drain("manual-low");
+  plugin.sendMessage("manual-low", "msg 2");
+  drain("manual-low");
+  assert.equal(lowSummaryReqs.length, 0);
+  const lowRes = plugin.compactSession("manual-low", "keep decisions");
+  assert.deepEqual(Object.keys(lowRes).sort(), ["compacted", "sessionId", "summaryTokens"]);
+  assert.equal(lowRes.sessionId, "manual-low");
+  assert.equal(lowRes.compacted, true);
+  assert.ok(Number.isInteger(lowRes.summaryTokens) && lowRes.summaryTokens >= 0);
+  assert.equal(lowSummaryReqs.length, 1);
+  assert.ok(lowSummaryReqs[0].messages[0].content.includes("keep decisions"));
+  const lowAfterCompact = plugin.poll("manual-low");
+  assert.ok(lowAfterCompact.messages.some((m) => m.timelineMarker?.kind === "context_compaction"));
+  assert.equal(lowAfterCompact.messages.filter((m) => m.systemSubtype === "warning").length, 0);
+  plugin.sendMessage("manual-low", "msg 3");
+  const lowPolled = drain("manual-low");
+  assert.equal(lowPolled.messages.at(-1).content, "after manual compact");
+  assert.ok(lowEnv.streamRequests.at(-1).messages.some((m) => (m.content || "").includes("LOW_OCC_MANUAL_SUMMARY")));
+  plugin.closeSession("manual-low");
+
+  // 24b. Over-window stuck session at 100%+ (Scribe 2051670a recovery):
+  // both manual compactSession (with bounded summarization) AND /compact (with trimming fallback on 503) succeed!
+  const stuckSummaryReqs = [];
+  const stuckEnv = installRuntime(config, {
+    fetchHandler: (req) => {
+      stuckSummaryReqs.push(JSON.parse(req.body));
+      return {
+        status: 200,
+        body: JSON.stringify(makeReply("RECOVERED_OVER_WINDOW_SUMMARY", { promptTokens: 1_200, completionTokens: 40 })),
+      };
+    },
+    streamReplies: [makeReply("session unstuck and answering", { promptTokens: 800, completionTokens: 25 })],
+  });
+
+  const seedOverWindowHistory = (env, tabId) => {
+    plugin.openSession({ tabId, config: { profile: "manual-compact" } });
+    plugin.closeSession(tabId);
+    const seeded = readHistory(env, tabId);
+    seeded.turns = [{ role: "user", content: "audit everything", sourceId: "u0", rowSeq: 0 }];
+    let seq = 1;
+    for (let i = 0; i < 6; i++) {
+      seeded.turns.push({
+        role: "assistant",
+        content: `tool round ${i}`,
+        toolCalls: [{ id: `stuck-${i}`, name: "read_file", arguments: JSON.stringify({ path: `f${i}.ts` }) }],
+        sourceId: `a-${i}`,
+        rowSeq: seq++,
+      });
+      seeded.turns.push({
+        role: "tool",
+        toolCallId: `stuck-${i}`,
+        content: `FILE_${i}_HEAD_` + "D".repeat(18_000) + `_TAIL_${i}`,
+        sourceId: `t-${i}`,
+        rowSeq: seq++,
+      });
+    }
+    seeded.nextRow = seq;
+    seeded.occupancy = {
+      usedTokens: 4_000, // 100% full!
+      windowTokens: 4_000,
+      compactionThresholdTokens: 2_800,
+      mode: "compact",
+      updatedAt: 9_000,
+      atTurnCount: seeded.turns.length,
+      compactionEpoch: 0,
+      measured: true,
+    };
+    writeHistory(env, seeded);
+  };
+
+  seedOverWindowHistory(stuckEnv, "scribe-stuck");
+  plugin.openSession({ tabId: "scribe-stuck", config: { profile: "manual-compact" } });
+  assert.equal(plugin.sessionInfo("scribe-stuck").context.used_tokens, 4_000);
+
+  const recovered = plugin.compactSession("scribe-stuck");
+  assert.deepEqual(Object.keys(recovered).sort(), ["compacted", "sessionId", "summaryTokens"]);
+  assert.equal(recovered.sessionId, "scribe-stuck");
+  assert.equal(recovered.compacted, true);
+  assert.ok(Number.isInteger(recovered.summaryTokens) && recovered.summaryTokens >= 0 && recovered.summaryTokens <= 3_500);
+  assert.equal(stuckSummaryReqs.length, 1);
+  const stuckPolled = plugin.poll("scribe-stuck");
+  assert.ok(stuckPolled.messages.some((m) => m.timelineMarker?.kind === "context_compaction"));
+  assert.ok(stuckPolled.messages.some((m) => m.systemSubtype === "compact_summary" && m.content.includes("RECOVERED_OVER_WINDOW_SUMMARY")));
+  assert.equal(stuckPolled.messages.filter((m) => m.systemSubtype === "warning" && /compaction failed/i.test(m.content)).length, 0);
+  // Compaction request strictly fit inside the 4,000-token window!
+  const cReq = stuckSummaryReqs[0];
+  assert.ok(estimateTextTokens(cReq.messages[0].content) + estimateTextTokens(cReq.messages[1].content) + cReq.max_tokens < 4_000);
+  // Occupancy dropped below usableWindow (3500)!
+  assert.ok(plugin.sessionInfo("scribe-stuck").context.used_tokens <= 3_500);
+  // Session is now unstuck and accepts the next turn cleanly!
+  plugin.sendMessage("scribe-stuck", "now continue");
+  const afterStuck = drain("scribe-stuck");
+  assert.equal(afterStuck.done, true);
+  assert.equal(afterStuck.messages.at(-1).content, "session unstuck and answering");
+  plugin.closeSession("scribe-stuck");
+
+  // 24c. Over-window stuck session when compaction endpoint fails: `/compact` falls back to deterministic trimming and unstucks the session!
+  const failEnv = installRuntime(config, {
+    fetchHandler: () => ({ status: 0, error: "connection refused", body: "" }),
+    streamReplies: [makeReply("continued after /compact fallback", { promptTokens: 900, completionTokens: 20 })],
+  });
+  seedOverWindowHistory(failEnv, "scribe-stuck-fail");
+  plugin.openSession({ tabId: "scribe-stuck-fail", config: { profile: "manual-compact" } });
+  plugin.sendMessage("scribe-stuck-fail", "/compact");
+  const afterSlashCompact = plugin.poll("scribe-stuck-fail");
+  assert.equal(afterSlashCompact.done, true);
+  assert.equal(failEnv.streamRequests.length, 0, "/compact must not be sent as a normal user prompt");
+  assert.ok(afterSlashCompact.messages.some((m) => m.systemSubtype === "warning" && /compaction failed/i.test(m.content)));
+  assert.ok(plugin.sessionInfo("scribe-stuck-fail").context.used_tokens <= 3_500);
+  plugin.sendMessage("scribe-stuck-fail", "continue now");
+  const continuedAfterFail = drain("scribe-stuck-fail");
+  assert.equal(continuedAfterFail.messages.at(-1).content, "continued after /compact fallback");
+  plugin.closeSession("scribe-stuck-fail");
+
+  // 24d. Busy-session compactSession() returns strict receipt with compacted=false and executes at the next tool boundary!
+  const busySummaryReqs = [];
+  const busyEnv = installRuntime(config, {
+    files: [["/project/note.txt", "hello note"]],
+    fetchHandler: (req) => {
+      busySummaryReqs.push(JSON.parse(req.body));
+      return {
+        status: 200,
+        body: JSON.stringify(makeReply("QUEUED_BUSY_SUMMARY", { promptTokens: 220, completionTokens: 20 })),
+      };
+    },
+    streamReplies: [
+      makeReply("first answer", { promptTokens: 400, completionTokens: 20 }),
+      makeReply("calling tool", {
+        calls: [makeToolCall("bc-1", "read_file", { path: "note.txt" })],
+        promptTokens: 600,
+        completionTokens: 20,
+      }),
+      makeReply("done after queued compact", { promptTokens: 350, completionTokens: 20 }),
+    ],
+  });
+  plugin.openSession({ tabId: "busy-compact", config: { profile: "manual-compact" } });
+  plugin.sendMessage("busy-compact", "turn one");
+  drain("busy-compact");
+  plugin.sendMessage("busy-compact", "turn two with tool");
+  // Session is now mid-turn (stream in flight). Request manual compact while busy:
+  const queuedReceipt = plugin.compactSession("busy-compact", "focus on note.txt");
+  assert.equal(queuedReceipt.sessionId, "busy-compact");
+  assert.equal(queuedReceipt.compacted, false);
+  assert.ok(Object.keys(queuedReceipt).every((k) => ["sessionId", "compacted", "summaryTokens"].includes(k)));
+  assert.equal(busySummaryReqs.length, 0);
+  const busyFinal = drain("busy-compact", 20);
+  assert.equal(busyFinal.done, true);
+  assert.equal(busyFinal.messages.at(-1).content, "done after queued compact");
+  assert.equal(busySummaryReqs.length, 1);
+  assert.ok(busySummaryReqs[0].messages[0].content.includes("focus on note.txt"));
+  assert.ok(busyEnv.streamRequests.at(-1).messages.some((m) => (m.content || "").includes("QUEUED_BUSY_SUMMARY")));
+  plugin.closeSession("busy-compact");
+});
+
+test("25. Vision & image attachments: OpenAI content-part encoding, /props discovery, vision=false file fallback + notice row, history by reference, and compaction dropping old images", () => {
+  const SAMPLE_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK1cAAAAASUVORK5CYII=";
+
+  // 25a. /props URL + modalities.vision parser unit checks.
+  assert.equal(propsUrlForEndpoint("http://127.0.0.1:18084/v1"), "http://127.0.0.1:18084/props");
+  assert.equal(propsUrlForEndpoint("http://127.0.0.1:18084"), "http://127.0.0.1:18084/props");
+  assert.equal(parseEndpointPropsVision(JSON.stringify({ modalities: { vision: true } })), true);
+  assert.equal(parseEndpointPropsVision(JSON.stringify({ modalities: { vision: false } })), false);
+  assert.equal(parseEndpointPropsVision("{}"), null);
+
+  // 25b. Vision discovered live from GET /props { modalities: { vision: true } }:
+  // encodes OpenAI [{type:"text"}, {type:"image_url", image_url:{url:"data:image/png;base64,..."}}],
+  // stores ONLY reference (path/sha256) in persisted history (zero inline base64!),
+  // and compaction reduces old image turns down to "[image: <path>]" text!
+  const visionConfig = {
+    endpoints: [
+      {
+        id: "blackstar",
+        baseUrl: "http://127.0.0.1:18084/v1",
+        discoverModels: false,
+        models: [
+          { id: "qwen4-35b-a3b", contextWindow: 8_000 },
+          { id: "text-only-declared", contextWindow: 8_000, vision: false },
+          { id: "vision-declared", contextWindow: 8_000, vision: true },
+        ],
+      },
+    ],
+    profiles: [
+      {
+        ...baseProfile,
+        id: "vision-prof",
+        endpoint: "blackstar",
+        model: "qwen4-35b-a3b",
+        context: { mode: "compact", compactThreshold: 0.75, reserveOutputTokens: 1_000, keepRecentTurns: 2, pinInitialUserTurn: true },
+      },
+      {
+        ...baseProfile,
+        id: "novision-prof",
+        endpoint: "blackstar",
+        model: "text-only-declared",
+      },
+    ],
+    defaultProfile: "vision-prof",
+  };
+
+  let propsProbes = 0;
+  const compactionReqs = [];
+  const env = installRuntime(visionConfig, {
+    fetchHandler: (req) => {
+      if (req.url === "http://127.0.0.1:18084/props") {
+        propsProbes++;
+        return { status: 200, body: JSON.stringify({ modalities: { vision: true } }) };
+      }
+      if (req.url.endsWith("/chat/completions")) {
+        compactionReqs.push(JSON.parse(req.body));
+        return {
+          status: 200,
+          body: JSON.stringify(makeReply("VISION_COMPACT_SUMMARY: image was red.", { promptTokens: 250, completionTokens: 20 })),
+        };
+      }
+      return { status: 404, body: "{}" };
+    },
+    streamReplies: [
+      makeReply("Red", { promptTokens: 1_400, completionTokens: 10 }),
+      makeReply("Still remember it was red.", { promptTokens: 5_500, completionTokens: 15 }),
+      makeReply("Post-compaction reply.", { promptTokens: 700, completionTokens: 15 }),
+    ],
+  });
+
+  plugin.openSession({
+    tabId: "vis-sess",
+    identity: { tabId: "vis-sess", cwd: "/project", role: "worker" },
+    config: { profile: "vision-prof" },
+  });
+  plugin.sendMessage("vis-sess", "What color is this?", [
+    { id: "att-1", mimeType: "image/png", data: SAMPLE_PNG_B64 },
+  ]);
+  const firstPoll = drain("vis-sess");
+  assert.equal(firstPoll.done, true);
+  assert.equal(firstPoll.messages.at(-1).content, "Red");
+  assert.equal(propsProbes, 1, "expected /props probe once to discover modalities.vision=true");
+
+  // Verify exact OpenAI multimodal content-part encoding!
+  const firstReq = env.streamRequests[0];
+  const userMsg = firstReq.messages[1];
+  assert.equal(userMsg.role, "user");
+  assert.ok(Array.isArray(userMsg.content), "expected OpenAI content parts array");
+  assert.deepEqual(userMsg.content, [
+    { type: "text", text: "What color is this?" },
+    { type: "image_url", image_url: { url: `data:image/png;base64,${SAMPLE_PNG_B64}` } },
+  ]);
+
+  // Verify persisted history stores image BY REFERENCE (path + sha256) and ZERO inline base64!
+  const rawHistoryLog = env.files.get("/instance/rotterdom/session-vis-sess.t0.jsonl");
+  assert.equal(rawHistoryLog.includes(SAMPLE_PNG_B64), false, "persisted JSONL history must never store inline base64");
+  const persisted = readHistory(env, "vis-sess");
+  assert.equal(persisted.turns[0].attachments.length, 1);
+  assert.equal(persisted.turns[0].attachments[0].mimeType, "image/png");
+  assert.ok(persisted.turns[0].attachments[0].path, "expected persisted file path reference");
+  assert.ok(persisted.turns[0].attachments[0].sha256, "expected persisted sha256 reference");
+  assert.equal("data" in persisted.turns[0].attachments[0], false);
+  const savedImagePath = persisted.turns[0].attachments[0].path;
+
+  // Send follow-up turn (pushes occupancy past threshold 5250), then another turn that triggers compaction:
+  // pinnedInitial (turn 0 with image!) MUST have its old image part dropped down to "[image: <path>]" text!
+  plugin.sendMessage("vis-sess", "follow up question");
+  drain("vis-sess");
+  plugin.sendMessage("vis-sess", "after compaction question");
+  drain("vis-sess");
+
+  assert.equal(compactionReqs.length, 1);
+  // Compaction request never contains inline base64!
+  assert.equal(JSON.stringify(compactionReqs[0]).includes(SAMPLE_PNG_B64), false);
+
+  // Post-compaction wire request has NO image_url parts for the old pinned initial turn — reduced to "[image: <path>]" text!
+  const postCompactReq = env.streamRequests.at(-1);
+  const pinnedWire = postCompactReq.messages[1];
+  assert.equal(typeof pinnedWire.content, "string", "compacted old image turn must drop to plain text");
+  assert.ok(pinnedWire.content.includes(`[image: ${savedImagePath}]`), `expected [image: ${savedImagePath}], got ${pinnedWire.content}`);
+  assert.equal(JSON.stringify(postCompactReq).includes("image_url"), false);
+  plugin.closeSession("vis-sess");
+
+  // 25c. vision=false model: never fails the turn, saves image as a file in working area,
+  // puts its path in the turn text, emits ONE notice row ("this model cannot see images; saved as <path>"),
+  // and sends plain text (zero image_url parts) to the endpoint!
+  const noVisEnv = installRuntime(visionConfig, {
+    fetchHandler: () => {
+      throw new Error("explicit vision: false must not probe /props");
+    },
+    streamReplies: [makeReply("I see the saved path in your message.", { promptTokens: 400, completionTokens: 20 })],
+  });
+  plugin.openSession({
+    tabId: "novis-sess",
+    identity: { tabId: "novis-sess", cwd: "/project", role: "worker" },
+    config: { profile: "novision-prof" },
+  });
+  plugin.sendMessage("novis-sess", "describe this", [
+    { id: "att-nv", mimeType: "image/png", data: SAMPLE_PNG_B64 },
+  ]);
+  const nvPoll = drain("novis-sess");
+
+  assert.equal(nvPoll.done, true);
+  assert.equal(nvPoll.messages.at(-1).content, "I see the saved path in your message.");
+  // Exactly ONE notice row stating "this model cannot see images; saved as <path>"!
+  const noticeRows = nvPoll.messages.filter((m) => m.type === "system" && m.systemSubtype === "warning");
+  assert.equal(noticeRows.length, 1);
+  const noticeMatch = /^this model cannot see images; saved as (.+)$/.exec(noticeRows[0].content);
+  assert.ok(noticeMatch, `unexpected notice text: ${noticeRows[0].content}`);
+  const fallbackSavedPath = noticeMatch[1];
+  // File was actually stored in the session's working area!
+  assert.ok(noVisEnv.files.has(fallbackSavedPath), `expected saved image file at ${fallbackSavedPath}`);
+  // Turn text sent to the model contains the saved path and ZERO image_url parts!
+  const nvReq = noVisEnv.streamRequests[0];
+  assert.equal(typeof nvReq.messages[1].content, "string");
+  assert.ok(nvReq.messages[1].content.includes(fallbackSavedPath));
+  assert.equal(JSON.stringify(nvReq).includes("image_url"), false);
+  // Persisted history has zero inline base64!
+  assert.equal(noVisEnv.files.get("/instance/rotterdom/session-novis-sess.t0.jsonl").includes(SAMPLE_PNG_B64), false);
+  plugin.closeSession("novis-sess");
+});
+
+test("26. consumeInboundBoundary attachments contract: vision=true, vision=false pad inbox preservation, replay idempotency, refusal on invalid fields, and path-only oversized image degradation", () => {
+  const SAMPLE_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK1cAAAAASUVORK5CYII=";
+  const config = {
+    endpoints: [
+      {
+        id: "blackstar",
+        baseUrl: "http://127.0.0.1:18084/v1",
+        discoverModels: false,
+        models: [
+          { id: "vis-model", contextWindow: 16_000, vision: true },
+          { id: "novis-model", contextWindow: 16_000, vision: false },
+        ],
+      },
+    ],
+    profiles: [
+      { ...baseProfile, id: "vis", endpoint: "blackstar", model: "vis-model" },
+      { ...baseProfile, id: "novis", endpoint: "blackstar", model: "novis-model" },
+    ],
+    defaultProfile: "vis",
+  };
+
+  // 26a. vision=true via consumeInboundBoundary: emits OpenAI image_url, keeps staged path, supports empty text, enforces replay idempotency & strict key refusal.
+  const stagedVisPath = "/instance/runtime/agent-pads/ib-vis/inbox/image-u1-shot.png";
+  const visEnv = installRuntime(config, {
+    files: [[stagedVisPath, "RAW_BINARY_PNG_BYTES"]],
+    streamReplies: [
+      makeReply("It is a 1x1 transparent PNG.", { promptTokens: 1_200, completionTokens: 20 }),
+      makeReply("Got image-only send.", { promptTokens: 1_300, completionTokens: 15 }),
+    ],
+  });
+  plugin.openSession({
+    tabId: "ib-vis",
+    bindingNonce: "nonce-ib-vis",
+    identity: { tabId: "ib-vis", cwd: "/project", role: "worker" },
+    config: { profile: "vis" },
+  });
+
+  const ready1 = plugin.inboundBoundary("ib-vis");
+  const { state: _s1, sessionId: _sid1, ...id1 } = ready1;
+  const claim1 = {
+    sendId: "send-vis-1",
+    text: "What is in this screenshot?",
+    attachments: [
+      {
+        id: `attachment:${stagedVisPath}`,
+        mimeType: "image/png",
+        path: stagedVisPath,
+        data: SAMPLE_PNG_B64,
+      },
+    ],
+  };
+
+  // Unknown attachment field is refused before acceptance.
+  const badField = plugin.consumeInboundBoundary("ib-vis", {
+    ...id1,
+    claims: [{ sendId: "send-bad", text: "hi", attachments: [{ id: "a", mimeType: "image/png", extra: true }] }],
+  });
+  assert.equal(badField.state, "refused_before_acceptance");
+
+  // >16 attachments is refused before acceptance.
+  const tooMany = plugin.consumeInboundBoundary("ib-vis", {
+    ...id1,
+    claims: [
+      {
+        sendId: "send-many",
+        text: "too many",
+        attachments: Array.from({ length: 17 }, (_, i) => ({ id: `a-${i}`, mimeType: "image/png", path: `/p/${i}.png` })),
+      },
+    ],
+  });
+  assert.equal(tooMany.state, "refused_before_acceptance");
+
+  // Valid claim consumes cleanly.
+  const r1 = plugin.consumeInboundBoundary("ib-vis", { ...id1, claims: [claim1] });
+  assert.equal(r1.state, "consumed");
+  assert.deepEqual(r1.sendIds, ["send-vis-1"]);
+
+  // Exact replay returns the same consumed receipt without duplicating rows or turns.
+  const r1Replay = plugin.consumeInboundBoundary("ib-vis", { ...id1, claims: [claim1] });
+  assert.equal(r1Replay.state, "consumed");
+  assert.deepEqual(r1Replay.sendIds, ["send-vis-1"]);
+
+  // Mutated attachment payload on the same boundaryId is refused!
+  const r1Mutated = plugin.consumeInboundBoundary("ib-vis", {
+    ...id1,
+    claims: [{ ...claim1, attachments: [{ ...claim1.attachments[0], data: "AAAA" }] }],
+  });
+  assert.equal(r1Mutated.state, "refused_before_acceptance");
+
+  const p1 = drain("ib-vis");
+  assert.equal(p1.done, true);
+  assert.equal(p1.messages.at(-1).content, "It is a 1x1 transparent PNG.");
+  assert.equal(p1.messages.filter((m) => m.id === "send-vis-1").length, 1);
+  // Staged file was NOT overwritten!
+  assert.equal(visEnv.files.get(stagedVisPath), "RAW_BINARY_PNG_BYTES");
+  // Wire request carries exact OpenAI multimodal content parts!
+  assert.deepEqual(visEnv.streamRequests[0].messages[1].content, [
+    { type: "text", text: "What is in this screenshot?" },
+    { type: "image_url", image_url: { url: `data:image/png;base64,${SAMPLE_PNG_B64}` } },
+  ]);
+  // Persisted history stores reference only (zero inline base64).
+  assert.equal(visEnv.files.get("/instance/rotterdom/session-ib-vis.t0.jsonl").includes(SAMPLE_PNG_B64), false);
+
+  // Empty text with image attachment is accepted on next idle boundary!
+  const ready2 = plugin.inboundBoundary("ib-vis");
+  const { state: _s2, sessionId: _sid2, ...id2 } = ready2;
+  const r2 = plugin.consumeInboundBoundary("ib-vis", {
+    ...id2,
+    claims: [{ sendId: "send-vis-2", text: "", attachments: [{ id: "att-only", mimeType: "image/png", path: stagedVisPath, data: SAMPLE_PNG_B64 }] }],
+  });
+  assert.equal(r2.state, "consumed");
+  const p2 = drain("ib-vis");
+  assert.equal(p2.done, true);
+  assert.equal(p2.messages.at(-1).content, "Got image-only send.");
+  assert.deepEqual(visEnv.streamRequests[1].messages.at(-1).content, [
+    { type: "image_url", image_url: { url: `data:image/png;base64,${SAMPLE_PNG_B64}` } },
+  ]);
+  plugin.closeSession("ib-vis");
+
+  // 26b. vision=false via consumeInboundBoundary: preserves host-staged pad inbox path losslessly,
+  // does not duplicate path already in <domios type="attachment" ... />, emits ONE notice row, and continues.
+  const stagedNoVisPath = "/instance/runtime/agent-pads/ib-novis/inbox/image-u2-diagram.png";
+  const noVisEnv = installRuntime(config, {
+    files: [[stagedNoVisPath, "ORIGINAL_STAGED_PNG_BYTES"]],
+    streamReplies: [makeReply("I see the staged path in your message.", { promptTokens: 450, completionTokens: 20 })],
+  });
+  plugin.openSession({
+    tabId: "ib-novis",
+    bindingNonce: "nonce-ib-novis",
+    identity: { tabId: "ib-novis", cwd: "/project", role: "worker" },
+    config: { profile: "novis" },
+  });
+  const readyNv = plugin.inboundBoundary("ib-novis");
+  const { state: _snv, sessionId: _sidnv, ...idNv } = readyNv;
+  const hostTagText = `Check this\n<domios type="attachment" kind="image" path="${stagedNoVisPath}" />`;
+  const rNv = plugin.consumeInboundBoundary("ib-novis", {
+    ...idNv,
+    claims: [
+      {
+        sendId: "send-nv-1",
+        text: hostTagText,
+        attachments: [
+          {
+            id: `attachment:${stagedNoVisPath}`,
+            mimeType: "image/png",
+            path: stagedNoVisPath,
+            data: SAMPLE_PNG_B64,
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(rNv.state, "consumed");
+  const pNv = drain("ib-novis");
+  assert.equal(pNv.done, true);
+  assert.equal(pNv.messages.at(-1).content, "I see the staged path in your message.");
+  // Host-staged file preserved untouched!
+  assert.equal(noVisEnv.files.get(stagedNoVisPath), "ORIGINAL_STAGED_PNG_BYTES");
+  // Exactly ONE notice row referencing the staged path!
+  const nvNotices = pNv.messages.filter((m) => m.type === "system" && m.systemSubtype === "warning");
+  assert.equal(nvNotices.length, 1);
+  assert.equal(nvNotices[0].content, `this model cannot see images; saved as ${stagedNoVisPath}`);
+  // Wire message is plain string with the staged path (no duplicate [image: ...] placeholder and zero image_url parts)!
+  assert.equal(noVisEnv.streamRequests[0].messages[1].content, hostTagText);
+  assert.equal(JSON.stringify(noVisEnv.streamRequests[0]).includes("image_url"), false);
+  // Reload preserves the single notice row without duplication.
+  plugin.closeSession("ib-novis");
+  plugin.openSession({
+    tabId: "ib-novis",
+    bindingNonce: "nonce-ib-novis",
+    identity: { tabId: "ib-novis", cwd: "/project", role: "worker" },
+    config: { profile: "novis" },
+  });
+  assert.equal(plugin.poll("ib-novis").messages.filter((m) => m.systemSubtype === "warning").length, 1);
+  plugin.closeSession("ib-novis");
+
+  // 26c. Over-4MiB image on vision=true arriving with path ONLY (no base64 data) + non-image file attachment:
+  // degrades gracefully to plain string wire content with [image: <path>] and [file: <path>], never fails!
+  const hugeImgPath = "/instance/runtime/agent-pads/ib-big/inbox/image-u3-huge.png";
+  const textFilePath = "/instance/runtime/agent-pads/ib-big/inbox/file-u4-notes.txt";
+  const bigEnv = installRuntime(config, {
+    files: [
+      [hugeImgPath, "\x89PNG\r\n\x1a\nbinary"],
+      [textFilePath, "some notes"],
+    ],
+    streamReplies: [makeReply("Handled oversized image path and file path.", { promptTokens: 400, completionTokens: 20 })],
+  });
+  plugin.openSession({
+    tabId: "ib-big",
+    bindingNonce: "nonce-ib-big",
+    identity: { tabId: "ib-big", cwd: "/project", role: "worker" },
+    config: { profile: "vis" },
+  });
+  const readyBig = plugin.inboundBoundary("ib-big");
+  const { state: _sb, sessionId: _sidb, ...idBig } = readyBig;
+  const rBig = plugin.consumeInboundBoundary("ib-big", {
+    ...idBig,
+    claims: [
+      {
+        sendId: "send-big-1",
+        text: "inspect both",
+        attachments: [
+          { id: `attachment:${hugeImgPath}`, mimeType: "image/png", path: hugeImgPath },
+          { id: `attachment:${textFilePath}`, mimeType: "text/plain", path: textFilePath },
+        ],
+      },
+    ],
+  });
+  assert.equal(rBig.state, "consumed");
+  const pBig = drain("ib-big");
+  assert.equal(pBig.done, true);
+  assert.equal(pBig.messages.at(-1).content, "Handled oversized image path and file path.");
+  const bigWire = bigEnv.streamRequests[0].messages[1].content;
+  assert.equal(typeof bigWire, "string", "when no image_url resolves, degrade cleanly to plain string content");
+  assert.ok(bigWire.includes(`[image: ${hugeImgPath}]`));
+  assert.ok(bigWire.includes(`[file: ${textFilePath}]`));
+  assert.equal(JSON.stringify(bigEnv.streamRequests[0]).includes("image_url"), false);
+  plugin.closeSession("ib-big");
+});
+
+const storageCfg = {
+  endpoints: [{ id: "local", baseUrl: "http://127.0.0.1:1234/v1", discoverModels: false, models: [{ id: "m-declared", contextWindow: 16_000 }] }],
+  profiles: [baseProfile],
+  defaultProfile: "coding",
+};
+const runIo = (steps) => globalThis.host.io.run(steps);
+
+/** Gives the runtime host the 1.24.1 log primitives over its file map and counts every log read and append. */
+function withLogPrimitives(env) {
+  const fs = globalThis.host.io.fs;
+  const stats = { appends: [], ranges: [], heads: [], tails: [] };
+  const head = fs.readFileHead;
+  const tail = fs.readFileTail;
+  fs.readFileHead = function* (p, n) {
+    stats.heads.push({ path: p, n });
+    return yield* head(p, n);
+  };
+  fs.readFileTail = function* (p, n) {
+    stats.tails.push({ path: p, n });
+    return yield* tail(p, n);
+  };
+  fs.appendFile = function* (p, text) {
+    stats.appends.push({ path: p, bytes: Buffer.byteLength(text) });
+    env.files.set(p, (env.files.get(p) ?? "") + text);
+    return true;
+  };
+  fs.fileSize = function* (p) {
+    return env.files.has(p) ? Buffer.byteLength(env.files.get(p)) : null;
+  };
+  fs.readFileRange = function* (p, offset, maxBytes) {
+    stats.ranges.push({ path: p, offset, maxBytes });
+    if (!env.files.has(p)) return null;
+    const buf = Buffer.from(env.files.get(p), "utf8");
+    const size = buf.length;
+    let start = Math.min(offset, size);
+    while (start < size && (buf[start] & 0xc0) === 0x80) start++;
+    let end = Math.min(size, start + maxBytes);
+    if (end < size) while (end > start && (buf[end] & 0xc0) === 0x80) end--;
+    return { text: buf.subarray(start, end).toString("utf8"), offset: start, bytes: end - start, size, eof: end >= size };
+  };
+  return stats;
+}
+
+test("27. Append-only transcript: compaction never removes a stored turn; resume loads summary + tail as the model context and the first page from the log tail; older pages reach turn 0", () => {
+  const env = installRuntime(storageCfg);
+  const stats = withLogPrimitives(env);
+  const id = "transcript-long";
+  const base = `/instance/rotterdom/session-${id}`;
+  const TURNS = 2350;
+  const text = (i) => `turn ${i} ${"t".repeat(1500)}`;
+  const h = createHistory(id, baseProfile);
+  let epoch = 0;
+  for (let i = 0; i < TURNS; i++) {
+    h.turns.push({ role: i % 2 ? "assistant" : "user", content: text(i), rowSeq: i });
+    h.nextRow = i + 1;
+    if (i % 200 === 199) {
+      // Compaction replaces the model context with a summary and the recent tail; the transcript keeps everything.
+      epoch++;
+      h.compaction = { mode: "compact", epoch, summary: `summary ${epoch}`, compactedTurnCount: i - 5 };
+      h.turns = h.turns.slice(-6);
+    }
+    runIo(save(h));
+  }
+  const segs = historySegments(env, id);
+  assert.ok(segs.length >= 10, `${segs.length} segments`);
+  assert.equal(stats.appends.length, TURNS - segs.length, "every save but the first of each segment appends its delta");
+  const transcript = decodeTranscript(id, segs);
+  assert.equal(transcript.length, TURNS);
+  transcript.forEach((turn, i) => assert.ok(turn.content === text(i), `stored turn ${i}`));
+
+  // Resume: the model context is the latest summary plus the turns after it; the first page is the newest rows,
+  // read from the newest segments only (older segments see a 4 KiB header probe at most).
+  forget(id);
+  stats.ranges.length = 0;
+  stats.heads.length = 0;
+  stats.tails.length = 0;
+  const loaded = runIo(loadSession(id));
+  loaded.adopt();
+  assert.equal(loaded.history.compaction.summary, `summary ${epoch}`);
+  assert.deepEqual(
+    loaded.history.turns.map((turn) => turn.content),
+    Array.from({ length: TURNS - 2194 }, (_, k) => text(2194 + k)),
+  );
+  assert.equal(loaded.records.length, HISTORY_FIRST_PAGE_ROWS);
+  assert.equal(loaded.records.at(-1).turn.content, text(TURNS - 1));
+  const readSegments = new Set(stats.ranges.map((r) => r.path).filter((p) => p.endsWith(".jsonl")));
+  assert.ok(readSegments.size <= 3, `read ${readSegments.size} of ${segs.length} segments`);
+  assert.equal(readSegments.has(`${base}.t0.jsonl`), false);
+  assert.ok(stats.heads.every((r) => r.n <= 4096), "older segments: header probes only");
+  assert.equal(stats.tails.length, 0);
+
+  // Older pages come from the log on demand, back to the first turn, without gaps or repeats.
+  const all = loaded.records.map((r) => r.turn.content);
+  let cursor = loaded.records[0].turn.tx;
+  for (let pages = 0; cursor !== null && pages < 100; pages++) {
+    const page = runIo(readTranscriptPage(id, cursor, 200));
+    assert.ok(page.records.length > 0 && page.records.length <= 200);
+    all.unshift(...page.records.map((r) => r.turn.content));
+    cursor = page.cursor;
+  }
+  assert.equal(cursor, null);
+  assert.equal(all.length, TURNS);
+  all.forEach((content, i) => assert.ok(content === text(i), `paged turn ${i}`));
+
+  // The session continues on the same log: sealed segments stay byte-identical, the tail only grows.
+  loaded.history.turns.push({ role: "user", content: "after resume", rowSeq: TURNS });
+  loaded.history.nextRow = TURNS + 1;
+  runIo(save(loaded.history));
+  const after = historySegments(env, id);
+  segs.slice(0, -1).forEach((raw, n) => assert.ok(after[n] === raw, `segment ${n} rewritten`));
+  assert.ok(after[segs.length - 1].startsWith(segs.at(-1)) || after.length > segs.length);
+  assert.equal(decodeTranscript(id, after).length, TURNS + 1);
+  forget(id);
+
+  // Without compaction, a context larger than the load budget resumes with the newest turns that fit, visibly;
+  // the transcript keeps every turn (more than 5 MiB here).
+  const bid = "context-budget";
+  const big = (i) => `big ${i} ${"b".repeat(64 * 1024)}`;
+  const hb = createHistory(bid, baseProfile);
+  for (let i = 0; i < 90; i++) {
+    hb.turns.push({ role: i % 2 ? "assistant" : "user", content: big(i), rowSeq: i });
+    hb.nextRow = i + 1;
+    runIo(save(hb));
+  }
+  const bsegs = historySegments(env, bid);
+  assert.ok(bsegs.reduce((n, raw) => n + Buffer.byteLength(raw), 0) > 5 * 1024 * 1024);
+  forget(bid);
+  const lb = runIo(loadSession(bid));
+  const ctxBytes = lb.history.turns.reduce((n, turn) => n + Buffer.byteLength(JSON.stringify(turn)), 0);
+  assert.ok(ctxBytes <= HISTORY_CONTEXT_LOAD_BYTES, `${ctxBytes} context bytes`);
+  assert.ok(ctxBytes > HISTORY_CONTEXT_LOAD_BYTES - 2 * 70 * 1024, `${ctxBytes} context bytes`);
+  assert.equal(lb.history.turns.at(-1).content, big(89));
+  assert.ok(lb.history.events.some((e) => e.systemSubtype === "warning" && /load budget/.test(e.content)));
+  assert.equal(lb.history.occupancy?.measured ?? false, false);
+  runIo(save(lb.history));
+  forget(bid);
+  const again = runIo(loadSession(bid));
+  assert.equal(again.history.turns.length, lb.history.turns.length);
+  const btranscript = decodeTranscript(bid, historySegments(env, bid));
+  assert.equal(btranscript.length, 90);
+  btranscript.forEach((turn, i) => assert.ok(turn.content === big(i), `stored turn ${i}`));
+  forget(bid);
+});
+
+test("28. Log reads skip a corrupt middle line with a warning, migrate an oversized legacy v3 log without rewriting it, and degrade a legacy log past the 1.24.0 read window to head + tail", () => {
+  const env = installRuntime(storageCfg);
+  const logs = [];
+  globalThis.host.log = (level, message) => logs.push({ level, message });
+  withLogPrimitives(env);
+  const id = "corrupt-mid";
+  const base = `/instance/rotterdom/session-${id}`;
+  const text = (i) => `c${i} ${"c".repeat(2000)}`;
+  const h = createHistory(id, baseProfile);
+  for (let i = 0; i < 400; i++) {
+    h.turns.push({ role: i % 2 ? "assistant" : "user", content: text(i), rowSeq: i });
+    h.nextRow = i + 1;
+    runIo(save(h));
+  }
+  forget(id);
+  const segs = historySegments(env, id);
+  assert.ok(segs.length >= 3);
+  const mid = Math.floor(segs.length / 2);
+  const lines = segs[mid].split("\n");
+  let victim = Math.floor(lines.length / 2);
+  while (!lines[victim].startsWith('{"t":"turn"')) victim++;
+  const lost = JSON.parse(lines[victim]).turn.content;
+  lines.splice(victim, 1, "not json at all", '{"t":"turn","tx":12,"turn":{"role":"us');
+  env.files.set(`${base}.t${mid}.jsonl`, lines.join("\n"));
+  const loaded = runIo(loadSession(id));
+  assert.equal(loaded.history.turns.length, 399);
+  assert.equal(loaded.history.turns.some((turn) => turn.content === lost), false);
+  assert.deepEqual(
+    loaded.history.turns.map((turn) => turn.content),
+    Array.from({ length: 400 }, (_, i) => text(i)).filter((c) => c !== lost),
+  );
+  assert.ok(logs.filter((l) => l.level === "warn" && /corrupt line/.test(l.message)).length >= 2, "corrupt lines are logged");
+  assert.equal(decodeTranscript(id, historySegments(env, id)).length, 399);
+  // The session continues past the damage.
+  loaded.history.turns.push({ role: "user", content: "still here", rowSeq: 400 });
+  loaded.history.nextRow = 401;
+  runIo(save(loaded.history));
+  forget(id);
+  assert.equal(runIo(loadSession(id)).history.turns.at(-1).content, "still here");
+  forget(id);
+
+  // A legacy v3 single-file log of 3 MiB (beyond the old 1 MiB ceiling) loads whole through ranged reads; a stale
+  // legacy segment of another generation is ignored; the next save starts a v4 log and leaves the legacy file as is.
+  const legacyLog = (lid, count, size) => {
+    const turns = Array.from({ length: count }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: `legacy ${i} ${"l".repeat(size)}`, rowSeq: i }));
+    const text = [
+      { t: "header", v: 3, id: lid, gen: "old", seg: 0 },
+      { t: "profile", profile: baseProfile },
+      { t: "state", run: 0, nextRow: count },
+      ...turns.map((turn) => ({ t: "turn", turn })),
+    ]
+      .map((r) => `${JSON.stringify(r)}\n`)
+      .join("");
+    return { turns, text };
+  };
+  const lid = "legacy-big";
+  const lbase = `/instance/rotterdom/session-${lid}`;
+  const legacy = legacyLog(lid, 1200, 2500);
+  env.files.set(`${lbase}.jsonl`, legacy.text);
+  env.files.set(`${lbase}.1.jsonl`, `${JSON.stringify({ t: "header", v: 3, id: lid, gen: "stale", seg: 1 })}\n${JSON.stringify({ t: "turn", turn: { role: "user", content: "stale" } })}\n`);
+  const fromLegacy = runIo(loadSession(lid));
+  assert.equal(fromLegacy.history.turns.length, 1200);
+  assert.equal(fromLegacy.history.turns.some((turn) => turn.content === "stale"), false);
+  runIo(save(fromLegacy.history));
+  assert.equal(env.files.get(`${lbase}.jsonl`), legacy.text);
+  const migrated = decodeTranscript(lid, historySegments(env, lid));
+  assert.deepEqual(migrated.map((turn) => turn.content), legacy.turns.map((turn) => turn.content));
+  assert.ok(historySegments(env, lid).length > 1, "a large migration spans several segments");
+  forget(lid);
+  assert.equal(runIo(loadSession(lid)).history.turns.length, 1200);
+  forget(lid);
+
+  // On a 1.24.0 host (no ranged reads) a legacy log past the 4 MiB tail window loads its head and tail with a
+  // warning instead of failing; the unread middle is skipped, never invented.
+  const oldEnv = installRuntime(storageCfg);
+  const oldLogs = [];
+  globalThis.host.log = (level, message) => oldLogs.push({ level, message });
+  const wid = "legacy-window";
+  const wide = legacyLog(wid, 2200, 2500);
+  oldEnv.files.set(`/instance/rotterdom/session-${wid}.jsonl`, wide.text);
+  const partial = runIo(loadSession(wid));
+  const contents = new Set(partial.history.turns.map((turn) => turn.content));
+  assert.ok(partial.history.turns.length > 1500 && partial.history.turns.length < 2200, `${partial.history.turns.length} turns`);
+  assert.ok(contents.has(wide.turns[0].content) && contents.has(wide.turns.at(-1).content));
+  assert.ok(partial.history.turns.every((turn) => wide.turns.some((w) => w.content === turn.content)));
+  assert.ok(oldLogs.some((l) => /read window/.test(l.message)));
+  forget(wid);
+});
+
+test("29. A load never moves the save base; a save without a live cursor continues the log on disk; every load re-estimates occupancy", () => {
+  const env = installRuntime(storageCfg);
+  const id = "adopt-log";
+  const h = createHistory(id, baseProfile);
+  h.turns.push({ role: "user", content: "one", rowSeq: 0 });
+  h.nextRow = 1;
+  h.occupancy = {
+    usedTokens: 900,
+    windowTokens: 16_000,
+    compactionThresholdTokens: 10_000,
+    mode: "compact",
+    updatedAt: 1,
+    atTurnCount: 1,
+    compactionEpoch: 0,
+    measured: true,
+  };
+  runIo(save(h));
+  const gen = JSON.parse(historySegments(env, id)[0].split("\n")[0]).gen;
+
+  // Reading the session (as peek and task lookups do) leaves the open history's save base alone.
+  const peeked = runIo(loadSession(id));
+  assert.equal(peeked.history.occupancy.measured, false, "a measured occupancy described a past request");
+  h.turns.push({ role: "assistant", content: "a", rowSeq: 1 });
+  h.nextRow = 2;
+  runIo(save(h));
+
+  // A save after close (no live cursor) adopts the log on disk and appends: never a new generation over it.
+  forget(id);
+  h.turns.push({ role: "user", content: "two", rowSeq: 2 });
+  h.nextRow = 3;
+  runIo(save(h));
+  const segs = historySegments(env, id);
+  assert.equal(JSON.parse(segs[0].split("\n")[0]).gen, gen);
+  assert.deepEqual(decodeTranscript(id, segs).map((turn) => turn.content), ["one", "a", "two"]);
+
+  forget(id);
+  const reloaded = runIo(loadSession(id));
+  assert.equal(reloaded.history.occupancy.measured, false);
+  assert.deepEqual(reloaded.history.turns.map((turn) => turn.content), ["one", "a", "two"]);
+  forget(id);
+});
+
+test("30. An unreadable segment does not hide later ones, and a rotation never overwrites a segment of the log", () => {
+  const env = installRuntime(storageCfg);
+  withLogPrimitives(env);
+  const id = "holes";
+  const base = `/instance/rotterdom/session-${id}`;
+  const h = createHistory(id, baseProfile);
+  const TURNS = 400;
+  for (let i = 0; i < TURNS; i++) {
+    h.turns.push({ role: i % 2 ? "assistant" : "user", content: `turn ${i} ${"h".repeat(3000)}`, rowSeq: i });
+    h.nextRow = i + 1;
+    runIo(save(h));
+  }
+  forget(id);
+  const segs = historySegments(env, id);
+  const last = segs.length - 1;
+  assert.ok(last >= 4, `${segs.length} segments`);
+  const gen = JSON.parse(segs[0].split("\n")[0]).gen;
+  // Segment 2's header becomes unreadable; the search must still find the true end of the log.
+  const hole = `${base}.t2.jsonl`;
+  env.files.set(hole, `{}\n${segs[2].slice(segs[2].indexOf("\n") + 1)}`);
+  const holed = env.files.get(hole);
+  const loaded = runIo(loadSession(id));
+  assert.equal(loaded.history.turns.at(-1).content, `turn ${TURNS - 1} ${"h".repeat(3000)}`);
+  assert.equal(loaded.records.at(-1).turn.content, `turn ${TURNS - 1} ${"h".repeat(3000)}`);
+
+  // A torn tail makes the next save rotate; a segment already at the next index is never overwritten.
+  env.files.set(`${base}.t${last}.jsonl`, `${segs[last]}{"t":"tur`);
+  const tornLoad = runIo(loadSession(id));
+  tornLoad.adopt();
+  const planted = `${JSON.stringify({ t: "header", v: 4, id, gen, seg: last + 1, tx: TURNS })}\n`;
+  env.files.set(`${base}.t${last + 1}.jsonl`, planted);
+  tornLoad.history.turns.push({ role: "user", content: "after guard", rowSeq: TURNS });
+  tornLoad.history.nextRow = TURNS + 1;
+  assert.throws(() => runIo(save(tornLoad.history)), /history log changed on disk/);
+  assert.equal(env.files.get(`${base}.t${last + 1}.jsonl`), planted);
+  // The next save re-reads the log (finding the planted segment) and continues after it.
+  runIo(save(tornLoad.history));
+  assert.equal(env.files.get(`${base}.t${last + 1}.jsonl`), planted);
+  assert.match(env.files.get(`${base}.t${last + 2}.jsonl`), /after guard/);
+  assert.equal(env.files.get(hole), holed, "an unreadable segment is left as it is");
+  forget(id);
+  assert.equal(runIo(loadSession(id)).history.turns.at(-1).content, "after guard");
+  forget(id);
+});
+
+test("31. An unusable summary is paid for: its tokens and usage count, and the retry gets only the budgets left", () => {
+  const endpoint = storageCfg.endpoints[0];
+  const reasoningOnly = {
+    choices: [{ message: { content: "", reasoning_content: "Let me think..." }, finish_reason: "length" }],
+    usage: { prompt_tokens: 300, completion_tokens: 1024, total_tokens: 1324 },
+  };
+  const empty = { choices: [{ message: { content: "" }, finish_reason: "stop" }], usage: { prompt_tokens: 120, completion_tokens: 0, total_tokens: 120 } };
+  const answers = [];
+  const sent = [];
+  let env;
+  env = installRuntime(storageCfg, {
+    fetchHandler: (req) => {
+      sent.push({ body: JSON.parse(req.body), timeoutMs: req.timeoutMs });
+      env.advance(20_000);
+      return { status: 200, body: JSON.stringify(answers.shift()) };
+    },
+  });
+  const groups = groupAtomicTurns([
+    { role: "user", content: "goal: parse notes.txt into records" },
+    { role: "assistant", content: "Parsed notes.txt; the records live in out.json." },
+  ]);
+  const args = (maxTokens) => [endpoint, baseProfile, null, undefined, groups, maxTokens, 30_000, 16_000, undefined];
+
+  // The retry is sized from what the first answer left: 1500 - 1324 tokens, and the deadline less the 20 s spent.
+  answers.push(reasoningOnly, makeReply("RETRY SUMMARY", { promptTokens: 150, completionTokens: 40 }));
+  const retried = runIo(summarizeWithFallback(args(1024), { tokens: 1500, deadline: 10_000 + 45_000 }));
+  assert.equal(retried.summary, "RETRY SUMMARY");
+  assert.equal(retried.failure, undefined);
+  assert.equal(retried.usage.length, 2, "both answers are accounted");
+  assert.ok(retried.tokens > 1324, `tokens ${retried.tokens} include the unusable answer`);
+  assert.equal(sent[0].body.max_tokens, 1024);
+  assert.equal(sent[1].body.max_tokens, 1500 - 1324);
+  assert.ok(sent[1].timeoutMs <= 25_000, `retry timeout ${sent[1].timeoutMs}`);
+
+  // Nothing left after the first answer: no retry, an extractive summary, and the spent tokens still count.
+  sent.length = 0;
+  answers.push(reasoningOnly);
+  const spent = runIo(summarizeWithFallback(args(1024), { tokens: 1000, deadline: null }));
+  assert.equal(sent.length, 1, "no retry without budget");
+  assert.match(spent.summary, /^Extractive summary of 2 earlier turns/);
+  assert.match(spent.failure, /no tokens left for a retry/);
+  assert.equal(spent.usage.length, 1);
+  assert.ok(spent.tokens >= 1324);
+
+  // Both answers unusable: the extractive summary keeps to the request's output limit.
+  sent.length = 0;
+  answers.push(empty, empty);
+  const extracted = runIo(summarizeWithFallback(args(40), { tokens: null, deadline: null }));
+  assert.equal(sent.length, 2);
+  assert.equal(extracted.usage.length, 2);
+  assert.ok(estimateTextTokens(extracted.summary) <= 40, `${estimateTextTokens(extracted.summary)} tokens`);
+});
+
+test("32. An extractive summary keeps an earlier model summary whole and fits the new facts into its budget", () => {
+  const prior = `Goals: ship the parser.\n${"Decision: keep the streaming reader; it handles 2 GB inputs. ".repeat(90)}\nOpen: wire the CLI.`;
+  assert.ok(prior.length > 4000, "longer than the old 4000-character cap");
+  const turns = [];
+  for (let i = 0; i < 30; i++) {
+    turns.push({ role: "user", content: `request ${i}: ${"detail ".repeat(60)}` });
+    turns.push({
+      role: "assistant",
+      content: "",
+      toolCalls: [{ id: `c${i}`, name: "edit_file", arguments: JSON.stringify({ path: `src/file${i}.ts`, content: "x" }) }],
+    });
+    turns.push({ role: "tool", toolCallId: `c${i}`, content: "ok" });
+    turns.push({ role: "assistant", content: `finding ${i}: ${"because ".repeat(60)}` });
+  }
+  const groups = groupAtomicTurns(turns);
+  const budget = estimateTextTokens(prior) + 300;
+  const summary = extractiveSummary(prior, groups, budget);
+  assert.ok(summary.includes(prior), "the earlier summary is never cut in the middle");
+  assert.ok(estimateTextTokens(summary) <= budget, `${estimateTextTokens(summary)} > ${budget}`);
+  assert.match(summary, /Goals and requests:/);
+  const bare = extractiveSummary(undefined, groups, 120);
+  assert.ok(estimateTextTokens(bare) <= 120, `${estimateTextTokens(bare)} > 120`);
+  assert.match(bare, /^Extractive summary of 120 earlier turns/);
+});
+
+test("33. A save waiting for another save of the session gives up by time, not after a fixed number of steps", () => {
+  const env = installRuntime(storageCfg);
+  withLogPrimitives(env);
+  const id = "wait-by-time";
+  const h = createHistory(id, baseProfile, [{ role: "user", content: "one", rowSeq: 0 }]);
+  h.nextRow = 1;
+  runIo(save(h));
+  const fs = globalThis.host.io.fs;
+  const append = fs.appendFile;
+  const exists = fs.fileExists;
+  // A save of the session runs while another one writes; each host step of its wait takes `stepMs` of host time.
+  // The wait lasts 60 s of host time however many steps that is (the fixture's host recurses per step, so a step
+  // count past the old 4096 is not reachable here: the proof is that the count follows the clock).
+  const waitSteps = (stepMs, seq) => {
+    let waits = 0;
+    let armed = true;
+    let nested = null;
+    fs.fileExists = function* (p) {
+      waits++;
+      env.advance(stepMs);
+      return yield* exists(p);
+    };
+    fs.appendFile = function* (p, text) {
+      if (armed) {
+        armed = false;
+        waits = 0;
+        try {
+          runIo(save({ ...h, turns: [...h.turns, { role: "user", content: "nested", rowSeq: 99 }], nextRow: 100 }));
+        } catch (error) {
+          nested = error;
+        }
+      }
+      return yield* append(p, text);
+    };
+    try {
+      h.turns.push({ role: "user", content: `turn ${seq}`, rowSeq: seq });
+      h.nextRow = seq + 1;
+      runIo(save(h));
+    } finally {
+      fs.appendFile = append;
+      fs.fileExists = exists;
+    }
+    assert.match(String(nested?.message), /history persistence busy/);
+    return waits;
+  };
+  const slow = waitSteps(25, 1);
+  assert.ok(Math.abs(slow - 60_000 / 25) <= 3, `25 ms steps: gave up after ${slow} steps`);
+  const slower = waitSteps(1_000, 2);
+  assert.ok(Math.abs(slower - 60) <= 3, `1 s steps: gave up after ${slower} steps`);
+  forget(id);
+  assert.deepEqual(runIo(loadSession(id)).history.turns.map((t) => t.content), ["one", "turn 1", "turn 2"]);
+  forget(id);
+});
+
+test("34. A compaction excerpt never splits a surrogate pair (Columbus: its tail began on the low half of 🏆), and no byte count throws", () => {
+  const lone = (text) => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text);
+  // Columbus's cut: the excerpt left out 700 chars and its kept tail began on U+DFC6, the second half of U+1F3C6;
+  // its byte count (encodeURIComponent) threw "invalid character" and every turn stopped before its request.
+  const head = "stroika town verb (level bar, xp legend, next tiers, recent events), server-side level-up\n".padEnd(300, ".");
+  const tail = "\uDFC6 log lines, and GET /api/town serves the event feed — its event region can cons".padEnd(300, ".");
+  const text = head + "o".repeat(699) + "\uD83C" + tail;
+  assert.equal(text.length - tail.length - head.length, 700);
+  assert.throws(() => encodeURIComponent(text.slice(-tail.length)), URIError, "the old tail cut");
+  const excerpt = truncateMiddle(text, head.length + tail.length);
+  assert.equal(lone(excerpt), false, JSON.stringify(excerpt.slice(300, 340)));
+  assert.doesNotThrow(() => encodeURIComponent(excerpt));
+  assert.ok(excerpt.startsWith(head) && excerpt.endsWith(tail.slice(1)), "the tail starts after the split pair");
+  assert.match(excerpt, /…\[701 chars, 0 lines omitted\]…/);
+  // A head cut between the halves of a pair keeps neither half.
+  const headCut = truncateMiddle("a".repeat(299) + "🏆" + "b".repeat(700), 600);
+  assert.equal(lone(headCut), false);
+  assert.ok(headCut.startsWith("a".repeat(299) + "\n…["));
+
+  // Byte counts never throw, not even on a lone surrogate (it counts as the 3 bytes of U+FFFD).
+  assert.doesNotThrow(() => estimateTextTokens("a\uDFC6b\uD83C"));
+  assert.equal(estimateTextTokens("a\uDFC6b"), estimateTextTokens("a�b"));
+  assert.equal(estimateTextTokens("🏆".repeat(3)), Math.ceil(12 / 3));
+
+  // The compaction input itself, at both parities of an emoji-dense tool output and over a range of budgets: no
+  // excerpt splits a pair, and building it never throws.
+  for (const prefix of ["", "x"]) {
+    const groups = groupAtomicTurns([
+      { role: "user", content: "ideas?" },
+      { role: "assistant", content: "⚔ reading", toolCalls: [{ id: "c1", name: "read_file", arguments: JSON.stringify({ path: "📋.md" }) }] },
+      { role: "tool", toolCallId: "c1", content: prefix + "🏆⚔📋🗺".repeat(6000) },
+      { role: "assistant", content: prefix + "🗺 done ".repeat(900) },
+    ]);
+    for (const budget of [400, 1_001, 2_048, 7_777]) {
+      let input;
+      assert.doesNotThrow(() => {
+        input = formatTurnsForSummaryBounded(prefix + "⚔ prior summary 🏆".repeat(300), groups, budget);
+      }, `prefix ${JSON.stringify(prefix)} budget ${budget}`);
+      assert.equal(lone(input), false, `prefix ${JSON.stringify(prefix)} budget ${budget}`);
+      assert.ok(estimateTextTokens(input) <= budget);
+    }
+  }
 });
