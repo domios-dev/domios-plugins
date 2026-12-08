@@ -19,7 +19,8 @@
       "sessionConfig": true,
       "contextOwner": "plugin",
       "agentTasks": true,
-      "compact": true
+      "compact": true,
+      "historyPage": true
     },
     "decisionModel": {
       "tokenMode": "none"

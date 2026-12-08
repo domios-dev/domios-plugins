@@ -7,19 +7,21 @@ import { permitted, offeredTools, relativePath, inside, edited, globPattern } fr
 import { request, response } from "./adapters";
 import {
   CALL_FINGERPRINT_LIMIT,
-  HISTORY_CHECKPOINT_TARGET_BYTES,
-  HISTORY_STORAGE_LIMIT,
   HISTORY_VERSION,
   LEDGER_RECENT_LIMIT,
   callSignature,
   claim,
   complete,
   createHistory,
+  HISTORY_CONTEXT_LOAD_BYTES,
+  HISTORY_FIRST_PAGE_ROWS,
+  HISTORY_REWRITE_SEGMENT_BYTES,
+  HISTORY_SEGMENT_BYTES,
   decodeHistoryLog,
+  decodeTranscript,
   digestCallSignature,
   encodeHistoryLog,
   recover,
-  trimHistoryForStorage,
 } from "./history";
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
@@ -38,7 +40,7 @@ import {
   resolveMaxOutputTokens,
 } from "./context";
 import { MAX_CONSECUTIVE_TRUNCATIONS } from "./loop";
-import { finishToolCalls, openAiMessage, toolCallScope } from "./toolwire";
+import { finishToolCalls, openAiMessage, partialJsonObject, toolCallScope } from "./toolwire";
 import { dropTurnImageParts } from "./images";
 import { parseEndpointPropsVision, propsUrlForEndpoint } from "./providers";
 import { formatStatusLine, shrinkShellValue, spillText, truncateMiddle } from "./meter";
@@ -159,6 +161,7 @@ export default defineProviderIo({
   compactSession: harness.compact,
   pump: harness.pump,
   poll: harness.poll,
+  historyPage: harness.historyPage,
   cancelTurn: harness.cancelTurn,
   closeSession: harness.close,
   sessionInfo: harness.info,
@@ -248,11 +251,14 @@ export default defineProviderIo({
       digestCallSignature,
       recover,
       decodeHistoryLog,
+      decodeTranscript,
       encodeHistoryLog: (history: Parameters<typeof encodeHistoryLog>[0]) => encodeHistoryLog(history).text,
-      trimHistoryForStorage,
       HISTORY_VERSION,
-      HISTORY_STORAGE_LIMIT,
-      HISTORY_CHECKPOINT_TARGET_BYTES,
+      HISTORY_SEGMENT_BYTES,
+      HISTORY_REWRITE_SEGMENT_BYTES,
+      HISTORY_CONTEXT_LOAD_BYTES,
+      HISTORY_FIRST_PAGE_ROWS,
+      partialJsonObject,
       LEDGER_RECENT_LIMIT,
       CALL_FINGERPRINT_LIMIT,
       DEFAULT_MAX_OUTPUT_TOKENS,

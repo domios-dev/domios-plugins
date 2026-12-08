@@ -1,6 +1,6 @@
 import type { HostIoSteps } from "@codeterm/plugin-sdk";
 import type { ChatTurn, IncomingImageAttachment } from "./types";
-import { appendPersistedEvent, load, save, type History, type PersistedTimelineEvent } from "./history";
+import { appendPersistedEvent, peek, save, type History, type PersistedTimelineEvent } from "./history";
 import { MAX_IMAGE_ATTACHMENTS_PER_TURN, MAX_INBOUND_ATTACHMENT_BYTES } from "./images";
 export interface BoundaryIdentity {
   sessionId: string; bindingNonce: string; boundaryId: string; run: number; round: number;
@@ -158,10 +158,12 @@ export function* consumeInboundBoundary(s:BoundarySession, request:ConsumeReques
   return accepted;
 }
 export function* inboundBoundaryStatus(s:BoundarySession,boundaryId:string):HostIoSteps<BoundaryReceipt> {
-  const persisted=yield* load(s.history.id);
+  const peeked=yield* peek(s.history.id);
+  const persisted=peeked?.history;
   const held=persisted?.inbound && own(persisted.inbound.receipts,boundaryId);
   if (held) {
     if (s.frozen?.boundaryId === boundaryId && sameIdentity(s.frozen,held)) {
+      peeked!.adopt();
       s.history=persisted!;s.frozen=undefined;s.boundary=undefined;s.done=false;
       if (held.kind === "idle") { s.rounds=0;s.tokens=0;s.deadline=host.unixNowMs()+s.history.profile.budgets.deadlineMs; }
     }

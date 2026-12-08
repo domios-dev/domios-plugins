@@ -12,9 +12,6 @@ import { clearCatalogCache } from "./src/catalog.ts";
 import {
   CALL_FINGERPRINT_LIMIT,
   CallLedgerLimitError,
-  HISTORY_CHECKPOINT_TARGET_BYTES,
-  HISTORY_SEGMENT_BYTES,
-  HISTORY_STORAGE_LIMIT,
   HISTORY_VERSION,
   LEDGER_RECENT_LIMIT,
   callSignature,
@@ -22,11 +19,16 @@ import {
   complete,
   createHistory,
   decodeHistoryLog,
+  HISTORY_CONTEXT_LOAD_BYTES,
+  HISTORY_FIRST_PAGE_ROWS,
+  decodeTranscript,
   digestCallSignature,
   encodeHistoryLog,
+  forget,
+  loadSession,
+  readTranscriptPage,
   recover,
   save,
-  trimHistoryForStorage,
 } from "./src/history.ts";
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
@@ -49,19 +51,33 @@ import { parseEndpointPropsVision, propsUrlForEndpoint } from "./src/providers/t
 import { MAX_CONSECUTIVE_TRUNCATIONS } from "./src/loop.ts";
 import { validateSpecializationContext } from "./src/specializations.ts";
 
-function readHistory(env, id) {
+function historySegments(env, id) {
   const base = `/instance/rotterdom/session-${id}`;
   const raws = [];
-  for (let n = 0; n < 64; n++) {
-    const raw = env.files.get(n ? `${base}.${n}.jsonl` : `${base}.jsonl`);
+  for (let n = 0; ; n++) {
+    const raw = env.files.get(`${base}.t${n}.jsonl`);
     if (raw === undefined) break;
     raws.push(raw);
   }
-  return decodeHistoryLog(id, raws);
+  return raws;
+}
+
+/** The persisted model context and state, without the transcript ordinals the log stamps on turns and events. */
+function readHistory(env, id) {
+  const h = decodeHistoryLog(id, historySegments(env, id));
+  if (!h) return h;
+  h.turns = h.turns.map(({ tx, ...turn }) => turn);
+  if (h.events) h.events = h.events.map(({ tx, ...event }) => event);
+  return h;
+}
+
+/** Every turn the stored transcript holds (compaction never removes one). */
+function readTranscript(env, id) {
+  return decodeTranscript(id, historySegments(env, id)).map(({ tx, ...turn }) => turn);
 }
 
 function writeHistory(env, history) {
-  env.files.set(`/instance/rotterdom/session-${history.id}.jsonl`, encodeHistoryLog(history).text);
+  env.files.set(`/instance/rotterdom/session-${history.id}.t0.jsonl`, encodeHistoryLog(history).text);
 }
 
 function sseReply(value) {
@@ -137,6 +153,7 @@ function installRuntime(config, opts = {}) {
     fileExists: (p) => files.has(p),
     readFile: (p) => files.get(p) ?? null,
     readFileHead: (p, n) => (files.has(p) ? files.get(p).slice(0, n) : null),
+    readFileTail: (p, n) => (files.has(p) ? files.get(p).slice(-n) : null),
     writeFileAtomic: (p, s) => {
       files.set(p, s);
       return true;
@@ -2503,7 +2520,7 @@ test("25. Vision & image attachments: OpenAI content-part encoding, /props disco
   ]);
 
   // Verify persisted history stores image BY REFERENCE (path + sha256) and ZERO inline base64!
-  const rawHistoryLog = env.files.get("/instance/rotterdom/session-vis-sess.jsonl");
+  const rawHistoryLog = env.files.get("/instance/rotterdom/session-vis-sess.t0.jsonl");
   assert.equal(rawHistoryLog.includes(SAMPLE_PNG_B64), false, "persisted JSONL history must never store inline base64");
   const persisted = readHistory(env, "vis-sess");
   assert.equal(persisted.turns[0].attachments.length, 1);
@@ -2567,7 +2584,7 @@ test("25. Vision & image attachments: OpenAI content-part encoding, /props disco
   assert.ok(nvReq.messages[1].content.includes(fallbackSavedPath));
   assert.equal(JSON.stringify(nvReq).includes("image_url"), false);
   // Persisted history has zero inline base64!
-  assert.equal(noVisEnv.files.get("/instance/rotterdom/session-novis-sess.jsonl").includes(SAMPLE_PNG_B64), false);
+  assert.equal(noVisEnv.files.get("/instance/rotterdom/session-novis-sess.t0.jsonl").includes(SAMPLE_PNG_B64), false);
   plugin.closeSession("novis-sess");
 });
 
@@ -2672,7 +2689,7 @@ test("26. consumeInboundBoundary attachments contract: vision=true, vision=false
     { type: "image_url", image_url: { url: `data:image/png;base64,${SAMPLE_PNG_B64}` } },
   ]);
   // Persisted history stores reference only (zero inline base64).
-  assert.equal(visEnv.files.get("/instance/rotterdom/session-ib-vis.jsonl").includes(SAMPLE_PNG_B64), false);
+  assert.equal(visEnv.files.get("/instance/rotterdom/session-ib-vis.t0.jsonl").includes(SAMPLE_PNG_B64), false);
 
   // Empty text with image attachment is accepted on next idle boundary!
   const ready2 = plugin.inboundBoundary("ib-vis");
@@ -2791,289 +2808,234 @@ test("26. consumeInboundBoundary attachments contract: vision=true, vision=false
   plugin.closeSession("ib-big");
 });
 
-test("27. Oversized session history (>1 MiB, 880+ turns) trims cleanly at checkpoint and degrades gracefully on resume (BuilderEight regression)", () => {
-  const config = {
-    endpoints: [
-      {
-        id: "eight",
-        baseUrl: "http://127.0.0.1:18084/v1",
-        discoverModels: false,
-        models: [{ id: "qwen4-35b-a3b", contextWindow: 262_144 }],
-      },
-    ],
-    profiles: [
-      {
-        ...baseProfile,
-        id: "builder",
-        endpoint: "eight",
-        model: "qwen4-35b-a3b",
-      },
-    ],
-    defaultProfile: "builder",
+const storageCfg = {
+  endpoints: [{ id: "local", baseUrl: "http://127.0.0.1:1234/v1", discoverModels: false, models: [{ id: "m-declared", contextWindow: 16_000 }] }],
+  profiles: [baseProfile],
+  defaultProfile: "coding",
+};
+const runIo = (steps) => globalThis.host.io.run(steps);
+
+/** Gives the runtime host the 1.24.1 log primitives over its file map and counts every log read and append. */
+function withLogPrimitives(env) {
+  const fs = globalThis.host.io.fs;
+  const stats = { appends: [], ranges: [], heads: [], tails: [] };
+  const head = fs.readFileHead;
+  const tail = fs.readFileTail;
+  fs.readFileHead = function* (p, n) {
+    stats.heads.push({ path: p, n });
+    return yield* head(p, n);
   };
-
-  const buildLargeHistory = (id, profileObj, summaryText) => {
-    const h = createHistory(id, profileObj, [], 120);
-    h.compaction = {
-      mode: "compact",
-      epoch: 4,
-      summary: summaryText,
-      compactedTurnCount: 150,
-      compactedAt: 5_000,
-    };
-    let seq = 0;
-    h.turns.push({ role: "user", content: "Initial Stroika build brief", sourceId: "u-init", rowSeq: seq++ });
-    // Build 880+ turns (~1.4 MiB JSONL) with paired tool calls + bulky outputs + recent turns.
-    for (let i = 0; i < 440; i++) {
-      const callId = `b8-call-${i}`;
-      h.turns.push({
-        role: "assistant",
-        content: `Step ${i}: updating chunk LOD renderer and verifying memory budget.`,
-        toolCalls: [{ id: callId, name: "read_file", arguments: JSON.stringify({ path: `src/chunk_${i}.mjs` }) }],
-        sourceId: `a-${i}`,
-        rowSeq: seq++,
-      });
-      h.turns.push({
-        role: "tool",
-        toolCallId: callId,
-        content: `FILE_${i}_PAYLOAD_` + "x".repeat(2_800),
-        sourceId: `t-${i}`,
-        rowSeq: seq++,
-      });
-    }
-    h.turns.push({ role: "user", content: "Now build the 20x world map minimap module", sourceId: "u-recent", rowSeq: seq++ });
-    h.turns.push({ role: "assistant", content: "RECENT_MINIMAP_TASK: implementing minimap renderer next.", sourceId: "a-recent", rowSeq: seq++ });
-    h.nextRow = seq;
-    // Include both completed ledger entries (foldable) and one unconfirmed claimed effect (MUST be preserved!).
-    for (let i = 0; i < 40; i++) {
-      h.ledger[`done-${i}`] = {
-        signature: `read_file:{"path":"f${i}.mjs"}`,
-        state: "completed",
-        result: "R".repeat(4_000),
-      };
-    }
-    h.ledger["unconfirmed-write"] = {
-      signature: 'write_file:{"path":"minimap.mjs"}',
-      state: "claimed",
-    };
-    h.occupancy = {
-      usedTokens: 170_000,
-      windowTokens: 262_144,
-      compactionThresholdTokens: 183_500,
-      mode: "compact",
-      updatedAt: 9_000,
-      atTurnCount: h.turns.length,
-      compactionEpoch: 4,
-      measured: true,
-    };
-    return h;
+  fs.readFileTail = function* (p, n) {
+    stats.tails.push({ path: p, n });
+    return yield* tail(p, n);
   };
-
-  // Helper to split a single full encoded log into multi-segment files (< HISTORY_SEGMENT_BYTES each)
-  // matching a real 2h session on disk where each segment is < 128 KiB but the live replayed state exceeds 1 MiB.
-  const writeMultiSegmentLog = (filesMap, id, fullText) => {
-    const base = `/instance/rotterdom/session-${id}`;
-    const lines = fullText.split("\n").filter(Boolean);
-    const header = JSON.parse(lines[0]);
-    const records = lines.slice(1);
-    let seg = 0;
-    let buf = `${JSON.stringify({ ...header, seg })}\n`;
-    for (const rec of records) {
-      const nextLine = `${rec}\n`;
-      if (seg > 0 || Buffer.byteLength(buf) + Buffer.byteLength(nextLine) > HISTORY_SEGMENT_BYTES) {
-        if (Buffer.byteLength(buf) + Buffer.byteLength(nextLine) > HISTORY_SEGMENT_BYTES && buf.indexOf("\n") < buf.length - 1) {
-          filesMap.set(seg === 0 ? `${base}.jsonl` : `${base}.${seg}.jsonl`, buf);
-          seg++;
-          buf = `${JSON.stringify({ ...header, seg })}\n`;
-        }
-      }
-      buf += nextLine;
-    }
-    filesMap.set(seg === 0 ? `${base}.jsonl` : `${base}.${seg}.jsonl`, buf);
-    return seg + 1;
+  fs.appendFile = function* (p, text) {
+    stats.appends.push({ path: p, bytes: Buffer.byteLength(text) });
+    env.files.set(p, (env.files.get(p) ?? "") + text);
+    return true;
   };
+  fs.fileSize = function* (p) {
+    return env.files.has(p) ? Buffer.byteLength(env.files.get(p)) : null;
+  };
+  fs.readFileRange = function* (p, offset, maxBytes) {
+    stats.ranges.push({ path: p, offset, maxBytes });
+    if (!env.files.has(p)) return null;
+    const buf = Buffer.from(env.files.get(p), "utf8");
+    const size = buf.length;
+    let start = Math.min(offset, size);
+    while (start < size && (buf[start] & 0xc0) === 0x80) start++;
+    let end = Math.min(size, start + maxBytes);
+    if (end < size) while (end > start && (buf[end] & 0xc0) === 0x80) end--;
+    return { text: buf.subarray(start, end).toString("utf8"), offset: start, bytes: end - start, size, eof: end >= size };
+  };
+  return stats;
+}
 
-  // 27a. Direct save() -> checkpoint() proof on >1.4 MiB history: trims <= HISTORY_CHECKPOINT_TARGET_BYTES,
-  // writes < 1 MiB to disk, preserves summary, recent turns, valid tool pairing, and unconfirmed claimed ledger entry.
-  const ckptEnv = installRuntime(config);
-  const unitHist = buildLargeHistory("unit-trim", { ...baseProfile, id: "builder", endpoint: "eight", model: "qwen4-35b-a3b" }, "UNIT_SUMMARY_KEEP");
-  const rawUnitBytes = Buffer.byteLength(encodeHistoryLog(unitHist).text);
-  assert.ok(rawUnitBytes > HISTORY_STORAGE_LIMIT, `expected >1 MiB fixture, got ${rawUnitBytes}`);
-  globalThis.host.io.run(save(unitHist));
-  const writtenCkpt = ckptEnv.files.get("/instance/rotterdom/session-unit-trim.jsonl");
-  assert.ok(writtenCkpt, "expected checkpoint written to segment 0");
-  assert.ok(Buffer.byteLength(writtenCkpt) <= HISTORY_CHECKPOINT_TARGET_BYTES, `expected <= ${HISTORY_CHECKPOINT_TARGET_BYTES}, got ${Buffer.byteLength(writtenCkpt)}`);
-  assert.ok(Buffer.byteLength(writtenCkpt) < HISTORY_STORAGE_LIMIT);
-  assert.equal(unitHist.compaction.summary, "UNIT_SUMMARY_KEEP");
-  assert.ok(unitHist.turns.some((t) => t.content.includes("RECENT_MINIMAP_TASK")));
-  assert.equal(unitHist.ledger["unconfirmed-write"]?.state, "claimed", "unconfirmed claimed ledger entry must NEVER be dropped");
-  assert.equal(unitHist.occupancy.measured, false);
-  // Second trim call on already-bounded history is a clean no-op.
-  assert.equal(trimHistoryForStorage(unitHist).trimmed, false);
-
-  // 27b. Exact BuilderEight resume defect: multi-segment >1 MiB log (880+ turns, each segment <128 KiB)
-  // resumed via openSession({ resume: true }) -> MUST NOT throw "history exceeds storage limit"!
-  const b8Env = installRuntime(config, {
-    streamReplies: [makeReply("Resumed BuilderEight cleanly and continuing minimap.", { promptTokens: 4_500, completionTokens: 25 })],
-  });
-  plugin.openSession({ tabId: "builder-eight", config: { profile: "builder" } });
-  const baseProfileSnapshot = readHistory(b8Env, "builder-eight").profile;
-  plugin.closeSession("builder-eight");
-
-  const b8Big = buildLargeHistory("builder-eight", baseProfileSnapshot, "STROIKA_2H_SUMMARY");
-  const b8FullLog = encodeHistoryLog(b8Big).text;
-  assert.ok(Buffer.byteLength(b8FullLog) > HISTORY_STORAGE_LIMIT, "BuilderEight fixture must exceed 1 MiB");
-  const segCount = writeMultiSegmentLog(b8Env.files, "builder-eight", b8FullLog);
-  assert.ok(segCount >= 8, `expected multi-segment log, got ${segCount} segments`);
-  for (let s = 0; s < segCount; s++) {
-    const p = s === 0 ? "/instance/rotterdom/session-builder-eight.jsonl" : `/instance/rotterdom/session-builder-eight.${s}.jsonl`;
-    assert.ok(Buffer.byteLength(b8Env.files.get(p)) < HISTORY_STORAGE_LIMIT, `segment ${s} should be < 1 MiB`);
+test("27. Append-only transcript: compaction never removes a stored turn; resume loads summary + tail as the model context and the first page from the log tail; older pages reach turn 0", () => {
+  const env = installRuntime(storageCfg);
+  const stats = withLogPrimitives(env);
+  const id = "transcript-long";
+  const base = `/instance/rotterdom/session-${id}`;
+  const TURNS = 2350;
+  const text = (i) => `turn ${i} ${"t".repeat(1500)}`;
+  const h = createHistory(id, baseProfile);
+  let epoch = 0;
+  for (let i = 0; i < TURNS; i++) {
+    h.turns.push({ role: i % 2 ? "assistant" : "user", content: text(i), rowSeq: i });
+    h.nextRow = i + 1;
+    if (i % 200 === 199) {
+      // Compaction replaces the model context with a summary and the recent tail; the transcript keeps everything.
+      epoch++;
+      h.compaction = { mode: "compact", epoch, summary: `summary ${epoch}`, compactedTurnCount: i - 5 };
+      h.turns = h.turns.slice(-6);
+    }
+    runIo(save(h));
   }
+  const segs = historySegments(env, id);
+  assert.ok(segs.length >= 10, `${segs.length} segments`);
+  assert.equal(stats.appends.length, TURNS - segs.length, "every save but the first of each segment appends its delta");
+  const transcript = decodeTranscript(id, segs);
+  assert.equal(transcript.length, TURNS);
+  transcript.forEach((turn, i) => assert.ok(turn.content === text(i), `stored turn ${i}`));
 
-  // Resume (POST /api/tabs/3cabf53a/agent/restart {"fresh":false} -> openSession -> open -> load -> save -> checkpoint)!
-  plugin.openSession({ tabId: "builder-eight", resume: true, config: { profile: "builder" } });
-  const seg0AfterResume = b8Env.files.get("/instance/rotterdom/session-builder-eight.jsonl");
-  assert.ok(Buffer.byteLength(seg0AfterResume) < HISTORY_STORAGE_LIMIT, "rewritten checkpoint must stay strictly below 1 MiB");
-
-  const resumedPoll = plugin.poll("builder-eight");
-  assert.ok(resumedPoll.messages.some((m) => m.systemSubtype === "warning" && /storage limit/i.test(m.content)));
-  assert.ok(resumedPoll.messages.some((m) => m.content.includes("RECENT_MINIMAP_TASK")));
-
-  // Resumed session accepts next message and sends preserved summary + recent turns!
-  plugin.sendMessage("builder-eight", "continue minimap now");
-  const afterB8 = drain("builder-eight");
-  assert.equal(afterB8.done, true);
-  assert.equal(afterB8.messages.at(-1).content, "Resumed BuilderEight cleanly and continuing minimap.");
-  const b8Wire = b8Env.streamRequests[0].messages.map((m) => m.content || "");
-  assert.ok(b8Wire.some((c) => c.includes("STROIKA_2H_SUMMARY")));
-  assert.ok(b8Wire.some((c) => c.includes("RECENT_MINIMAP_TASK")));
-
-  // Second restart reloads cleanly without errors.
-  plugin.closeSession("builder-eight");
-  plugin.openSession({ tabId: "builder-eight", resume: true, config: { profile: "builder" } });
-  plugin.closeSession("builder-eight");
-
-  // 27c. Oversized legacy single-file checkpoint (>1.4 MiB in segment 0):
-  // Test BOTH with host.readFileTail (real Domios host) AND without readFileTail (head-only degradation).
-  for (const withTail of [true, false]) {
-    const tabId = withTail ? "legacy-single-tail" : "legacy-single-head";
-    const legEnv = installRuntime(config, {
-      streamReplies: [makeReply(`Recovered ${tabId} ok`, { promptTokens: 2_500, completionTokens: 20 })],
-    });
-    if (withTail) {
-      const filesRef = legEnv.files;
-      globalThis.host.readFileTail = (p, n) => {
-        assert.ok(n <= HISTORY_STORAGE_LIMIT);
-        if (!filesRef.has(p)) return null;
-        const body = filesRef.get(p);
-        return body.length > n ? body.slice(body.length - n) : body;
-      };
-    }
-    const legHist = buildLargeHistory(tabId, baseProfileSnapshot, "LEGACY_SINGLE_SUMMARY");
-    const legText = encodeHistoryLog(legHist).text;
-    assert.ok(Buffer.byteLength(legText) > HISTORY_STORAGE_LIMIT);
-    legEnv.files.set(`/instance/rotterdom/session-${tabId}.jsonl`, legText);
-
-    // Must NOT throw "history exceeds storage limit"!
-    plugin.openSession({ tabId, resume: true, config: { profile: "builder" } });
-    const rewritten = legEnv.files.get(`/instance/rotterdom/session-${tabId}.jsonl`);
-    assert.ok(Buffer.byteLength(rewritten) < HISTORY_STORAGE_LIMIT, `${tabId}: rewritten segment 0 must be < 1 MiB`);
-    const polledLeg = plugin.poll(tabId);
-    assert.ok(polledLeg.messages.some((m) => m.systemSubtype === "warning" && /oversized legacy checkpoint/i.test(m.content)));
-    if (withTail) {
-      // With readFileTail, the very latest turn and unconfirmed ledger entry from the end of the 1.4 MiB file survived!
-      assert.ok(polledLeg.messages.some((m) => m.content.includes("RECENT_MINIMAP_TASK")));
-      assert.equal(readHistory(legEnv, tabId).ledger["unconfirmed-write"]?.state, "claimed");
-    }
-    plugin.sendMessage(tabId, "keep going");
-    const afterLeg = drain(tabId);
-    assert.equal(afterLeg.done, true);
-    assert.equal(afterLeg.messages.at(-1).content, `Recovered ${tabId} ok`);
-    assert.ok(legEnv.streamRequests[0].messages.some((m) => (m.content || "").includes("LEGACY_SINGLE_SUMMARY")));
-    plugin.closeSession(tabId);
-  }
-
-  // 27d. Oversized legacy checkpoint whose very first turn line alone exceeds 1 MiB:
-  // degrades cleanly and starts from the preserved compaction summary!
-  const sumOnlyEnv = installRuntime(config, {
-    streamReplies: [makeReply("Resumed from summary only.", { promptTokens: 800, completionTokens: 15 })],
-  });
-  const sumOnlyHist = createHistory("legacy-summary-only", baseProfileSnapshot, [
-    { role: "user", content: "HUGE_SINGLE_TURN_" + "Z".repeat(1_200_000), sourceId: "u-huge", rowSeq: 0 },
-  ], 50);
-  sumOnlyHist.compaction = {
-    mode: "compact",
-    epoch: 2,
-    summary: "RESUMED_FROM_SUMMARY_ONLY",
-    compactedTurnCount: 40,
-    compactedAt: 4_000,
-  };
-  sumOnlyEnv.files.set("/instance/rotterdom/session-legacy-summary-only.jsonl", encodeHistoryLog(sumOnlyHist).text);
-  plugin.openSession({ tabId: "legacy-summary-only", resume: true, config: { profile: "builder" } });
-  assert.ok(Buffer.byteLength(sumOnlyEnv.files.get("/instance/rotterdom/session-legacy-summary-only.jsonl")) < HISTORY_STORAGE_LIMIT);
-  plugin.sendMessage("legacy-summary-only", "what were we doing?");
-  const afterSumOnly = drain("legacy-summary-only");
-  assert.equal(afterSumOnly.done, true);
-  assert.equal(afterSumOnly.messages.at(-1).content, "Resumed from summary only.");
-  assert.ok(sumOnlyEnv.streamRequests[0].messages.some((m) => (m.content || "").includes("RESUMED_FROM_SUMMARY_ONLY")));
-  plugin.closeSession("legacy-summary-only");
-
-  // 27e. Live session crossing >1 MiB at checkpoint time inside save() trims automatically instead of throwing!
-  const liveEnv = installRuntime(config, {
-    files: [["/project/big.log", "BIG_LOG_DATA_" + "L".repeat(28_000)]],
-    streamReplies: [
-      makeReply("", { calls: [makeToolCall("live-big-1", "read_file", { path: "big.log" })], promptTokens: 50_000, completionTokens: 20 }),
-      makeReply("Live checkpoint stayed bounded!", { promptTokens: 60_000, completionTokens: 20 }),
-    ],
-  });
-  // Seed a session just under 1 MiB (~995 KiB) so the very next live tool result crosses 1 MiB and triggers checkpoint() inside save()!
-  const liveSeed = createHistory("live-ckpt", baseProfileSnapshot, [], 20);
-  liveSeed.compaction = { mode: "compact", epoch: 1, summary: "LIVE_SUMMARY_PRESERVED", compactedTurnCount: 10, compactedAt: 2_000 };
-  let liveSeq = 0;
-  for (let i = 0; i < 330; i++) {
-    liveSeed.turns.push({
-      role: "assistant",
-      content: `live step ${i}`,
-      toolCalls: [{ id: `ls-${i}`, name: "read_file", arguments: JSON.stringify({ path: `p${i}.txt` }) }],
-      sourceId: `la-${i}`,
-      rowSeq: liveSeq++,
-    });
-    liveSeed.turns.push({
-      role: "tool",
-      toolCallId: `ls-${i}`,
-      content: `LIVE_${i}_` + "Q".repeat(2_750),
-      sourceId: `lt-${i}`,
-      rowSeq: liveSeq++,
-    });
-  }
-  liveSeed.nextRow = liveSeq;
-  const liveSeedText = encodeHistoryLog(liveSeed).text;
-  assert.ok(
-    Buffer.byteLength(liveSeedText) > 950_000 && Buffer.byteLength(liveSeedText) < HISTORY_STORAGE_LIMIT,
-    `expected seed between 950 KiB and 1 MiB, got ${Buffer.byteLength(liveSeedText)}`,
+  // Resume: the model context is the latest summary plus the turns after it; the first page is the newest rows,
+  // read from the newest segments only (older segments see a 4 KiB header probe at most).
+  forget(id);
+  stats.ranges.length = 0;
+  stats.heads.length = 0;
+  stats.tails.length = 0;
+  const loaded = runIo(loadSession(id));
+  assert.equal(loaded.history.compaction.summary, `summary ${epoch}`);
+  assert.deepEqual(
+    loaded.history.turns.map((turn) => turn.content),
+    Array.from({ length: TURNS - 2194 }, (_, k) => text(2194 + k)),
   );
-  liveEnv.files.set("/instance/rotterdom/session-live-ckpt.jsonl", liveSeedText);
-  plugin.openSession({ tabId: "live-ckpt", resume: true, config: { profile: "builder" } });
-  // Trigger a live tool call that appends >28 KiB (pushing live history >1 MiB) and force a fresh checkpoint via close+reopen or save!
-  plugin.sendMessage("live-ckpt", "read big.log now " + "M".repeat(30_000));
-  const livePolled = drain("live-ckpt", 15);
-  assert.equal(livePolled.done, true);
-  assert.equal(livePolled.messages.at(-1).content, "Live checkpoint stayed bounded!");
-  assert.ok(Buffer.byteLength(liveEnv.files.get("/instance/rotterdom/session-live-ckpt.jsonl")) < HISTORY_STORAGE_LIMIT);
-  // Closing drops the cursor; reopening calls save() -> checkpoint() directly on the >1 MiB live state!
-  plugin.closeSession("live-ckpt");
-  plugin.openSession({ tabId: "live-ckpt", resume: true, config: { profile: "builder" } });
-  assert.ok(Buffer.byteLength(liveEnv.files.get("/instance/rotterdom/session-live-ckpt.jsonl")) < HISTORY_STORAGE_LIMIT);
-  assert.equal(readHistory(liveEnv, "live-ckpt").compaction.summary, "LIVE_SUMMARY_PRESERVED");
-  plugin.closeSession("live-ckpt");
+  assert.equal(loaded.records.length, HISTORY_FIRST_PAGE_ROWS);
+  assert.equal(loaded.records.at(-1).turn.content, text(TURNS - 1));
+  const readSegments = new Set(stats.ranges.map((r) => r.path).filter((p) => p.endsWith(".jsonl")));
+  assert.ok(readSegments.size <= 3, `read ${readSegments.size} of ${segs.length} segments`);
+  assert.equal(readSegments.has(`${base}.t0.jsonl`), false);
+  assert.ok(stats.heads.every((r) => r.n <= 4096), "older segments: header probes only");
+  assert.equal(stats.tails.length, 0);
 
-  // 27f. Non-JSONL garbage >= 1 MiB still fails closed with "history exceeds storage limit" without overwriting disk.
-  const garbageEnv = installRuntime(config);
-  const garbage = "X".repeat(HISTORY_STORAGE_LIMIT);
-  garbageEnv.files.set("/instance/rotterdom/session-garbage-big.jsonl", garbage);
-  assert.throws(
-    () => plugin.openSession({ tabId: "garbage-big", resume: true, config: { profile: "builder" } }),
-    /history exceeds storage limit/,
+  // Older pages come from the log on demand, back to the first turn, without gaps or repeats.
+  const all = loaded.records.map((r) => r.turn.content);
+  let cursor = loaded.records[0].turn.tx;
+  for (let pages = 0; cursor !== null && pages < 100; pages++) {
+    const page = runIo(readTranscriptPage(id, cursor, 200));
+    assert.ok(page.records.length > 0 && page.records.length <= 200);
+    all.unshift(...page.records.map((r) => r.turn.content));
+    cursor = page.cursor;
+  }
+  assert.equal(cursor, null);
+  assert.equal(all.length, TURNS);
+  all.forEach((content, i) => assert.ok(content === text(i), `paged turn ${i}`));
+
+  // The session continues on the same log: sealed segments stay byte-identical, the tail only grows.
+  loaded.history.turns.push({ role: "user", content: "after resume", rowSeq: TURNS });
+  loaded.history.nextRow = TURNS + 1;
+  runIo(save(loaded.history));
+  const after = historySegments(env, id);
+  segs.slice(0, -1).forEach((raw, n) => assert.ok(after[n] === raw, `segment ${n} rewritten`));
+  assert.ok(after[segs.length - 1].startsWith(segs.at(-1)) || after.length > segs.length);
+  assert.equal(decodeTranscript(id, after).length, TURNS + 1);
+  forget(id);
+
+  // Without compaction, a context larger than the load budget resumes with the newest turns that fit, visibly;
+  // the transcript keeps every turn (more than 5 MiB here).
+  const bid = "context-budget";
+  const big = (i) => `big ${i} ${"b".repeat(64 * 1024)}`;
+  const hb = createHistory(bid, baseProfile);
+  for (let i = 0; i < 90; i++) {
+    hb.turns.push({ role: i % 2 ? "assistant" : "user", content: big(i), rowSeq: i });
+    hb.nextRow = i + 1;
+    runIo(save(hb));
+  }
+  const bsegs = historySegments(env, bid);
+  assert.ok(bsegs.reduce((n, raw) => n + Buffer.byteLength(raw), 0) > 5 * 1024 * 1024);
+  forget(bid);
+  const lb = runIo(loadSession(bid));
+  const ctxBytes = lb.history.turns.reduce((n, turn) => n + Buffer.byteLength(JSON.stringify(turn)), 0);
+  assert.ok(ctxBytes <= HISTORY_CONTEXT_LOAD_BYTES, `${ctxBytes} context bytes`);
+  assert.ok(ctxBytes > HISTORY_CONTEXT_LOAD_BYTES - 2 * 70 * 1024, `${ctxBytes} context bytes`);
+  assert.equal(lb.history.turns.at(-1).content, big(89));
+  assert.ok(lb.history.events.some((e) => e.systemSubtype === "warning" && /load budget/.test(e.content)));
+  assert.equal(lb.history.occupancy?.measured ?? false, false);
+  runIo(save(lb.history));
+  forget(bid);
+  const again = runIo(loadSession(bid));
+  assert.equal(again.history.turns.length, lb.history.turns.length);
+  const btranscript = decodeTranscript(bid, historySegments(env, bid));
+  assert.equal(btranscript.length, 90);
+  btranscript.forEach((turn, i) => assert.ok(turn.content === big(i), `stored turn ${i}`));
+  forget(bid);
+});
+
+test("28. Log reads skip a corrupt middle line with a warning, migrate an oversized legacy v3 log without rewriting it, and degrade a legacy log past the 1.24.0 read window to head + tail", () => {
+  const env = installRuntime(storageCfg);
+  const logs = [];
+  globalThis.host.log = (level, message) => logs.push({ level, message });
+  withLogPrimitives(env);
+  const id = "corrupt-mid";
+  const base = `/instance/rotterdom/session-${id}`;
+  const text = (i) => `c${i} ${"c".repeat(2000)}`;
+  const h = createHistory(id, baseProfile);
+  for (let i = 0; i < 400; i++) {
+    h.turns.push({ role: i % 2 ? "assistant" : "user", content: text(i), rowSeq: i });
+    h.nextRow = i + 1;
+    runIo(save(h));
+  }
+  forget(id);
+  const segs = historySegments(env, id);
+  assert.ok(segs.length >= 3);
+  const mid = Math.floor(segs.length / 2);
+  const lines = segs[mid].split("\n");
+  let victim = Math.floor(lines.length / 2);
+  while (!lines[victim].startsWith('{"t":"turn"')) victim++;
+  const lost = JSON.parse(lines[victim]).turn.content;
+  lines.splice(victim, 1, "not json at all", '{"t":"turn","tx":12,"turn":{"role":"us');
+  env.files.set(`${base}.t${mid}.jsonl`, lines.join("\n"));
+  const loaded = runIo(loadSession(id));
+  assert.equal(loaded.history.turns.length, 399);
+  assert.equal(loaded.history.turns.some((turn) => turn.content === lost), false);
+  assert.deepEqual(
+    loaded.history.turns.map((turn) => turn.content),
+    Array.from({ length: 400 }, (_, i) => text(i)).filter((c) => c !== lost),
   );
-  assert.equal(garbageEnv.files.get("/instance/rotterdom/session-garbage-big.jsonl"), garbage);
+  assert.ok(logs.filter((l) => l.level === "warn" && /corrupt line/.test(l.message)).length >= 2, "corrupt lines are logged");
+  assert.equal(decodeTranscript(id, historySegments(env, id)).length, 399);
+  // The session continues past the damage.
+  loaded.history.turns.push({ role: "user", content: "still here", rowSeq: 400 });
+  loaded.history.nextRow = 401;
+  runIo(save(loaded.history));
+  forget(id);
+  assert.equal(runIo(loadSession(id)).history.turns.at(-1).content, "still here");
+  forget(id);
+
+  // A legacy v3 single-file log of 3 MiB (beyond the old 1 MiB ceiling) loads whole through ranged reads; a stale
+  // legacy segment of another generation is ignored; the next save starts a v4 log and leaves the legacy file as is.
+  const legacyLog = (lid, count, size) => {
+    const turns = Array.from({ length: count }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: `legacy ${i} ${"l".repeat(size)}`, rowSeq: i }));
+    const text = [
+      { t: "header", v: 3, id: lid, gen: "old", seg: 0 },
+      { t: "profile", profile: baseProfile },
+      { t: "state", run: 0, nextRow: count },
+      ...turns.map((turn) => ({ t: "turn", turn })),
+    ]
+      .map((r) => `${JSON.stringify(r)}\n`)
+      .join("");
+    return { turns, text };
+  };
+  const lid = "legacy-big";
+  const lbase = `/instance/rotterdom/session-${lid}`;
+  const legacy = legacyLog(lid, 1200, 2500);
+  env.files.set(`${lbase}.jsonl`, legacy.text);
+  env.files.set(`${lbase}.1.jsonl`, `${JSON.stringify({ t: "header", v: 3, id: lid, gen: "stale", seg: 1 })}\n${JSON.stringify({ t: "turn", turn: { role: "user", content: "stale" } })}\n`);
+  const fromLegacy = runIo(loadSession(lid));
+  assert.equal(fromLegacy.history.turns.length, 1200);
+  assert.equal(fromLegacy.history.turns.some((turn) => turn.content === "stale"), false);
+  runIo(save(fromLegacy.history));
+  assert.equal(env.files.get(`${lbase}.jsonl`), legacy.text);
+  const migrated = decodeTranscript(lid, historySegments(env, lid));
+  assert.deepEqual(migrated.map((turn) => turn.content), legacy.turns.map((turn) => turn.content));
+  assert.ok(historySegments(env, lid).length > 1, "a large migration spans several segments");
+  forget(lid);
+  assert.equal(runIo(loadSession(lid)).history.turns.length, 1200);
+  forget(lid);
+
+  // On a 1.24.0 host (no ranged reads) a legacy log past the 4 MiB tail window loads its head and tail with a
+  // warning instead of failing; the unread middle is skipped, never invented.
+  const oldEnv = installRuntime(storageCfg);
+  const oldLogs = [];
+  globalThis.host.log = (level, message) => oldLogs.push({ level, message });
+  const wid = "legacy-window";
+  const wide = legacyLog(wid, 2200, 2500);
+  oldEnv.files.set(`/instance/rotterdom/session-${wid}.jsonl`, wide.text);
+  const partial = runIo(loadSession(wid));
+  const contents = new Set(partial.history.turns.map((turn) => turn.content));
+  assert.ok(partial.history.turns.length > 1500 && partial.history.turns.length < 2200, `${partial.history.turns.length} turns`);
+  assert.ok(contents.has(wide.turns[0].content) && contents.has(wide.turns.at(-1).content));
+  assert.ok(partial.history.turns.every((turn) => wide.turns.some((w) => w.content === turn.content)));
+  assert.ok(oldLogs.some((l) => /read window/.test(l.message)));
+  forget(wid);
 });

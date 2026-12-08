@@ -10,7 +10,7 @@ function fixture(replies = []) {
  const config={endpoints:[{id:'local',baseUrl:'http://localhost:1234/v1',models:['fixture']}],profiles:[profile],defaultProfile:'coding'};
  const host={manifestJson:()=>JSON.stringify({id:'rotterdom'}),settingsJson:()=>JSON.stringify(config),unixNowMs:()=>clock,platform:()=> 'linux',secretGet:()=>null,sha256:text=>createHash('sha256').update(text).digest('hex'),log:()=>{},
   projectWriteAllowed:()=>true,canonicalPath:p => p==='/project'||files.has(p) ? p : null,isSymlink:()=>false,fileExists:p=>files.has(p),
-  readFile:p=>files.get(p)??null,readFileHead:(p,n)=>files.has(p)?files.get(p).slice(0,n):null,
+  readFile:p=>files.get(p)??null,readFileHead:(p,n)=>files.has(p)?files.get(p).slice(0,n):null,readFileTail:(p,n)=>files.has(p)?files.get(p).slice(-n):null,
   writeFileAtomic:(p,s)=>{files.set(p,s);writes.push(p);return true},makeDirs:()=>true,lockFile:()=> 'lock',unlockFile:()=>true,
   dataDir:()=>'/instance',fs:{expandHome:()=>{throw new Error('home alias must not be used')},readDir:()=>[]},shell:{quoteFor:s=>`'${s}'`},
   fetch:{stream:opts=>{requests.push(JSON.parse(opts.body));return {jobId:String(job++)}},streamPoll:()=>({done:true,status:200,chunks:[sseReply(replies.shift())]}),streamClose:()=>{}},
@@ -31,11 +31,28 @@ function reply(content, calls) {return {choices:[{message:{content,tool_calls:ca
 function call(id,name,args) {return {id,type:'function',function:{name,arguments:JSON.stringify(args)}}}
 function historySegments(f,id,dir='/instance/rotterdom') {
  const base=`${dir}/session-${id}`,raws=[];
- for(let n=0;n<64;n++){const raw=f.files.get(n?`${base}.${n}.jsonl`:`${base}.jsonl`);if(raw===undefined)break;raws.push(raw)}
+ for(let n=0;;n++){const raw=f.files.get(`${base}.t${n}.jsonl`);if(raw===undefined)break;raws.push(raw)}
  return raws;
 }
-function storedHistory(f,id,dir) {return f.plugin.__test.decodeHistoryLog(id,historySegments(f,id,dir))}
-function storeHistory(f,history,dir='/instance/rotterdom') {f.files.set(`${dir}/session-${history.id}.jsonl`,f.plugin.__test.encodeHistoryLog(history))}
+/** The persisted model context (turns without their transcript ordinals) and state. */
+function storedHistory(f,id,dir) {return stripTx(f.plugin.__test.decodeHistoryLog(id,historySegments(f,id,dir)))}
+/** Every turn the stored transcript holds. */
+function storedTranscript(f,id,dir) {return f.plugin.__test.decodeTranscript(id,historySegments(f,id,dir)).map(({tx,...turn})=>turn)}
+function stripTx(h) {if(!h)return h;h.turns=h.turns.map(({tx,...turn})=>turn);if(h.events)h.events=h.events.map(({tx,...event})=>event);return h}
+function storeHistory(f,history,dir='/instance/rotterdom') {f.files.set(`${dir}/session-${history.id}.t0.jsonl`,f.plugin.__test.encodeHistoryLog(history))}
+/** Gives the fixture host the 1.24.1 log primitives (appendFile, readFileRange, fileSize) over its file map. */
+function withLogPrimitives(f) {
+ const enc=s=>Buffer.from(s,'utf8'),io=f.host.io,appends=[];
+ io.fs.appendFile=function*(p,s){appends.push({path:p,bytes:Buffer.byteLength(s)});f.files.set(p,(f.files.get(p)??'')+s);return true};
+ io.fs.fileSize=function*(p){return f.files.has(p)?enc(f.files.get(p)).length:null};
+ io.fs.readFileRange=function*(p,offset,maxBytes){
+  if(!f.files.has(p))return null;const buf=enc(f.files.get(p)),size=buf.length;
+  let start=Math.min(offset,size);while(start<size&&(buf[start]&0xc0)===0x80)start++;
+  let end=Math.min(size,start+maxBytes);if(end<size)while(end>start&&(buf[end]&0xc0)===0x80)end--;
+  return {text:buf.subarray(start,end).toString('utf8'),offset:start,bytes:end-start,size,eof:end>=size};
+ };
+ return appends;
+}
 function openBound(f,id,opts={}) {
  const {profile:prof,customPrompt,promptMode,specialization,identity,...rest}=opts;
  return f.plugin.openSession({tabId:id,bindingNonce:`nonce-${id}`,systemPrompt:`opaque-host-${id}`,
@@ -92,7 +109,7 @@ test('history follows validated host plugin identity without crossing namespaces
  const f=fixture();
  f.host.manifestJson=()=>JSON.stringify({id:'rotterdom-qa'});
  f.plugin.openSession({tabId:'isolated',config:{profile:'coding'}});
- assert.ok(f.files.has('/instance/rotterdom-qa/session-isolated.jsonl'));
+ assert.ok(f.files.has('/instance/rotterdom-qa/session-isolated.t0.jsonl'));
  assert.equal([...f.files.keys()].some(p=>p.startsWith('/instance/rotterdom/')),false);
  for(const manifest of [null, '{}', '{"id":"../rotterdom"}']) {
   const invalid=fixture(); invalid.host.manifestJson=()=>manifest;
@@ -203,7 +220,7 @@ test('Blueprint Agent entry returns structured output, executes native tools and
  const files=f.files;
  Object.assign(context.host,{manifestJson:()=>JSON.stringify({id:'rotterdom'}),settingsJson:()=>JSON.stringify(f.config),unixNowMs:()=>100,platform:()=> 'linux',secretGet:()=>null,log:()=>{},
   projectWriteAllowed:()=>true,canonicalPath:path=>path==='/project'||files.has(path)?path:null,isSymlink:()=>false,fileExists:path=>files.has(path),
-  readFile:path=>files.get(path)??null,readFileHead:(path,n)=>files.has(path)?files.get(path).slice(0,n):null,
+  readFile:path=>files.get(path)??null,readFileHead:(path,n)=>files.has(path)?files.get(path).slice(0,n):null,readFileTail:(path,n)=>files.has(path)?files.get(path).slice(-n):null,
   writeFileAtomic:(path,text)=>{files.set(path,text);return true},makeDirs:()=>true,lockFile:()=> 'lock',unlockFile:()=>true,
   dataDir:()=>'/instance',fs:{expandHome:()=>{throw new Error('home alias must not be used')}},fetchStart:()=>JSON.stringify({jobId:'fetch'}),
   awaitJob:(job,then)=>then({status:200,body:JSON.stringify(replies.shift())}),exec:{close:()=>{}}});
@@ -597,12 +614,17 @@ test('paused native boundary reload retains exact result identity and releases w
  resumed.plugin.pump('boundary-reload');resumed.plugin.pump('boundary-reload');assert.equal(executions,0);assert.equal(resumed.requests.length,1);assert.equal(resumed.plugin.poll('boundary-reload').done,true);
 });
 
-test('history uses the host bounded-read ceiling and refuses oversized stored data',()=>{
- const f=fixture(),p=f.plugin;let reads=0;
- const read=f.host.readFileHead;f.host.readFileHead=(path,n)=>{assert.ok(n<=1024*1024);reads++;return read(path,n)};
- openBound(f,'storage-bound');p.closeSession('storage-bound');openBound(f,'storage-bound');assert.ok(reads>0);
- const path='/instance/rotterdom/session-storage-bound.jsonl';p.closeSession('storage-bound');
- const oversized='x'.repeat(1024*1024);f.files.set(path,oversized);assert.throws(()=>openBound(f,'storage-bound'),/history exceeds/);assert.equal(f.files.get(path),oversized);
+test('non-JSONL history fails closed without touching disk, in the log and in a legacy file',()=>{
+ const f=fixture(),p=f.plugin,base='/instance/rotterdom/session-storage-bound';
+ openBound(f,'storage-bound');p.closeSession('storage-bound');
+ for(const garbage of ['x'.repeat(2*1024*1024),'{"t":"turn"}\n'.repeat(4096)]){
+  f.files.set(`${base}.t0.jsonl`,garbage);const before=[...f.files];
+  assert.throws(()=>openBound(f,'storage-bound'),/invalid persisted history/);
+  assert.deepEqual([...f.files],before);
+ }
+ f.files.delete(`${base}.t0.jsonl`);f.files.set(`${base}.jsonl`,'y'.repeat(3*1024*1024));const before=[...f.files];
+ assert.throws(()=>openBound(f,'storage-bound'),/invalid persisted history/);
+ assert.deepEqual([...f.files],before);
 });
 
 
@@ -873,53 +895,163 @@ test('own agent pad allows write_file/read_file via pad: prefix or absolute path
  assert.equal(f.files.has('/instance/runtime/agent-pads/other-tab/evil.md'),false);
 });
 
-test('history persists as an append-only JSONL log: saves append delta lines and load replays the exact session',()=>{
- const t0=fixture().plugin.__test,SEG=128*1024;
+test('on a 1.24.0 host the log rewrites only its bounded tail segment, rolls segments, never trims, and replays the exact session',()=>{
+ const t0=fixture().plugin.__test,SEG=t0.HISTORY_REWRITE_SEGMENT_BYTES,rounds=240;
  const big=i=>`answer ${i} `+'r'.repeat(2500);
- const f=fixture(Array.from({length:260},(_,i)=>({...reply(big(i)),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}}))),p=f.plugin,t=p.__test,id='jsonl';
+ const f=fixture(Array.from({length:rounds+4},(_,i)=>({...reply(big(i)),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}}))),p=f.plugin,t=p.__test,id='jsonl';
  const base='/instance/rotterdom/session-jsonl',writes=[],write=f.host.writeFileAtomic;
  f.host.writeFileAtomic=(path,body)=>{if(path.startsWith(base))writes.push({path,bytes:Buffer.byteLength(body),before:f.files.get(path),body});return write(path,body)};
  const records=raw=>raw.split('\n').filter(Boolean).map(l=>JSON.parse(l));
  openChat(p,id,'coding');p.sendMessage(id,'first');p.pump(id);
- const types=new Set(records(f.files.get(`${base}.jsonl`)).map(r=>r.t));
+ const types=new Set(records(f.files.get(`${base}.t0.jsonl`)).map(r=>r.t));
  for(const kind of ['header','profile','state','turn','usage']) assert.ok(types.has(kind),kind);
- assert.equal(records(f.files.get(`${base}.jsonl`))[0].v,t0.HISTORY_VERSION);
- // An incremental save appends only its delta: the earlier bytes are untouched and nothing is re-serialized.
- const before=f.files.get(`${base}.jsonl`);p.sendMessage(id,'second');const after=f.files.get(`${base}.jsonl`);
+ assert.equal(records(f.files.get(`${base}.t0.jsonl`))[0].v,t0.HISTORY_VERSION);
+ // An incremental save adds only its delta: the earlier bytes are untouched and nothing is re-serialized.
+ const before=f.files.get(`${base}.t0.jsonl`);p.sendMessage(id,'second');const after=f.files.get(`${base}.t0.jsonl`);
  assert.ok(after.startsWith(before));
  const delta=records(after.slice(before.length));
  assert.deepEqual(delta.filter(r=>r.t==='turn').map(r=>r.turn.content),['second']);
  assert.equal(delta.some(r=>r.t==='header'||r.t==='profile'||r.t==='usage'),false);
  p.pump(id);
- for(let i=0;i<240;i++){p.sendMessage(id,`message ${i}`);p.pump(id)}
- // Long sessions roll bounded tail segments; only checkpoints (log twice its live size) rewrite the whole state.
+ for(let i=0;i<rounds;i++){p.sendMessage(id,`message ${i}`);p.pump(id)}
+ // Saves rewrite only the newest segment (bounded); a full segment is sealed behind a small checkpoint and never
+ // written again, and no write drops bytes an earlier write stored.
+ assert.ok(historySegments(f,id).length>=3);
+ let newest=-1;
+ for(const w of writes){
+  if(w.path.endsWith('.ckpt.json')){assert.ok(w.bytes<96*1024,`checkpoint ${w.bytes} bytes`);assert.equal(w.body.includes('r'.repeat(100)),false,'checkpoint holds no transcript');continue}
+  const seg=Number(/\.t(\d+)\.jsonl$/.exec(w.path)[1]);
+  assert.ok(seg>=newest,`sealed segment ${seg} rewritten`);newest=seg;
+  assert.ok(w.bytes<=SEG+8192,`${w.path} ${w.bytes} bytes`);
+  assert.ok(w.before===undefined||w.body.startsWith(w.before),`${w.path} lost bytes`);
+ }
  const live=storedHistory(f,id);
- assert.equal(live.turns.length,2*242);
- assert.ok(f.files.has(`${base}.1.jsonl`));
- const tails=writes.filter(w=>w.before!==undefined&&w.body.startsWith(w.before));
- assert.ok(tails.length>writes.length*0.8,`${tails.length}/${writes.length} writes appended`);
- assert.ok(writes.every(w=>w.bytes<SEG+8192||records(w.body)[0].seg===0),'only segment-0 checkpoints exceed the tail bound');
- assert.ok(writes.filter(w=>w.bytes>=SEG+8192).length<=2);
- const gens=new Set(writes.map(w=>records(w.body)[0].gen));
- assert.ok(gens.size>=2,'the log was checkpointed into a new generation');
- const chain=historySegments(f,id).length;
- f.files.set(`${base}.${chain}.jsonl`,`{"t":"header","v":${t0.HISTORY_VERSION},"id":"${id}","gen":"stale","seg":${chain}}\n{"t":"turn","turn":{"role":"user","content":"stale"}}\n`);
+ assert.equal(live.turns.length,2*(rounds+2));
+ assert.deepEqual(storedTranscript(f,id).map(x=>x.content),live.turns.map(x=>x.content));
  assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage(id))),JSON.parse(JSON.stringify(live.usage)));
- // A checkpoint leaves stale segments of the old generation; replay ignores them and reproduces the same state.
- const encoded=t.decodeHistoryLog(id,[t.encodeHistoryLog(live)]);
- assert.deepEqual(encoded,live);
+ // A segment of another generation past the chain (an older log) is ignored.
+ const chain=historySegments(f,id).length;
+ f.files.set(`${base}.t${chain}.jsonl`,`{"t":"header","v":${t0.HISTORY_VERSION},"id":"${id}","gen":"stale","seg":${chain},"tx":0}\n{"t":"turn","tx":0,"turn":{"role":"user","content":"stale"}}\n`);
  p.closeSession(id);openChat(p,id,'coding');
  const reopened=storedHistory(f,id);
  assert.deepEqual(reopened.turns,live.turns);assert.deepEqual(reopened.ledger,live.ledger);assert.deepEqual(reopened.usage,live.usage);
- // A write torn mid-line leaves an unterminated tail that load ignores and the next save drops.
+ assert.equal(p.poll(id).messages.some(m=>m.content==='stale'),false);
+ // A write torn mid-line leaves an unterminated tail that load ignores and the next tail rewrite drops.
  p.closeSession(id);
- const segs=historySegments(f,id),last=segs.length-1,lastPath=last?`${base}.${last}.jsonl`:`${base}.jsonl`;
+ const last=chain-1,lastPath=`${base}.t${last}.jsonl`;
  f.files.set(lastPath,f.files.get(lastPath)+'{"t":"turn","turn":{"role":"user","con');
  openChat(p,id,'coding');p.sendMessage(id,'after crash');
- const recovered=storedHistory(f,id);
- assert.equal(recovered.turns.length,live.turns.length+1);
- assert.equal(recovered.turns.at(-1).content,'after crash');
+ const recovered=storedTranscript(f,id);
+ assert.equal(recovered.length,live.turns.length+1);
+ assert.equal(recovered.at(-1).content,'after crash');
  assert.equal(historySegments(f,id).some(raw=>raw.includes('"con\n')||raw.includes('"con{')),false);
+});
+
+test('on a 1.24.1 host a >5 MiB session appends only deltas, keeps every turn on disk, resumes within the context load budget and continues',()=>{
+ const rounds=64,big=i=>`answer ${i} `+String.fromCharCode(97+i%26).repeat(84*1024);
+ const f=fixture(Array.from({length:rounds+1},(_,i)=>reply(big(i)))),p=f.plugin,t=p.__test,id='huge',base='/instance/rotterdom/session-huge';
+ const appends=withLogPrimitives(f),bodies=[];let job=0;
+ f.host.fetch.stream=opts=>{bodies.push(Buffer.byteLength(opts.body));return {jobId:`huge-${job++}`}};
+ const atomic=[],write=f.host.writeFileAtomic;
+ f.host.writeFileAtomic=(path,body)=>{if(path.startsWith(base))atomic.push({path,bytes:Buffer.byteLength(body),existed:f.files.has(path),body});return write(path,body)};
+ openChat(p,id,'coding');
+ for(let i=0;i<rounds;i++){p.sendMessage(id,`message ${i}`);p.pump(id)}
+ const segs=historySegments(f,id),total=segs.reduce((n,raw)=>n+Buffer.byteLength(raw),0);
+ assert.ok(total>5*1024*1024,`${total} bytes on disk`);
+ // Saves append their delta; whole-file writes only create a new segment or its checkpoint, never rewrite one.
+ assert.ok(appends.length>=rounds,`${appends.length} appends`);
+ assert.ok(appends.every(a=>a.bytes<96*1024));
+ for(const w of atomic){
+  assert.equal(w.existed,false,`${w.path} rewritten`);
+  if(w.path.endsWith('.ckpt.json'))assert.ok(w.bytes<32*1024&&!w.body.includes('a'.repeat(1000)),'checkpoint holds no transcript');
+ }
+ // Every turn stays readable from disk.
+ const transcript=storedTranscript(f,id);
+ assert.equal(transcript.length,2*rounds);
+ transcript.filter(x=>x.role==='assistant').forEach((x,i)=>assert.ok(x.content===big(i),`turn ${i} differs`));
+ // Resume: the newest rows come back, the model context holds only what fits the load budget (visibly), and the
+ // session continues on the same log.
+ p.closeSession(id);
+ const ranges=[],range=f.host.io.fs.readFileRange;
+ f.host.io.fs.readFileRange=function*(path,offset,n){ranges.push(n);return yield* range(path,offset,n)};
+ openChat(p,id,'coding');
+ assert.ok(ranges.length>0&&ranges.every(n=>n<=1024*1024),'chunked ranged reads');
+ const rows=p.poll(id).messages;
+ assert.ok(rows.filter(m=>m.type==='assistant').at(-1).content===big(rounds-1));
+ assert.ok(rows.some(m=>m.systemSubtype==='warning'&&/load budget/.test(m.content)),'the budget cut is visible');
+ p.sendMessage(id,'continue');p.pump(id);
+ const sent=bodies.at(-1);
+ assert.ok(sent<t.HISTORY_CONTEXT_LOAD_BYTES+256*1024,`${sent} bytes sent`);
+ assert.ok(sent>t.HISTORY_CONTEXT_LOAD_BYTES/2,`${sent} bytes sent`);
+ assert.equal(storedTranscript(f,id).length,2*rounds+2);
+ assert.equal(historySegments(f,id).slice(0,segs.length).every((raw,i)=>raw.startsWith(segs[i])),true,'earlier segments kept intact');
+});
+
+test('a boundary status check reads the log without disturbing the live cursor, so later saves append no duplicates',()=>{
+ const counted=r=>({...r,usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}});
+ const f=fixture([counted(reply('a')),counted(reply('b'))]),p=f.plugin,id='peeked';
+ withLogPrimitives(f);
+ openChat(p,id,'coding');p.sendMessage(id,'one');p.pump(id);
+ assert.throws(()=>p.inboundBoundaryStatus(id,'unknown-boundary'));
+ p.sendMessage(id,'two');p.pump(id);
+ const lines=historySegments(f,id).join('').split('\n');
+ assert.equal(lines.filter(l=>l.startsWith('{"t":"usage"')).length,2);
+ assert.equal(lines.filter(l=>l.startsWith('{"t":"turn"')).length,4);
+ assert.deepEqual(Array.from(storedTranscript(f,id),x=>x.content),['one','a','two','b']);
+});
+
+test('historyPage pages the transcript older than the restored rows from the log, back to the first turn',()=>{
+ const rounds=200,f=fixture(Array.from({length:rounds},(_,i)=>reply(`answer ${i}`))),p=f.plugin,t=p.__test,id='paged';
+ withLogPrimitives(f);
+ openChat(p,id,'coding');
+ for(let i=0;i<rounds;i++){p.sendMessage(id,`message ${i}`);p.pump(id)}
+ p.closeSession(id);openChat(p,id,'coding');
+ const first=p.poll(id).messages;
+ assert.equal(first.length,t.HISTORY_FIRST_PAGE_ROWS);
+ assert.equal(first.at(-1).content,`answer ${rounds-1}`);
+ const older=[];let cursor=null,pages=0;
+ do{const page=p.historyPage(id,cursor,50);assert.ok(page.messages.length>0&&page.messages.length<=50);older.unshift(...page.messages);cursor=page.cursor;pages++}while(cursor!==null&&pages<100);
+ const all=[...older,...first];
+ assert.deepEqual(all.map(m=>m.content),Array.from({length:2*rounds},(_,i)=>i%2?`answer ${(i-1)/2}`:`message ${i/2}`));
+ assert.equal(new Set(all.map(m=>m.id)).size,all.length);
+ assert.ok(all.every(m=>typeof m.timestamp==='string'&&typeof m.type==='string'));
+ assert.throws(()=>p.historyPage(id,'not-a-cursor',10),/invalid cursor/);
+ assert.throws(()=>p.historyPage('never-opened',null,10),/session is not open/);
+ assert.deepEqual(JSON.parse(JSON.stringify(p.historyPage(id,'0',10))),{messages:[],cursor:null});
+ assert.equal(p.historyPage(id,'999999',1000).messages.length,200,'limit clamps to 200');
+});
+
+/** Streams one write_file call in 64-character argument fragments, one per poll; records every preview re-render. */
+function streamWriteCall(repeat) {
+ const f=fixture(),p=f.plugin,id=`pumped-${repeat}`;
+ const content='const value = "x"; // \\ path\n'.repeat(repeat),args=JSON.stringify({path:'big.txt',content});
+ const ev=x=>`data: ${JSON.stringify(x)}\n\n`,part=(text,first)=>ev({choices:[{index:0,delta:{tool_calls:[{index:0,...(first?{id:'w',type:'function'}:{}),function:{...(first?{name:'write_file'}:{}),arguments:text}}]},finish_reason:null}]});
+ const events=[];for(let i=0;i<args.length;i+=64)events.push(part(args.slice(i,i+64),i===0));
+ events.push(ev({choices:[{index:0,delta:{},finish_reason:'tool_calls'}]})+ev({choices:[],usage:{total_tokens:10}})+'data: [DONE]\n\n');
+ let streaming=true;
+ f.host.fetch.streamPoll=()=>{if(!streaming)return {done:true,status:200,chunks:[sseReply(reply('written'))]};const chunk=events.shift();streaming=events.length>0;return {done:!streaming,status:200,chunks:[chunk]}};
+ openChat(p,id,'coding');p.sendMessage(id,'write it');
+ const shown=[];let polls=0,lastInput;
+ while(streaming){p.pump(id);polls++;const row=p.poll(id).messages.find(m=>m.type==='tool_call');if(row&&row.toolArgs.length!==shown.at(-1)){shown.push(row.toolArgs.length);lastInput=row.toolInput}}
+ for(let i=0;i<4&&!p.poll(id).done;i++)p.pump(id);
+ return {f,p,id,content,args,polls,shown,lastInput,work:shown.reduce((n,len)=>n+len,0)};
+}
+
+test('a streaming tool call re-renders its preview on growth steps, so preview work stays linear in its size',()=>{
+ const small=streamWriteCall(1000),large=streamWriteCall(4000);
+ // Every argument character arrives in its own poll, yet the preview (a full parse and presentation) re-renders
+ // per poll only while small and then on geometric growth steps: total work is a constant multiple of the size.
+ assert.ok(large.polls>1900,`${large.polls} polls`);
+ assert.ok(large.work<=12*large.args.length,`preview work ${large.work} for ${large.args.length} argument bytes`);
+ assert.ok(large.shown.filter(len=>len>4096).length<40,`${large.shown.length} re-renders over ${large.polls} polls`);
+ const ratio=large.work/small.work;
+ assert.ok(ratio<6,`4x arguments cost ${ratio.toFixed(1)}x preview work (quadratic would be ~16x)`);
+ // The preview stays a faithful prefix while streaming, and the finished call carries the exact arguments.
+ assert.equal(large.lastInput.path,'big.txt');assert.ok(large.content.startsWith(large.lastInput.content));
+ const call=large.p.poll(large.id).messages.find(m=>m.type==='tool_call');
+ assert.equal(call.toolArgs,large.args);
+ const result=large.p.poll(large.id).messages.find(m=>m.type==='tool_result');
+ assert.ok(large.f.files.get('/project/big.txt')===large.content,`write_file result: ${String(result?.toolResult).slice(0,300)}`);
 });
 function countContinuations(f) {
  const io=f.host.io,run=io.run,counts=[];
@@ -1347,69 +1479,4 @@ test('built bundle supports manual compactSession and vision image attachments +
  assert.ok(ibPolled.messages.some(m=>m.systemSubtype==='warning'&&m.content===`this model cannot see images; saved as ${staged}`));
  assert.equal(JSON.stringify(f.requests[4]).includes('image_url'),false);
  assert.deepEqual(JSON.parse(JSON.stringify(p.closeSession('bundle-ib'))),{sessionId:'bundle-ib',processExited:true});
-});
-
-test('built bundle trims >1 MiB multi-segment and legacy single-file checkpoints cleanly on resume without throwing storage limit',()=>{
- const f=fixture([reply('resumed multi-seg'),reply('resumed legacy-single')]);
- f.host.readFileTail=(p,n)=>{
-  assert.ok(n<=1024*1024);
-  if(!f.files.has(p)) return null;
-  const body=f.files.get(p);
-  return body.length>n ? body.slice(body.length-n) : body;
- };
- const p=f.plugin,t=p.__test;
- const limit=t.HISTORY_STORAGE_LIMIT;
- const makeHuge=id=>{
-  openChat(p,id,'coding');
-  const h=storedHistory(f,id);
-  p.closeSession(id);
-  h.compaction={mode:'compact',epoch:3,summary:`SUMMARY_${id}`,compactedTurnCount:100,compactedAt:100};
-  let seq=0;
-  for(let i=0;i<440;i++){
-   h.turns.push({role:'assistant',content:`step ${i}`,toolCalls:[{id:`c${i}`,name:'read_file',arguments:`{"path":"f${i}.txt"}`}],sourceId:`a${i}`,rowSeq:seq++});
-   h.turns.push({role:'tool',toolCallId:`c${i}`,content:`OUT_${i}_`+'d'.repeat(2800),sourceId:`t${i}`,rowSeq:seq++});
-  }
-  h.turns.push({role:'user',content:`RECENT_TAIL_${id}`,sourceId:`u-tail`,rowSeq:seq++});
-  h.nextRow=seq;
-  return h;
- };
-
- // 1. Multi-segment >1 MiB history (each segment <128 KiB, total >1 MiB) resumes via openSession without throwing!
- const hMulti=makeHuge('b8-multi');
- const fullMulti=t.encodeHistoryLog(hMulti);
- assert.ok(Buffer.byteLength(fullMulti)>limit);
- const lines=fullMulti.split('\n').filter(Boolean);
- const hdr=JSON.parse(lines[0]);
- let seg=0,buf=`${JSON.stringify({...hdr,seg})}\n`;
- const base='/instance/rotterdom/session-b8-multi';
- for(const rec of lines.slice(1)){
-  const next=`${rec}\n`;
-  if(Buffer.byteLength(buf)+Buffer.byteLength(next)>128*1024&&buf.indexOf('\n')<buf.length-1){
-   f.files.set(seg?`${base}.${seg}.jsonl`:`${base}.jsonl`,buf);
-   seg++;
-   buf=`${JSON.stringify({...hdr,seg})}\n`;
-  }
-  buf+=next;
- }
- f.files.set(seg?`${base}.${seg}.jsonl`:`${base}.jsonl`,buf);
- p.openSession({tabId:'b8-multi',resume:true,config:{profile:'coding'}});
- assert.ok(Buffer.byteLength(f.files.get(`${base}.jsonl`))<limit);
- p.sendMessage('b8-multi','go');for(let i=0;i<5&&!p.poll('b8-multi').done;i++)p.pump('b8-multi');
- assert.equal(p.poll('b8-multi').messages.at(-1).content,'resumed multi-seg');
- assert.ok(f.requests[0].messages.some(m=>(m.content||'').includes('SUMMARY_b8-multi')));
- assert.ok(f.requests[0].messages.some(m=>(m.content||'').includes('RECENT_TAIL_b8-multi')));
- p.closeSession('b8-multi');
-
- // 2. Oversized legacy single-file checkpoint (>1 MiB in segment 0) degrades cleanly on resume!
- const hLeg=makeHuge('b8-legacy');
- const fullLeg=t.encodeHistoryLog(hLeg);
- assert.ok(Buffer.byteLength(fullLeg)>limit);
- f.files.set('/instance/rotterdom/session-b8-legacy.jsonl',fullLeg);
- p.openSession({tabId:'b8-legacy',resume:true,config:{profile:'coding'}});
- assert.ok(Buffer.byteLength(f.files.get('/instance/rotterdom/session-b8-legacy.jsonl'))<limit);
- p.sendMessage('b8-legacy','go');for(let i=0;i<5&&!p.poll('b8-legacy').done;i++)p.pump('b8-legacy');
- assert.equal(p.poll('b8-legacy').messages.at(-1).content,'resumed legacy-single');
- assert.ok(f.requests[1].messages.some(m=>(m.content||'').includes('SUMMARY_b8-legacy')));
- assert.ok(f.requests[1].messages.some(m=>(m.content||'').includes('RECENT_TAIL_b8-legacy')));
- p.closeSession('b8-legacy');
 });

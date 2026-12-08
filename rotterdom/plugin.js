@@ -1348,16 +1348,7 @@ function parseOpenAiDecisionUsage(raw) {
 }
 
 // rotterdom/src/history.ts
-var HISTORY_VERSION = 3;
-var HISTORY_STORAGE_LIMIT = 1024 * 1024;
-var HISTORY_CHECKPOINT_TARGET_BYTES = 768 * 1024;
-var HISTORY_SEGMENT_BYTES = 128 * 1024;
-var HISTORY_MAX_SEGMENTS = 64;
-var LOG_COMPACT_MIN_BYTES = 512 * 1024;
-var STORAGE_TRIM_KEEP_RECENT_GROUPS = 6;
-var STORAGE_TRIM_TOOL_ELIDE_MIN_CHARS = 240;
-var STORAGE_TRIM_GEN_MARGIN_BYTES = 128;
-var STORAGE_ELIDED_PREFIX = "[elided tool output";
+var HISTORY_VERSION = 4;
 var LEDGER_RECENT_LIMIT = 64;
 var LEDGER_RECENT_MAX_BYTES = 256 * 1024;
 var CALL_FINGERPRINT_LIMIT = 2048;
@@ -1696,6 +1687,12 @@ function* basePath(id, create = true) {
   return `${dir}/session-${id}`;
 }
 function segmentPath(base, seg) {
+  return `${base}.t${seg}.jsonl`;
+}
+function checkpointPath(base, seg) {
+  return `${base}.t${seg}.ckpt.json`;
+}
+function legacySegmentPath(base, seg) {
   return seg === 0 ? `${base}.jsonl` : `${base}.${seg}.jsonl`;
 }
 function validateFingerprints(raw) {
@@ -1712,17 +1709,71 @@ function validateFingerprints(raw) {
   }
 }
 var STATE_KEYS = ["run", "nextRow", "occupancy", "taskResult", "inbound"];
+var LEGACY_HISTORY_VERSION = 3;
+var HISTORY_SEGMENT_BYTES = 256 * 1024;
+var HISTORY_REWRITE_SEGMENT_BYTES = 128 * 1024;
+function segmentCap() {
+  return canAppend() ? HISTORY_SEGMENT_BYTES : HISTORY_REWRITE_SEGMENT_BYTES;
+}
+var HISTORY_CONTEXT_LOAD_BYTES = 4 * 1024 * 1024;
+var HISTORY_FIRST_PAGE_ROWS = 300;
+var READ_CHUNK_BYTES = 1024 * 1024;
+var TAIL_READ_LIMIT = 4 * 1024 * 1024;
+var HEAD_READ_LIMIT = 1024 * 1024;
+var HEADER_PROBE_BYTES = 4096;
+var PERSISTED_USAGE_LIMIT = 1024;
 var cursors = /* @__PURE__ */ new Map();
 var generation = 0;
+function logFs() {
+  return host.io.fs;
+}
+function canAppend() {
+  return typeof logFs().appendFile === "function";
+}
+function utf8Length(text) {
+  let n = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 128) n += 1;
+    else if (c < 2048) n += 2;
+    else if (c >= 55296 && c <= 56319 && i + 1 < text.length) {
+      const d = text.charCodeAt(i + 1);
+      if (d >= 56320 && d <= 57343) {
+        n += 4;
+        i++;
+      } else n += 3;
+    } else n += 3;
+  }
+  return n;
+}
+function logWarning(message) {
+  try {
+    host.log("warn", `[rotterdom.history] ${message}`);
+  } catch {
+  }
+}
 function emptyState() {
-  return { turns: [], usage: [], events: [], ledger: /* @__PURE__ */ new Map(), fps: [] };
+  return {
+    ctx: { pin: [], from: 0 },
+    ctxTurns: /* @__PURE__ */ new Map(),
+    complete: true,
+    loadedFrom: 0,
+    usage: [],
+    events: [],
+    ledger: /* @__PURE__ */ new Map(),
+    fps: [],
+    nextTx: 0
+  };
 }
 function line(record) {
   return `${JSON.stringify(record)}
 `;
 }
-function headerLine(id, gen, seg) {
-  return line({ t: "header", v: HISTORY_VERSION, id, gen, seg });
+function headerLine(id, gen, seg, tx, ckpt = false) {
+  return line({ t: "header", v: HISTORY_VERSION, id, gen, seg, tx, ...ckpt ? { ckpt: true } : {} });
+}
+function recordJson(value) {
+  return JSON.stringify(value.tx === void 0 ? value : { ...value, tx: void 0 });
 }
 function shallowFields(value) {
   if (!value) return void 0;
@@ -1735,40 +1786,6 @@ function sameShallow(value, ref, fields) {
   const record = value;
   const keys = Object.keys(record);
   return keys.length === fields.size && keys.every((key) => fields.has(key) && fields.get(key) === record[key]);
-}
-function listDelta(prev, cur) {
-  if (cur.length >= prev.length) {
-    let i = 0;
-    while (i < prev.length && cur[i] === prev[i]) i++;
-    if (i === prev.length) return { ranges: null, added: cur.slice(i) };
-  }
-  const index = /* @__PURE__ */ new Map();
-  prev.forEach((item, i) => {
-    if (!index.has(item)) index.set(item, i);
-  });
-  const ranges = [];
-  let last = -1;
-  let k = 0;
-  for (; k < cur.length; k++) {
-    const at = index.get(cur[k]);
-    if (at === void 0 || at <= last) break;
-    const range = ranges[ranges.length - 1];
-    if (range && range[1] === at) range[1] = at + 1;
-    else ranges.push([at, at + 1]);
-    last = at;
-  }
-  return { ranges, added: cur.slice(k) };
-}
-function diffList(name, record, prev, cur, out) {
-  const { ranges, added } = listDelta(prev, cur);
-  if (ranges) out.push(line({ t: "keep", list: name, ranges }));
-  for (const item of added) out.push(line({ t: record, [record]: item }));
-  if (ranges) return () => cur.slice();
-  if (!added.length) return () => prev;
-  return () => {
-    for (const item of added) prev.push(item);
-    return prev;
-  };
 }
 function diffLedger(prev, cur, out) {
   const next = /* @__PURE__ */ new Map();
@@ -1800,7 +1817,7 @@ function diffFingerprints(prev, cur, out) {
   for (let i = 0; prefix && i < prev.length; i++) {
     if (cur[i].id !== prev[i].id || cur[i].argsDigest !== prev[i].argsDigest) prefix = false;
   }
-  if (!prefix) out.push(line({ t: "keep", list: "fps", ranges: [] }));
+  if (!prefix) out.push(line({ t: "fpreset" }));
   let changed = !prefix;
   for (let i = 0; i < cur.length; i++) {
     if (prefix && i < prev.length && cur[i].state === prev[i].state) continue;
@@ -1810,11 +1827,28 @@ function diffFingerprints(prev, cur, out) {
   }
   return changed ? () => cur.map(({ id, argsDigest, state }) => ({ id, argsDigest, state })) : () => prev;
 }
+function nextContext(prev, ctxTx, kept, foreign) {
+  if (prev.complete && foreign === 0 && kept === prev.ctxTurns.size) return prev.ctx;
+  let excludedMax = Math.max(prev.ctx.from, prev.loadedFrom) - 1;
+  const current = new Set(ctxTx);
+  for (const tx of prev.ctxTurns.keys()) {
+    if (!current.has(tx) && tx > excludedMax) excludedMax = tx;
+  }
+  const from = excludedMax + 1;
+  const pin = ctxTx.filter((tx) => tx < from).sort((a, b) => a - b);
+  if (from === prev.ctx.from && pin.length === prev.ctx.pin.length && pin.every((tx, i) => tx === prev.ctx.pin[i])) {
+    return prev.ctx;
+  }
+  return { pin, from };
+}
 function diff(prev, h) {
-  const out = [];
-  const profileJson = JSON.stringify(h.profile);
-  if (profileJson !== prev.profileJson) out.push(`{"t":"profile","profile":${profileJson}}
+  const head = [];
+  let profileJson = prev.profileJson;
+  if (h.profile !== prev.profileRef) {
+    profileJson = JSON.stringify(h.profile);
+    if (profileJson !== prev.profileJson) head.push(`{"t":"profile","profile":${profileJson}}
 `);
+  }
   const set = {};
   const unset = [];
   const assign = (key, value) => {
@@ -1825,680 +1859,813 @@ function diff(prev, h) {
   if (h.nextRow !== prev.nextRow) assign("nextRow", h.nextRow);
   const occupancyJson = JSON.stringify(h.occupancy);
   if (occupancyJson !== prev.occupancyJson) assign("occupancy", h.occupancy);
-  const taskResultJson = JSON.stringify(h.taskResult);
-  if (taskResultJson !== prev.taskResultJson) assign("taskResult", h.taskResult);
+  let taskResultJson = prev.taskResultJson;
+  if (h.taskResult !== prev.taskResultRef) {
+    taskResultJson = JSON.stringify(h.taskResult);
+    if (taskResultJson !== prev.taskResultJson) assign("taskResult", h.taskResult);
+  }
   const inboundSame = sameShallow(h.inbound, prev.inbound, prev.inboundFields);
   if (!inboundSame) assign("inbound", h.inbound);
-  if (Object.keys(set).length || unset.length) out.push(line({ t: "state", ...set, ...unset.length ? { unset } : {} }));
-  const compactionJson = JSON.stringify(h.compaction);
-  if (compactionJson !== prev.compactionJson) out.push(`{"t":"compaction","compaction":${compactionJson ?? "null"}}
+  if (Object.keys(set).length || unset.length) head.push(line({ t: "state", ...set, ...unset.length ? { unset } : {} }));
+  let compactionJson = prev.compactionJson;
+  if (h.compaction !== prev.compactionRef) {
+    compactionJson = JSON.stringify(h.compaction);
+    if (compactionJson !== prev.compactionJson) head.push(`{"t":"compaction","compaction":${compactionJson ?? "null"}}
 `);
-  const turns = diffList("turns", "turn", prev.turns, h.turns, out);
-  const ledger = diffLedger(prev.ledger, h.ledger, out);
-  const fps = diffFingerprints(prev.fps, h.callFingerprints ?? [], out);
-  const usage = diffList("usage", "usage", prev.usage, h.usage ?? [], out);
-  const events = diffList("events", "event", prev.events, h.events ?? [], out);
+  }
+  const ledger = diffLedger(prev.ledger, h.ledger, head);
+  const fps = diffFingerprints(prev.fps, h.callFingerprints ?? [], head);
+  const knownUsage = new Set(prev.usage);
+  for (const item of h.usage ?? []) {
+    if (!knownUsage.has(item)) head.push(line({ t: "usage", usage: item }));
+  }
+  const body = [];
+  const tail = [];
+  const stamped = [];
+  const ctxTx = [];
+  const persisted = (value) => typeof value.tx === "number" && value.tx < prev.nextTx;
+  const events = h.events ?? [];
+  const fresh = events.filter((event) => !persisted(event));
+  let next = prev.nextTx;
+  let e = 0;
+  const pushEvent = (event) => {
+    body.push(`{"t":"event","tx":${next},"event":${recordJson(event)}}
+`);
+    stamped.push([event, next++]);
+  };
+  let kept = 0;
+  let foreign = 0;
+  for (const turn of h.turns) {
+    if (persisted(turn)) {
+      ctxTx.push(turn.tx);
+      const ref = prev.ctxTurns.get(turn.tx);
+      if (!ref) foreign++;
+      else {
+        kept++;
+        if (ref !== turn && (ref.meter ?? null) !== (turn.meter ?? null)) {
+          tail.push(line({ t: "meter", tx: turn.tx, meter: turn.meter ?? null }));
+        }
+      }
+      continue;
+    }
+    const seq = turn.rowSeq;
+    while (e < fresh.length && seq !== void 0 && fresh[e].seq < seq) pushEvent(fresh[e++]);
+    body.push(`{"t":"turn","tx":${next},"turn":${recordJson(turn)}}
+`);
+    stamped.push([turn, next]);
+    ctxTx.push(next++);
+  }
+  while (e < fresh.length) pushEvent(fresh[e++]);
+  const ctx = nextContext(prev, ctxTx, kept, foreign);
+  if (ctx !== prev.ctx) tail.push(line({ t: "ctx", pin: ctx.pin, from: ctx.from }));
   return {
-    lines: out,
-    commit: () => ({
-      profileJson,
-      run: h.run,
-      nextRow: h.nextRow,
-      occupancyJson,
-      taskResultJson,
-      compactionJson,
-      inbound: h.inbound,
-      inboundFields: inboundSame ? prev.inboundFields : shallowFields(h.inbound),
-      turns: turns(),
-      ledger,
-      fps: fps(),
-      usage: usage(),
-      events: events()
-    })
+    head,
+    body,
+    tail,
+    commit: () => {
+      for (const [target, tx] of stamped) target.tx = tx;
+      const ctxTurns = /* @__PURE__ */ new Map();
+      for (const turn of h.turns) if (typeof turn.tx === "number") ctxTurns.set(turn.tx, turn);
+      return {
+        profileRef: h.profile,
+        profileJson,
+        run: h.run,
+        nextRow: h.nextRow,
+        occupancyJson,
+        taskResultRef: h.taskResult,
+        taskResultJson,
+        compactionRef: h.compaction,
+        compactionJson,
+        inbound: h.inbound,
+        inboundFields: inboundSame ? prev.inboundFields : shallowFields(h.inbound),
+        ctx,
+        ctxTurns,
+        complete: true,
+        loadedFrom: ctx.from,
+        usage: (h.usage ?? []).slice(-PERSISTED_USAGE_LIMIT),
+        events: events.slice(-MAX_PERSISTED_EVENTS),
+        ledger,
+        fps: fps(),
+        nextTx: next
+      };
+    }
   };
 }
-function stateOf(h) {
-  return {
-    profileJson: JSON.stringify(h.profile),
-    run: h.run,
-    nextRow: h.nextRow,
-    occupancyJson: JSON.stringify(h.occupancy),
-    taskResultJson: JSON.stringify(h.taskResult),
-    compactionJson: JSON.stringify(h.compaction),
-    inbound: h.inbound,
-    inboundFields: shallowFields(h.inbound),
-    turns: h.turns.slice(),
-    usage: (h.usage ?? []).slice(),
-    events: (h.events ?? []).slice(),
-    ledger: new Map(Object.keys(h.ledger).map((key) => [key, h.ledger[key]])),
-    fps: (h.callFingerprints ?? []).map(({ id, argsDigest, state }) => ({ id, argsDigest, state }))
-  };
+function checkpointText(id, gen, seg, s) {
+  const state = {};
+  if (s.run !== void 0) state.run = s.run;
+  if (s.nextRow !== void 0) state.nextRow = s.nextRow;
+  if (s.inbound !== void 0) state.inbound = s.inbound;
+  const parts = [`{"t":"ckpt","v":${HISTORY_VERSION},"id":${JSON.stringify(id)},"gen":${JSON.stringify(gen)},"seg":${seg},"tx":${s.nextTx}`];
+  if (s.profileJson !== void 0) parts.push(`"profile":${s.profileJson}`);
+  if (s.occupancyJson !== void 0) parts.push(`"occupancy":${s.occupancyJson}`);
+  if (s.taskResultJson !== void 0) parts.push(`"taskResult":${s.taskResultJson}`);
+  if (s.compactionJson !== void 0) parts.push(`"compaction":${s.compactionJson}`);
+  parts.push(
+    `"state":${JSON.stringify(state)}`,
+    `"ctx":${JSON.stringify(s.ctx)}`,
+    `"ledger":${JSON.stringify([...s.ledger])}`,
+    `"fps":${JSON.stringify(s.fps)}`,
+    `"usage":${JSON.stringify(s.usage)}`,
+    `"events":${JSON.stringify(s.events)}`
+  );
+  return `${parts.join(",")}}
+`;
 }
 function newGeneration() {
   generation = (generation + 1) % 2147483647;
   return `${host.unixNowMs().toString(36)}-${generation.toString(36)}-${Math.floor(Math.random() * 2147483647).toString(36)}`;
 }
-function* writeSegment(id, target, contents) {
+function* durable(cursor, steps) {
   let written = false;
   try {
-    written = yield* host.io.fs.writeFileAtomic(target, contents);
+    written = yield* steps;
   } finally {
-    if (!written) cursors.delete(id);
+    if (!written && cursor) cursor.broken = true;
   }
   if (!written) throw new Error("history persistence failed; execution stopped");
 }
 function encodeHistoryLog(history, gen = newGeneration()) {
   const delta = diff(emptyState(), history);
-  return { text: headerLine(history.id, gen, 0) + delta.lines.join(""), commit: delta.commit };
-}
-function groupTurnsForStorage(turns) {
-  const groups = [];
-  let i = 0;
-  while (i < turns.length && turns[i].role === "tool") i++;
-  while (i < turns.length) {
-    const turn = turns[i];
-    if (turn.role === "assistant" && turn.toolCalls && turn.toolCalls.length > 0) {
-      const group = [turn];
-      i++;
-      while (i < turns.length && turns[i].role === "tool") {
-        group.push(turns[i]);
-        i++;
-      }
-      groups.push(group);
-      continue;
-    }
-    if (turn.role === "tool") {
-      i++;
-      continue;
-    }
-    groups.push([turn]);
-    i++;
-  }
-  return groups;
-}
-function elideToolTurnForStorage(turn) {
-  if (turn.role !== "tool") return { turn, elided: false };
-  if (turn.content.length <= STORAGE_TRIM_TOOL_ELIDE_MIN_CHARS) return { turn, elided: false };
-  if (turn.content.startsWith(STORAGE_ELIDED_PREFIX)) return { turn, elided: false };
   return {
-    turn: {
-      ...turn,
-      content: `[elided tool output (${turn.content.length} chars) \u2014 trimmed for history storage limit]`
-    },
-    elided: true
+    text: headerLine(history.id, gen, 0, 0) + delta.head.join("") + delta.body.join("") + delta.tail.join(""),
+    commit: delta.commit
   };
 }
-function dropImageRefsForStorage(turn) {
-  if (!turn.attachments?.length) return { turn, dropped: 0 };
-  const markers = turn.attachments.map((ref) => {
-    const label = ref.path || (ref.url && !ref.url.startsWith("data:") ? ref.url : void 0) || (ref.sha256 ? `sha256:${ref.sha256.slice(0, 12)}` : ref.id);
-    return `[image: ${label}]`;
-  }).join("\n");
-  const content = turn.content ? `${turn.content}
-${markers}` : markers;
-  const { attachments: _dropped, ...rest } = turn;
-  return { turn: { ...rest, content }, dropped: turn.attachments.length };
-}
-function trimInboundForStorage(inbound, keepSendIds, maxRecent) {
-  if (!inbound) return false;
-  const receiptKeys = Object.keys(inbound.receipts ?? {});
-  const claimKeys = Object.keys(inbound.claims ?? {});
-  if (receiptKeys.length <= maxRecent && claimKeys.length <= maxRecent) return false;
-  const keptReceiptKeys = /* @__PURE__ */ new Set();
-  if (inbound.ready?.boundaryId && ownRecord(inbound.receipts, inbound.ready.boundaryId)) {
-    keptReceiptKeys.add(inbound.ready.boundaryId);
-  }
-  for (const sendId of keepSendIds) {
-    const claim2 = ownRecord(inbound.claims, sendId);
-    if (claim2 && ownRecord(inbound.receipts, claim2.boundaryId)) {
-      keptReceiptKeys.add(claim2.boundaryId);
-    }
-  }
-  if (maxRecent > 0) {
-    for (const key of receiptKeys.slice(-maxRecent)) keptReceiptKeys.add(key);
-  }
-  const keptClaimKeys = new Set(keepSendIds);
-  for (const rKey of keptReceiptKeys) {
-    const rec = ownRecord(inbound.receipts, rKey);
-    if (rec) {
-      for (const sid of rec.sendIds) keptClaimKeys.add(sid);
-    }
-  }
-  if (maxRecent > 0) {
-    for (const key of claimKeys.slice(-maxRecent)) keptClaimKeys.add(key);
-  }
-  if (keptReceiptKeys.size >= receiptKeys.length && keptClaimKeys.size >= claimKeys.length) {
-    return false;
-  }
-  const nextReceipts = /* @__PURE__ */ Object.create(null);
-  for (const key of receiptKeys) {
-    if (keptReceiptKeys.has(key)) {
-      Object.defineProperty(nextReceipts, key, {
-        value: inbound.receipts[key],
-        enumerable: true,
-        writable: true,
-        configurable: true
-      });
-    }
-  }
-  const nextClaims = /* @__PURE__ */ Object.create(null);
-  for (const key of claimKeys) {
-    if (keptClaimKeys.has(key)) {
-      Object.defineProperty(nextClaims, key, {
-        value: inbound.claims[key],
-        enumerable: true,
-        writable: true,
-        configurable: true
-      });
-    }
-  }
-  inbound.receipts = nextReceipts;
-  inbound.claims = nextClaims;
-  return true;
-}
-function middleTruncateForStorage(text, maxChars) {
-  if (text.length <= maxChars) return text;
-  const marker = "\n[... truncated for history storage limit ...]\n";
-  if (maxChars <= marker.length + 16) return text.slice(0, Math.max(0, maxChars));
-  const keep = maxChars - marker.length;
-  const head = Math.ceil(keep * 0.5);
-  const tail = keep - head;
-  return `${text.slice(0, head)}${marker}${text.slice(text.length - tail)}`;
-}
-function foldCompletedLedgerForStorage(history, protectedIds) {
-  let folded = 0;
-  const keys = Object.keys(history.ledger);
-  if (!keys.length) return 0;
-  const fps = history.callFingerprints ?? (history.callFingerprints = []);
-  const existingFp = new Map(fps.map((fp) => [fp.id, fp]));
-  for (const key of keys) {
-    if (protectedIds.has(key)) continue;
-    const rec = history.ledger[key];
-    if (!rec || rec.state !== "completed") continue;
-    const argsDigest = digestCallSignature(rec.signature);
-    const prevFp = existingFp.get(key);
-    if (prevFp) {
-      prevFp.state = "settled";
-      delete history.ledger[key];
-      folded++;
-      continue;
-    }
-    if (fps.length >= CALL_FINGERPRINT_LIMIT) break;
-    const entry = { id: key, argsDigest, state: "settled" };
-    fps.push(entry);
-    existingFp.set(key, entry);
-    delete history.ledger[key];
-    folded++;
-  }
-  return folded;
-}
-function collectUnansweredToolIds(turns) {
-  const answered = /* @__PURE__ */ new Set();
-  for (const t of turns) {
-    if (t.role === "tool" && t.toolCallId) answered.add(t.toolCallId);
-  }
-  const unanswered = /* @__PURE__ */ new Set();
-  for (const t of turns) {
-    if (t.role === "assistant" && t.toolCalls) {
-      for (const c of t.toolCalls) {
-        if (!answered.has(c.id)) unanswered.add(c.id);
-      }
-    }
-  }
-  return unanswered;
-}
-function trimHistoryForStorage(history, opts = {}) {
-  const maxBytes = opts.maxBytes ?? HISTORY_STORAGE_LIMIT;
-  const targetBytes = Math.min(opts.targetBytes ?? HISTORY_CHECKPOINT_TARGET_BYTES, maxBytes - 4096);
-  const workTarget = Math.max(4096, targetBytes - 512);
-  const measure = () => byteLength3(encodeHistoryLog(history, "0-0-0").text) + STORAGE_TRIM_GEN_MARGIN_BYTES;
-  const beforeBytes = measure();
-  if (beforeBytes < maxBytes && !opts.forceNotice) {
-    return {
-      trimmed: false,
-      beforeBytes,
-      afterBytes: beforeBytes,
-      droppedTurns: 0,
-      elidedTools: 0,
-      foldedLedger: 0
-    };
-  }
-  let curBytes = beforeBytes;
-  let droppedTurns = 0;
-  let elidedTools = 0;
-  let foldedLedger = 0;
-  let modified = false;
-  const normalizedGroups = groupTurnsForStorage(history.turns);
-  const normalizedTurns = normalizedGroups.flat();
-  if (normalizedTurns.length !== history.turns.length) {
-    droppedTurns += Math.max(0, history.turns.length - normalizedTurns.length);
-    history.turns = normalizedTurns;
-    modified = true;
-  }
-  if (history.usage && history.usage.length > 1024) {
-    history.usage = history.usage.slice(-1024);
-    modified = true;
-  }
-  if (history.events && history.events.length > MAX_PERSISTED_EVENTS) {
-    history.events = history.events.slice(-MAX_PERSISTED_EVENTS);
-    modified = true;
-  }
-  if (modified) curBytes = measure();
-  if (curBytes > workTarget && history.turns.length > 0) {
-    const groups = groupTurnsForStorage(history.turns);
-    const keepRecent = Math.min(STORAGE_TRIM_KEEP_RECENT_GROUPS, groups.length);
-    const olderEnd = Math.max(0, groups.length - keepRecent);
-    let stage1Changed = false;
-    for (let g = 0; g < olderEnd; g++) {
-      groups[g] = groups[g].map((turn) => {
-        let next = turn;
-        if (next.attachments?.length) {
-          const imgRes = dropImageRefsForStorage(next);
-          if (imgRes.dropped > 0) {
-            next = imgRes.turn;
-            stage1Changed = true;
-          }
-        }
-        const elideRes = elideToolTurnForStorage(next);
-        if (elideRes.elided) {
-          next = elideRes.turn;
-          elidedTools++;
-          stage1Changed = true;
-        }
-        return next;
-      });
-    }
-    if (stage1Changed) {
-      history.turns = groups.flat();
-      modified = true;
-      curBytes = measure();
-    }
-  }
-  if (curBytes > workTarget) {
-    const protectedIds = collectUnansweredToolIds(history.turns);
-    const folded = foldCompletedLedgerForStorage(history, protectedIds);
-    if (folded > 0) {
-      foldedLedger += folded;
-      modified = true;
-      curBytes = measure();
-    }
-  }
-  if (curBytes > workTarget && history.turns.length > 0) {
-    const groups = groupTurnsForStorage(history.turns);
-    if (groups.length > 1) {
-      const groupCosts = groups.map(
-        (group) => group.reduce((sum, turn) => sum + byteLength3(line({ t: "turn", turn })), 0)
-      );
-      const pinInitial = typeof history.profile.context === "object" && history.profile.context?.pinInitialUserTurn === true && groups.length > 2 && groups[0].length === 1 && groups[0][0].role === "user" && groupCosts[0] <= 8192;
-      let start = pinInitial ? 1 : 0;
-      let estimated = curBytes;
-      while (estimated > workTarget && start < groups.length - 1) {
-        estimated -= groupCosts[start];
-        start++;
-      }
-      let keptGroups;
-      if (pinInitial) {
-        keptGroups = [groups[0], ...groups.slice(start)];
-        if (estimated > workTarget) {
-          estimated -= groupCosts[0];
-          keptGroups = groups.slice(start);
-        }
-      } else {
-        keptGroups = groups.slice(start);
-      }
-      const nextTurns = keptGroups.flat();
-      if (nextTurns.length < history.turns.length) {
-        droppedTurns += history.turns.length - nextTurns.length;
-        history.turns = nextTurns;
-        modified = true;
-        curBytes = measure();
-      }
-    }
-  }
-  if (curBytes > workTarget && history.turns.length > 0) {
-    let tailElided = false;
-    const nextTurns = history.turns.map((turn) => {
-      let next = turn;
-      if (next.attachments?.length) {
-        const imgRes = dropImageRefsForStorage(next);
-        if (imgRes.dropped > 0) {
-          next = imgRes.turn;
-          tailElided = true;
-        }
-      }
-      const res = elideToolTurnForStorage(next);
-      if (res.elided) {
-        next = res.turn;
-        elidedTools++;
-        tailElided = true;
-      }
-      return next;
-    });
-    if (tailElided) {
-      history.turns = nextTurns;
-      modified = true;
-      curBytes = measure();
-    }
-  }
-  if (curBytes > workTarget && history.usage && history.usage.length > 16) {
-    for (const cap of [256, 64, 16]) {
-      if (curBytes <= workTarget) break;
-      if (history.usage.length > cap) {
-        history.usage = history.usage.slice(-cap);
-        modified = true;
-        curBytes = measure();
-      }
-    }
-  }
-  if (curBytes > workTarget && history.events && history.events.length > 4) {
-    for (const cap of [16, 4]) {
-      if (curBytes <= workTarget) break;
-      if (history.events.length > cap) {
-        history.events = history.events.slice(-cap);
-        modified = true;
-        curBytes = measure();
-      }
-    }
-  }
-  if (curBytes > workTarget && history.inbound) {
-    const keepSendIds = /* @__PURE__ */ new Set();
-    for (const t of history.turns) {
-      if (t.sourceId) keepSendIds.add(t.sourceId);
-    }
-    for (const cap of [256, 64, 16, 0]) {
-      if (curBytes <= workTarget) break;
-      if (trimInboundForStorage(history.inbound, keepSendIds, cap)) {
-        modified = true;
-        curBytes = measure();
-      }
-    }
-  }
-  if (curBytes > workTarget && history.turns.length > 0) {
-    const groups = groupTurnsForStorage(history.turns);
-    if (groups.length > 1) {
-      const lastGroup = groups[groups.length - 1];
-      droppedTurns += history.turns.length - lastGroup.length;
-      history.turns = lastGroup;
-      modified = true;
-      curBytes = measure();
-    }
-    for (let attempt = 0; attempt < 8 && curBytes > workTarget && history.turns.length > 0; attempt++) {
-      let largestIdx = -1;
-      let largestLen = 0;
-      for (let i = 0; i < history.turns.length; i++) {
-        const len = history.turns[i].content.length;
-        if (len > largestLen) {
-          largestLen = len;
-          largestIdx = i;
-        }
-      }
-      if (largestIdx < 0 || largestLen <= 128) break;
-      const nextMax = Math.max(128, Math.floor(largestLen / 2));
-      history.turns[largestIdx] = {
-        ...history.turns[largestIdx],
-        content: middleTruncateForStorage(history.turns[largestIdx].content, nextMax)
-      };
-      modified = true;
-      curBytes = measure();
-    }
-    if (curBytes > workTarget && history.turns.length > 0) {
-      droppedTurns += history.turns.length;
-      history.turns = [];
-      modified = true;
-      curBytes = measure();
-    }
-  }
-  if (curBytes >= maxBytes) {
-    const extraFolded = foldCompletedLedgerForStorage(history, /* @__PURE__ */ new Set());
-    if (extraFolded > 0) {
-      foldedLedger += extraFolded;
-      modified = true;
-      curBytes = measure();
-    }
-    if (curBytes >= maxBytes && history.callFingerprints && history.callFingerprints.length > 0) {
-      const nextFps = [];
-      const settledIndices = [];
-      for (let i = 0; i < history.callFingerprints.length; i++) {
-        if (history.callFingerprints[i].state === "settled") settledIndices.push(i);
-      }
-      const dropSet = /* @__PURE__ */ new Set();
-      let estimated = curBytes;
-      for (const idx of settledIndices) {
-        if (estimated <= workTarget) break;
-        dropSet.add(idx);
-        estimated -= byteLength3(line({ t: "fp", fp: history.callFingerprints[idx] }));
-      }
-      if (dropSet.size > 0) {
-        for (let i = 0; i < history.callFingerprints.length; i++) {
-          if (!dropSet.has(i)) nextFps.push(history.callFingerprints[i]);
-        }
-        history.callFingerprints = nextFps;
-        modified = true;
-        curBytes = measure();
-      }
-    }
-  }
-  if (droppedTurns > 0) {
-    const now = host.unixNowMs();
-    const prevComp = history.compaction;
-    const mode = prevComp?.mode ?? (typeof history.profile.context === "object" && history.profile.context?.mode ? history.profile.context.mode : "compact");
-    history.compaction = {
-      mode,
-      epoch: (prevComp?.epoch ?? 0) + 1,
-      ...prevComp?.summary !== void 0 ? { summary: prevComp.summary } : {},
-      compactedTurnCount: prevComp?.compactedTurnCount ?? 0,
-      ...prevComp?.compactedAt !== void 0 ? { compactedAt: prevComp.compactedAt } : {},
-      evictedTurnCount: (prevComp?.evictedTurnCount ?? 0) + droppedTurns,
-      evictedAt: now
-    };
-  }
-  if (history.occupancy && (droppedTurns > 0 || elidedTools > 0)) {
-    history.occupancy = {
-      ...history.occupancy,
-      measured: false,
-      atTurnCount: history.turns.length,
-      ...history.compaction ? { compactionEpoch: history.compaction.epoch } : {},
-      updatedAt: host.unixNowMs()
-    };
-  }
-  if (modified || opts.forceNotice) {
-    let nextSeq = history.nextRow ?? 0;
-    for (const turn of history.turns) {
-      if (turn.rowSeq !== void 0 && turn.rowSeq >= nextSeq) nextSeq = turn.rowSeq + 1;
-    }
-    for (const ev of history.events ?? []) {
-      if (ev.seq >= nextSeq) nextSeq = ev.seq + 1;
-    }
-    const details = [];
-    if (droppedTurns > 0) details.push(`dropped ${droppedTurns} older ${droppedTurns === 1 ? "turn" : "turns"}`);
-    if (elidedTools > 0) details.push(`elided ${elidedTools} bulky tool ${elidedTools === 1 ? "output" : "outputs"}`);
-    const preserved = history.compaction?.summary ? "preserved compaction summary and recent turns" : history.turns.length > 0 ? "preserved recent turns" : "resumed from summary/clean state";
-    const cause = opts.reason ?? "checkpoint storage limit";
-    const noticeText = details.length ? `Trimmed persisted history (${details.join(", ")}) for ${cause}; ${preserved}.` : `Recovered persisted history from ${cause}; ${preserved}.`;
-    const prevEvents = history.events ? history.events.slice() : void 0;
-    const prevNextRow = history.nextRow;
-    appendPersistedEvent(history, {
-      id: `row_${history.id}_${nextSeq}`,
-      type: "system",
-      content: noticeText,
-      systemSubtype: "warning",
-      seq: nextSeq
-    });
-    history.nextRow = Math.max(history.nextRow ?? 0, nextSeq + 1);
-    const withNoticeBytes = measure();
-    if (withNoticeBytes >= maxBytes) {
-      if (prevEvents === void 0) delete history.events;
-      else history.events = prevEvents;
-      history.nextRow = prevNextRow;
-    } else {
-      curBytes = withNoticeBytes;
-    }
-  }
-  return {
-    trimmed: modified || Boolean(opts.forceNotice),
-    beforeBytes,
-    afterBytes: curBytes,
-    droppedTurns,
-    elidedTools,
-    foldedLedger
-  };
-}
-function* checkpoint(history, base) {
+function* startLog(history, base) {
+  const id = history.id;
   const gen = newGeneration();
-  let encoded = encodeHistoryLog(history, gen);
-  let bytes = byteLength3(encoded.text);
-  if (bytes >= HISTORY_STORAGE_LIMIT) {
-    const trimmed = trimHistoryForStorage(history, { reason: "checkpoint storage limit" });
-    host.log(
-      "debug",
-      `[rotterdom.history] checkpoint_trimmed=1 before=${trimmed.beforeBytes} after=${trimmed.afterBytes} dropped=${trimmed.droppedTurns} elided=${trimmed.elidedTools}`
-    );
-    encoded = encodeHistoryLog(history, gen);
-    bytes = byteLength3(encoded.text);
-    if (bytes >= HISTORY_STORAGE_LIMIT) throw new Error("history exceeds storage limit");
-  }
-  yield* writeSegment(history.id, segmentPath(base, 0), encoded.text);
-  cursors.set(history.id, {
-    gen,
-    seg: 0,
-    tail: encoded.text,
-    tailBytes: bytes,
-    logBytes: bytes,
-    checkpointBytes: bytes,
-    state: encoded.commit()
+  const delta = diff(emptyState(), history);
+  const fs = logFs();
+  const first = delta.head.join("") + delta.tail.join("");
+  const segments = [{ tx: 0, lines: [first], bytes: utf8Length(first) }];
+  const cap = segmentCap();
+  delta.body.forEach((text, tx) => {
+    const bytes = utf8Length(text);
+    let seg = segments[segments.length - 1];
+    if (seg.bytes + bytes > cap && seg.bytes > 0 && (segments.length > 1 || seg.lines.length > 1)) {
+      seg = { tx, lines: [], bytes: 0 };
+      segments.push(seg);
+    }
+    seg.lines.push(text);
+    seg.bytes += bytes;
   });
+  const state = delta.commit();
+  const headers = /* @__PURE__ */ new Map();
+  let lastText = "";
+  for (let n = segments.length - 1; n >= 0; n--) {
+    const seg = segments[n];
+    if (n > 0) {
+      const snapshot = {
+        ...state,
+        nextTx: seg.tx,
+        events: state.events.filter((event) => (event.tx ?? 0) < seg.tx)
+      };
+      yield* durable(null, fs.writeFileAtomic(checkpointPath(base, n), checkpointText(id, gen, n, snapshot)));
+    }
+    const text = headerLine(id, gen, n, seg.tx, n > 0) + seg.lines.join("");
+    yield* durable(null, fs.writeFileAtomic(segmentPath(base, n), text));
+    headers.set(n, { v: HISTORY_VERSION, id, gen, seg: n, tx: seg.tx, ...n > 0 ? { ckpt: true } : {} });
+    if (n === segments.length - 1) lastText = text;
+  }
+  cursors.set(id, {
+    base,
+    gen,
+    seg: segments.length - 1,
+    segBytes: utf8Length(lastText),
+    ...canAppend() ? {} : { tail: lastText },
+    headers,
+    state
+  });
+}
+function* resync(history) {
+  cursors.delete(history.id);
+  const loaded = yield* loadSession(history.id, 0);
+  const cursor = cursors.get(history.id);
+  if (!loaded || !cursor) return void 0;
+  const { ctx, nextTx } = cursor.state;
+  const pins = new Set(ctx.pin);
+  const ctxTurns = /* @__PURE__ */ new Map();
+  for (const turn of history.turns) {
+    if (typeof turn.tx === "number" && turn.tx < nextTx && (turn.tx >= ctx.from || pins.has(turn.tx))) ctxTurns.set(turn.tx, turn);
+  }
+  cursor.state = { ...cursor.state, ctxTurns, complete: false, loadedFrom: ctx.from };
+  cursor.rotate = true;
+  return cursor;
 }
 function* save(history) {
   const base = yield* basePath(history.id);
-  const cursor = cursors.get(history.id);
-  if (cursor) {
-    const delta = diff(cursor.state, history);
-    if (!delta.lines.length) return;
-    const text = delta.lines.join("");
-    const bytes = byteLength3(text);
-    const compactAt = Math.max(LOG_COMPACT_MIN_BYTES, 2 * cursor.checkpointBytes);
-    const roll = cursor.tailBytes + bytes > HISTORY_SEGMENT_BYTES;
-    const seg = roll ? cursor.seg + 1 : cursor.seg;
-    const head = roll ? headerLine(history.id, cursor.gen, seg) : "";
-    const headBytes = roll ? byteLength3(head) : 0;
-    const contentBytes = (roll ? headBytes : cursor.tailBytes) + bytes;
-    if (cursor.logBytes + headBytes + bytes <= compactAt && seg < HISTORY_MAX_SEGMENTS && contentBytes < HISTORY_STORAGE_LIMIT) {
-      const contents = (roll ? head : cursor.tail) + text;
-      yield* writeSegment(history.id, segmentPath(base, seg), contents);
-      cursors.set(history.id, {
-        ...cursor,
-        seg,
-        tail: contents,
-        tailBytes: contentBytes,
-        logBytes: cursor.logBytes + headBytes + bytes,
-        state: delta.commit()
-      });
-      return;
-    }
+  let cursor = cursors.get(history.id);
+  if (cursor?.broken) cursor = yield* resync(history);
+  if (!cursor) {
+    yield* startLog(history, base);
+    return;
   }
-  yield* checkpoint(history, base);
+  const delta = diff(cursor.state, history);
+  const text = delta.head.join("") + delta.body.join("") + delta.tail.join("");
+  if (!text) return;
+  const bytes = utf8Length(text);
+  const fs = logFs();
+  const append = canAppend();
+  if (cursor.rotate || cursor.segBytes + bytes > segmentCap() || !append && cursor.tail === void 0) {
+    const seg = cursor.seg + 1;
+    const head = headerLine(history.id, cursor.gen, seg, cursor.state.nextTx, true);
+    yield* durable(cursor, fs.writeFileAtomic(checkpointPath(base, seg), checkpointText(history.id, cursor.gen, seg, cursor.state)));
+    yield* durable(cursor, fs.writeFileAtomic(segmentPath(base, seg), head + text));
+    cursor.headers.set(seg, { v: HISTORY_VERSION, id: history.id, gen: cursor.gen, seg, tx: cursor.state.nextTx, ckpt: true });
+    cursor.seg = seg;
+    cursor.segBytes = utf8Length(head) + bytes;
+    cursor.tail = append ? void 0 : head + text;
+    cursor.rotate = false;
+    cursor.state = delta.commit();
+    return;
+  }
+  const path = segmentPath(base, cursor.seg);
+  if (append) yield* durable(cursor, fs.appendFile(path, text));
+  else yield* durable(cursor, fs.writeFileAtomic(path, cursor.tail + text));
+  cursor.segBytes += bytes;
+  if (!append) cursor.tail += text;
+  cursor.page = void 0;
+  cursor.state = delta.commit();
 }
 function forget(id) {
   cursors.delete(id);
 }
-function segmentHeader(raw) {
+function isObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function isOrdinal(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+function parseHeader(raw) {
   const end = raw.indexOf("\n");
   if (end < 0) return null;
   try {
     const record = JSON.parse(raw.slice(0, end));
-    return record && typeof record === "object" && record.t === "header" ? record : null;
+    return isObject(record) && record.t === "header" ? record : null;
   } catch {
     return null;
   }
 }
-function isObject(value) {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+function* readWhole(path) {
+  const fs = logFs();
+  if (typeof fs.readFileRange === "function") {
+    const parts = [];
+    let offset = 0;
+    for (; ; ) {
+      const range = yield* fs.readFileRange(path, offset, READ_CHUNK_BYTES);
+      if (!range) return offset === 0 ? null : { text: parts.join(""), complete: false };
+      parts.push(range.text);
+      if (range.eof || range.bytes <= 0) break;
+      offset = range.offset + range.bytes;
+    }
+    return { text: parts.join(""), complete: true };
+  }
+  const tail = yield* fs.readFileTail(path, TAIL_READ_LIMIT);
+  if (tail === null) return null;
+  if (utf8Length(tail) < TAIL_READ_LIMIT - 4) return { text: tail, complete: true };
+  const head = yield* fs.readFileHead(path, HEAD_READ_LIMIT);
+  logWarning(`${path} exceeds the ${TAIL_READ_LIMIT}-byte read window; its middle is unread (host readFileRange unavailable)`);
+  return { text: `${head ?? ""}
+${tail}`, complete: false };
+}
+function parseLines(raw, where) {
+  const lines = raw.split("\n");
+  const last = lines.length - 1;
+  const records = [];
+  const sizes = [];
+  for (let i = 1; i < last; i++) {
+    const text = lines[i];
+    if (!text) continue;
+    try {
+      const record = JSON.parse(text);
+      if (!isObject(record) || typeof record.t !== "string") throw new Error("not a record");
+      records.push(record);
+      sizes.push(text.length + 1);
+    } catch {
+      logWarning(`skipped a corrupt line ${i + 1} of ${where}`);
+    }
+  }
+  const torn = lines[last] !== "";
+  return { records, sizes, complete: torn ? raw.slice(0, raw.length - lines[last].length) : raw, torn };
+}
+function* readSegment(base, id, gen, seg) {
+  const path = segmentPath(base, seg);
+  const raw = yield* readWhole(path);
+  if (!raw) return null;
+  const header = parseHeader(raw.text);
+  if (!header || header.v !== HISTORY_VERSION || header.id !== id || header.gen !== gen || header.seg !== seg || !isOrdinal(header.tx)) {
+    logWarning(`${path} has no matching segment header; skipped`);
+    return null;
+  }
+  const parsed = parseLines(raw.text, path);
+  return {
+    header,
+    records: parsed.records,
+    sizes: parsed.sizes,
+    bytes: utf8Length(parsed.complete),
+    text: parsed.complete,
+    torn: parsed.torn || !raw.complete
+  };
+}
+function* readCheckpoint(base, id, gen, seg) {
+  const path = checkpointPath(base, seg);
+  const raw = yield* readWhole(path);
+  if (!raw) return null;
+  try {
+    const ckpt = JSON.parse(raw.text);
+    if (isObject(ckpt) && ckpt.t === "ckpt" && ckpt.v === HISTORY_VERSION && ckpt.id === id && ckpt.gen === gen && ckpt.seg === seg && isOrdinal(ckpt.tx)) {
+      return ckpt;
+    }
+  } catch {
+  }
+  logWarning(`${path} is not a valid checkpoint; replaying from an earlier one`);
+  return null;
+}
+function newReplay(id) {
+  return {
+    h: { version: HISTORY_VERSION, id, turns: [], ledger: {}, callFingerprints: [], run: 0 },
+    ctx: { pin: [], from: 0 },
+    nextTx: 0,
+    usage: [],
+    events: [],
+    fpIndex: /* @__PURE__ */ new Map(),
+    turns: /* @__PURE__ */ new Map(),
+    turnBytes: /* @__PURE__ */ new Map(),
+    meters: /* @__PURE__ */ new Map(),
+    records: []
+  };
+}
+function setLedger(h, key, rec) {
+  Object.defineProperty(h.ledger, key, { value: rec, enumerable: true, writable: true, configurable: true });
+}
+function validContextSpec(value) {
+  return isObject(value) && isOrdinal(value.from) && Array.isArray(value.pin) && value.pin.every(isOrdinal);
+}
+function applyCheckpoint(r, c) {
+  if (isObject(c.profile)) r.h.profile = c.profile;
+  const state = isObject(c.state) ? c.state : {};
+  for (const key of STATE_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(state, key)) r.h[key] = state[key];
+  }
+  if (c.occupancy !== void 0) r.h.occupancy = c.occupancy;
+  if (c.taskResult !== void 0) r.h.taskResult = c.taskResult;
+  if (isObject(c.compaction)) r.h.compaction = c.compaction;
+  if (validContextSpec(c.ctx)) r.ctx = { pin: [...c.ctx.pin], from: c.ctx.from };
+  if (Array.isArray(c.ledger)) {
+    for (const entry of c.ledger) {
+      if (Array.isArray(entry) && typeof entry[0] === "string" && isObject(entry[1])) setLedger(r.h, entry[0], entry[1]);
+    }
+  }
+  if (Array.isArray(c.fps)) {
+    for (const fp of c.fps) {
+      if (isObject(fp) && typeof fp.id === "string") {
+        r.fpIndex.set(fp.id, r.h.callFingerprints.length);
+        r.h.callFingerprints.push(fp);
+      }
+    }
+  }
+  if (Array.isArray(c.usage)) r.usage = c.usage.filter(isObject);
+  if (Array.isArray(c.events)) r.events = c.events.filter(isObject);
+  r.nextTx = Math.max(r.nextTx, c.tx);
+}
+function replaySegment(r, seg, opts) {
+  const where = `segment ${seg.header.seg}`;
+  if (opts.state) r.nextTx = Math.max(r.nextTx, seg.header.tx);
+  const skip = (record) => logWarning(`skipped an invalid ${String(record.t)} record in ${where}`);
+  seg.records.forEach((rec, i) => {
+    switch (rec.t) {
+      case "turn": {
+        if (!isOrdinal(rec.tx) || !isObject(rec.turn)) return skip(rec);
+        if (opts.state) r.nextTx = Math.max(r.nextTx, rec.tx + 1);
+        if (opts.want && !opts.want(rec.tx)) return;
+        const turn = rec.turn;
+        turn.tx = rec.tx;
+        r.turns.set(rec.tx, turn);
+        r.turnBytes.set(rec.tx, seg.sizes[i]);
+        if (opts.rows) r.records.push({ turn });
+        return;
+      }
+      case "event": {
+        if (!isOrdinal(rec.tx) || !isObject(rec.event)) return skip(rec);
+        const event = rec.event;
+        event.tx = rec.tx;
+        if (opts.state) {
+          r.nextTx = Math.max(r.nextTx, rec.tx + 1);
+          r.events.push(event);
+          if (r.events.length > MAX_PERSISTED_EVENTS * 2) r.events = r.events.slice(-MAX_PERSISTED_EVENTS);
+        }
+        if (opts.rows) r.records.push({ event });
+        return;
+      }
+      case "meter":
+        if (!isOrdinal(rec.tx) || rec.meter !== null && typeof rec.meter !== "string") return skip(rec);
+        r.meters.set(rec.tx, rec.meter);
+        return;
+    }
+    if (!opts.state) return;
+    switch (rec.t) {
+      case "profile":
+        if (!isObject(rec.profile)) return skip(rec);
+        r.h.profile = rec.profile;
+        return;
+      case "state": {
+        if (rec.unset !== void 0 && (!Array.isArray(rec.unset) || rec.unset.some((key) => !STATE_KEYS.some((allowed) => allowed === key)))) {
+          return skip(rec);
+        }
+        for (const key of STATE_KEYS) {
+          if (Object.prototype.hasOwnProperty.call(rec, key)) r.h[key] = rec[key];
+        }
+        for (const key of rec.unset ?? []) delete r.h[key];
+        return;
+      }
+      case "compaction":
+        if (rec.compaction === null) delete r.h.compaction;
+        else if (isObject(rec.compaction)) r.h.compaction = rec.compaction;
+        else skip(rec);
+        return;
+      case "ctx":
+        if (!validContextSpec(rec)) return skip(rec);
+        r.ctx = { pin: [...rec.pin], from: rec.from };
+        return;
+      case "usage":
+        if (!isObject(rec.usage)) return skip(rec);
+        r.usage.push(rec.usage);
+        if (r.usage.length > PERSISTED_USAGE_LIMIT * 2) r.usage = r.usage.slice(-PERSISTED_USAGE_LIMIT);
+        return;
+      case "ledger":
+        if (typeof rec.id !== "string") return skip(rec);
+        if (rec.del === true) delete r.h.ledger[rec.id];
+        else if (isObject(rec.rec)) setLedger(r.h, rec.id, rec.rec);
+        else skip(rec);
+        return;
+      case "fp": {
+        const fp = rec.fp;
+        if (!isObject(fp) || typeof fp.id !== "string") return skip(rec);
+        const at = r.fpIndex.get(fp.id);
+        if (at === void 0) {
+          r.fpIndex.set(fp.id, r.h.callFingerprints.length);
+          r.h.callFingerprints.push(fp);
+        } else r.h.callFingerprints[at] = fp;
+        return;
+      }
+      case "fpreset":
+        r.h.callFingerprints = [];
+        r.fpIndex = /* @__PURE__ */ new Map();
+        return;
+      default:
+        skip(rec);
+    }
+  });
+}
+function finishReplay(r) {
+  const usage = r.usage.slice(-PERSISTED_USAGE_LIMIT);
+  const events = r.events.slice(-MAX_PERSISTED_EVENTS);
+  if (usage.length) r.h.usage = usage;
+  else delete r.h.usage;
+  if (events.length) r.h.events = events;
+  else delete r.h.events;
+}
+function contextTurns(r, txs) {
+  return txs.map((tx) => {
+    const turn = r.turns.get(tx);
+    const meter = r.meters.get(tx);
+    if (meter === null) delete turn.meter;
+    else if (meter !== void 0) turn.meter = meter;
+    return turn;
+  });
+}
+function transcriptRowCount(record) {
+  if (record.event) return 1;
+  const turn = record.turn;
+  return (turn.synthetic ? 0 : 1) + (turn.toolCalls?.length ?? 0);
+}
+function recordTx(record) {
+  return (record.turn ?? record.event).tx ?? Number.MAX_SAFE_INTEGER;
+}
+function newestRecords(records, maxRows) {
+  if (maxRows <= 0) return [];
+  let rows = 0;
+  let start = records.length;
+  while (start > 0 && rows < maxRows) rows += transcriptRowCount(records[--start]);
+  return records.slice(start);
+}
+function mergeBySeq(turns, events) {
+  const out = [];
+  const pending = [...events].sort((a, b) => a.seq - b.seq);
+  let e = 0;
+  for (const turn of turns) {
+    while (e < pending.length && turn.rowSeq !== void 0 && pending[e].seq < turn.rowSeq) out.push({ event: pending[e++] });
+    out.push({ turn });
+  }
+  while (e < pending.length) out.push({ event: pending[e++] });
+  return out;
+}
+function* probeHeader(base, id, gen, seg, headers) {
+  const known = headers.get(seg);
+  if (known) return known;
+  const raw = yield* logFs().readFileHead(segmentPath(base, seg), HEADER_PROBE_BYTES);
+  const header = raw === null ? null : parseHeader(raw);
+  if (!header || header.v !== HISTORY_VERSION || header.id !== id || header.gen !== gen || header.seg !== seg || !isOrdinal(header.tx)) {
+    return null;
+  }
+  const found = header;
+  headers.set(seg, found);
+  return found;
+}
+function* locateLog(id, base) {
+  const raw = yield* logFs().readFileHead(segmentPath(base, 0), HEADER_PROBE_BYTES);
+  if (raw === null) return null;
+  const header = parseHeader(raw);
+  if (!header) throw new Error("invalid persisted history");
+  if (header.v !== HISTORY_VERSION) {
+    throw new Error(`unsupported persisted history version: ${String(header.v)} (expected ${HISTORY_VERSION})`);
+  }
+  if (header.id !== id || header.seg !== 0 || typeof header.gen !== "string" || !isOrdinal(header.tx)) {
+    throw new Error("invalid persisted history");
+  }
+  const gen = header.gen;
+  const headers = /* @__PURE__ */ new Map([[0, header]]);
+  let lo = 0;
+  let step = 1;
+  while (yield* probeHeader(base, id, gen, lo + step, headers)) {
+    lo += step;
+    step *= 2;
+  }
+  let hi = lo + step;
+  while (hi - lo > 1) {
+    const mid = lo + hi >> 1;
+    if (yield* probeHeader(base, id, gen, mid, headers)) lo = mid;
+    else hi = mid;
+  }
+  return { gen, last: lo, headers };
+}
+function* segmentOfTx(base, id, loc, tx, hi) {
+  let lo = 0;
+  let found = null;
+  while (lo <= hi) {
+    const mid = lo + hi >> 1;
+    const header = yield* probeHeader(base, id, loc.gen, mid, loc.headers);
+    if (!header) return found;
+    if (header.tx <= tx) {
+      found = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  return found;
+}
+function* load(id) {
+  return (yield* loadSession(id, 0))?.history ?? null;
+}
+function* peek(id) {
+  const live = cursors.get(id);
+  try {
+    const loaded = yield* loadSession(id, 0);
+    const fresh = cursors.get(id);
+    if (!loaded) return null;
+    return {
+      history: loaded.history,
+      adopt: () => {
+        if (fresh) cursors.set(id, fresh);
+        else cursors.delete(id);
+      }
+    };
+  } finally {
+    if (live) cursors.set(id, live);
+  }
+}
+function* loadSession(id, maxRows = HISTORY_FIRST_PAGE_ROWS) {
+  const base = yield* basePath(id, false);
+  cursors.delete(id);
+  const loc = yield* locateLog(id, base);
+  if (!loc) return yield* loadLegacy(id, base, maxRows);
+  const segments = /* @__PURE__ */ new Map();
+  const read2 = function* (seg) {
+    if (!segments.has(seg)) segments.set(seg, yield* readSegment(base, id, loc.gen, seg));
+    return segments.get(seg) ?? null;
+  };
+  let start = loc.last;
+  let ckpt = null;
+  for (; ; ) {
+    const seg = yield* read2(start);
+    if (start === 0) break;
+    if (seg?.header.ckpt) {
+      ckpt = yield* readCheckpoint(base, id, loc.gen, start);
+      if (ckpt) break;
+    }
+    start--;
+  }
+  const r = newReplay(id);
+  if (ckpt) applyCheckpoint(r, ckpt);
+  for (let seg = start; seg <= loc.last; seg++) {
+    const parsed = segments.get(seg);
+    if (parsed) replaySegment(r, parsed, { state: true, rows: true });
+  }
+  const inWindow = (tx) => tx >= r.ctx.from;
+  let windowBytes = 0;
+  for (const [tx, bytes2] of r.turnBytes) if (inWindow(tx)) windowBytes += bytes2;
+  const rowCount = () => r.records.reduce((n, record) => n + transcriptRowCount(record), 0);
+  let low = start;
+  let budgetCut = false;
+  while (low > 0) {
+    const lowTx = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
+    const needWindow = lowTx > r.ctx.from;
+    if (needWindow && windowBytes >= HISTORY_CONTEXT_LOAD_BYTES) budgetCut = true;
+    if (!(needWindow && !budgetCut) && rowCount() >= maxRows) break;
+    low--;
+    const parsed = yield* read2(low);
+    if (!parsed) continue;
+    const before = new Set(r.turnBytes.keys());
+    replaySegment(r, parsed, { state: false, rows: true });
+    for (const [tx, bytes2] of r.turnBytes) if (!before.has(tx) && inWindow(tx)) windowBytes += bytes2;
+  }
+  for (const pin of r.ctx.pin) {
+    if (r.turns.has(pin) || pin >= r.ctx.from) continue;
+    const seg = yield* segmentOfTx(base, id, loc, pin, Math.max(0, low - 1));
+    if (seg === null) continue;
+    const parsed = yield* read2(seg);
+    if (parsed) replaySegment(r, parsed, { state: false, rows: false, want: (tx) => tx === pin });
+  }
+  const window = [...r.turns.keys()].filter(inWindow).sort((a, b) => a - b);
+  let bytes = 0;
+  let cut = 0;
+  for (let i = window.length - 1; i >= 0; i--) {
+    bytes += r.turnBytes.get(window[i]) ?? 0;
+    if (bytes > HISTORY_CONTEXT_LOAD_BYTES) {
+      cut = i + 1;
+      budgetCut = true;
+      break;
+    }
+  }
+  let kept = window.slice(cut);
+  if (budgetCut) {
+    while (kept.length && r.turns.get(kept[0]).role === "tool") kept = kept.slice(1);
+  }
+  const pins = r.ctx.pin.filter((tx) => tx < r.ctx.from && r.turns.has(tx));
+  const turns = contextTurns(r, [...pins, ...kept]);
+  finishReplay(r);
+  const h = r.h;
+  h.turns = turns;
+  validated(id, h);
+  const state = {
+    profileRef: h.profile,
+    profileJson: JSON.stringify(h.profile),
+    run: h.run,
+    nextRow: h.nextRow,
+    occupancyJson: JSON.stringify(h.occupancy),
+    taskResultRef: h.taskResult,
+    taskResultJson: JSON.stringify(h.taskResult),
+    compactionRef: h.compaction,
+    compactionJson: JSON.stringify(h.compaction),
+    inbound: h.inbound,
+    inboundFields: shallowFields(h.inbound),
+    ctx: r.ctx,
+    ctxTurns: new Map(turns.map((turn) => [turn.tx, turn])),
+    complete: !budgetCut && pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length,
+    loadedFrom: budgetCut ? kept[0] ?? r.nextTx : r.ctx.from,
+    usage: (h.usage ?? []).slice(),
+    events: (h.events ?? []).slice(),
+    ledger: new Map(Object.keys(h.ledger).map((key) => [key, h.ledger[key]])),
+    fps: (h.callFingerprints ?? []).map(({ id: fpId, argsDigest, state: fpState }) => ({ id: fpId, argsDigest, state: fpState })),
+    nextTx: r.nextTx
+  };
+  const tail = segments.get(loc.last) ?? null;
+  cursors.set(id, {
+    base,
+    gen: loc.gen,
+    seg: loc.last,
+    segBytes: tail?.bytes ?? 0,
+    ...canAppend() || !tail ? {} : { tail: tail.text },
+    // Appending after a torn or unread tail would glue records together: open a new segment instead.
+    rotate: !tail || tail.torn && canAppend(),
+    headers: loc.headers,
+    state
+  });
+  const answered = h.turns.length;
+  recover(h);
+  for (const turn of h.turns.slice(answered)) r.records.push({ turn });
+  if (budgetCut) {
+    if (h.occupancy) h.occupancy = { ...h.occupancy, measured: false };
+    const seq = h.nextRow ?? 0;
+    h.nextRow = seq + 1;
+    const event = {
+      id: `row_${id}_${seq}`,
+      type: "system",
+      content: `Restored the newest ${turns.length} turns of the model context; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.`,
+      systemSubtype: "warning",
+      seq
+    };
+    appendPersistedEvent(h, event);
+    r.records.push({ event });
+  }
+  r.records.sort((a, b) => recordTx(a) - recordTx(b));
+  return { history: h, records: newestRecords(r.records, maxRows) };
+}
+function* loadLegacy(id, base, maxRows) {
+  const first = yield* readWhole(legacySegmentPath(base, 0));
+  if (first === null) return null;
+  const raws = [first.text];
+  const header = parseHeader(first.text);
+  if (!header) throw new Error("invalid persisted history");
+  if (header.v !== LEGACY_HISTORY_VERSION) {
+    throw new Error(`unsupported persisted history version: ${String(header.v)} (expected ${HISTORY_VERSION})`);
+  }
+  if (header.id !== id || header.seg !== 0 || typeof header.gen !== "string") throw new Error("invalid persisted history");
+  for (let seg = 1; ; seg++) {
+    const raw = yield* readWhole(legacySegmentPath(base, seg));
+    const next = raw === null ? null : parseHeader(raw.text);
+    if (!next || next.v !== LEGACY_HISTORY_VERSION || next.id !== id || next.gen !== header.gen || next.seg !== seg) break;
+    raws.push(raw.text);
+  }
+  const h = validated(id, legacyReplay(id, raws));
+  recover(h);
+  return { history: h, records: newestRecords(mergeBySeq(h.turns, h.events ?? []), maxRows) };
 }
 function keepRanges(list, ranges) {
-  if (!Array.isArray(ranges)) throw new Error("invalid persisted history");
+  if (!Array.isArray(ranges)) return null;
   const kept = [];
   let last = 0;
   for (const range of ranges) {
-    if (!Array.isArray(range) || range.length !== 2) throw new Error("invalid persisted history");
+    if (!Array.isArray(range) || range.length !== 2) return null;
     const [start, end] = range;
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < last || end <= start || end > list.length) {
-      throw new Error("invalid persisted history");
+      return null;
     }
     for (let i = start; i < end; i++) kept.push(list[i]);
     last = end;
   }
   return kept;
 }
-function replay(id, segments) {
+function legacyReplay(id, segments) {
   const h = { version: HISTORY_VERSION, id, turns: [], ledger: {}, callFingerprints: [], run: 0 };
   let usage = [];
   let events = [];
   let fpIndex = /* @__PURE__ */ new Map();
-  let tail = "";
   segments.forEach((raw, s) => {
-    const lines = raw.split("\n");
-    const complete2 = lines.length - 1;
-    for (let j = 1; j < complete2; j++) {
-      let r;
-      try {
-        r = JSON.parse(lines[j]);
-      } catch {
-        throw new Error("invalid persisted history");
-      }
-      if (!isObject(r)) throw new Error("invalid persisted history");
+    const where = `legacy segment ${s}`;
+    const skip = (record) => logWarning(`skipped an invalid ${String(record.t)} record in ${where}`);
+    for (const r of parseLines(raw, where).records) {
       switch (r.t) {
         case "profile":
-          if (!isObject(r.profile)) throw new Error("invalid persisted history");
-          h.profile = r.profile;
+          if (!isObject(r.profile)) skip(r);
+          else h.profile = r.profile;
           break;
         case "state":
+          if (r.unset !== void 0 && (!Array.isArray(r.unset) || r.unset.some((key) => !STATE_KEYS.some((allowed) => allowed === key)))) {
+            skip(r);
+            break;
+          }
           for (const key of STATE_KEYS) {
             if (Object.prototype.hasOwnProperty.call(r, key)) h[key] = r[key];
           }
-          if (r.unset !== void 0) {
-            if (!Array.isArray(r.unset)) throw new Error("invalid persisted history");
-            for (const key of r.unset) {
-              if (!STATE_KEYS.some((allowed) => allowed === key)) throw new Error("invalid persisted history");
-              delete h[key];
-            }
-          }
+          for (const key of r.unset ?? []) delete h[key];
           break;
         case "compaction":
           if (r.compaction === null) delete h.compaction;
           else if (isObject(r.compaction)) h.compaction = r.compaction;
-          else throw new Error("invalid persisted history");
+          else skip(r);
           break;
-        case "keep":
-          if (r.list === "turns") h.turns = keepRanges(h.turns, r.ranges);
-          else if (r.list === "usage") usage = keepRanges(usage, r.ranges);
-          else if (r.list === "events") events = keepRanges(events, r.ranges);
-          else if (r.list === "fps") {
-            h.callFingerprints = keepRanges(h.callFingerprints, r.ranges);
+        case "keep": {
+          const lists = { turns: h.turns, usage, events, fps: h.callFingerprints };
+          const list = typeof r.list === "string" ? lists[r.list] : void 0;
+          const kept = list ? keepRanges(list, r.ranges) : null;
+          if (!kept) {
+            skip(r);
+            break;
+          }
+          if (r.list === "turns") h.turns = kept;
+          else if (r.list === "usage") usage = kept;
+          else if (r.list === "events") events = kept;
+          else {
+            h.callFingerprints = kept;
             fpIndex = new Map(h.callFingerprints.map((fp, i) => [fp.id, i]));
-          } else throw new Error("invalid persisted history");
+          }
           break;
+        }
         case "turn":
-          if (!isObject(r.turn)) throw new Error("invalid persisted history");
-          h.turns.push(r.turn);
+          if (!isObject(r.turn)) skip(r);
+          else h.turns.push(r.turn);
           break;
         case "usage":
-          if (!isObject(r.usage)) throw new Error("invalid persisted history");
-          usage.push(r.usage);
+          if (!isObject(r.usage)) skip(r);
+          else usage.push(r.usage);
           break;
         case "event":
-          if (!isObject(r.event)) throw new Error("invalid persisted history");
-          events.push(r.event);
+          if (!isObject(r.event)) skip(r);
+          else events.push(r.event);
           break;
         case "ledger":
-          if (typeof r.id !== "string") throw new Error("invalid persisted history");
-          if (r.del === true) delete h.ledger[r.id];
-          else if (isObject(r.rec)) {
-            Object.defineProperty(h.ledger, r.id, { value: r.rec, enumerable: true, writable: true, configurable: true });
-          } else throw new Error("invalid persisted history");
+          if (typeof r.id !== "string") skip(r);
+          else if (r.del === true) delete h.ledger[r.id];
+          else if (isObject(r.rec)) setLedger(h, r.id, r.rec);
+          else skip(r);
           break;
         case "fp": {
           const fp = r.fp;
-          if (!isObject(fp) || typeof fp.id !== "string") throw new Error("invalid persisted history");
+          if (!isObject(fp) || typeof fp.id !== "string") {
+            skip(r);
+            break;
+          }
           const at = fpIndex.get(fp.id);
           if (at === void 0) {
             fpIndex.set(fp.id, h.callFingerprints.length);
@@ -2507,255 +2674,98 @@ function replay(id, segments) {
           break;
         }
         default:
-          throw new Error("invalid persisted history");
+          skip(r);
       }
     }
-    if (s === segments.length - 1) tail = lines.slice(0, complete2).join("\n") + "\n";
-    else if (lines[complete2] !== "") throw new Error("invalid persisted history");
   });
-  if (usage.length) h.usage = usage;
-  if (events.length) h.events = events;
-  return { history: h, tail };
+  if (usage.length) h.usage = usage.slice(-PERSISTED_USAGE_LIMIT);
+  if (events.length) h.events = events.slice(-MAX_PERSISTED_EVENTS);
+  return h;
 }
-function logSegments(id, raws) {
+function decodeHistoryLog(id, raws) {
+  const decoded = decodeLog(id, raws);
+  return decoded ? decoded.history : null;
+}
+function decodeTranscript(id, raws) {
+  const decoded = decodeLog(id, raws);
+  return decoded ? decoded.transcript : [];
+}
+function decodeLog(id, raws) {
   const first = raws[0];
   if (first === null || first === void 0) return null;
-  const header = segmentHeader(first);
+  const header = parseHeader(first);
   if (!header) throw new Error("invalid persisted history");
+  if (header.v === LEGACY_HISTORY_VERSION) {
+    const legacy = [first];
+    for (let seg = 1; seg < raws.length; seg++) {
+      const next = raws[seg] ? parseHeader(raws[seg]) : null;
+      if (!next || next.gen !== header.gen || next.seg !== seg) break;
+      legacy.push(raws[seg]);
+    }
+    const h = validated(id, legacyReplay(id, legacy));
+    return { history: h, transcript: h.turns.slice() };
+  }
   if (header.v !== HISTORY_VERSION) {
     throw new Error(`unsupported persisted history version: ${String(header.v)} (expected ${HISTORY_VERSION})`);
   }
   if (header.id !== id || header.seg !== 0 || typeof header.gen !== "string") throw new Error("invalid persisted history");
-  const segments = [first];
-  for (let seg = 1; seg < raws.length; seg++) {
+  const r = newReplay(id);
+  for (let seg = 0; seg < raws.length; seg++) {
     const raw = raws[seg];
-    const next = raw === null || raw === void 0 ? null : segmentHeader(raw);
-    if (!next || next.v !== HISTORY_VERSION || next.id !== id || next.gen !== header.gen || next.seg !== seg) break;
-    segments.push(raw);
+    const segHeader = raw ? parseHeader(raw) : null;
+    if (!segHeader || segHeader.gen !== header.gen || segHeader.seg !== seg || !isOrdinal(segHeader.tx)) break;
+    const parsed = parseLines(raw, `segment ${seg}`);
+    replaySegment(r, {
+      header: segHeader,
+      records: parsed.records,
+      sizes: parsed.sizes,
+      bytes: 0,
+      text: "",
+      torn: parsed.torn
+    }, { state: true, rows: false });
   }
-  return segments;
+  const all = [...r.turns.keys()].sort((a, b) => a - b);
+  const pins = new Set(r.ctx.pin);
+  const turns = contextTurns(r, all.filter((tx) => tx >= r.ctx.from || pins.has(tx)));
+  finishReplay(r);
+  r.h.turns = turns;
+  return { history: validated(id, r.h), transcript: all.map((tx) => r.turns.get(tx)) };
 }
-function decodeHistoryLog(id, raws) {
-  const segments = logSegments(id, raws);
-  return segments ? validated(id, replay(id, segments).history) : null;
-}
-function* readSegmentInfo(target) {
-  const raw = yield* host.io.fs.readFileHead(target, HISTORY_STORAGE_LIMIT);
-  if (raw === null) return { raw: null, truncated: false };
-  const bytes = byteLength3(raw);
-  const truncated = bytes >= HISTORY_STORAGE_LIMIT || bytes >= HISTORY_STORAGE_LIMIT - 4 && !raw.endsWith("\n");
-  return { raw, truncated };
-}
-function mergeOversizedTail(h, tailRaw) {
-  const firstNl = tailRaw.indexOf("\n");
-  const lastNl = tailRaw.lastIndexOf("\n");
-  if (firstNl < 0 || lastNl <= firstNl) return false;
-  const body = tailRaw.slice(firstNl + 1, lastNl);
-  if (!body) return false;
-  const parsed = [];
-  for (const rawLine of body.split("\n")) {
-    if (!rawLine) continue;
-    let rec;
-    try {
-      rec = JSON.parse(rawLine);
-    } catch {
-      return false;
+function* readTranscriptPage(id, beforeTx, maxRows) {
+  const cursor = cursors.get(id);
+  if (!cursor) throw new Error("session is not open");
+  if (!isOrdinal(beforeTx) || beforeTx === 0) return { records: [], cursor: null };
+  const loc = { gen: cursor.gen, last: cursor.seg, headers: cursor.headers };
+  let seg = yield* segmentOfTx(cursor.base, id, loc, beforeTx - 1, cursor.seg);
+  const collected = [];
+  let rows = 0;
+  let full = false;
+  while (seg !== null && seg >= 0 && !full) {
+    let records;
+    if (cursor.page?.seg === seg) records = cursor.page.records;
+    else {
+      const parsed = yield* readSegment(cursor.base, id, cursor.gen, seg);
+      const r = newReplay(id);
+      if (parsed) replaySegment(r, parsed, { state: false, rows: true });
+      records = r.records.sort((a, b) => recordTx(a) - recordTx(b));
+      if (seg !== cursor.seg) cursor.page = { seg, records };
     }
-    if (!isObject(rec) || typeof rec.t !== "string") return false;
-    parsed.push(rec);
-  }
-  if (!parsed.length) return false;
-  const tailTurns = [];
-  const tailUsage = [];
-  const tailEvents = [];
-  const tailLedgerOps = [];
-  const tailFps = [];
-  let latestCompaction;
-  const stateUpdates = [];
-  for (const r of parsed) {
-    switch (r.t) {
-      case "header":
-      case "profile":
-      case "keep":
+    for (let i = records.length - 1; i >= 0; i--) {
+      const record = records[i];
+      if (recordTx(record) >= beforeTx) continue;
+      const n = transcriptRowCount(record);
+      if (collected.length && rows + n > maxRows) {
+        full = true;
         break;
-      case "state":
-        stateUpdates.push(r);
-        break;
-      case "compaction":
-        if (r.compaction === null) latestCompaction = null;
-        else if (isObject(r.compaction)) latestCompaction = r.compaction;
-        break;
-      case "turn":
-        if (isObject(r.turn)) tailTurns.push(r.turn);
-        break;
-      case "usage":
-        if (isObject(r.usage)) tailUsage.push(r.usage);
-        break;
-      case "event":
-        if (isObject(r.event)) tailEvents.push(r.event);
-        break;
-      case "ledger":
-        if (typeof r.id === "string") {
-          if (r.del === true) tailLedgerOps.push({ id: r.id, del: true });
-          else if (isObject(r.rec)) tailLedgerOps.push({ id: r.id, rec: r.rec });
-        }
-        break;
-      case "fp":
-        if (isObject(r.fp) && typeof r.fp.id === "string") {
-          tailFps.push(r.fp);
-        }
-        break;
-      default:
-        return false;
-    }
-  }
-  for (const r of stateUpdates) {
-    for (const key of STATE_KEYS) {
-      if (Object.prototype.hasOwnProperty.call(r, key)) h[key] = r[key];
-    }
-    if (Array.isArray(r.unset)) {
-      for (const key of r.unset) {
-        if (STATE_KEYS.some((allowed) => allowed === key)) {
-          delete h[key];
-        }
       }
+      collected.push(record);
+      rows += n;
     }
+    seg--;
   }
-  if (latestCompaction === null) delete h.compaction;
-  else if (latestCompaction !== void 0) h.compaction = latestCompaction;
-  for (const op of tailLedgerOps) {
-    if (op.del) delete h.ledger[op.id];
-    else if (op.rec) {
-      Object.defineProperty(h.ledger, op.id, { value: op.rec, enumerable: true, writable: true, configurable: true });
-    }
-  }
-  if (tailFps.length) {
-    const fps = h.callFingerprints ?? (h.callFingerprints = []);
-    const fpIndex = new Map(fps.map((fp, i) => [fp.id, i]));
-    for (const fp of tailFps) {
-      const at = fpIndex.get(fp.id);
-      if (at !== void 0) {
-        fps[at] = fp;
-      } else if (fps.length < CALL_FINGERPRINT_LIMIT) {
-        fpIndex.set(fp.id, fps.length);
-        fps.push(fp);
-      }
-    }
-  }
-  if (tailUsage.length) {
-    h.usage = tailUsage.slice(-1024);
-  }
-  if (tailEvents.length) {
-    const merged = [...h.events ?? []];
-    const seenIds = new Set(merged.map((e) => e.id));
-    for (const ev of tailEvents) {
-      if (!seenIds.has(ev.id)) {
-        seenIds.add(ev.id);
-        merged.push(ev);
-      }
-    }
-    h.events = merged.slice(-MAX_PERSISTED_EVENTS);
-  }
-  if (tailTurns.length) {
-    const cleanTail = groupTurnsForStorage(tailTurns).flat();
-    if (cleanTail.length) {
-      const pinInitial = typeof h.profile?.context === "object" && h.profile.context?.pinInitialUserTurn === true && h.turns.length > 0 && h.turns[0].role === "user" && byteLength3(line({ t: "turn", turn: h.turns[0] })) <= 8192 && (h.turns[0].sourceId === void 0 || h.turns[0].sourceId !== cleanTail[0].sourceId);
-      h.turns = pinInitial ? [h.turns[0], ...cleanTail] : cleanTail;
-    }
-  }
-  return true;
-}
-function* load(id) {
-  const base = yield* basePath(id, false);
-  cursors.delete(id);
-  const seg0Path = segmentPath(base, 0);
-  const first = yield* readSegmentInfo(seg0Path);
-  if (first.raw === null) return null;
-  const header0 = segmentHeader(first.raw);
-  if (!header0) {
-    throw new Error(first.truncated ? "history exceeds storage limit" : "invalid persisted history");
-  }
-  if (header0.v !== HISTORY_VERSION) {
-    throw new Error(`unsupported persisted history version: ${String(header0.v)} (expected ${HISTORY_VERSION})`);
-  }
-  if (header0.id !== id || header0.seg !== 0 || typeof header0.gen !== "string") {
-    throw new Error(first.truncated ? "history exceeds storage limit" : "invalid persisted history");
-  }
-  if (first.truncated) {
-    const { history: h2 } = replay(id, [first.raw]);
-    let tailRaw = null;
-    try {
-      tailRaw = yield* host.io.fs.readFileTail(seg0Path, HISTORY_STORAGE_LIMIT);
-    } catch {
-      tailRaw = null;
-    }
-    if (typeof tailRaw === "string" && tailRaw.length > 0 && tailRaw !== first.raw) {
-      mergeOversizedTail(h2, tailRaw);
-    }
-    if (!h2.profile) throw new Error("history exceeds storage limit");
-    validated(id, h2);
-    recover(h2);
-    const trimmed = trimHistoryForStorage(h2, {
-      maxBytes: HISTORY_STORAGE_LIMIT,
-      targetBytes: HISTORY_CHECKPOINT_TARGET_BYTES,
-      forceNotice: true,
-      reason: "oversized legacy checkpoint (storage limit)"
-    });
-    host.log(
-      "debug",
-      `[rotterdom.history] legacy_checkpoint_degraded=1 before=${trimmed.beforeBytes} after=${trimmed.afterBytes} dropped=${trimmed.droppedTurns}`
-    );
-    return h2;
-  }
-  const raws = [first.raw];
-  let degradedSegment = false;
-  for (let seg = 1; seg < HISTORY_MAX_SEGMENTS; seg++) {
-    const segInfo = yield* readSegmentInfo(segmentPath(base, seg));
-    if (segInfo.raw === null) break;
-    const nextHeader = segmentHeader(segInfo.raw);
-    if (!nextHeader || nextHeader.v !== HISTORY_VERSION || nextHeader.id !== id || nextHeader.gen !== header0.gen || nextHeader.seg !== seg) {
-      break;
-    }
-    raws.push(segInfo.raw);
-    if (segInfo.truncated) {
-      degradedSegment = true;
-      break;
-    }
-  }
-  const segments = logSegments(id, raws);
-  const { history: h, tail } = replay(id, segments);
-  validated(id, h);
-  const persistedSnapshot = stateOf(h);
-  recover(h);
-  const prior = segments.slice(0, -1).reduce((sum, raw) => sum + byteLength3(raw), 0);
-  const tailBytes = byteLength3(tail);
-  const totalDiskBytes = prior + tailBytes;
-  if (degradedSegment || totalDiskBytes >= LOG_COMPACT_MIN_BYTES) {
-    const encodedBytes = byteLength3(encodeHistoryLog(h, "0-0-0").text) + STORAGE_TRIM_GEN_MARGIN_BYTES;
-    if (degradedSegment || encodedBytes >= HISTORY_STORAGE_LIMIT) {
-      const trimmed = trimHistoryForStorage(h, {
-        maxBytes: HISTORY_STORAGE_LIMIT,
-        targetBytes: HISTORY_CHECKPOINT_TARGET_BYTES,
-        forceNotice: degradedSegment,
-        reason: degradedSegment ? "oversized legacy segment (storage limit)" : "oversized persisted history (storage limit)"
-      });
-      host.log(
-        "debug",
-        `[rotterdom.history] load_trimmed=1 before=${trimmed.beforeBytes} after=${trimmed.afterBytes} dropped=${trimmed.droppedTurns}`
-      );
-      return h;
-    }
-  }
-  cursors.set(id, {
-    gen: header0.gen,
-    seg: segments.length - 1,
-    tail,
-    tailBytes,
-    logBytes: totalDiskBytes,
-    checkpointBytes: byteLength3(segments[0]),
-    state: persistedSnapshot
-  });
-  return h;
+  collected.reverse();
+  const oldest = collected.length ? recordTx(collected[0]) : 0;
+  return { records: collected, cursor: oldest > 0 ? oldest : null };
 }
 function validated(id, h) {
   if (h.id !== id || !Array.isArray(h.turns) || !h.ledger || typeof h.ledger !== "object" || Array.isArray(h.ledger) || !h.profile) {
@@ -3758,18 +3768,15 @@ ${t.meter}` : t.content };
   }
   return { role: t.role, content: t.content };
 }
-function partialJsonObject(text) {
-  const asObject = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
-  try {
-    return asObject(JSON.parse(text));
-  } catch {
-  }
-  let body = "";
-  const closers = [];
-  let inString = false;
-  let escaped = false;
-  for (const ch of text) {
-    body += ch;
+function newPartialJsonScan() {
+  return { scanned: 0, inString: false, escaped: false, closers: [] };
+}
+function scanPartialJson(scan, text) {
+  if (text.length < scan.scanned) Object.assign(scan, newPartialJsonScan());
+  let { inString, escaped } = scan;
+  const closers = scan.closers;
+  for (let i = scan.scanned; i < text.length; i++) {
+    const ch = text[i];
     if (inString) {
       if (escaped) escaped = false;
       else if (ch === "\\") escaped = true;
@@ -3781,20 +3788,35 @@ function partialJsonObject(text) {
     else if (ch === "[") closers.push("]");
     else if (ch === "}" || ch === "]") closers.pop();
   }
-  if (inString) {
-    if (escaped) body = body.slice(0, -1);
-    body = body.replace(/\\u[0-9a-fA-F]{0,3}$/, "") + '"';
+  scan.scanned = text.length;
+  scan.inString = inString;
+  scan.escaped = escaped;
+  return scan;
+}
+var PARTIAL_REPAIR_WINDOW = 4096;
+function partialJsonObject(text, scan) {
+  const asObject = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+  try {
+    return asObject(JSON.parse(text));
+  } catch {
   }
-  const close2 = closers.slice().reverse().join("");
-  let candidate = body;
+  const state = scanPartialJson(scan ?? newPartialJsonScan(), text);
+  const cut = Math.max(0, text.length - PARTIAL_REPAIR_WINDOW);
+  const head = text.slice(0, cut);
+  let end = text.slice(cut);
+  if (state.inString) {
+    if (state.escaped) end = end.slice(0, -1);
+    end = end.replace(/\\u[0-9a-fA-F]{0,3}$/, "") + '"';
+  }
+  const close2 = state.closers.slice().reverse().join("");
   for (let attempt = 0; attempt < 4; attempt += 1) {
     try {
-      return asObject(JSON.parse(candidate + close2));
+      return asObject(JSON.parse(head + end + close2));
     } catch {
     }
-    const trimmed = candidate.replace(/\s+$/, "").replace(/,$/, "").replace(/(?:,|\{)\s*"(?:[^"\\]|\\.)*"\s*:?$/, (match) => match.startsWith("{") ? "{" : "").replace(/:\s*$/, ": null");
-    if (trimmed === candidate) break;
-    candidate = trimmed;
+    const trimmed = end.replace(/\s+$/, "").replace(/,$/, "").replace(/(?:,|\{)\s*"(?:[^"\\]|\\.)*"\s*:?$/, (match) => match.startsWith("{") ? "{" : "").replace(/:\s*$/, ": null");
+    if (trimmed === end) break;
+    end = trimmed;
   }
   return void 0;
 }
@@ -5104,7 +5126,7 @@ function truncateMiddle(text, budget) {
 \u2026[${omitted.length} chars, ${lines} lines omitted]\u2026
 ${tail ? text.slice(-tail) : ""}`;
 }
-var utf8Length = (text) => unescape(encodeURIComponent(text)).length;
+var utf8Length2 = (text) => unescape(encodeURIComponent(text)).length;
 function isShellValue(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const v = value;
@@ -5143,7 +5165,7 @@ function spillText(value, maxBytes = MAX_FILE) {
 ${stderr}` : stdout;
   let text = full;
   for (let attempt = 0; attempt < 8; attempt++) {
-    const bytes = utf8Length(text);
+    const bytes = utf8Length2(text);
     if (bytes <= maxBytes) break;
     text = truncateMiddle(text, Math.max(0, Math.floor(text.length * maxBytes * 0.95 / bytes) - 64));
   }
@@ -6921,10 +6943,12 @@ function* consumeInboundBoundary(s, request2, prepareTurns) {
   return accepted;
 }
 function* inboundBoundaryStatus(s, boundaryId) {
-  const persisted = yield* load(s.history.id);
+  const peeked = yield* peek(s.history.id);
+  const persisted = peeked?.history;
   const held = persisted?.inbound && own(persisted.inbound.receipts, boundaryId);
   if (held) {
     if (s.frozen?.boundaryId === boundaryId && sameIdentity(s.frozen, held)) {
+      peeked.adopt();
       s.history = persisted;
       s.frozen = void 0;
       s.boundary = void 0;
@@ -6944,6 +6968,9 @@ function* inboundBoundaryStatus(s, boundaryId) {
 }
 
 // rotterdom/src/harness.ts
+var PREVIEW_EVERY_POLL_CHARS = 4096;
+var PREVIEW_GROWTH = 1.125;
+var PREVIEW_MS_PER_CHAR = 1 / 32;
 var sessions = /* @__PURE__ */ new Map();
 function makeEditFileDiff(path, pairs, isAdd = false) {
   const hunks = [];
@@ -7071,9 +7098,24 @@ function liveOutput(s, pending, polled, clear = false) {
   }
 }
 var MAX_IN_MEMORY_ROWS = 2e3;
+function rowSourceTx(s, id) {
+  const restored = s.restoredSources.get(id);
+  if (restored) {
+    s.restoredSources.delete(id);
+    return restored.tx;
+  }
+  for (const turn of s.history.turns) {
+    if (turn.sourceId === id || turn.toolCalls?.some((call) => call.sourceId === id)) return turn.tx;
+  }
+  return s.history.events?.find((event) => event.id === id)?.tx;
+}
 function trimRowsInMemory(s) {
   if (s.rows.length <= MAX_IN_MEMORY_ROWS) return;
   const drop = s.rows.length - MAX_IN_MEMORY_ROWS;
+  for (let i = 0; i < drop; i++) {
+    const tx = rowSourceTx(s, s.rows[i].id);
+    if (tx !== void 0) s.pageFloor = Math.max(s.pageFloor ?? 0, tx + 1);
+  }
   s.rows.splice(0, drop);
   s.revisions.splice(0, drop);
   if (s.request?.row !== void 0) {
@@ -7135,62 +7177,103 @@ function toRowAttachments(refs) {
     ...ref.url ? { url: ref.url } : {}
   }));
 }
-function restoredRows(s) {
-  const items = [];
-  let maxSeq = (s.history.nextRow ?? 0) - 1;
-  const events = s.history.events ?? [];
-  for (const turn of s.history.turns) {
-    if (turn.rowSeq !== void 0 && turn.rowSeq > maxSeq) maxSeq = turn.rowSeq;
+function emitRecordRows(records, maxSeqStart, emit) {
+  let maxSeq = maxSeqStart;
+  for (const record of records) {
+    const seq = record.event ? record.event.seq : record.turn.rowSeq;
+    if (seq !== void 0 && seq > maxSeq) maxSeq = seq;
   }
-  for (const event of events) {
-    if (event.seq > maxSeq) maxSeq = event.seq;
-  }
-  for (let i = 0; i < s.history.turns.length; i++) {
-    const turn = s.history.turns[i];
-    const seq = turn.rowSeq !== void 0 ? turn.rowSeq : ++maxSeq;
-    items.push({ kind: "turn", seq, order: i, turn });
-  }
-  for (let j = 0; j < events.length; j++) {
-    const event = events[j];
-    items.push({ kind: "event", seq: event.seq, order: s.history.turns.length + j, event });
-  }
+  const items = records.map((record, order) => ({
+    record,
+    order,
+    seq: record.event ? record.event.seq : record.turn.rowSeq !== void 0 ? record.turn.rowSeq : ++maxSeq
+  }));
   items.sort((a, b) => a.seq - b.seq || a.order - b.order);
-  for (const item of items) {
-    if (item.kind === "event") {
-      const event = item.event;
-      addRow(s, event.type, event.content, {
+  for (const { record, seq } of items) {
+    if (record.event) {
+      const event = record.event;
+      emit(event.type, event.content, {
         id: event.id,
-        seq: event.seq,
+        seq,
         systemSubtype: event.systemSubtype,
         ...event.timelineMarker ? { timelineMarker: event.timelineMarker } : {}
-      });
+      }, record);
       continue;
     }
-    const turn = item.turn;
+    const turn = record.turn;
     if (turn.synthetic) continue;
     const rowAttachments = turn.role === "user" ? toRowAttachments(turn.attachments) : void 0;
-    const replyId = row(s, turn.role === "tool" ? "tool_result" : turn.role, turn.content, {
-      id: turn.sourceId ?? `${s.history.id}-${s.rows.length}`,
-      seq: item.seq,
+    const replyId = emit(turn.role === "tool" ? "tool_result" : turn.role, turn.content, {
+      ...turn.sourceId !== void 0 ? { id: turn.sourceId } : {},
+      seq,
       toolId: turn.toolCallId,
       ...turn.role === "tool" ? { toolResult: turn.content } : {},
       ...rowAttachments ? { attachments: rowAttachments } : {}
-    });
+    }, record);
     for (const c of turn.toolCalls || []) {
-      const parsedInput = JSON.parse(c.arguments);
-      row(s, "tool_call", c.arguments, {
-        id: c.sourceId ?? `${s.history.id}-${s.rows.length}`,
-        seq: item.seq,
+      let parsedInput;
+      try {
+        parsedInput = JSON.parse(c.arguments);
+      } catch {
+        parsedInput = void 0;
+      }
+      emit("tool_call", c.arguments, {
+        ...c.sourceId !== void 0 ? { id: c.sourceId } : {},
+        seq,
         toolId: c.id,
         toolName: c.name,
         toolArgs: c.arguments,
         toolInput: parsedInput,
         ...toolPresentation(c.name, parsedInput),
         replyId
-      });
+      }, record);
     }
   }
+  return maxSeq;
+}
+function restoredRows(s, records) {
+  const seen = /* @__PURE__ */ new Set();
+  const maxSeq = emitRecordRows(records, (s.history.nextRow ?? 0) - 1, (type, content, extra, record) => {
+    const id = extra.id ?? `${s.history.id}-${s.rows.length}`;
+    if (seen.has(id)) return id;
+    seen.add(id);
+    row(s, type, content, { ...extra, id });
+    s.restoredSources.set(id, record.turn ?? record.event);
+    return id;
+  });
+  s.pageFloorRef = records.length ? records[0].turn ?? records[0].event : void 0;
   s.history.nextRow = Math.max(s.history.nextRow ?? 0, maxSeq + 1);
+}
+function pageFloor(s) {
+  const restored = s.pageFloorRef?.tx;
+  if (restored === void 0) return s.pageFloor;
+  return s.pageFloor === void 0 ? restored : Math.max(restored, s.pageFloor);
+}
+function* historyPage(id, cursor, limit) {
+  const s = session(id);
+  const max = typeof limit === "number" && Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : 50;
+  let before;
+  if (cursor === null || cursor === void 0) before = pageFloor(s);
+  else {
+    if (typeof cursor !== "string" || !/^[0-9]{1,15}$/.test(cursor)) throw new Error("invalid cursor");
+    before = Number(cursor);
+  }
+  if (before === void 0 || before <= 0) return { messages: [], cursor: null };
+  const page = yield* readTranscriptPage(id, before, max);
+  const messages = [];
+  const seen = /* @__PURE__ */ new Set();
+  const timestamp = new Date(host.unixNowMs()).toISOString();
+  let ordinal = 0;
+  emitRecordRows(page.records, -1, (type, content, extra, record) => {
+    const { seq: _seq, ...rest } = extra;
+    const rowId = rest.id ?? `${s.history.id}-tx${(record.turn ?? record.event).tx ?? 0}-${ordinal++}`;
+    if (!seen.has(rowId)) {
+      seen.add(rowId);
+      messages.push({ ...rest, id: rowId, type, content, timestamp });
+    }
+    return rowId;
+  });
+  return { messages, cursor: page.cursor === null ? null : String(page.cursor) };
 }
 function session(id) {
   const s = sessions.get(id);
@@ -7201,7 +7284,8 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
   if (sessions.has(id)) throw new Error("session already open");
   assertChatCapableEndpoint(endpoint, profile.model);
   assertModelChatCapable(endpoint, profile.model);
-  const old = resume ? yield* load(id) : null;
+  const loaded = resume ? yield* loadSession(id) : null;
+  const old = loaded?.history ?? null;
   if (resume === true && !old) throw new Error("persisted session not found");
   if (old && (old.profile.id !== profile.id || old.profile.root !== profile.root)) {
     throw new Error("resume profile or root changed");
@@ -7282,6 +7366,7 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
     rows: [],
     revisions: [],
     revision: 0,
+    restoredSources: /* @__PURE__ */ new Map(),
     endpoint,
     contextWindow,
     deadline: 0,
@@ -7296,7 +7381,7 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
       emitCommittedEvents(s, events);
     }
   };
-  restoredRows(s);
+  restoredRows(s, loaded?.records ?? []);
   if (ownTab && history.inbound?.ready) {
     const ready = { ...history.inbound.ready, bindingNonce: ownTab.bindingNonce };
     history.inbound.ready = ready;
@@ -7347,6 +7432,7 @@ var StreamInterrupted = class extends Error {
   }
 };
 function partial(s, current) {
+  var _a;
   if (current.firstTokenAt === void 0 && (current.stream.reasoning || current.stream.content || current.stream.inflightCalls().length > 0)) {
     current.firstTokenAt = host.unixNowMs();
   }
@@ -7366,10 +7452,20 @@ function partial(s, current) {
     s.rows[current.row].content = current.stream.content;
     s.revisions[current.row] = ++s.revision;
   }
+  const now = host.unixNowMs();
   for (const part of current.stream.inflightCalls()) {
-    const input = partialJsonObject(part.args);
-    const fields = { toolName: part.name, toolArgs: part.args, ...input ? { toolInput: input, ...toolPresentation(part.name, input) } : {} };
     const rowId = current.provisional?.[part.index];
+    const previews = current.presented ?? (current.presented = {});
+    const preview = previews[_a = part.index] ?? (previews[_a] = { len: -1, scan: newPartialJsonScan(), shownLen: 0, shownAt: now });
+    if (rowId && part.args.length === preview.len) continue;
+    preview.len = part.args.length;
+    scanPartialJson(preview.scan, part.args);
+    const due = !rowId || preview.len <= PREVIEW_EVERY_POLL_CHARS || preview.len >= preview.shownLen * PREVIEW_GROWTH || now - preview.shownAt >= preview.len * PREVIEW_MS_PER_CHAR;
+    if (!due) continue;
+    preview.shownLen = preview.len;
+    preview.shownAt = now;
+    const input = partialJsonObject(part.args, preview.scan);
+    const fields = { toolName: part.name, toolArgs: part.args, ...input ? { toolInput: input, ...toolPresentation(part.name, input) } : {} };
     if (!rowId) {
       const meta = addRow(s, "tool_call", part.args, { toolId: part.id || `rotterdom_pending_${part.index}`, ...fields, toolStatus: "running" });
       (current.provisional ?? (current.provisional = {}))[part.index] = meta.id;
@@ -8733,6 +8829,7 @@ var plugin_default = defineProviderIo({
   compactSession: compact,
   pump,
   poll,
+  historyPage,
   cancelTurn,
   closeSession: close,
   sessionInfo: info,
@@ -8816,11 +8913,14 @@ var plugin_default = defineProviderIo({
       digestCallSignature,
       recover,
       decodeHistoryLog,
+      decodeTranscript,
       encodeHistoryLog: (history) => encodeHistoryLog(history).text,
-      trimHistoryForStorage,
       HISTORY_VERSION,
-      HISTORY_STORAGE_LIMIT,
-      HISTORY_CHECKPOINT_TARGET_BYTES,
+      HISTORY_SEGMENT_BYTES,
+      HISTORY_REWRITE_SEGMENT_BYTES,
+      HISTORY_CONTEXT_LOAD_BYTES,
+      HISTORY_FIRST_PAGE_ROWS,
+      partialJsonObject,
       LEDGER_RECENT_LIMIT,
       CALL_FINGERPRINT_LIMIT,
       DEFAULT_MAX_OUTPUT_TOKENS,

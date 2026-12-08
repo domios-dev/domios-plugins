@@ -740,6 +740,7 @@ test("review regressions: specialization policy default/exclusive no-broadening,
     canonicalPath: (p) => (p === "/project" || env.files.has(p) ? p : null),
     isSymlink: () => false,
     readFileHead: (p, n) => (env.files.has(p) ? env.files.get(p).slice(0, n) : null),
+    readFileTail: (p, n) => (env.files.has(p) ? env.files.get(p).slice(-n) : null),
     fetch: {
       stream: (opts) => {
         requests.push(JSON.parse(opts.body));
@@ -920,6 +921,7 @@ test("end-to-end plugin source: 4-layer prompt boundary, specialization exclusiv
     canonicalPath: (p) => (p === "/project" || env.files.has(p) ? p : null),
     isSymlink: () => false,
     readFileHead: (p, n) => (env.files.has(p) ? env.files.get(p).slice(0, n) : null),
+    readFileTail: (p, n) => (env.files.has(p) ? env.files.get(p).slice(-n) : null),
     shell: { quoteFor: (s) => `'${s}'` },
     fetch: {
       async: (opts, then) => {
@@ -1028,7 +1030,7 @@ test("end-to-end plugin source: 4-layer prompt boundary, specialization exclusiv
   assert.equal(starts[0].stdin, "opaque-stdin");
 
   // Verify fallback call id was scoped per run+round on the unified loop!
-  const persisted = decodeHistoryLog("spec-e2e", [env.files.get("/instance/rotterdom/session-spec-e2e.jsonl")]);
+  const persisted = decodeHistoryLog("spec-e2e", [env.files.get("/instance/rotterdom/session-spec-e2e.t0.jsonl")]);
   assert.ok(Object.keys(persisted.ledger)[0].includes("spec-e2e_run_1_round_1"));
 
   // Verify ordered 4-layer prompt composition: Layer 1 (basePrompt + mandatory host identity) -> Layer 2 (opaque host) -> Layer 3 (custom).

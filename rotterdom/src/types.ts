@@ -46,6 +46,8 @@ export interface ChatTurn {
   synthetic?: boolean;
   /** Image attachments stored strictly by reference (path/hash/mimeType, never inline base64). */
   attachments?: ImageAttachmentRef[];
+  /** Transcript ordinal of this turn's record in the session log; set once persisted, kept by copies. */
+  tx?: number;
 }
 export type Endpoint = ProviderEndpoint;
 export interface Profile {

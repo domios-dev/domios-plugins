@@ -103,17 +103,25 @@ export function openAiMessage(t: ChatTurn, resolveImageUrl?: ImageUrlResolver): 
   return { role: t.role, content: t.content };
 }
 
-/** Best-effort parse of a JSON object whose text is still streaming: closes an open string and open brackets and
- *  drops a dangling key or comma. Returns undefined when nothing usable can be recovered yet. */
-export function partialJsonObject(text: string): Record<string, unknown> | undefined {
-  const asObject = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
-  try { return asObject(JSON.parse(text)); } catch { /* still streaming */ }
-  let body = "";
-  const closers: string[] = [];
-  let inString = false;
-  let escaped = false;
-  for (const ch of text) {
-    body += ch;
+/** Structural state of a streaming JSON text, advanced incrementally as the text grows. */
+export interface PartialJsonScan {
+  scanned: number;
+  inString: boolean;
+  escaped: boolean;
+  closers: string[];
+}
+
+export function newPartialJsonScan(): PartialJsonScan {
+  return { scanned: 0, inString: false, escaped: false, closers: [] };
+}
+
+/** Advances `scan` over the characters `text` gained since the last call (a shorter text rescans from the start). */
+export function scanPartialJson(scan: PartialJsonScan, text: string): PartialJsonScan {
+  if (text.length < scan.scanned) Object.assign(scan, newPartialJsonScan());
+  let { inString, escaped } = scan;
+  const closers = scan.closers;
+  for (let i = scan.scanned; i < text.length; i++) {
+    const ch = text[i];
     if (inString) {
       if (escaped) escaped = false;
       else if (ch === "\\") escaped = true;
@@ -125,21 +133,39 @@ export function partialJsonObject(text: string): Record<string, unknown> | undef
     else if (ch === "[") closers.push("]");
     else if (ch === "}" || ch === "]") closers.pop();
   }
-  if (inString) {
-    if (escaped) body = body.slice(0, -1);
-    body = body.replace(/\\u[0-9a-fA-F]{0,3}$/, "") + '"';
+  scan.scanned = text.length;
+  scan.inString = inString;
+  scan.escaped = escaped;
+  return scan;
+}
+
+/** Repairs touch only the end of the text: a dangling key or value is short. */
+const PARTIAL_REPAIR_WINDOW = 4096;
+
+/** Best-effort parse of a JSON object whose text is still streaming: closes an open string and open brackets and
+ *  drops a dangling key or comma. Returns undefined when nothing usable can be recovered yet. With a `scan`
+ *  kept for the same growing text, only the new characters are scanned. */
+export function partialJsonObject(text: string, scan?: PartialJsonScan): Record<string, unknown> | undefined {
+  const asObject = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  try { return asObject(JSON.parse(text)); } catch { /* still streaming */ }
+  const state = scanPartialJson(scan ?? newPartialJsonScan(), text);
+  const cut = Math.max(0, text.length - PARTIAL_REPAIR_WINDOW);
+  const head = text.slice(0, cut);
+  let end = text.slice(cut);
+  if (state.inString) {
+    if (state.escaped) end = end.slice(0, -1);
+    end = end.replace(/\\u[0-9a-fA-F]{0,3}$/, "") + '"';
   }
-  const close = closers.slice().reverse().join("");
-  let candidate = body;
+  const close = state.closers.slice().reverse().join("");
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    try { return asObject(JSON.parse(candidate + close)); } catch { /* trim and retry */ }
-    const trimmed = candidate
+    try { return asObject(JSON.parse(head + end + close)); } catch { /* trim and retry */ }
+    const trimmed = end
       .replace(/\s+$/, "")
       .replace(/,$/, "")
       .replace(/(?:,|\{)\s*"(?:[^"\\]|\\.)*"\s*:?$/, (match) => (match.startsWith("{") ? "{" : ""))
       .replace(/:\s*$/, ": null");
-    if (trimmed === candidate) break;
-    candidate = trimmed;
+    if (trimmed === end) break;
+    end = trimmed;
   }
   return undefined;
 }

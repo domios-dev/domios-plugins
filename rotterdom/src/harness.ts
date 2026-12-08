@@ -1,7 +1,7 @@
 import { ioValue, type ChatAttachment, type ChatBackendCloseReceipt, type ChatSessionInfo, type ChatTimelineMarker, type HostIoResult, type HostIoSteps, type NormalizedChatMessage } from "@codeterm/plugin-sdk";
 import type { ChatTurn, Endpoint, ImageAttachmentRef, IncomingImageAttachment, NativeToolCall, Profile } from "./types";
 import { CompletionStream } from "./stream";
-import { partialJsonObject } from "./toolwire";
+import { newPartialJsonScan, partialJsonObject, scanPartialJson, type PartialJsonScan } from "./toolwire";
 import {
   formatImagePlaceholder,
   isImageAttachment,
@@ -13,10 +13,12 @@ import {
   appendPersistedEvent,
   createHistory,
   forget,
-  load,
+  loadSession,
+  readTranscriptPage,
   save,
   type History,
   type PersistedTimelineEvent,
+  type TranscriptRecord,
 } from "./history";
 import { withPromptSettings, type PromptSettings } from "./prompt";
 import { assertModelChatCapable, isModelDeclaredOnEndpoint, resolveModelVision } from "./catalog";
@@ -63,13 +65,37 @@ interface Session extends LoopState, inbound.BoundarySession {
   revisions: number[];
   revision: number;
   done: boolean;
-  request?: { job: string; stream: CompletionStream; scope: string; maxOutputTokens: number; startedAt: number; firstTokenAt?: number; row?: number; rowSeq?: number; thinkingRow?: number; provisional?: Record<number, string> };
+  request?: { job: string; stream: CompletionStream; scope: string; maxOutputTokens: number; startedAt: number; firstTokenAt?: number; row?: number; rowSeq?: number; thinkingRow?: number; provisional?: Record<number, string>; presented?: Record<number, CallPreview> };
+  /** Rows older than this transcript ordinal are not in `rows` (trimmed from memory); `historyPage` serves them. */
+  pageFloor?: number;
+  /** The oldest restored transcript entry; its ordinal (stamped once persisted) bounds `rows` from below. */
+  pageFloorRef?: { tx?: number };
+  /** Transcript entries behind restored rows, by row id, so a trimmed row moves the page floor. */
+  restoredSources: Map<string, { tx?: number }>;
   genTokens?: number;
   genMs?: number;
   calls: NativeToolCall[];
   execution?: { job: string; call: NativeToolCall; domios: boolean; live?: string };
   candidate?: { callId: string; resultId: string };
 }
+
+/**
+ * Live preview state of one streaming tool call. Its arguments only grow, so the JSON scan advances over the new
+ * characters alone; the full parse and diff (linear in the arguments) re-run only on a growth or time step.
+ */
+interface CallPreview {
+  len: number;
+  scan: PartialJsonScan;
+  shownLen: number;
+  shownAt: number;
+}
+
+/** Arguments up to this size refresh their preview on every poll. */
+const PREVIEW_EVERY_POLL_CHARS = 4096;
+/** Larger arguments refresh once they grew by this factor (total preview work stays linear in their size)... */
+const PREVIEW_GROWTH = 1.125;
+/** ...or after this many milliseconds per character (64 KiB of arguments: at least every 2 s). */
+const PREVIEW_MS_PER_CHAR = 1 / 32;
 
 const sessions = new Map<string, Session>();
 
@@ -242,9 +268,27 @@ function liveOutput(s: Session, pending: NonNullable<Session["execution"]>, poll
 
 const MAX_IN_MEMORY_ROWS = 2000;
 
+/** Transcript ordinal of the entry behind a row, when it is persisted and still known in memory. */
+function rowSourceTx(s: Session, id: string): number | undefined {
+  const restored = s.restoredSources.get(id);
+  if (restored) {
+    s.restoredSources.delete(id);
+    return restored.tx;
+  }
+  for (const turn of s.history.turns) {
+    if (turn.sourceId === id || turn.toolCalls?.some((call) => call.sourceId === id)) return turn.tx;
+  }
+  return s.history.events?.find((event) => event.id === id)?.tx;
+}
+
 function trimRowsInMemory(s: Session): void {
   if (s.rows.length <= MAX_IN_MEMORY_ROWS) return;
   const drop = s.rows.length - MAX_IN_MEMORY_ROWS;
+  // Trimmed rows stay reachable through historyPage: the page floor moves above them.
+  for (let i = 0; i < drop; i++) {
+    const tx = rowSourceTx(s, s.rows[i].id);
+    if (tx !== undefined) s.pageFloor = Math.max(s.pageFloor ?? 0, tx + 1);
+  }
   s.rows.splice(0, drop);
   s.revisions.splice(0, drop);
   if (s.request?.row !== undefined) {
@@ -344,71 +388,126 @@ function toRowAttachments(refs?: readonly ImageAttachmentRef[]): ChatAttachment[
   }));
 }
 
-function restoredRows(s: Session): void {
-  type RestoreItem =
-    | { kind: "turn"; seq: number; order: number; turn: ChatTurn }
-    | { kind: "event"; seq: number; order: number; event: PersistedTimelineEvent };
+type RowExtra = NonNullable<Parameters<typeof addRow>[3]>;
 
-  const items: RestoreItem[] = [];
-  let maxSeq = (s.history.nextRow ?? 0) - 1;
-  const events = s.history.events ?? [];
-
-  for (const turn of s.history.turns) {
-    if (turn.rowSeq !== undefined && turn.rowSeq > maxSeq) maxSeq = turn.rowSeq;
+/**
+ * Emits the rows of transcript records in row order (seq, then record order); a turn without a row seq gets
+ * the next one above `maxSeq`. `emit` returns the row id it used. Returns the highest seq seen or assigned.
+ */
+function emitRecordRows(
+  records: readonly TranscriptRecord[],
+  maxSeqStart: number,
+  emit: (type: string, content: string, extra: RowExtra, record: TranscriptRecord) => string,
+): number {
+  let maxSeq = maxSeqStart;
+  for (const record of records) {
+    const seq = record.event ? record.event.seq : record.turn!.rowSeq;
+    if (seq !== undefined && seq > maxSeq) maxSeq = seq;
   }
-  for (const event of events) {
-    if (event.seq > maxSeq) maxSeq = event.seq;
-  }
-
-  for (let i = 0; i < s.history.turns.length; i++) {
-    const turn = s.history.turns[i];
-    const seq = turn.rowSeq !== undefined ? turn.rowSeq : ++maxSeq;
-    items.push({ kind: "turn", seq, order: i, turn });
-  }
-  for (let j = 0; j < events.length; j++) {
-    const event = events[j];
-    items.push({ kind: "event", seq: event.seq, order: s.history.turns.length + j, event });
-  }
-
+  const items = records.map((record, order) => ({
+    record,
+    order,
+    seq: record.event ? record.event.seq : record.turn!.rowSeq !== undefined ? record.turn!.rowSeq : ++maxSeq,
+  }));
   items.sort((a, b) => a.seq - b.seq || a.order - b.order);
-
-  for (const item of items) {
-    if (item.kind === "event") {
-      const event = item.event;
-      addRow(s, event.type, event.content, {
+  for (const { record, seq } of items) {
+    if (record.event) {
+      const event = record.event;
+      emit(event.type, event.content, {
         id: event.id,
-        seq: event.seq,
+        seq,
         systemSubtype: event.systemSubtype,
         ...(event.timelineMarker ? { timelineMarker: event.timelineMarker } : {}),
-      });
+      }, record);
       continue;
     }
-    const turn = item.turn;
+    const turn = record.turn!;
     if (turn.synthetic) continue;
     const rowAttachments = turn.role === "user" ? toRowAttachments(turn.attachments) : undefined;
-    const replyId = row(s, turn.role === "tool" ? "tool_result" : turn.role, turn.content, {
-      id: turn.sourceId ?? `${s.history.id}-${s.rows.length}`,
-      seq: item.seq,
+    const replyId = emit(turn.role === "tool" ? "tool_result" : turn.role, turn.content, {
+      ...(turn.sourceId !== undefined ? { id: turn.sourceId } : {}),
+      seq,
       toolId: turn.toolCallId,
       ...(turn.role === "tool" ? { toolResult: turn.content } : {}),
       ...(rowAttachments ? { attachments: rowAttachments } : {}),
-    });
+    }, record);
     for (const c of turn.toolCalls || []) {
-      const parsedInput = JSON.parse(c.arguments);
-      row(s, "tool_call", c.arguments, {
-        id: c.sourceId ?? `${s.history.id}-${s.rows.length}`,
-        seq: item.seq,
+      let parsedInput: unknown;
+      try {
+        parsedInput = JSON.parse(c.arguments);
+      } catch {
+        parsedInput = undefined;
+      }
+      emit("tool_call", c.arguments, {
+        ...(c.sourceId !== undefined ? { id: c.sourceId } : {}),
+        seq,
         toolId: c.id,
         toolName: c.name,
         toolArgs: c.arguments,
         toolInput: parsedInput,
         ...toolPresentation(c.name, parsedInput),
         replyId,
-      });
+      }, record);
     }
   }
+  return maxSeq;
+}
 
+/** The reopened session's rows: the newest transcript records, read from the log tail (the UI's first page). */
+function restoredRows(s: Session, records: readonly TranscriptRecord[]): void {
+  const seen = new Set<string>();
+  const maxSeq = emitRecordRows(records, (s.history.nextRow ?? 0) - 1, (type, content, extra, record) => {
+    const id = extra.id ?? `${s.history.id}-${s.rows.length}`;
+    if (seen.has(id)) return id;
+    seen.add(id);
+    row(s, type, content, { ...extra, id });
+    s.restoredSources.set(id, (record.turn ?? record.event)!);
+    return id;
+  });
+  s.pageFloorRef = records.length ? (records[0].turn ?? records[0].event) : undefined;
   s.history.nextRow = Math.max(s.history.nextRow ?? 0, maxSeq + 1);
+}
+
+function pageFloor(s: Session): number | undefined {
+  const restored = s.pageFloorRef?.tx;
+  if (restored === undefined) return s.pageFloor;
+  return s.pageFloor === undefined ? restored : Math.max(restored, s.pageFloor);
+}
+
+/**
+ * Older transcript rows, read on demand from the log (host contract `historyPage`): up to `limit` rows strictly
+ * older than `cursor` (null: older than the rows `poll` holds), oldest first, never splitting one record's rows.
+ * The returned cursor pages further back; null means the transcript starts here.
+ */
+export function* historyPage(
+  id: string,
+  cursor?: string | null,
+  limit?: number,
+): HostIoSteps<{ messages: NormalizedChatMessage[]; cursor: string | null }> {
+  const s = session(id);
+  const max = typeof limit === "number" && Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : 50;
+  let before: number | undefined;
+  if (cursor === null || cursor === undefined) before = pageFloor(s);
+  else {
+    if (typeof cursor !== "string" || !/^[0-9]{1,15}$/.test(cursor)) throw new Error("invalid cursor");
+    before = Number(cursor);
+  }
+  if (before === undefined || before <= 0) return { messages: [], cursor: null };
+  const page = yield* readTranscriptPage(id, before, max);
+  const messages: NormalizedChatMessage[] = [];
+  const seen = new Set<string>();
+  const timestamp = new Date(host.unixNowMs()).toISOString();
+  let ordinal = 0;
+  emitRecordRows(page.records, -1, (type, content, extra, record) => {
+    const { seq: _seq, ...rest } = extra;
+    const rowId = rest.id ?? `${s.history.id}-tx${(record.turn ?? record.event)!.tx ?? 0}-${ordinal++}`;
+    if (!seen.has(rowId)) {
+      seen.add(rowId);
+      messages.push({ ...rest, id: rowId, type, content, timestamp } as NormalizedChatMessage);
+    }
+    return rowId;
+  });
+  return { messages, cursor: page.cursor === null ? null : String(page.cursor) };
 }
 
 function session(id: string): Session {
@@ -430,7 +529,8 @@ export function* open(
   assertChatCapableEndpoint(endpoint, profile.model);
   assertModelChatCapable(endpoint, profile.model);
 
-  const old = resume ? (yield* load(id)) : null;
+  const loaded = resume ? (yield* loadSession(id)) : null;
+  const old = loaded?.history ?? null;
   if (resume === true && !old) throw new Error("persisted session not found");
   if (old && (old.profile.id !== profile.id || old.profile.root !== profile.root)) {
     throw new Error("resume profile or root changed");
@@ -530,6 +630,7 @@ export function* open(
     rows: [],
     revisions: [],
     revision: 0,
+    restoredSources: new Map(),
     endpoint,
     contextWindow,
     deadline: 0,
@@ -544,7 +645,7 @@ export function* open(
       emitCommittedEvents(s, events);
     },
   };
-  restoredRows(s);
+  restoredRows(s, loaded?.records ?? []);
   if (ownTab && history.inbound?.ready) {
     const ready = { ...history.inbound.ready, bindingNonce: ownTab.bindingNonce };
     history.inbound.ready = ready;
@@ -625,10 +726,25 @@ function partial(s: Session, current: NonNullable<Session["request"]>): void {
   }
   // Tool calls show up while the model is still writing their arguments: a provisional row per call that grows
   // with the arguments (an edit's diff is visible before the response ends) and becomes the real call row.
+  // A poll that brought nothing new for a call costs nothing; a large call re-renders on a growth or time step.
+  const now = host.unixNowMs();
   for (const part of current.stream.inflightCalls()) {
-    const input = partialJsonObject(part.args);
-    const fields = { toolName: part.name, toolArgs: part.args, ...(input ? { toolInput: input, ...toolPresentation(part.name, input) } : {}) };
     const rowId = current.provisional?.[part.index];
+    const previews = (current.presented ??= {});
+    const preview = (previews[part.index] ??= { len: -1, scan: newPartialJsonScan(), shownLen: 0, shownAt: now });
+    if (rowId && part.args.length === preview.len) continue;
+    preview.len = part.args.length;
+    scanPartialJson(preview.scan, part.args);
+    const due =
+      !rowId ||
+      preview.len <= PREVIEW_EVERY_POLL_CHARS ||
+      preview.len >= preview.shownLen * PREVIEW_GROWTH ||
+      now - preview.shownAt >= preview.len * PREVIEW_MS_PER_CHAR;
+    if (!due) continue;
+    preview.shownLen = preview.len;
+    preview.shownAt = now;
+    const input = partialJsonObject(part.args, preview.scan);
+    const fields = { toolName: part.name, toolArgs: part.args, ...(input ? { toolInput: input, ...toolPresentation(part.name, input) } : {}) };
     if (!rowId) {
       const meta = addRow(s, "tool_call", part.args, { toolId: part.id || `rotterdom_pending_${part.index}`, ...fields, toolStatus: "running" });
       (current.provisional ??= {})[part.index] = meta.id;

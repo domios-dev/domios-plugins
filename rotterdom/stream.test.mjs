@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CompletionStream } from './src/stream.ts';
+import { newPartialJsonScan, partialJsonObject } from './src/toolwire.ts';
 const event = x => `data: ${JSON.stringify(x)}\r\n\r\n`;
 const delta = (d, finish_reason=null) => event({choices:[{index:0,delta:d,finish_reason}]});
 const usage = event({choices:[],usage:{total_tokens:12}});
@@ -79,4 +80,33 @@ test('truncated() extracts complete finish=length streams while refusing incompl
  const noUsage = new CompletionStream();
  noUsage.push(delta({ content: 'partial' }, 'length') + done);
  assert.equal(noUsage.truncated(), null);
+});
+
+/** The whole-text partial parser before the incremental scan (reference for equivalence). */
+function referencePartialJsonObject(text) {
+ const asObject=value=>value&&typeof value==='object'&&!Array.isArray(value)?value:undefined;
+ try{return asObject(JSON.parse(text))}catch{}
+ let body='';const closers=[];let inString=false,escaped=false;
+ for(const ch of text){body+=ch;if(inString){if(escaped)escaped=false;else if(ch==='\\')escaped=true;else if(ch==='"')inString=false;continue}
+  if(ch==='"')inString=true;else if(ch==='{')closers.push('}');else if(ch==='[')closers.push(']');else if(ch==='}'||ch===']')closers.pop()}
+ if(inString){if(escaped)body=body.slice(0,-1);body=body.replace(/\\u[0-9a-fA-F]{0,3}$/,'')+'"'}
+ const close=closers.slice().reverse().join('');let candidate=body;
+ for(let attempt=0;attempt<4;attempt++){try{return asObject(JSON.parse(candidate+close))}catch{}
+  const trimmed=candidate.replace(/\s+$/,'').replace(/,$/,'').replace(/(?:,|\{)\s*"(?:[^"\\]|\\.)*"\s*:?$/,m=>m.startsWith('{')?'{':'').replace(/:\s*$/,': null');
+  if(trimmed===candidate)break;candidate=trimmed}
+ return undefined;
+}
+
+test('incremental partial JSON scan matches the whole-text parse on every prefix of a growing tool call',()=>{
+ const edits=Array.from({length:3},(_,i)=>({old:`line ${i} "quoted" \\ backé\n`.repeat(90),new:`next ${i}\t{[brackets]}  😀\n`.repeat(90)}));
+ const text=JSON.stringify({path:'src/a.ts',edits,flags:[true,null,1.5e3],nested:{deep:{list:[[],{}],s:'tail \\u'}}},null,1);
+ assert.ok(text.length>4096*3,'longer than the repair window');
+ const scan=newPartialJsonScan();
+ for(let n=0;n<=text.length;n+=n<400?1:13){
+  const prefix=text.slice(0,n);
+  assert.deepEqual(partialJsonObject(prefix,scan),referencePartialJsonObject(prefix),`prefix ${n}`);
+ }
+ assert.deepEqual(partialJsonObject(text,scan),JSON.parse(text));
+ // A shorter text (a new call in the slot) rescans from the start.
+ assert.deepEqual(partialJsonObject('{"path":"b',scan),{path:'b'});
 });
