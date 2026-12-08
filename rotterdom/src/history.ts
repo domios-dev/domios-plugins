@@ -548,6 +548,8 @@ interface SegmentHeader {
 export interface TranscriptRecord {
   turn?: ChatTurn;
   event?: PersistedTimelineEvent;
+  /** When the record was written (ms since epoch), if the log stored it. */
+  at?: number;
 }
 
 interface LogCursor {
@@ -557,7 +559,7 @@ interface LogCursor {
   segBytes: number;
   /** Text of the tail segment, kept only when the host has no appendFile and a save rewrites the tail. */
   tail?: string;
-  /** The next save opens a new segment (the tail may end in a torn line or could not be read). */
+  /** The next save opens a new segment (the tail may end in a torn line or could not be read whole). */
   rotate?: boolean;
   /** A write failed and the tail on disk is unknown: the next save re-reads the log first. */
   broken?: boolean;
@@ -566,8 +568,42 @@ interface LogCursor {
   state: PersistedState;
 }
 
+/** A transcript object and the ordinal a save gave it. */
+type Stamp = [{ tx?: number }, number];
+
+/** The live log cursor of each session; only a save or an explicit adopt() replaces it. */
 const cursors = new Map<string, LogCursor>();
+/** Sessions with a save in progress: saves of one session never interleave (every host step yields the VM). */
+const saving = new Set<string>();
+/** Write attempts per session, so a load that raced a write is never adopted. */
+const writeCounts = new Map<string, number>();
+/** Ordinals of a delta whose write reported failure; its bytes may still have landed. */
+const unconfirmed = new Map<string, Stamp[]>();
+/** Per-session observers of committed records (the harness maps row ids to ordinals). */
+const commitObservers = new Map<string, (stamps: readonly Stamp[]) => void>();
 let generation = 0;
+/** Host steps a save waits for another save of the same session before failing closed. */
+const SAVE_WAIT_STEPS = 4096;
+/** Checkpoints kept behind the tail segment; older ones are removed (segments are never removed). */
+const CHECKPOINTS_KEPT = 4;
+
+/** Calls `observer` with every committed record of session `id` (its object and ordinal); null unregisters. */
+export function observeCommits(id: string, observer: ((stamps: readonly Stamp[]) => void) | null): void {
+  if (observer) commitObservers.set(id, observer);
+  else commitObservers.delete(id);
+}
+
+function bumpWrites(id: string): void {
+  writeCounts.set(id, (writeCounts.get(id) ?? 0) + 1);
+}
+
+function* awaitSaves(id: string, base: string): HostIoSteps<void> {
+  for (let step = 0; saving.has(id); step++) {
+    if (step >= SAVE_WAIT_STEPS) throw new Error("history persistence busy; execution stopped");
+    // Any host step lets the save in flight progress.
+    yield* logFs().fileExists(segmentPath(base, 0));
+  }
+}
 
 interface FileRange {
   text: string;
@@ -728,6 +764,8 @@ interface Delta {
   body: string[];
   /** Records about earlier transcript entries: meters and the context window. */
   tail: string[];
+  /** The transcript objects of `body` and the ordinals they are written under. */
+  stamped: Stamp[];
   /** Adopts the saved state once the lines are durable and stamps the new records' ordinals on their objects. */
   commit: () => PersistedState;
 }
@@ -768,23 +806,28 @@ function diff(prev: PersistedState, h: History): Delta {
 
   const ledger = diffLedger(prev.ledger, h.ledger, head);
   const fps = diffFingerprints(prev.fps, h.callFingerprints ?? [], head);
-  const knownUsage = new Set<CompletedUsage>(prev.usage);
+  // Keyed by response id: after a resync the log's copies are other objects than the in-memory ones.
+  const knownUsage = new Set<string>(prev.usage.map((item) => item.response_id));
   for (const item of h.usage ?? []) {
-    if (!knownUsage.has(item)) head.push(line({ t: "usage", usage: item }));
+    if (!knownUsage.has(item.response_id)) {
+      knownUsage.add(item.response_id);
+      head.push(line({ t: "usage", usage: item }));
+    }
   }
 
   // Transcript: turns and events not yet in the log, merged in row order; ordinals continue the log.
   const body: string[] = [];
   const tail: string[] = [];
-  const stamped: [{ tx?: number }, number][] = [];
+  const stamped: Stamp[] = [];
   const ctxTx: number[] = [];
+  const at = host.unixNowMs();
   const persisted = (value: { tx?: number }) => typeof value.tx === "number" && value.tx < prev.nextTx;
   const events = h.events ?? [];
   const fresh = events.filter((event) => !persisted(event));
   let next = prev.nextTx;
   let e = 0;
   const pushEvent = (event: PersistedTimelineEvent) => {
-    body.push(`{"t":"event","tx":${next},"event":${recordJson(event)}}\n`);
+    body.push(`{"t":"event","tx":${next},"at":${at},"event":${recordJson(event)}}\n`);
     stamped.push([event, next++]);
   };
   let kept = 0;
@@ -804,7 +847,7 @@ function diff(prev: PersistedState, h: History): Delta {
     }
     const seq = turn.rowSeq;
     while (e < fresh.length && seq !== undefined && fresh[e].seq < seq) pushEvent(fresh[e++]);
-    body.push(`{"t":"turn","tx":${next},"turn":${recordJson(turn)}}\n`);
+    body.push(`{"t":"turn","tx":${next},"at":${at},"turn":${recordJson(turn)}}\n`);
     stamped.push([turn, next]);
     ctxTx.push(next++);
   }
@@ -817,8 +860,10 @@ function diff(prev: PersistedState, h: History): Delta {
     head,
     body,
     tail,
+    stamped,
     commit: () => {
       for (const [target, tx] of stamped) target.tx = tx;
+      if (stamped.length) commitObservers.get(h.id)?.(stamped);
       const ctxTurns = new Map<number, ChatTurn>();
       for (const turn of h.turns) if (typeof turn.tx === "number") ctxTurns.set(turn.tx, turn);
       return {
@@ -896,7 +941,8 @@ export function encodeHistoryLog(history: History, gen = newGeneration()): { tex
 
 /**
  * Starts a new log generation holding `history`. A migrated legacy history can exceed one segment: the later
- * segments (each with its checkpoint) are written first and segment 0 last, so a crash leaves the old log in force.
+ * segments (the newest few with a checkpoint) are written first and segment 0 last, so a crash leaves the old
+ * log in force.
  */
 function* startLog(history: History, base: string): HostIoSteps<void> {
   const id = history.id;
@@ -921,7 +967,8 @@ function* startLog(history: History, base: string): HostIoSteps<void> {
   let lastText = "";
   for (let n = segments.length - 1; n >= 0; n--) {
     const seg = segments[n];
-    if (n > 0) {
+    const ckpt = n > 0 && n >= segments.length - CHECKPOINTS_KEPT;
+    if (ckpt) {
       const snapshot: PersistedState = {
         ...state,
         nextTx: seg.tx,
@@ -929,9 +976,9 @@ function* startLog(history: History, base: string): HostIoSteps<void> {
       };
       yield* durable(null, fs.writeFileAtomic(checkpointPath(base, n), checkpointText(id, gen, n, snapshot)));
     }
-    const text = headerLine(id, gen, n, seg.tx, n > 0) + seg.lines.join("");
+    const text = headerLine(id, gen, n, seg.tx, ckpt) + seg.lines.join("");
     yield* durable(null, fs.writeFileAtomic(segmentPath(base, n), text));
-    headers.set(n, { v: HISTORY_VERSION, id, gen, seg: n, tx: seg.tx, ...(n > 0 ? { ckpt: true } : {}) });
+    headers.set(n, { v: HISTORY_VERSION, id, gen, seg: n, tx: seg.tx, ...(ckpt ? { ckpt: true } : {}) });
     if (n === segments.length - 1) lastText = text;
   }
   cursors.set(id, {
@@ -945,28 +992,81 @@ function* startLog(history: History, base: string): HostIoSteps<void> {
   });
 }
 
-/** After a failed write: adopt what the disk holds, keep the in-memory context, and continue in a new segment. */
+/** Whether a transcript object is the record the log holds at its planned ordinal (same turn or event). */
+function sameRecord(target: { tx?: number }, found: TranscriptRecord): boolean {
+  const t = target as Partial<ChatTurn> & Partial<PersistedTimelineEvent>;
+  if (found.turn) {
+    const turn = found.turn;
+    return t.role === turn.role && t.sourceId === turn.sourceId && t.rowSeq === turn.rowSeq && t.content === turn.content;
+  }
+  return Boolean(found.event) && t.role === undefined && t.id === found.event!.id;
+}
+
+/**
+ * Takes the log on disk as the save base: after a failed write (its outcome unknown), or when a save finds no
+ * live cursor (a closed or never-opened session). The in-memory context is kept; records of a failed delta
+ * that did land get their ordinals, so they are never written twice. Without a log, returns undefined.
+ */
 function* resync(history: History): HostIoSteps<LogCursor | undefined> {
-  cursors.delete(history.id);
-  const loaded = yield* loadSession(history.id, 0);
-  const cursor = cursors.get(history.id);
-  if (!loaded || !cursor) return undefined;
+  const id = history.id;
+  const failed = cursors.get(id)?.broken === true;
+  const pending = unconfirmed.get(id);
+  unconfirmed.delete(id);
+  cursors.delete(id);
+  const loaded = yield* readLog(id, 0, false);
+  const cursor = loaded?.cursor;
+  if (!cursor) return undefined;
   const { ctx, nextTx } = cursor.state;
+  if (pending?.length) {
+    const onDisk = new Map<number, TranscriptRecord>();
+    for (const record of loaded!.replayed) {
+      const tx = (record.turn ?? record.event)?.tx;
+      if (typeof tx === "number") onDisk.set(tx, record);
+    }
+    const landed: Stamp[] = [];
+    for (const [target, tx] of pending) {
+      if (typeof target.tx === "number" || tx >= nextTx) continue;
+      const found = onDisk.get(tx);
+      if (found && sameRecord(target, found)) {
+        target.tx = tx;
+        landed.push([target, tx]);
+      }
+    }
+    if (landed.length) commitObservers.get(id)?.(landed);
+  }
   const pins = new Set(ctx.pin);
   const ctxTurns = new Map<number, ChatTurn>();
   for (const turn of history.turns) {
     if (typeof turn.tx === "number" && turn.tx < nextTx && (turn.tx >= ctx.from || pins.has(turn.tx))) ctxTurns.set(turn.tx, turn);
   }
   cursor.state = { ...cursor.state, ctxTurns, complete: false, loadedFrom: ctx.from };
-  cursor.rotate = true;
+  if (failed) cursor.rotate = true;
   return cursor;
 }
 
+/**
+ * Appends what changed since the last save. Saves of one session are serialized (each diffs against the state
+ * the previous one committed). Without a live cursor the log on disk is adopted and continued; a log is started
+ * only when the session has none.
+ */
 export function* save(history: History): HostIoSteps<void> {
-  const base = yield* basePath(history.id);
-  let cursor = cursors.get(history.id);
-  if (cursor?.broken) cursor = yield* resync(history);
+  const id = history.id;
+  const base = yield* basePath(id);
+  yield* awaitSaves(id, base);
+  saving.add(id);
+  try {
+    yield* saveLocked(history, base);
+  } finally {
+    saving.delete(id);
+  }
+}
+
+function* saveLocked(history: History, base: string): HostIoSteps<void> {
+  const id = history.id;
+  let cursor = cursors.get(id);
+  if (!cursor || cursor.broken) cursor = yield* resync(history);
   if (!cursor) {
+    bumpWrites(id);
     yield* startLog(history, base);
     return;
   }
@@ -976,31 +1076,55 @@ export function* save(history: History): HostIoSteps<void> {
   const bytes = utf8Length(text);
   const fs = logFs();
   const append = canAppend();
-  if (cursor.rotate || cursor.segBytes + bytes > segmentCap() || (!append && cursor.tail === undefined)) {
-    const seg = cursor.seg + 1;
-    const head = headerLine(history.id, cursor.gen, seg, cursor.state.nextTx, true);
-    yield* durable(cursor, fs.writeFileAtomic(checkpointPath(base, seg), checkpointText(history.id, cursor.gen, seg, cursor.state)));
-    yield* durable(cursor, fs.writeFileAtomic(segmentPath(base, seg), head + text));
-    cursor.headers.set(seg, { v: HISTORY_VERSION, id: history.id, gen: cursor.gen, seg, tx: cursor.state.nextTx, ckpt: true });
-    cursor.seg = seg;
-    cursor.segBytes = utf8Length(head) + bytes;
-    cursor.tail = append ? undefined : head + text;
-    cursor.rotate = false;
-    cursor.state = delta.commit();
-    return;
+  bumpWrites(id);
+  try {
+    if (cursor.rotate || cursor.segBytes + bytes > segmentCap() || (!append && cursor.tail === undefined)) {
+      const seg = cursor.seg + 1;
+      // Segments are only ever added past the last one: a same-generation segment there means the log moved on.
+      if (yield* probeHeader(base, id, cursor.gen, seg, new Map())) {
+        cursor.broken = true;
+        throw new Error("history log changed on disk; execution stopped");
+      }
+      const head = headerLine(id, cursor.gen, seg, cursor.state.nextTx, true);
+      yield* durable(cursor, fs.writeFileAtomic(checkpointPath(base, seg), checkpointText(id, cursor.gen, seg, cursor.state)));
+      yield* durable(cursor, fs.writeFileAtomic(segmentPath(base, seg), head + text));
+      cursor.headers.set(seg, { v: HISTORY_VERSION, id, gen: cursor.gen, seg, tx: cursor.state.nextTx, ckpt: true });
+      cursor.seg = seg;
+      cursor.segBytes = utf8Length(head) + bytes;
+      cursor.tail = append ? undefined : head + text;
+      cursor.rotate = false;
+      cursor.page = undefined;
+      cursor.state = delta.commit();
+      // Only the newest checkpoints are ever read; an older one is replaced by a replay from an earlier one.
+      const stale = seg - CHECKPOINTS_KEPT;
+      if (stale >= 1) {
+        try {
+          yield* fs.removeFile(checkpointPath(base, stale));
+        } catch {
+          /* best effort */
+        }
+      }
+      return;
+    }
+    const path = segmentPath(base, cursor.seg);
+    if (append) yield* durable(cursor, fs.appendFile!(path, text));
+    else yield* durable(cursor, fs.writeFileAtomic(path, cursor.tail + text));
+  } catch (error) {
+    // The bytes may have landed: the resync before the next save stamps the records it finds on disk.
+    if (delta.stamped.length) unconfirmed.set(id, [...(unconfirmed.get(id) ?? []), ...delta.stamped]);
+    throw error;
   }
-  const path = segmentPath(base, cursor.seg);
-  if (append) yield* durable(cursor, fs.appendFile!(path, text));
-  else yield* durable(cursor, fs.writeFileAtomic(path, cursor.tail + text));
   cursor.segBytes += bytes;
   if (!append) cursor.tail += text;
   cursor.page = undefined;
   cursor.state = delta.commit();
 }
 
-/** Drops the in-memory log cursor of a closed session; a later load re-reads the log. */
+/** Drops the in-memory log cursor of a closed session; a later load or save re-reads the log. */
 export function forget(id: string): void {
   cursors.delete(id);
+  unconfirmed.delete(id);
+  commitObservers.delete(id);
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -1032,7 +1156,9 @@ function* readWhole(path: string): HostIoSteps<{ text: string; complete: boolean
       const range = yield* fs.readFileRange(path, offset, READ_CHUNK_BYTES);
       if (!range) return offset === 0 ? null : { text: parts.join(""), complete: false };
       parts.push(range.text);
-      if (range.eof || range.bytes <= 0) break;
+      if (range.eof) break;
+      // A chunk that does not advance before EOF leaves the rest unread.
+      if (range.bytes <= 0) return { text: parts.join(""), complete: false };
       offset = range.offset + range.bytes;
     }
     return { text: parts.join(""), complete: true };
@@ -1075,6 +1201,18 @@ function parseLines(raw: string, where: string): { records: Record<string, unkno
     }
   }
   const torn = lines[last] !== "";
+  if (torn && last > 0) {
+    // A record written whole but for its newline still counts; the segment stays torn (the next save rotates).
+    try {
+      const record: unknown = JSON.parse(lines[last]);
+      if (isObject(record) && typeof record.t === "string") {
+        records.push(record);
+        sizes.push(lines[last].length + 1);
+      }
+    } catch {
+      /* an interrupted write: the fragment is dropped */
+    }
+  }
   return { records, sizes, complete: torn ? raw.slice(0, raw.length - lines[last].length) : raw, torn };
 }
 
@@ -1197,7 +1335,7 @@ function replaySegment(r: Replay, seg: ParsedSegment, opts: { state: boolean; ro
         turn.tx = rec.tx;
         r.turns.set(rec.tx, turn);
         r.turnBytes.set(rec.tx, seg.sizes[i]);
-        if (opts.rows) r.records.push({ turn });
+        if (opts.rows) r.records.push(isOrdinal(rec.at) ? { turn, at: rec.at } : { turn });
         return;
       }
       case "event": {
@@ -1209,7 +1347,7 @@ function replaySegment(r: Replay, seg: ParsedSegment, opts: { state: boolean; ro
           r.events.push(event);
           if (r.events.length > MAX_PERSISTED_EVENTS * 2) r.events = r.events.slice(-MAX_PERSISTED_EVENTS);
         }
-        if (opts.rows) r.records.push({ event });
+        if (opts.rows) r.records.push(isOrdinal(rec.at) ? { event, at: rec.at } : { event });
         return;
       }
       case "meter":
@@ -1393,33 +1531,33 @@ export interface LoadedHistory {
   history: History;
   /** The newest transcript records (the first page of rows), oldest first; their objects carry `tx`. */
   records: TranscriptRecord[];
+  /**
+   * Makes this load the session's save base: later saves diff against `history`. A load never touches the live
+   * cursor by itself, so reading a session (peek, a task lookup) cannot disturb saves of the open one.
+   */
+  adopt: () => void;
+}
+
+/** One read of a session log. */
+interface ReadLog {
+  history: History;
+  records: TranscriptRecord[];
+  /** Every transcript record replayed, oldest first (resync matches a failed delta against them). */
+  replayed: TranscriptRecord[];
+  /** The log position this read describes; none for a legacy log (the next save starts a new log). */
+  cursor?: LogCursor;
+  /** The session's write count when the read began: a write since then may be missing from the read. */
+  writes: number;
 }
 
 export function* load(id: string): HostIoSteps<History | null> {
   return (yield* loadSession(id, 0))?.history ?? null;
 }
 
-/**
- * Reads the persisted session of an open one without disturbing its log cursor (later saves keep diffing against
- * the live history); `adopt` switches the cursor to the loaded history when the caller replaces its own with it.
- */
+/** The persisted state of an open session; `adopt` makes it the save base when the caller switches to it. */
 export function* peek(id: string): HostIoSteps<{ history: History; adopt: () => void } | null> {
-  const live = cursors.get(id);
-  try {
-    const loaded = yield* loadSession(id, 0);
-    const fresh = cursors.get(id);
-    if (!loaded) return null;
-    return {
-      history: loaded.history,
-      adopt: () => {
-        if (fresh) cursors.set(id, fresh);
-        else cursors.delete(id);
-      },
-    };
-  } finally {
-    // Without a live cursor the loaded one is the best description of the disk; keep it.
-    if (live) cursors.set(id, live);
-  }
+  const loaded = yield* loadSession(id, 0);
+  return loaded ? { history: loaded.history, adopt: loaded.adopt } : null;
 }
 
 /**
@@ -1428,10 +1566,30 @@ export function* peek(id: string): HostIoSteps<{ history: History; adopt: () => 
  * newest `maxRows` rows of transcript. A pre-0.2.10 log loads whole and migrates into a new log on the next save.
  */
 export function* loadSession(id: string, maxRows = HISTORY_FIRST_PAGE_ROWS): HostIoSteps<LoadedHistory | null> {
+  const read = yield* readLog(id, maxRows, true);
+  if (!read) return null;
+  return {
+    history: read.history,
+    records: read.records,
+    adopt: () => {
+      unconfirmed.delete(id);
+      if (!read.cursor) {
+        cursors.delete(id);
+        return;
+      }
+      // A save that ran while the log was read may be missing from it: re-read before the next save.
+      if ((writeCounts.get(id) ?? 0) !== read.writes) read.cursor.broken = true;
+      cursors.set(id, read.cursor);
+    },
+  };
+}
+
+function* readLog(id: string, maxRows: number, wait: boolean): HostIoSteps<ReadLog | null> {
   const base = yield* basePath(id, false);
-  cursors.delete(id);
+  if (wait) yield* awaitSaves(id, base);
+  const writes = writeCounts.get(id) ?? 0;
   const loc = yield* locateLog(id, base);
-  if (!loc) return yield* loadLegacy(id, base, maxRows);
+  if (!loc) return yield* loadLegacy(id, base, maxRows, writes);
 
   const segments = new Map<number, ParsedSegment | null>();
   const read = function* (seg: number): HostIoSteps<ParsedSegment | null> {
@@ -1509,6 +1667,8 @@ export function* loadSession(id: string, maxRows = HISTORY_FIRST_PAGE_ROWS): Hos
   const h = r.h;
   h.turns = turns;
   validated(id, h);
+  // A measured occupancy described the prompt of a past request; a loaded session re-estimates its own.
+  if (h.occupancy) h.occupancy = { ...h.occupancy, measured: false };
 
   const state: PersistedState = {
     profileRef: h.profile,
@@ -1533,31 +1693,31 @@ export function* loadSession(id: string, maxRows = HISTORY_FIRST_PAGE_ROWS): Hos
     nextTx: r.nextTx,
   };
   const tail = segments.get(loc.last) ?? null;
-  cursors.set(id, {
+  const cursor: LogCursor = {
     base,
     gen: loc.gen,
     seg: loc.last,
     segBytes: tail?.bytes ?? 0,
-    ...(canAppend() || !tail ? {} : { tail: tail.text }),
-    // Appending after a torn or unread tail would glue records together: open a new segment instead.
-    rotate: !tail || (tail.torn && canAppend()),
+    // A tail read whole and ending in a complete line is the rewrite base on hosts without appendFile.
+    ...(canAppend() || !tail || tail.torn ? {} : { tail: tail.text }),
+    // After a torn, partly read or unread tail a save opens a new segment: never append to or rewrite it.
+    rotate: !tail || tail.torn,
     headers: loc.headers,
     state,
-  });
+  };
+  const replayed = r.records.slice();
 
   const answered = h.turns.length;
   recover(h);
   // Results recovered for unanswered calls are new transcript entries: they show as the newest rows.
   for (const turn of h.turns.slice(answered)) r.records.push({ turn });
   if (budgetCut) {
-    // The measured occupancy described the whole window; re-estimate what was restored.
-    if (h.occupancy) h.occupancy = { ...h.occupancy, measured: false };
     const seq = h.nextRow ?? 0;
     h.nextRow = seq + 1;
     const event: PersistedTimelineEvent = {
       id: `row_${id}_${seq}`,
       type: "system",
-      content: `Restored the newest ${turns.length} turns of the model context; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.`,
+      content: `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.`,
       systemSubtype: "warning",
       seq,
     };
@@ -1565,11 +1725,11 @@ export function* loadSession(id: string, maxRows = HISTORY_FIRST_PAGE_ROWS): Hos
     r.records.push({ event });
   }
   r.records.sort((a, b) => recordTx(a) - recordTx(b));
-  return { history: h, records: newestRecords(r.records, maxRows) };
+  return { history: h, records: newestRecords(r.records, maxRows), replayed, cursor, writes };
 }
 
 /** Pre-0.2.10 (version 3) log: replayed whole, tolerantly; the next save writes it into a new log. */
-function* loadLegacy(id: string, base: string, maxRows: number): HostIoSteps<LoadedHistory | null> {
+function* loadLegacy(id: string, base: string, maxRows: number, writes: number): HostIoSteps<ReadLog | null> {
   const first = yield* readWhole(legacySegmentPath(base, 0));
   if (first === null) return null;
   const raws = [first.text];
@@ -1586,8 +1746,9 @@ function* loadLegacy(id: string, base: string, maxRows: number): HostIoSteps<Loa
     raws.push(raw!.text);
   }
   const h = validated(id, legacyReplay(id, raws));
+  if (h.occupancy) h.occupancy = { ...h.occupancy, measured: false };
   recover(h);
-  return { history: h, records: newestRecords(mergeBySeq(h.turns, h.events ?? []), maxRows) };
+  return { history: h, records: newestRecords(mergeBySeq(h.turns, h.events ?? []), maxRows), replayed: [], writes };
 }
 
 function keepRanges<T>(list: T[], ranges: unknown): T[] | null {

@@ -611,9 +611,11 @@ test("5. Compaction failure falls back to deterministic trimming with a warning 
   assert.ok(wireTool, "pending tool result must stay on the wire after fallback trim");
   assert.equal(JSON.parse(wireTool.content.split("\n")[0]).written, true);
 
-  // Persisted history stays uncorrupted, has no fabricated summary, and preserves pending tool result & settled ledger!
+  // Persisted history stays uncorrupted; the turns trimming dropped are folded into an extractive summary (never a
+  // model-fabricated one), and the pending tool result & settled ledger are preserved!
   const persisted = readHistory(env, "fail-sess");
-  assert.equal(persisted.compaction.summary, undefined);
+  assert.match(persisted.compaction.summary, /^Extractive summary of \d+ earlier turns/);
+  assert.match(persisted.compaction.summary, /first message/);
   assert.equal(persisted.ledger["call-write-once"].state, "completed");
   const pendingToolTurn = persisted.turns.find((t) => t.role === "tool" && t.toolCallId === "call-write-once");
   assert.ok(pendingToolTurn, "pending tool result must not be lost on compaction failure");
@@ -1095,8 +1097,9 @@ test("10. compactInstructions (default vs custom, <= 4 KiB cap, strictly tool-le
     config: { profile: "coding" },
   });
 
-  // Send another message after reload (turn 2 reported 2860 occupancy -> crosses 2800 threshold -> triggers compaction #2!).
-  plugin.sendMessage("studio-sess", "bounce stems " + "w".repeat(120));
+  // A reload re-estimates occupancy (the measured 2860 described a past request): a message whose own estimate
+  // crosses the 2800 threshold triggers compaction #2.
+  plugin.sendMessage("studio-sess", "bounce stems " + "w".repeat(8_500));
   const afterReload = drain("studio-sess");
   assert.equal(afterReload.done, true);
 
@@ -2885,6 +2888,7 @@ test("27. Append-only transcript: compaction never removes a stored turn; resume
   stats.heads.length = 0;
   stats.tails.length = 0;
   const loaded = runIo(loadSession(id));
+  loaded.adopt();
   assert.equal(loaded.history.compaction.summary, `summary ${epoch}`);
   assert.deepEqual(
     loaded.history.turns.map((turn) => turn.content),
@@ -3038,4 +3042,46 @@ test("28. Log reads skip a corrupt middle line with a warning, migrate an oversi
   assert.ok(partial.history.turns.every((turn) => wide.turns.some((w) => w.content === turn.content)));
   assert.ok(oldLogs.some((l) => /read window/.test(l.message)));
   forget(wid);
+});
+
+test("29. A load never moves the save base; a save without a live cursor continues the log on disk; every load re-estimates occupancy", () => {
+  const env = installRuntime(storageCfg);
+  const id = "adopt-log";
+  const h = createHistory(id, baseProfile);
+  h.turns.push({ role: "user", content: "one", rowSeq: 0 });
+  h.nextRow = 1;
+  h.occupancy = {
+    usedTokens: 900,
+    windowTokens: 16_000,
+    compactionThresholdTokens: 10_000,
+    mode: "compact",
+    updatedAt: 1,
+    atTurnCount: 1,
+    compactionEpoch: 0,
+    measured: true,
+  };
+  runIo(save(h));
+  const gen = JSON.parse(historySegments(env, id)[0].split("\n")[0]).gen;
+
+  // Reading the session (as peek and task lookups do) leaves the open history's save base alone.
+  const peeked = runIo(loadSession(id));
+  assert.equal(peeked.history.occupancy.measured, false, "a measured occupancy described a past request");
+  h.turns.push({ role: "assistant", content: "a", rowSeq: 1 });
+  h.nextRow = 2;
+  runIo(save(h));
+
+  // A save after close (no live cursor) adopts the log on disk and appends: never a new generation over it.
+  forget(id);
+  h.turns.push({ role: "user", content: "two", rowSeq: 2 });
+  h.nextRow = 3;
+  runIo(save(h));
+  const segs = historySegments(env, id);
+  assert.equal(JSON.parse(segs[0].split("\n")[0]).gen, gen);
+  assert.deepEqual(decodeTranscript(id, segs).map((turn) => turn.content), ["one", "a", "two"]);
+
+  forget(id);
+  const reloaded = runIo(loadSession(id));
+  assert.equal(reloaded.history.occupancy.measured, false);
+  assert.deepEqual(reloaded.history.turns.map((turn) => turn.content), ["one", "a", "two"]);
+  forget(id);
 });

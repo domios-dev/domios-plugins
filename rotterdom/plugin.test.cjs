@@ -1480,3 +1480,114 @@ test('built bundle supports manual compactSession and vision image attachments +
  assert.equal(JSON.stringify(f.requests[4]).includes('image_url'),false);
  assert.deepEqual(JSON.parse(JSON.stringify(p.closeSession('bundle-ib'))),{sessionId:'bundle-ib',processExited:true});
 });
+
+test('a session read racing a save never rewrites the log: a turn saved during peek keeps every turn and the log generation',()=>{
+ const N=30,id='race';
+ const f=fixture(Array.from({length:N+2},(_,i)=>reply(`answer ${i}`))),p=f.plugin;
+ withLogPrimitives(f);
+ f.host.fetch.async=(req,then)=>then({status:200,body:JSON.stringify(reply('RACE_SUMMARY'))});
+ openChat(p,id,'coding');
+ for(let i=0;i<N;i++){p.sendMessage(id,`message ${i}`);p.pump(id)}
+ p.compactSession(id);
+ const header=historySegments(f,id)[0].split('\n')[0];
+ const before=p.__test.decodeTranscript(id,historySegments(f,id)).length;
+ // The host interleaves verbs at every IO step: a turn runs and saves while peek() is reading the log.
+ const real=f.host.io.fs.readFileRange;let armed=true;
+ f.host.io.fs.readFileRange=function*(path,o,m){if(armed){armed=false;p.sendMessage(id,'during peek');p.pump(id)}return yield* real(path,o,m)};
+ assert.throws(()=>p.inboundBoundaryStatus(id,'unknown-boundary'),/boundary status unknown/);
+ assert.equal(armed,false);
+ f.host.io.fs.readFileRange=real;
+ p.sendMessage(id,'after peek');p.pump(id);
+ const segs=historySegments(f,id);
+ assert.equal(segs[0].split('\n')[0],header,'segment 0 is never rewritten');
+ const after=Array.from(p.__test.decodeTranscript(id,segs),t=>t.content);
+ assert.equal(after.length,before+4);
+ assert.deepEqual(after.slice(-4),['during peek','answer 30','after peek','answer 31']);
+ p.closeSession(id);openChat(p,id,'coding');
+ const rows=p.poll(id).messages.map(m=>m.content);
+ for(const text of ['during peek','answer 30','after peek','answer 31'])assert.ok(rows.includes(text),text);
+ p.closeSession(id);
+});
+
+for (const mode of ['full','partial']) test(`a failed append whose bytes landed (${mode}) is reconciled by ordinal on the next save, never duplicated`,()=>{
+ const counted=r=>({...r,usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}});
+ const f=fixture([counted(reply('a')),counted(reply('b')),counted(reply('c'))]),p=f.plugin,id='dup-'+mode;
+ withLogPrimitives(f);
+ openChat(p,id,'coding');p.sendMessage(id,'one');p.pump(id);
+ const real=f.host.io.fs.appendFile;let fail=true;
+ f.host.io.fs.appendFile=function*(path,s){
+  if(fail){
+   fail=false;
+   // The host reports failure, yet the bytes (all, or all but a torn last record) are on disk.
+   const keep=mode==='full'?s:s.slice(0,s.lastIndexOf('\n',s.length-2)+1)+'{"t":"tor';
+   f.files.set(path,(f.files.get(path)??'')+keep);
+   return false;
+  }
+  return yield* real(path,s);
+ };
+ assert.throws(()=>{p.sendMessage(id,'two');p.pump(id)},/history persistence failed/);
+ for(let i=0;i<5;i++)p.pump(id);
+ p.sendMessage(id,'three');p.pump(id);
+ const log=()=>historySegments(f,id);
+ const expected=['user:one','assistant:a','user:two','assistant:b','user:three','assistant:c'];
+ assert.deepEqual(Array.from(p.__test.decodeTranscript(id,log()),t=>t.role+':'+t.content),expected);
+ const usageIds=log().join('').split('\n').filter(l=>l.startsWith('{"t":"usage"')).map(l=>JSON.parse(l).usage.response_id);
+ assert.equal(usageIds.length,3);
+ assert.equal(new Set(usageIds).size,3);
+ p.closeSession(id);
+ assert.deepEqual(Array.from(p.__test.decodeTranscript(id,log()),t=>t.role+':'+t.content),expected);
+ openChat(p,id,'coding');
+ assert.deepEqual(Array.from(p.__test.decodeHistoryLog(id,log()).turns,t=>t.role+':'+t.content),expected);
+ assert.deepEqual(Array.from(p.poll(id).messages,m=>m.content),['one','a','two','b','three','c']);
+ p.closeSession(id);
+});
+
+test('compaction retries an empty or reasoning-only summary once (strict, no thinking), then folds the turns into an extractive summary',()=>{
+ const reasoningOnly={choices:[{message:{content:'',reasoning_content:'Let me think about what to keep...'},finish_reason:'length'}],usage:{total_tokens:1100,prompt_tokens:76,completion_tokens:1024}};
+ const empty={choices:[{message:{content:''},finish_reason:'stop'}],usage:{total_tokens:80}};
+ const cases=[
+  {id:'cmp-retry',answers:[reasoningOnly,reply('STRICT_RETRY_SUMMARY')],summary:/^STRICT_RETRY_SUMMARY$/,warning:null,retryThinking:false},
+  {id:'cmp-extract',answers:[empty,empty],summary:/^Extractive summary of \d+ earlier turns/,warning:/no usable compaction summary \(compaction response returned an empty summary\)/,retryThinking:undefined},
+  {id:'cmp-inline',answers:[reply('<think>long deliberation</think>\nINLINE_SUMMARY')],summary:/^INLINE_SUMMARY$/,warning:null},
+ ];
+ for(const c of cases){
+  const f=fixture([reply('a1'),reply('a2'),reply('after compaction')]),p=f.plugin,id=c.id;
+  f.config.endpoints[0].models=[{id:'fixture',contextWindow:16384}];
+  const reqs=[];const answers=[...c.answers];
+  f.host.fetch.async=(req,then)=>{
+   if(!req.url.endsWith('/chat/completions'))return then({status:404,body:'{}'});
+   reqs.push(JSON.parse(req.body));
+   return then({status:200,body:JSON.stringify(answers.shift())});
+  };
+  openChat(p,id,'coding');
+  p.sendMessage(id,'goal: build the parser for notes.txt');p.pump(id);
+  p.sendMessage(id,'then wire it into the CLI');p.pump(id);
+  const receipt=JSON.parse(JSON.stringify(p.compactSession(id)));
+  assert.equal(receipt.compacted,true,c.id);
+  assert.equal(reqs.length,c.answers.length,c.id);
+  assert.equal(reqs[0].tools,undefined);
+  assert.equal(reqs[0].chat_template_kwargs,undefined,'thinking is only switched where the endpoint takes it');
+  if(reqs.length>1){
+   assert.equal(reqs[1].tools,undefined);
+   assert.ok(reqs[1].messages[0].content.includes('Goals, Decisions, Files, Open tasks'));
+   assert.equal(reqs[1].chat_template_kwargs?.enable_thinking,c.retryThinking);
+   assert.ok(reqs[1].messages[1].content.length<=reqs[0].messages[1].content.length);
+  }
+  const rows=p.poll(id).messages;
+  const summary=rows.filter(m=>m.systemSubtype==='compact_summary').at(-1);
+  assert.match(summary.content,c.summary,c.id);
+  if(c.id==='cmp-extract'){
+   assert.match(summary.content,/Goals and requests:\n- goal: build the parser for notes\.txt/);
+   assert.match(summary.content,/Open task \(latest request in this span\)/);
+  }
+  const warnings=rows.filter(m=>m.systemSubtype==='warning');
+  if(c.warning){assert.equal(warnings.length,1,c.id);assert.match(warnings[0].content,c.warning)}
+  else assert.equal(warnings.length,0,c.id);
+  p.sendMessage(id,'continue');p.pump(id);
+  assert.equal(p.poll(id).messages.at(-1).content,'after compaction');
+  const sent=JSON.stringify(f.requests.at(-1));
+  assert.ok(c.id==='cmp-extract'?sent.includes('Extractive summary of'):sent.includes(c.id==='cmp-retry'?'STRICT_RETRY_SUMMARY':'INLINE_SUMMARY'));
+  assert.equal(sent.includes('long deliberation'),false,'thinking is never kept as the summary');
+  p.closeSession(id);
+ }
+});

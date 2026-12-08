@@ -792,10 +792,43 @@ function allocateEvent(
 const DEFAULT_COMPACTION_SYSTEM_PROMPT =
   "Produce one concise, factual continuation summary for this session. Preserve active goals, decisions, touched file paths and edits, command/Domios outcomes, and open items. Do not invent facts or call tools.";
 
+/** The retry after an empty or unusable summary: shorter input, a stricter format and no thinking. */
+const STRICT_COMPACTION_SYSTEM_PROMPT =
+  "Write the continuation summary of the conversation below now. Output only short plain bullet points under the headings Goals, Decisions, Files, Open tasks; at most 250 words. No preamble, no reasoning, no tool calls.";
+
 export function buildCompactionSystemPrompt(compactInstructions?: string): string {
   const custom = compactInstructions?.trim();
   if (!custom) return DEFAULT_COMPACTION_SYSTEM_PROMPT;
   return `${DEFAULT_COMPACTION_SYSTEM_PROMPT}\n\nDomain-specific compaction instructions:\n${custom}`;
+}
+
+/** Why a summary request produced no summary; `answered` failures (the model replied, unusably) are retried. */
+class SummaryFailure extends CompactionError {
+  constructor(
+    message: string,
+    readonly answered: boolean,
+    readonly reasoned = false,
+  ) {
+    super(message);
+  }
+}
+
+/** Removes inline thinking (`<think>…</think>`, or an unclosed one cut off by the output limit) from an answer. */
+export function stripThinking(text: string): string {
+  return text.replace(/<think>[\s\S]*?<\/think>/g, "").replace(/<think>[\s\S]*$/, "").trim();
+}
+
+/** Reasoning the endpoint returned beside the answer (`reasoning_content` / `reasoning`), and the finish reason. */
+function responseShape(body: string): { reasoning: boolean; finish: string | null } {
+  try {
+    const data = JSON.parse(body) as { choices?: { finish_reason?: unknown; message?: Record<string, unknown> }[] };
+    const choice = data.choices?.[0];
+    const message = choice?.message ?? {};
+    const reasoning = [message.reasoning_content, message.reasoning].some((value) => typeof value === "string" && value.trim() !== "");
+    return { reasoning, finish: typeof choice?.finish_reason === "string" ? choice.finish_reason : null };
+  } catch {
+    return { reasoning: false, finish: null };
+  }
 }
 
 function* runSummarizationRequest(
@@ -808,12 +841,17 @@ function* runSummarizationRequest(
   timeoutMs: number,
   contextWindow: number | null,
   compactInstructions?: string,
+  strict?: { noThinking: boolean },
 ): HostIoSteps<{ summary: string; tokens: number; usage?: UsageTokens }> {
   const adapter = assertChatCapableEndpoint(endpoint, profile.model);
-  const systemPrompt = buildCompactionSystemPrompt(compactInstructions);
+  const systemPrompt = strict ? STRICT_COMPACTION_SYSTEM_PROMPT : buildCompactionSystemPrompt(compactInstructions);
   const effectiveMaxTokens = Math.max(1, Math.min(MAX_COMPACTION_OUTPUT_TOKENS, maxTokens));
-  const inputBudget = computeCompactionInputBudget(contextWindow, systemPrompt, effectiveMaxTokens);
+  const fullBudget = computeCompactionInputBudget(contextWindow, systemPrompt, effectiveMaxTokens);
+  const inputBudget = strict ? Math.max(64, Math.floor(fullBudget / 2)) : fullBudget;
   const userContent = formatTurnsForSummaryBounded(priorSummary, groups, inputBudget);
+  // A summary needs no thinking: a thinking model can spend the whole output budget reasoning and answer nothing.
+  // Thinking is switched off where the endpoint is known to take the switch (configured, or seen reasoning).
+  const noThinking = strict?.noThinking || profile.params?.enable_thinking !== undefined;
   const req = adapter.buildChatRequest!({
     endpoint,
     model: profile.model,
@@ -823,7 +861,7 @@ function* runSummarizationRequest(
     maxTokens: effectiveMaxTokens,
     timeoutMs: Math.max(1, Math.min(MAX_COMPACTION_TIMEOUT_MS, timeoutMs)),
     stream: false,
-    params: { temperature: 0 },
+    params: { temperature: 0, ...(noThinking ? { enable_thinking: false } : {}) },
     key,
   });
 
@@ -831,32 +869,145 @@ function* runSummarizationRequest(
   try {
     result = yield* ioThen(host.io.fetch(req), (reply: FetchResult) => reply);
   } catch (error) {
-    throw new CompactionError(`compaction request failed: ${String(error)}`);
+    throw new SummaryFailure(`compaction request failed: ${String(error)}`, false);
   }
 
   if (result.error || !result.status || result.status < 200 || result.status >= 300) {
-    throw new CompactionError(
+    // A request the server refused as too large or malformed is retried shorter; an unreachable server is not.
+    const retryable = !result.error && (result.status === 400 || result.status === 413 || result.status === 422);
+    throw new SummaryFailure(
       result.error
         ? `compaction failed: ${result.error}`
         : `compaction failed with HTTP ${result.status ?? "unknown"}`,
+      retryable,
     );
   }
 
+  const shape = responseShape(result.body || "");
   let parsed: { turn: ChatTurn; tokens: number; usage?: UsageTokens };
   try {
     parsed = adapter.parseChatResponse!(result.body || "");
   } catch (error) {
-    throw new CompactionError(`compaction response invalid: ${String(error)}`);
+    throw new SummaryFailure(`compaction response invalid: ${String(error)}`, true, shape.reasoning);
   }
 
   if (parsed.turn.toolCalls?.length) {
-    throw new CompactionError("compaction response unexpectedly emitted tool calls");
+    throw new SummaryFailure("compaction response unexpectedly emitted tool calls", true, shape.reasoning);
   }
-  const summary = parsed.turn.content.trim().slice(0, MAX_SUMMARY_CHARS);
+  const raw = parsed.turn.content ?? "";
+  const reasoned = shape.reasoning || raw.includes("<think>");
+  const summary = stripThinking(raw).slice(0, MAX_SUMMARY_CHARS);
   if (!summary) {
-    throw new CompactionError("compaction response returned an empty summary");
+    const why = reasoned
+      ? `only reasoning${shape.finish === "length" ? " before the output limit" : ""}`
+      : shape.finish === "length"
+        ? "nothing before the output limit"
+        : "an empty summary";
+    throw new SummaryFailure(`compaction response returned ${why}`, true, reasoned);
   }
   return { summary, tokens: parsed.tokens, usage: parsed.usage };
+}
+
+const EXTRACT_TEXT_CHARS = 280;
+const EXTRACT_ITEMS = 8;
+const EXTRACT_FILES = 40;
+const EXTRACT_PRIOR_CHARS = 4000;
+const EXTRACT_MAX_CHARS = 8000;
+const PATH_ARG_KEYS = ["path", "file_path", "filePath", "file", "target", "cwd"];
+
+function oneLine(text: string, chars: number): string {
+  return truncateMiddle(text.replace(/\s+/g, " ").trim(), chars);
+}
+
+/**
+ * A deterministic summary of turns leaving the context, for when the model returns none: the earlier summary,
+ * the user's goals, the assistant's latest conclusions, files touched and commands run, and the open request.
+ */
+export function extractiveSummary(
+  priorSummary: string | undefined,
+  groups: readonly AtomicTurnGroup[],
+  maxTokens = MAX_COMPACTION_OUTPUT_TOKENS,
+): string {
+  const turns = groups.flatMap((group) => group.turns);
+  const asks = turns.filter((turn) => turn.role === "user" && !turn.synthetic && turn.content.trim());
+  const answers = turns.filter((turn) => turn.role === "assistant" && turn.content.trim());
+  const files = new Map<string, Set<string>>();
+  const commands: string[] = [];
+  const failures: string[] = [];
+  const names = new Map<string, string>();
+  for (const turn of turns) {
+    for (const call of turn.toolCalls ?? []) {
+      names.set(call.id, call.name);
+      let args: unknown;
+      try {
+        args = JSON.parse(call.arguments);
+      } catch {
+        continue;
+      }
+      if (!args || typeof args !== "object") continue;
+      const record = args as Record<string, unknown>;
+      for (const key of PATH_ARG_KEYS) {
+        const value = record[key];
+        if (typeof value === "string" && value.trim() && value.length <= 400) {
+          if (!files.has(value)) files.set(value, new Set());
+          files.get(value)!.add(call.name);
+        }
+      }
+      for (const key of ["command", "cmd"]) {
+        const value = record[key];
+        if (typeof value === "string" && value.trim()) commands.push(oneLine(value, 160));
+      }
+    }
+    if (turn.role === "tool" && turn.toolCallId && /^\s*\{\s*"error"/.test(turn.content)) {
+      failures.push(`${names.get(turn.toolCallId) ?? "tool"}: ${oneLine(turn.content, 160)}`);
+    }
+  }
+
+  const parts: string[] = [`Extractive summary of ${turns.length} earlier turns (the model returned no summary).`];
+  if (priorSummary?.trim()) parts.push(`Earlier summary:\n${truncateMiddle(priorSummary.trim(), EXTRACT_PRIOR_CHARS)}`);
+  if (asks.length) {
+    const picked = asks.length > EXTRACT_ITEMS ? [asks[0], ...asks.slice(-(EXTRACT_ITEMS - 1))] : asks;
+    parts.push(`Goals and requests:\n${picked.map((turn) => `- ${oneLine(turn.content, EXTRACT_TEXT_CHARS)}`).join("\n")}`);
+  }
+  if (answers.length) {
+    parts.push(`Decisions and findings:\n${answers.slice(-EXTRACT_ITEMS).map((turn) => `- ${oneLine(turn.content, EXTRACT_TEXT_CHARS)}`).join("\n")}`);
+  }
+  if (files.size) {
+    const listed = [...files].slice(-EXTRACT_FILES).map(([path, tools]) => `- ${path} (${[...tools].join(", ")})`);
+    parts.push(`Files touched:\n${listed.join("\n")}`);
+  }
+  if (commands.length) parts.push(`Commands run:\n${commands.slice(-EXTRACT_ITEMS).map((command) => `- ${command}`).join("\n")}`);
+  if (failures.length) parts.push(`Failed tool calls:\n${failures.slice(-EXTRACT_ITEMS).map((line) => `- ${line}`).join("\n")}`);
+  const last = asks[asks.length - 1];
+  if (last) parts.push(`Open task (latest request in this span): ${oneLine(last.content, EXTRACT_TEXT_CHARS * 2)}`);
+  return clampToTokenBudget(truncateMiddle(parts.join("\n\n"), Math.min(MAX_SUMMARY_CHARS, EXTRACT_MAX_CHARS)), maxTokens);
+}
+
+/**
+ * The summary of `groups` folded into the prior one: the model's, retried once with a strict prompt (and no
+ * thinking when the endpoint reasons) after an unusable answer, then an extractive one. `failure` is set when the
+ * summary is not the model's; a request that reached no answer (server down, refused) keeps throwing.
+ */
+function* summarizeWithFallback(
+  ...args: Parameters<typeof runSummarizationRequest>
+): HostIoSteps<{ summary: string; tokens: number; usage?: UsageTokens; failure?: string }> {
+  let first: SummaryFailure;
+  try {
+    return yield* runSummarizationRequest(...args);
+  } catch (error) {
+    if (!(error instanceof SummaryFailure)) throw error;
+    first = error;
+  }
+  if (!first.answered) throw first;
+  const strictArgs = [...args] as Parameters<typeof runSummarizationRequest>;
+  strictArgs[9] = { noThinking: first.reasoned };
+  try {
+    return yield* runSummarizationRequest(...strictArgs);
+  } catch (error) {
+    if (!(error instanceof SummaryFailure)) throw error;
+    const reason = error.answered ? error.message : first.message;
+    return { summary: extractiveSummary(args[3], args[4]), tokens: 0, failure: reason };
+  }
 }
 
 function elideToolOutput(turn: ChatTurn): { turn: ChatTurn; elided: boolean } {
@@ -1061,10 +1212,31 @@ function* applyDeterministicFallbackTrimming(params: {
     }
   }
 
+  // Turns never leave the window without a summary: dropped ones fold into an extractive one. It takes what the
+  // target leaves (at most a model summary's size); the tail stage below makes room for it in the window.
+  const summaryTokens = Math.max(
+    64,
+    Math.min(MAX_COMPACTION_OUTPUT_TOKENS, (targetTokens ?? MAX_COMPACTION_OUTPUT_TOKENS) - postFull.total),
+  );
+  const droppedSummary =
+    droppedCount > 0
+      ? extractiveSummary(baseCompaction.summary, elidedOlderGroups.slice(0, dropEnd), summaryTokens)
+      : undefined;
+  const nextCompaction: CompactionState = {
+    ...baseCompaction,
+    ...(droppedSummary !== undefined
+      ? {
+          summary: droppedSummary,
+          compactedTurnCount: (baseCompaction.compactedTurnCount ?? 0) + droppedCount,
+          compactedAt: now,
+        }
+      : {}),
+  };
+
   // Stage 3: if active tail itself still exceeds usableWindow, middle-truncate oversized tail tool outputs.
   let truncatedTailTools = 0;
   if (usableWindow !== null) {
-    const tailTrim = truncateOversizedTailTools(candidateTurns, resolved, baseCompaction, promptText, tools, usableWindow);
+    const tailTrim = truncateOversizedTailTools(candidateTurns, resolved, nextCompaction, promptText, tools, usableWindow);
     candidateTurns = tailTrim.turns;
     postFull = tailTrim.postFull;
     truncatedTailTools = tailTrim.truncatedCount;
@@ -1076,15 +1248,6 @@ function* applyDeterministicFallbackTrimming(params: {
     }
   }
 
-  const nextCompaction: CompactionState = {
-    ...baseCompaction,
-    ...(droppedCount > 0
-      ? {
-          evictedTurnCount: (history.compaction?.evictedTurnCount ?? 0) + droppedCount,
-          evictedAt: now,
-        }
-      : {}),
-  };
   const nextWireTurns = buildWireTurns(candidateTurns, resolved, nextCompaction);
   const finalFull = estimateFullPromptTokens(promptText, nextWireTurns, tools);
 
@@ -1094,7 +1257,7 @@ function* applyDeterministicFallbackTrimming(params: {
     actions.push(`elided ${keptElidedCount} older tool ${keptElidedCount === 1 ? "output" : "outputs"}`);
   }
   if (droppedCount > 0) {
-    actions.push(`dropped ${droppedCount} older ${droppedCount === 1 ? "turn" : "turns"}`);
+    actions.push(`folded ${droppedCount} older ${droppedCount === 1 ? "turn" : "turns"} into an extractive summary`);
   }
   if (truncatedTailTools > 0) {
     actions.push(
@@ -1211,10 +1374,10 @@ function* runCompactModeStep(params: {
       throw new CompactionError("deadline budget exhausted before compaction");
     }
 
-    let summarized: { summary: string; tokens: number; usage?: UsageTokens } | null = null;
+    let summarized: { summary: string; tokens: number; usage?: UsageTokens; failure?: string } | null = null;
     let compactionFailureReason: string | null = null;
     try {
-      summarized = yield* runSummarizationRequest(
+      summarized = yield* summarizeWithFallback(
         endpoint,
         history.profile,
         key,
@@ -1267,7 +1430,7 @@ function* runCompactModeStep(params: {
     const updatedUsage = [...(history.usage ?? [])];
     if (summarized.usage) {
       updatedUsage.push({
-        response_id: `${history.run}:${round}:compact`,
+        response_id: `${history.run}:${round}:compact:${(history.compaction?.epoch ?? 0) + 1}`,
         timestamp: Math.floor(host.unixNowMs() / 1000),
         model: history.profile.model,
         tokens: summarized.usage,
@@ -1367,6 +1530,14 @@ function* runCompactModeStep(params: {
       systemSubtype: "compact_summary",
     });
     const committedEvents: PersistedTimelineEvent[] = [dividerEvent, summaryEvent];
+    if (summarized.failure) {
+      committedEvents.push(
+        allocateEvent(nextHistory, {
+          content: `The model returned no usable compaction summary (${summarized.failure}), even on a stricter retry; ${compactedCount} older turns were compacted into an extractive summary (goals, decisions, files, open tasks).`,
+          systemSubtype: "warning",
+        }),
+      );
+    }
     if (shortenedTailTools > 0) {
       committedEvents.push(
         allocateEvent(nextHistory, {

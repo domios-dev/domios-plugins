@@ -657,6 +657,8 @@ export function* open(
     s.tokens = saved.tokens;
     s.deadline = saved.deadline;
   }
+  // The loaded log becomes the save base; without one, the save adopts or starts the log itself.
+  loaded?.adopt();
   yield* save(history);
   sessions.set(id, s);
   return id;

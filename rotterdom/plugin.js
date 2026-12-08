@@ -1620,18 +1620,18 @@ function claim(history, id, signature, bounds, protectedIds) {
   history.ledger[id] = { signature, state: "claimed" };
   return null;
 }
-function complete(history, id, result, unconfirmed = false) {
+function complete(history, id, result, unconfirmed2 = false) {
   const existing = ownRecord(history.ledger, id);
   if (existing) {
-    history.ledger[id] = { ...existing, state: unconfirmed ? "claimed" : "completed", result };
+    history.ledger[id] = { ...existing, state: unconfirmed2 ? "claimed" : "completed", result };
     return;
   }
   const fp = history.callFingerprints?.find((entry) => entry.id === id);
   if (fp) {
-    fp.state = unconfirmed ? "uncertain" : "settled";
+    fp.state = unconfirmed2 ? "uncertain" : "settled";
     return;
   }
-  history.ledger[id] = { signature: "", state: unconfirmed ? "claimed" : "completed", result };
+  history.ledger[id] = { signature: "", state: unconfirmed2 ? "claimed" : "completed", result };
 }
 function appendPersistedEvent(history, event) {
   const events = history.events ?? (history.events = []);
@@ -1723,7 +1723,22 @@ var HEAD_READ_LIMIT = 1024 * 1024;
 var HEADER_PROBE_BYTES = 4096;
 var PERSISTED_USAGE_LIMIT = 1024;
 var cursors = /* @__PURE__ */ new Map();
+var saving = /* @__PURE__ */ new Set();
+var writeCounts = /* @__PURE__ */ new Map();
+var unconfirmed = /* @__PURE__ */ new Map();
+var commitObservers = /* @__PURE__ */ new Map();
 var generation = 0;
+var SAVE_WAIT_STEPS = 4096;
+var CHECKPOINTS_KEPT = 4;
+function bumpWrites(id) {
+  writeCounts.set(id, (writeCounts.get(id) ?? 0) + 1);
+}
+function* awaitSaves(id, base) {
+  for (let step = 0; saving.has(id); step++) {
+    if (step >= SAVE_WAIT_STEPS) throw new Error("history persistence busy; execution stopped");
+    yield* logFs().fileExists(segmentPath(base, 0));
+  }
+}
 function logFs() {
   return host.io.fs;
 }
@@ -1875,21 +1890,25 @@ function diff(prev, h) {
   }
   const ledger = diffLedger(prev.ledger, h.ledger, head);
   const fps = diffFingerprints(prev.fps, h.callFingerprints ?? [], head);
-  const knownUsage = new Set(prev.usage);
+  const knownUsage = new Set(prev.usage.map((item) => item.response_id));
   for (const item of h.usage ?? []) {
-    if (!knownUsage.has(item)) head.push(line({ t: "usage", usage: item }));
+    if (!knownUsage.has(item.response_id)) {
+      knownUsage.add(item.response_id);
+      head.push(line({ t: "usage", usage: item }));
+    }
   }
   const body = [];
   const tail = [];
   const stamped = [];
   const ctxTx = [];
+  const at = host.unixNowMs();
   const persisted = (value) => typeof value.tx === "number" && value.tx < prev.nextTx;
   const events = h.events ?? [];
   const fresh = events.filter((event) => !persisted(event));
   let next = prev.nextTx;
   let e = 0;
   const pushEvent = (event) => {
-    body.push(`{"t":"event","tx":${next},"event":${recordJson(event)}}
+    body.push(`{"t":"event","tx":${next},"at":${at},"event":${recordJson(event)}}
 `);
     stamped.push([event, next++]);
   };
@@ -1910,7 +1929,7 @@ function diff(prev, h) {
     }
     const seq = turn.rowSeq;
     while (e < fresh.length && seq !== void 0 && fresh[e].seq < seq) pushEvent(fresh[e++]);
-    body.push(`{"t":"turn","tx":${next},"turn":${recordJson(turn)}}
+    body.push(`{"t":"turn","tx":${next},"at":${at},"turn":${recordJson(turn)}}
 `);
     stamped.push([turn, next]);
     ctxTx.push(next++);
@@ -1922,8 +1941,10 @@ function diff(prev, h) {
     head,
     body,
     tail,
+    stamped,
     commit: () => {
       for (const [target, tx] of stamped) target.tx = tx;
+      if (stamped.length) commitObservers.get(h.id)?.(stamped);
       const ctxTurns = /* @__PURE__ */ new Map();
       for (const turn of h.turns) if (typeof turn.tx === "number") ctxTurns.set(turn.tx, turn);
       return {
@@ -2015,7 +2036,8 @@ function* startLog(history, base) {
   let lastText = "";
   for (let n = segments.length - 1; n >= 0; n--) {
     const seg = segments[n];
-    if (n > 0) {
+    const ckpt = n > 0 && n >= segments.length - CHECKPOINTS_KEPT;
+    if (ckpt) {
       const snapshot = {
         ...state,
         nextTx: seg.tx,
@@ -2023,9 +2045,9 @@ function* startLog(history, base) {
       };
       yield* durable(null, fs.writeFileAtomic(checkpointPath(base, n), checkpointText(id, gen, n, snapshot)));
     }
-    const text = headerLine(id, gen, n, seg.tx, n > 0) + seg.lines.join("");
+    const text = headerLine(id, gen, n, seg.tx, ckpt) + seg.lines.join("");
     yield* durable(null, fs.writeFileAtomic(segmentPath(base, n), text));
-    headers.set(n, { v: HISTORY_VERSION, id, gen, seg: n, tx: seg.tx, ...n > 0 ? { ckpt: true } : {} });
+    headers.set(n, { v: HISTORY_VERSION, id, gen, seg: n, tx: seg.tx, ...ckpt ? { ckpt: true } : {} });
     if (n === segments.length - 1) lastText = text;
   }
   cursors.set(id, {
@@ -2038,26 +2060,67 @@ function* startLog(history, base) {
     state
   });
 }
+function sameRecord(target, found) {
+  const t = target;
+  if (found.turn) {
+    const turn = found.turn;
+    return t.role === turn.role && t.sourceId === turn.sourceId && t.rowSeq === turn.rowSeq && t.content === turn.content;
+  }
+  return Boolean(found.event) && t.role === void 0 && t.id === found.event.id;
+}
 function* resync(history) {
-  cursors.delete(history.id);
-  const loaded = yield* loadSession(history.id, 0);
-  const cursor = cursors.get(history.id);
-  if (!loaded || !cursor) return void 0;
+  const id = history.id;
+  const failed = cursors.get(id)?.broken === true;
+  const pending = unconfirmed.get(id);
+  unconfirmed.delete(id);
+  cursors.delete(id);
+  const loaded = yield* readLog(id, 0, false);
+  const cursor = loaded?.cursor;
+  if (!cursor) return void 0;
   const { ctx, nextTx } = cursor.state;
+  if (pending?.length) {
+    const onDisk = /* @__PURE__ */ new Map();
+    for (const record of loaded.replayed) {
+      const tx = (record.turn ?? record.event)?.tx;
+      if (typeof tx === "number") onDisk.set(tx, record);
+    }
+    const landed = [];
+    for (const [target, tx] of pending) {
+      if (typeof target.tx === "number" || tx >= nextTx) continue;
+      const found = onDisk.get(tx);
+      if (found && sameRecord(target, found)) {
+        target.tx = tx;
+        landed.push([target, tx]);
+      }
+    }
+    if (landed.length) commitObservers.get(id)?.(landed);
+  }
   const pins = new Set(ctx.pin);
   const ctxTurns = /* @__PURE__ */ new Map();
   for (const turn of history.turns) {
     if (typeof turn.tx === "number" && turn.tx < nextTx && (turn.tx >= ctx.from || pins.has(turn.tx))) ctxTurns.set(turn.tx, turn);
   }
   cursor.state = { ...cursor.state, ctxTurns, complete: false, loadedFrom: ctx.from };
-  cursor.rotate = true;
+  if (failed) cursor.rotate = true;
   return cursor;
 }
 function* save(history) {
-  const base = yield* basePath(history.id);
-  let cursor = cursors.get(history.id);
-  if (cursor?.broken) cursor = yield* resync(history);
+  const id = history.id;
+  const base = yield* basePath(id);
+  yield* awaitSaves(id, base);
+  saving.add(id);
+  try {
+    yield* saveLocked(history, base);
+  } finally {
+    saving.delete(id);
+  }
+}
+function* saveLocked(history, base) {
+  const id = history.id;
+  let cursor = cursors.get(id);
+  if (!cursor || cursor.broken) cursor = yield* resync(history);
   if (!cursor) {
+    bumpWrites(id);
     yield* startLog(history, base);
     return;
   }
@@ -2067,22 +2130,40 @@ function* save(history) {
   const bytes = utf8Length(text);
   const fs = logFs();
   const append = canAppend();
-  if (cursor.rotate || cursor.segBytes + bytes > segmentCap() || !append && cursor.tail === void 0) {
-    const seg = cursor.seg + 1;
-    const head = headerLine(history.id, cursor.gen, seg, cursor.state.nextTx, true);
-    yield* durable(cursor, fs.writeFileAtomic(checkpointPath(base, seg), checkpointText(history.id, cursor.gen, seg, cursor.state)));
-    yield* durable(cursor, fs.writeFileAtomic(segmentPath(base, seg), head + text));
-    cursor.headers.set(seg, { v: HISTORY_VERSION, id: history.id, gen: cursor.gen, seg, tx: cursor.state.nextTx, ckpt: true });
-    cursor.seg = seg;
-    cursor.segBytes = utf8Length(head) + bytes;
-    cursor.tail = append ? void 0 : head + text;
-    cursor.rotate = false;
-    cursor.state = delta.commit();
-    return;
+  bumpWrites(id);
+  try {
+    if (cursor.rotate || cursor.segBytes + bytes > segmentCap() || !append && cursor.tail === void 0) {
+      const seg = cursor.seg + 1;
+      if (yield* probeHeader(base, id, cursor.gen, seg, /* @__PURE__ */ new Map())) {
+        cursor.broken = true;
+        throw new Error("history log changed on disk; execution stopped");
+      }
+      const head = headerLine(id, cursor.gen, seg, cursor.state.nextTx, true);
+      yield* durable(cursor, fs.writeFileAtomic(checkpointPath(base, seg), checkpointText(id, cursor.gen, seg, cursor.state)));
+      yield* durable(cursor, fs.writeFileAtomic(segmentPath(base, seg), head + text));
+      cursor.headers.set(seg, { v: HISTORY_VERSION, id, gen: cursor.gen, seg, tx: cursor.state.nextTx, ckpt: true });
+      cursor.seg = seg;
+      cursor.segBytes = utf8Length(head) + bytes;
+      cursor.tail = append ? void 0 : head + text;
+      cursor.rotate = false;
+      cursor.page = void 0;
+      cursor.state = delta.commit();
+      const stale = seg - CHECKPOINTS_KEPT;
+      if (stale >= 1) {
+        try {
+          yield* fs.removeFile(checkpointPath(base, stale));
+        } catch {
+        }
+      }
+      return;
+    }
+    const path = segmentPath(base, cursor.seg);
+    if (append) yield* durable(cursor, fs.appendFile(path, text));
+    else yield* durable(cursor, fs.writeFileAtomic(path, cursor.tail + text));
+  } catch (error) {
+    if (delta.stamped.length) unconfirmed.set(id, [...unconfirmed.get(id) ?? [], ...delta.stamped]);
+    throw error;
   }
-  const path = segmentPath(base, cursor.seg);
-  if (append) yield* durable(cursor, fs.appendFile(path, text));
-  else yield* durable(cursor, fs.writeFileAtomic(path, cursor.tail + text));
   cursor.segBytes += bytes;
   if (!append) cursor.tail += text;
   cursor.page = void 0;
@@ -2090,6 +2171,8 @@ function* save(history) {
 }
 function forget(id) {
   cursors.delete(id);
+  unconfirmed.delete(id);
+  commitObservers.delete(id);
 }
 function isObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -2116,7 +2199,8 @@ function* readWhole(path) {
       const range = yield* fs.readFileRange(path, offset, READ_CHUNK_BYTES);
       if (!range) return offset === 0 ? null : { text: parts.join(""), complete: false };
       parts.push(range.text);
-      if (range.eof || range.bytes <= 0) break;
+      if (range.eof) break;
+      if (range.bytes <= 0) return { text: parts.join(""), complete: false };
       offset = range.offset + range.bytes;
     }
     return { text: parts.join(""), complete: true };
@@ -2147,6 +2231,16 @@ function parseLines(raw, where) {
     }
   }
   const torn = lines[last] !== "";
+  if (torn && last > 0) {
+    try {
+      const record = JSON.parse(lines[last]);
+      if (isObject(record) && typeof record.t === "string") {
+        records.push(record);
+        sizes.push(lines[last].length + 1);
+      }
+    } catch {
+    }
+  }
   return { records, sizes, complete: torn ? raw.slice(0, raw.length - lines[last].length) : raw, torn };
 }
 function* readSegment(base, id, gen, seg) {
@@ -2243,7 +2337,7 @@ function replaySegment(r, seg, opts) {
         turn.tx = rec.tx;
         r.turns.set(rec.tx, turn);
         r.turnBytes.set(rec.tx, seg.sizes[i]);
-        if (opts.rows) r.records.push({ turn });
+        if (opts.rows) r.records.push(isOrdinal(rec.at) ? { turn, at: rec.at } : { turn });
         return;
       }
       case "event": {
@@ -2255,7 +2349,7 @@ function replaySegment(r, seg, opts) {
           r.events.push(event);
           if (r.events.length > MAX_PERSISTED_EVENTS * 2) r.events = r.events.slice(-MAX_PERSISTED_EVENTS);
         }
-        if (opts.rows) r.records.push({ event });
+        if (opts.rows) r.records.push(isOrdinal(rec.at) ? { event, at: rec.at } : { event });
         return;
       }
       case "meter":
@@ -2418,27 +2512,32 @@ function* load(id) {
   return (yield* loadSession(id, 0))?.history ?? null;
 }
 function* peek(id) {
-  const live = cursors.get(id);
-  try {
-    const loaded = yield* loadSession(id, 0);
-    const fresh = cursors.get(id);
-    if (!loaded) return null;
-    return {
-      history: loaded.history,
-      adopt: () => {
-        if (fresh) cursors.set(id, fresh);
-        else cursors.delete(id);
-      }
-    };
-  } finally {
-    if (live) cursors.set(id, live);
-  }
+  const loaded = yield* loadSession(id, 0);
+  return loaded ? { history: loaded.history, adopt: loaded.adopt } : null;
 }
 function* loadSession(id, maxRows = HISTORY_FIRST_PAGE_ROWS) {
+  const read2 = yield* readLog(id, maxRows, true);
+  if (!read2) return null;
+  return {
+    history: read2.history,
+    records: read2.records,
+    adopt: () => {
+      unconfirmed.delete(id);
+      if (!read2.cursor) {
+        cursors.delete(id);
+        return;
+      }
+      if ((writeCounts.get(id) ?? 0) !== read2.writes) read2.cursor.broken = true;
+      cursors.set(id, read2.cursor);
+    }
+  };
+}
+function* readLog(id, maxRows, wait) {
   const base = yield* basePath(id, false);
-  cursors.delete(id);
+  if (wait) yield* awaitSaves(id, base);
+  const writes = writeCounts.get(id) ?? 0;
   const loc = yield* locateLog(id, base);
-  if (!loc) return yield* loadLegacy(id, base, maxRows);
+  if (!loc) return yield* loadLegacy(id, base, maxRows, writes);
   const segments = /* @__PURE__ */ new Map();
   const read2 = function* (seg) {
     if (!segments.has(seg)) segments.set(seg, yield* readSegment(base, id, loc.gen, seg));
@@ -2507,6 +2606,7 @@ function* loadSession(id, maxRows = HISTORY_FIRST_PAGE_ROWS) {
   const h = r.h;
   h.turns = turns;
   validated(id, h);
+  if (h.occupancy) h.occupancy = { ...h.occupancy, measured: false };
   const state = {
     profileRef: h.profile,
     profileJson: JSON.stringify(h.profile),
@@ -2530,28 +2630,29 @@ function* loadSession(id, maxRows = HISTORY_FIRST_PAGE_ROWS) {
     nextTx: r.nextTx
   };
   const tail = segments.get(loc.last) ?? null;
-  cursors.set(id, {
+  const cursor = {
     base,
     gen: loc.gen,
     seg: loc.last,
     segBytes: tail?.bytes ?? 0,
-    ...canAppend() || !tail ? {} : { tail: tail.text },
-    // Appending after a torn or unread tail would glue records together: open a new segment instead.
-    rotate: !tail || tail.torn && canAppend(),
+    // A tail read whole and ending in a complete line is the rewrite base on hosts without appendFile.
+    ...canAppend() || !tail || tail.torn ? {} : { tail: tail.text },
+    // After a torn, partly read or unread tail a save opens a new segment: never append to or rewrite it.
+    rotate: !tail || tail.torn,
     headers: loc.headers,
     state
-  });
+  };
+  const replayed = r.records.slice();
   const answered = h.turns.length;
   recover(h);
   for (const turn of h.turns.slice(answered)) r.records.push({ turn });
   if (budgetCut) {
-    if (h.occupancy) h.occupancy = { ...h.occupancy, measured: false };
     const seq = h.nextRow ?? 0;
     h.nextRow = seq + 1;
     const event = {
       id: `row_${id}_${seq}`,
       type: "system",
-      content: `Restored the newest ${turns.length} turns of the model context; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.`,
+      content: `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.`,
       systemSubtype: "warning",
       seq
     };
@@ -2559,9 +2660,9 @@ function* loadSession(id, maxRows = HISTORY_FIRST_PAGE_ROWS) {
     r.records.push({ event });
   }
   r.records.sort((a, b) => recordTx(a) - recordTx(b));
-  return { history: h, records: newestRecords(r.records, maxRows) };
+  return { history: h, records: newestRecords(r.records, maxRows), replayed, cursor, writes };
 }
-function* loadLegacy(id, base, maxRows) {
+function* loadLegacy(id, base, maxRows, writes) {
   const first = yield* readWhole(legacySegmentPath(base, 0));
   if (first === null) return null;
   const raws = [first.text];
@@ -2578,8 +2679,9 @@ function* loadLegacy(id, base, maxRows) {
     raws.push(raw.text);
   }
   const h = validated(id, legacyReplay(id, raws));
+  if (h.occupancy) h.occupancy = { ...h.occupancy, measured: false };
   recover(h);
-  return { history: h, records: newestRecords(mergeBySeq(h.turns, h.events ?? []), maxRows) };
+  return { history: h, records: newestRecords(mergeBySeq(h.turns, h.events ?? []), maxRows), replayed: [], writes };
 }
 function keepRanges(list, ranges) {
   if (!Array.isArray(ranges)) return null;
@@ -5714,6 +5816,7 @@ function allocateEvent(history, spec) {
   return event;
 }
 var DEFAULT_COMPACTION_SYSTEM_PROMPT = "Produce one concise, factual continuation summary for this session. Preserve active goals, decisions, touched file paths and edits, command/Domios outcomes, and open items. Do not invent facts or call tools.";
+var STRICT_COMPACTION_SYSTEM_PROMPT = "Write the continuation summary of the conversation below now. Output only short plain bullet points under the headings Goals, Decisions, Files, Open tasks; at most 250 words. No preamble, no reasoning, no tool calls.";
 function buildCompactionSystemPrompt(compactInstructions) {
   const custom = compactInstructions?.trim();
   if (!custom) return DEFAULT_COMPACTION_SYSTEM_PROMPT;
@@ -5722,12 +5825,35 @@ function buildCompactionSystemPrompt(compactInstructions) {
 Domain-specific compaction instructions:
 ${custom}`;
 }
-function* runSummarizationRequest(endpoint, profile, key, priorSummary, groups, maxTokens, timeoutMs, contextWindow, compactInstructions) {
+var SummaryFailure = class extends CompactionError {
+  constructor(message, answered, reasoned = false) {
+    super(message);
+    this.answered = answered;
+    this.reasoned = reasoned;
+  }
+};
+function stripThinking(text) {
+  return text.replace(/<think>[\s\S]*?<\/think>/g, "").replace(/<think>[\s\S]*$/, "").trim();
+}
+function responseShape(body) {
+  try {
+    const data = JSON.parse(body);
+    const choice = data.choices?.[0];
+    const message = choice?.message ?? {};
+    const reasoning = [message.reasoning_content, message.reasoning].some((value) => typeof value === "string" && value.trim() !== "");
+    return { reasoning, finish: typeof choice?.finish_reason === "string" ? choice.finish_reason : null };
+  } catch {
+    return { reasoning: false, finish: null };
+  }
+}
+function* runSummarizationRequest(endpoint, profile, key, priorSummary, groups, maxTokens, timeoutMs, contextWindow, compactInstructions, strict) {
   const adapter = assertChatCapableEndpoint(endpoint, profile.model);
-  const systemPrompt = buildCompactionSystemPrompt(compactInstructions);
+  const systemPrompt = strict ? STRICT_COMPACTION_SYSTEM_PROMPT : buildCompactionSystemPrompt(compactInstructions);
   const effectiveMaxTokens = Math.max(1, Math.min(MAX_COMPACTION_OUTPUT_TOKENS, maxTokens));
-  const inputBudget = computeCompactionInputBudget(contextWindow, systemPrompt, effectiveMaxTokens);
+  const fullBudget = computeCompactionInputBudget(contextWindow, systemPrompt, effectiveMaxTokens);
+  const inputBudget = strict ? Math.max(64, Math.floor(fullBudget / 2)) : fullBudget;
   const userContent = formatTurnsForSummaryBounded(priorSummary, groups, inputBudget);
+  const noThinking = strict?.noThinking || profile.params?.enable_thinking !== void 0;
   const req = adapter.buildChatRequest({
     endpoint,
     model: profile.model,
@@ -5737,34 +5863,128 @@ function* runSummarizationRequest(endpoint, profile, key, priorSummary, groups, 
     maxTokens: effectiveMaxTokens,
     timeoutMs: Math.max(1, Math.min(MAX_COMPACTION_TIMEOUT_MS, timeoutMs)),
     stream: false,
-    params: { temperature: 0 },
+    params: { temperature: 0, ...noThinking ? { enable_thinking: false } : {} },
     key
   });
   let result;
   try {
     result = yield* ioThen(host.io.fetch(req), (reply) => reply);
   } catch (error) {
-    throw new CompactionError(`compaction request failed: ${String(error)}`);
+    throw new SummaryFailure(`compaction request failed: ${String(error)}`, false);
   }
   if (result.error || !result.status || result.status < 200 || result.status >= 300) {
-    throw new CompactionError(
-      result.error ? `compaction failed: ${result.error}` : `compaction failed with HTTP ${result.status ?? "unknown"}`
+    const retryable = !result.error && (result.status === 400 || result.status === 413 || result.status === 422);
+    throw new SummaryFailure(
+      result.error ? `compaction failed: ${result.error}` : `compaction failed with HTTP ${result.status ?? "unknown"}`,
+      retryable
     );
   }
+  const shape = responseShape(result.body || "");
   let parsed;
   try {
     parsed = adapter.parseChatResponse(result.body || "");
   } catch (error) {
-    throw new CompactionError(`compaction response invalid: ${String(error)}`);
+    throw new SummaryFailure(`compaction response invalid: ${String(error)}`, true, shape.reasoning);
   }
   if (parsed.turn.toolCalls?.length) {
-    throw new CompactionError("compaction response unexpectedly emitted tool calls");
+    throw new SummaryFailure("compaction response unexpectedly emitted tool calls", true, shape.reasoning);
   }
-  const summary = parsed.turn.content.trim().slice(0, MAX_SUMMARY_CHARS);
+  const raw = parsed.turn.content ?? "";
+  const reasoned = shape.reasoning || raw.includes("<think>");
+  const summary = stripThinking(raw).slice(0, MAX_SUMMARY_CHARS);
   if (!summary) {
-    throw new CompactionError("compaction response returned an empty summary");
+    const why = reasoned ? `only reasoning${shape.finish === "length" ? " before the output limit" : ""}` : shape.finish === "length" ? "nothing before the output limit" : "an empty summary";
+    throw new SummaryFailure(`compaction response returned ${why}`, true, reasoned);
   }
   return { summary, tokens: parsed.tokens, usage: parsed.usage };
+}
+var EXTRACT_TEXT_CHARS = 280;
+var EXTRACT_ITEMS = 8;
+var EXTRACT_FILES = 40;
+var EXTRACT_PRIOR_CHARS = 4e3;
+var EXTRACT_MAX_CHARS = 8e3;
+var PATH_ARG_KEYS = ["path", "file_path", "filePath", "file", "target", "cwd"];
+function oneLine(text, chars) {
+  return truncateMiddle(text.replace(/\s+/g, " ").trim(), chars);
+}
+function extractiveSummary(priorSummary, groups, maxTokens = MAX_COMPACTION_OUTPUT_TOKENS) {
+  const turns = groups.flatMap((group) => group.turns);
+  const asks = turns.filter((turn) => turn.role === "user" && !turn.synthetic && turn.content.trim());
+  const answers = turns.filter((turn) => turn.role === "assistant" && turn.content.trim());
+  const files = /* @__PURE__ */ new Map();
+  const commands = [];
+  const failures = [];
+  const names = /* @__PURE__ */ new Map();
+  for (const turn of turns) {
+    for (const call of turn.toolCalls ?? []) {
+      names.set(call.id, call.name);
+      let args;
+      try {
+        args = JSON.parse(call.arguments);
+      } catch {
+        continue;
+      }
+      if (!args || typeof args !== "object") continue;
+      const record = args;
+      for (const key of PATH_ARG_KEYS) {
+        const value = record[key];
+        if (typeof value === "string" && value.trim() && value.length <= 400) {
+          if (!files.has(value)) files.set(value, /* @__PURE__ */ new Set());
+          files.get(value).add(call.name);
+        }
+      }
+      for (const key of ["command", "cmd"]) {
+        const value = record[key];
+        if (typeof value === "string" && value.trim()) commands.push(oneLine(value, 160));
+      }
+    }
+    if (turn.role === "tool" && turn.toolCallId && /^\s*\{\s*"error"/.test(turn.content)) {
+      failures.push(`${names.get(turn.toolCallId) ?? "tool"}: ${oneLine(turn.content, 160)}`);
+    }
+  }
+  const parts = [`Extractive summary of ${turns.length} earlier turns (the model returned no summary).`];
+  if (priorSummary?.trim()) parts.push(`Earlier summary:
+${truncateMiddle(priorSummary.trim(), EXTRACT_PRIOR_CHARS)}`);
+  if (asks.length) {
+    const picked = asks.length > EXTRACT_ITEMS ? [asks[0], ...asks.slice(-(EXTRACT_ITEMS - 1))] : asks;
+    parts.push(`Goals and requests:
+${picked.map((turn) => `- ${oneLine(turn.content, EXTRACT_TEXT_CHARS)}`).join("\n")}`);
+  }
+  if (answers.length) {
+    parts.push(`Decisions and findings:
+${answers.slice(-EXTRACT_ITEMS).map((turn) => `- ${oneLine(turn.content, EXTRACT_TEXT_CHARS)}`).join("\n")}`);
+  }
+  if (files.size) {
+    const listed = [...files].slice(-EXTRACT_FILES).map(([path, tools]) => `- ${path} (${[...tools].join(", ")})`);
+    parts.push(`Files touched:
+${listed.join("\n")}`);
+  }
+  if (commands.length) parts.push(`Commands run:
+${commands.slice(-EXTRACT_ITEMS).map((command) => `- ${command}`).join("\n")}`);
+  if (failures.length) parts.push(`Failed tool calls:
+${failures.slice(-EXTRACT_ITEMS).map((line2) => `- ${line2}`).join("\n")}`);
+  const last = asks[asks.length - 1];
+  if (last) parts.push(`Open task (latest request in this span): ${oneLine(last.content, EXTRACT_TEXT_CHARS * 2)}`);
+  return clampToTokenBudget(truncateMiddle(parts.join("\n\n"), Math.min(MAX_SUMMARY_CHARS, EXTRACT_MAX_CHARS)), maxTokens);
+}
+function* summarizeWithFallback(...args) {
+  let first;
+  try {
+    return yield* runSummarizationRequest(...args);
+  } catch (error) {
+    if (!(error instanceof SummaryFailure)) throw error;
+    first = error;
+  }
+  if (!first.answered) throw first;
+  const strictArgs = [...args];
+  strictArgs[9] = { noThinking: first.reasoned };
+  try {
+    return yield* runSummarizationRequest(...strictArgs);
+  } catch (error) {
+    if (!(error instanceof SummaryFailure)) throw error;
+    const reason = error.answered ? error.message : first.message;
+    return { summary: extractiveSummary(args[3], args[4]), tokens: 0, failure: reason };
+  }
 }
 function elideToolOutput(turn) {
   if (turn.role !== "tool") return { turn, elided: false };
@@ -5915,9 +6135,22 @@ function* applyDeterministicFallbackTrimming(params) {
       postFull = estimateFullPromptTokens(promptText, buildWireTurns(candidateTurns, resolved, baseCompaction), tools);
     }
   }
+  const summaryTokens = Math.max(
+    64,
+    Math.min(MAX_COMPACTION_OUTPUT_TOKENS, (targetTokens ?? MAX_COMPACTION_OUTPUT_TOKENS) - postFull.total)
+  );
+  const droppedSummary = droppedCount > 0 ? extractiveSummary(baseCompaction.summary, elidedOlderGroups.slice(0, dropEnd), summaryTokens) : void 0;
+  const nextCompaction = {
+    ...baseCompaction,
+    ...droppedSummary !== void 0 ? {
+      summary: droppedSummary,
+      compactedTurnCount: (baseCompaction.compactedTurnCount ?? 0) + droppedCount,
+      compactedAt: now
+    } : {}
+  };
   let truncatedTailTools = 0;
   if (usableWindow !== null) {
-    const tailTrim = truncateOversizedTailTools(candidateTurns, resolved, baseCompaction, promptText, tools, usableWindow);
+    const tailTrim = truncateOversizedTailTools(candidateTurns, resolved, nextCompaction, promptText, tools, usableWindow);
     candidateTurns = tailTrim.turns;
     postFull = tailTrim.postFull;
     truncatedTailTools = tailTrim.truncatedCount;
@@ -5927,13 +6160,6 @@ function* applyDeterministicFallbackTrimming(params) {
       );
     }
   }
-  const nextCompaction = {
-    ...baseCompaction,
-    ...droppedCount > 0 ? {
-      evictedTurnCount: (history.compaction?.evictedTurnCount ?? 0) + droppedCount,
-      evictedAt: now
-    } : {}
-  };
   const nextWireTurns = buildWireTurns(candidateTurns, resolved, nextCompaction);
   const finalFull = estimateFullPromptTokens(promptText, nextWireTurns, tools);
   const keptElidedCount = newlyElidedPerGroup.slice(dropEnd).reduce((sum, n) => sum + n, 0);
@@ -5942,7 +6168,7 @@ function* applyDeterministicFallbackTrimming(params) {
     actions.push(`elided ${keptElidedCount} older tool ${keptElidedCount === 1 ? "output" : "outputs"}`);
   }
   if (droppedCount > 0) {
-    actions.push(`dropped ${droppedCount} older ${droppedCount === 1 ? "turn" : "turns"}`);
+    actions.push(`folded ${droppedCount} older ${droppedCount === 1 ? "turn" : "turns"} into an extractive summary`);
   }
   if (truncatedTailTools > 0) {
     actions.push(
@@ -6017,7 +6243,7 @@ function* runCompactModeStep(params) {
     let summarized = null;
     let compactionFailureReason = null;
     try {
-      summarized = yield* runSummarizationRequest(
+      summarized = yield* summarizeWithFallback(
         endpoint,
         history.profile,
         key,
@@ -6068,7 +6294,7 @@ function* runCompactModeStep(params) {
     const updatedUsage = [...history.usage ?? []];
     if (summarized.usage) {
       updatedUsage.push({
-        response_id: `${history.run}:${round}:compact`,
+        response_id: `${history.run}:${round}:compact:${(history.compaction?.epoch ?? 0) + 1}`,
         timestamp: Math.floor(host.unixNowMs() / 1e3),
         model: history.profile.model,
         tokens: summarized.usage
@@ -6160,6 +6386,14 @@ function* runCompactModeStep(params) {
       systemSubtype: "compact_summary"
     });
     const committedEvents = [dividerEvent, summaryEvent];
+    if (summarized.failure) {
+      committedEvents.push(
+        allocateEvent(nextHistory, {
+          content: `The model returned no usable compaction summary (${summarized.failure}), even on a stricter retry; ${compactedCount} older turns were compacted into an extractive summary (goals, decisions, files, open tasks).`,
+          systemSubtype: "warning"
+        })
+      );
+    }
     if (shortenedTailTools > 0) {
       committedEvents.push(
         allocateEvent(nextHistory, {
@@ -6778,9 +7012,9 @@ function* finalizeToolOutcome(state, call, value, opts) {
   const bounded = call.name === "shell" && opts.process && !opts.domios ? yield* boundShellResult(state.history.profile, state.rounds, call.id, value) : value;
   const raw = JSON.stringify(bounded).slice(0, TOOL_RESULT_CHARS);
   const confirmedNative = opts.domios && nativeOutcome(call.name, value) === "confirmed";
-  const unconfirmed = isEffectful(call.name, state.history.profile) && (opts.effectUnconfirmed || opts.process && (opts.domios ? !confirmedNative : outcome.code !== 0 || Boolean(outcome.error)));
-  complete(state.history, call.id, raw, unconfirmed);
-  const rowMeta = opts.onRow ? opts.onRow(raw, unconfirmed) : void 0;
+  const unconfirmed2 = isEffectful(call.name, state.history.profile) && (opts.effectUnconfirmed || opts.process && (opts.domios ? !confirmedNative : outcome.code !== 0 || Boolean(outcome.error)));
+  complete(state.history, call.id, raw, unconfirmed2);
+  const rowMeta = opts.onRow ? opts.onRow(raw, unconfirmed2) : void 0;
   state.history.turns.push({
     role: "tool",
     toolCallId: call.id,
@@ -6788,7 +7022,7 @@ function* finalizeToolOutcome(state, call, value, opts) {
     ...rowMeta ? { sourceId: rowMeta.id, rowSeq: rowMeta.seq } : {}
   });
   yield* save(state.history);
-  return { raw, confirmedNative, unconfirmed };
+  return { raw, confirmedNative, unconfirmed: unconfirmed2 };
 }
 function recoverLoopHistory(history) {
   recover(history);
@@ -7393,6 +7627,7 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
     s.tokens = saved.tokens;
     s.deadline = saved.deadline;
   }
+  loaded?.adopt();
   yield* save(history);
   sessions.set(id, s);
   return id;
@@ -7623,10 +7858,10 @@ function* recordResult(s, call, value, domios = false, effectUnconfirmed = false
     domios,
     effectUnconfirmed,
     process,
-    onRow: (raw, unconfirmed) => {
+    onRow: (raw, unconfirmed2) => {
       const displayResult = call.name === "shell" ? formatShellDisplayResult(value, raw) : raw;
       const actuallyInterrupted = Boolean(
-        effectUnconfirmed || domios && unconfirmed || process && typeof observed.code !== "number"
+        effectUnconfirmed || domios && unconfirmed2 || process && typeof observed.code !== "number"
       );
       const isError = Boolean(observed.error || actuallyInterrupted || typeof observed.code === "number" && observed.code !== 0);
       const finalStatus = actuallyInterrupted ? "unknown" : isError ? "failed" : "completed";
