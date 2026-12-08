@@ -26,6 +26,7 @@ export function buildPreparedRequest(
   key: string | null,
   prepared: ContextPreparedPrompt,
   stream = false,
+  sessionId?: string,
 ): {
   method: string;
   body: string;
@@ -54,6 +55,7 @@ export function buildPreparedRequest(
     stream,
     params: profile.params,
     key,
+    ...(sessionId ? { sessionId } : {}),
   });
 }
 

@@ -24,7 +24,7 @@ __export(plugin_exports, {
 });
 module.exports = __toCommonJS(plugin_exports);
 
-// ../codeterm/codeterm/packages/plugin-sdk/src/ioPrograms.ts
+// ../../codeterm/codeterm/packages/plugin-sdk/src/ioPrograms.ts
 function* ioValue(request2) {
   return yield request2;
 }
@@ -1363,7 +1363,10 @@ function finishToolCalls(parts, scope) {
   });
 }
 function openAiMessage(t) {
-  if (t.role === "tool") return { role: "tool", tool_call_id: t.toolCallId, content: t.content };
+  if (t.role === "tool") {
+    return { role: "tool", tool_call_id: t.toolCallId, content: t.meter ? `${t.content}
+${t.meter}` : t.content };
+  }
   if (t.role === "assistant" && t.toolCalls && t.toolCalls.length) {
     return {
       role: "assistant",
@@ -1418,7 +1421,7 @@ function partialJsonObject(text) {
 function usageTokens(value) {
   if (!value || typeof value !== "object") return;
   const usage = value;
-  const valid = (count) => typeof count === "number" && Number.isSafeInteger(count) && count >= 0;
+  const valid = (count2) => typeof count2 === "number" && Number.isSafeInteger(count2) && count2 >= 0;
   if (!valid(usage.prompt_tokens) || !valid(usage.completion_tokens)) return;
   const cached = usage.prompt_tokens_details?.cached_tokens;
   if (cached !== void 0 && (!valid(cached) || cached > usage.prompt_tokens)) return;
@@ -1649,7 +1652,10 @@ var openaiChatAdapter = {
         { role: "system", content: input.systemPrompt },
         ...pairToolCalls(input.turns).map(openAiMessage)
       ],
-      ...input.tools.length ? { tools: input.tools, tool_choice: "auto" } : {}
+      ...input.tools.length ? { tools: input.tools, tool_choice: "auto" } : {},
+      // Opt-in only: OpenAI routes requests sharing a key to the same prompt-cache worker, while strict
+      // OpenAI-compatible servers (some gateways, older llama-server builds) reject fields they do not know.
+      ...input.endpoint.promptCacheKey === true && input.sessionId ? { prompt_cache_key: input.sessionId } : {}
     };
     return {
       ...base,
@@ -2193,8 +2199,15 @@ function settings() {
     if (typeof endpoint.baseUrl !== "string" || !Array.isArray(endpoint.models)) {
       throw new Error("unknown or invalid endpoint");
     }
+    if (endpoint.promptCacheKey !== void 0 && typeof endpoint.promptCacheKey !== "boolean") {
+      throw new Error("invalid endpoint promptCacheKey");
+    }
     resolveProviderAdapter(endpoint);
     for (const entry of endpoint.models) normalizeModelDeclaration(entry, endpoint);
+  }
+  if (value.statusLine !== void 0 && typeof value.statusLine !== "boolean") throw new Error("invalid statusLine");
+  for (const item of value.profiles) {
+    if (item.statusLine !== void 0 && typeof item.statusLine !== "boolean") throw new Error("invalid profile statusLine");
   }
   return value;
 }
@@ -2309,7 +2322,8 @@ function resolve(idOrOptions, model, customPrompt, hostContext, promptMode) {
       ownTab: void 0,
       hostContext: void 0,
       identity: validatedIdentity,
-      decisionOnly: void 0
+      decisionOnly: void 0,
+      ...(working.statusLine ?? s.statusLine) === false ? { statusLine: false } : {}
     },
     {
       ...opts.customPrompt === void 0 ? {} : { customPrompt: opts.customPrompt },
@@ -3551,6 +3565,7 @@ function estimateTextTokens(text) {
 }
 function estimateTurnTokens(turn) {
   let tokens = 6 + estimateTextTokens(turn.content);
+  if (turn.meter) tokens += estimateTextTokens(turn.meter) + 1;
   if (turn.toolCallId) tokens += estimateTextTokens(turn.toolCallId);
   for (const call of turn.toolCalls ?? []) {
     tokens += 8 + estimateTextTokens(call.id) + estimateTextTokens(call.name) + estimateTextTokens(call.arguments);
@@ -4034,7 +4049,7 @@ ${resolved.pinnedState}` }) : 0);
 function* endpointKey(endpoint) {
   return yield* resolveEndpointKey(endpoint);
 }
-function buildPreparedRequest(endpoint, profile, key, prepared, stream = false) {
+function buildPreparedRequest(endpoint, profile, key, prepared, stream = false, sessionId) {
   const adapter = assertChatCapableEndpoint(endpoint, profile.model);
   assertModelChatCapable(endpoint, profile.model);
   host.log(
@@ -4052,7 +4067,8 @@ function buildPreparedRequest(endpoint, profile, key, prepared, stream = false) 
     timeoutMs: profile.budgets.deadlineMs,
     stream,
     params: profile.params,
-    key
+    key,
+    ...sessionId ? { sessionId } : {}
   });
 }
 function* request(endpoint, profile, turns, key, remainingTokens, enableTools = true, stream = false) {
@@ -4634,10 +4650,136 @@ function* execute(profile, name, raw, deadline) {
   throw new Error(`unknown tool: ${name}`);
 }
 
+// rotterdom/src/meter.ts
+var TOOL_RESULT_CHARS = 32768;
+var count = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
+function formatStatusLine(parts) {
+  const out = [`[rotterdom] turn ${Math.max(0, Math.floor(parts.turn))}`];
+  if (count(parts.contextTokens) && parts.contextTokens > 0) {
+    const used = Math.round(parts.contextTokens);
+    const window = count(parts.windowTokens) && parts.windowTokens > 0 ? Math.round(parts.windowTokens) : void 0;
+    out.push(
+      window !== void 0 ? `context ${used} / ${window} tokens (${Math.round(used * 100 / window)}%)` : `context ${used} tokens`
+    );
+  }
+  if (count(parts.cachedTokens) && count(parts.promptTokens) && parts.promptTokens > 0) {
+    const percent = Math.round(Math.min(parts.cachedTokens, parts.promptTokens) * 100 / parts.promptTokens);
+    if (percent > 0) out.push(`cached ${percent}%`);
+  }
+  if (count(parts.elapsedMs)) out.push(`elapsed ${(parts.elapsedMs / 1e3).toFixed(1)}s`);
+  return out.join(" | ");
+}
+function statusLineParts(turn, usage, windowTokens, elapsedMs) {
+  return {
+    turn,
+    ...usage ? { contextTokens: usage.input + usage.output, cachedTokens: usage.input - usage.uncached_input, promptTokens: usage.input } : {},
+    windowTokens,
+    ...elapsedMs !== void 0 ? { elapsedMs } : {}
+  };
+}
+function truncateMiddle(text, budget) {
+  if (text.length <= budget) return text;
+  const keep = Math.max(0, Math.floor(budget));
+  const head = Math.floor(keep / 2);
+  const tail = keep - head;
+  const omitted = text.slice(head, text.length - tail);
+  let lines = 0;
+  for (let i = 0; i < omitted.length; i++) if (omitted.charCodeAt(i) === 10) lines++;
+  return `${text.slice(0, head)}
+\u2026[${omitted.length} chars, ${lines} lines omitted]\u2026
+${tail ? text.slice(-tail) : ""}`;
+}
+var utf8Length = (text) => unescape(encodeURIComponent(text)).length;
+function isShellValue(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const v = value;
+  return typeof v.stdout === "string" || typeof v.stderr === "string";
+}
+function splitBudget(out, err, budget) {
+  if (out + err <= budget) return [out, err];
+  if (err <= Math.floor(budget / 3)) return [budget - err, err];
+  if (out <= Math.floor(budget * 2 / 3)) return [out, budget - out];
+  const outBudget = Math.floor(budget * 2 / 3);
+  return [outBudget, budget - outBudget];
+}
+function shrinkShellValue(value, note, limit = TOOL_RESULT_CHARS) {
+  const stdout = typeof value.stdout === "string" ? value.stdout : "";
+  const stderr = typeof value.stderr === "string" ? value.stderr : "";
+  let budget = Math.max(0, limit - 1024 - note.length);
+  let candidate = value;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const [outBudget, errBudget] = splitBudget(stdout.length, stderr.length, budget);
+    candidate = {
+      ...value,
+      ...typeof value.stdout === "string" ? { stdout: truncateMiddle(stdout, outBudget) } : {},
+      ...typeof value.stderr === "string" ? { stderr: truncateMiddle(stderr, errBudget) } : {},
+      note
+    };
+    const size = JSON.stringify(candidate).length;
+    if (size <= limit) return candidate;
+    budget = Math.max(0, Math.floor(budget * limit * 0.9 / size));
+  }
+  return candidate;
+}
+function spillText(value, maxBytes = MAX_FILE) {
+  const stdout = typeof value.stdout === "string" ? value.stdout : "";
+  const stderr = typeof value.stderr === "string" ? value.stderr : "";
+  const full = stderr ? `${stdout}${stdout && !stdout.endsWith("\n") ? "\n" : ""}--- stderr ---
+${stderr}` : stdout;
+  let text = full;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const bytes = utf8Length(text);
+    if (bytes <= maxBytes) break;
+    text = truncateMiddle(text, Math.max(0, Math.floor(text.length * maxBytes * 0.95 / bytes) - 64));
+  }
+  return { text, truncated: text !== full };
+}
+function safeName(text) {
+  return text.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 120) || "call";
+}
+function* boundShellResult(profile, turn, callId, value, limit = TOOL_RESULT_CHARS) {
+  if (!isShellValue(value)) return value;
+  if (JSON.stringify(value).length <= limit) return value;
+  const rel = `outputs/turn-${Math.max(0, Math.floor(turn))}-${safeName(callId)}.txt`;
+  let note = "[full output not saved: agent pad unavailable]";
+  if (ownPadDir(profile)) {
+    try {
+      const spill = spillText(value);
+      const path = yield* confinedPath(profile, `pad:${rel}`, true);
+      if (!(yield* host.io.fs.writeFileAtomic(path, spill.text))) throw new Error("write failed");
+      note = `[full output${spill.truncated ? " (middle-truncated to fit the read limit)" : ""} saved to pad:${rel}; use read_file with offset/limit to inspect]`;
+    } catch {
+      note = "[full output not saved: agent pad write failed]";
+    }
+  }
+  return shrinkShellValue(value, note, limit);
+}
+
 // rotterdom/src/loop.ts
 var COMPLETED_USAGE_LIMIT = 1024;
+function attachStatusLine(state, completedRound) {
+  const history = state.history;
+  if (history.profile.statusLine === false) return;
+  const last = history.turns[history.turns.length - 1];
+  if (!last || last.role !== "tool" || last.meter !== void 0) return;
+  const lastUsage = history.usage?.[history.usage.length - 1];
+  const usage = lastUsage && lastUsage.response_id === `${history.run}:${completedRound}` ? lastUsage.tokens : void 0;
+  let windowTokens = null;
+  try {
+    windowTokens = resolveContextSettings(history.profile, state.endpoint, state.contextWindow).contextWindow;
+  } catch {
+    windowTokens = null;
+  }
+  const startedAt = state.deadline - history.profile.budgets.deadlineMs;
+  const elapsed = host.unixNowMs() - startedAt;
+  const meter = formatStatusLine(
+    statusLineParts(completedRound, usage, windowTokens, Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : void 0)
+  );
+  history.turns[history.turns.length - 1] = { ...last, meter };
+}
 function* prepareModelRequest(state, stream) {
   if (host.unixNowMs() >= state.deadline) throw new Error("deadline budget exhausted");
+  const completedRound = state.rounds;
   if (!state.unlimitedBudgets) {
     if (++state.rounds > state.history.profile.budgets.turns) throw new Error("turn budget exhausted");
     if (state.history.profile.budgets.tokens - state.tokens <= 0) throw new Error("token budget exhausted");
@@ -4646,6 +4788,7 @@ function* prepareModelRequest(state, stream) {
   }
   assertChatCapableEndpoint(state.endpoint, state.history.profile.model);
   assertModelChatCapable(state.endpoint, state.history.profile.model);
+  attachStatusLine(state, completedRound);
   const key = yield* endpointKey(state.endpoint);
   const prepared = yield* prepareContextForRequest({
     history: state.history,
@@ -4669,7 +4812,7 @@ function* prepareModelRequest(state, stream) {
   if (!state.unlimitedBudgets && state.history.profile.budgets.tokens - state.tokens <= 0) {
     throw new Error("token budget exhausted");
   }
-  const opts = buildPreparedRequest(state.endpoint, state.history.profile, key, prepared, stream);
+  const opts = buildPreparedRequest(state.endpoint, state.history.profile, key, prepared, stream, state.history.id);
   opts.timeoutMs = Math.max(1, Math.min(opts.timeoutMs, state.deadline - host.unixNowMs()));
   const scope = toolCallScope(state.history.id, state.history.run, state.rounds);
   return { opts, scope };
@@ -4736,7 +4879,8 @@ function* finalizeToolOutcome(state, call, value, opts) {
     "debug",
     `[rotterdom.executor] result=${outcome.error || typeof outcome.code === "number" && outcome.code !== 0 ? "failed" : "returned"}`
   );
-  const raw = JSON.stringify(value).slice(0, 32768);
+  const bounded = call.name === "shell" && opts.process && !opts.domios ? yield* boundShellResult(state.history.profile, state.rounds, call.id, value) : value;
+  const raw = JSON.stringify(bounded).slice(0, TOOL_RESULT_CHARS);
   const confirmedNative = opts.domios && nativeOutcome(call.name, value) === "confirmed";
   const unconfirmed = isEffectful(call.name, state.history.profile) && (opts.effectUnconfirmed || opts.process && (opts.domios ? !confirmedNative : outcome.code !== 0 || Boolean(outcome.error)));
   complete(state.history, call.id, raw, unconfirmed);
@@ -6325,6 +6469,10 @@ var plugin_default = defineProviderIo({
       planLimitedWindow,
       finishToolCalls,
       toolCallScope,
+      formatStatusLine,
+      truncateMiddle,
+      shrinkShellValue,
+      spillText,
       composedPrompt,
       TOOL_SPECS,
       predefinedProfiles,

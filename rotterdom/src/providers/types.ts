@@ -39,6 +39,8 @@ export interface ProviderEndpoint {
   displayName?: string;
   decisionPath?: string;
   discoverModels?: boolean;
+  /** Send the session id as `prompt_cache_key` (OpenAI-style cache affinity). Off unless set: some servers reject unknown fields. */
+  promptCacheKey?: boolean;
 }
 
 export interface ModelSpec {
@@ -80,6 +82,8 @@ export interface ChatRequestInput {
   stream: boolean;
   params?: ChatRequestParams;
   key: string | null;
+  /** The chat session this request continues; sent as `prompt_cache_key` only when the endpoint opts in. */
+  sessionId?: string;
 }
 
 export interface ProviderHttpRequest {

@@ -29,6 +29,8 @@ export interface Settings {
   decision?: { profile?: string; endpoint?: string; model?: string; deadlineMs?: number; tokens?: number };
   root?: string;
   model?: string;
+  /** Default for profiles that do not set `statusLine`; the per-turn harness status line is on unless false. */
+  statusLine?: boolean;
 }
 
 export interface ResolveOptions {
@@ -73,8 +75,15 @@ export function settings(): Settings {
     if (typeof endpoint.baseUrl !== "string" || !Array.isArray(endpoint.models)) {
       throw new Error("unknown or invalid endpoint");
     }
+    if (endpoint.promptCacheKey !== undefined && typeof endpoint.promptCacheKey !== "boolean") {
+      throw new Error("invalid endpoint promptCacheKey");
+    }
     resolveProviderAdapter(endpoint);
     for (const entry of endpoint.models) normalizeModelDeclaration(entry, endpoint);
+  }
+  if (value.statusLine !== undefined && typeof value.statusLine !== "boolean") throw new Error("invalid statusLine");
+  for (const item of value.profiles as Profile[]) {
+    if (item.statusLine !== undefined && typeof item.statusLine !== "boolean") throw new Error("invalid profile statusLine");
   }
   return value;
 }
@@ -223,6 +232,7 @@ export function resolve(
       hostContext: undefined,
       identity: validatedIdentity,
       decisionOnly: undefined,
+      ...((working.statusLine ?? s.statusLine) === false ? { statusLine: false } : {}),
     },
     {
       ...(opts.customPrompt === undefined ? {} : { customPrompt: opts.customPrompt }),

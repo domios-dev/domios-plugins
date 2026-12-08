@@ -29,6 +29,7 @@ import {
   resolveContextWindow,
 } from "./context";
 import { finishToolCalls, toolCallScope } from "./toolwire";
+import { formatStatusLine, shrinkShellValue, spillText, truncateMiddle } from "./meter";
 import { predefinedProfiles } from "./profiles";
 import { composedPrompt } from "./prompt";
 import { BUILTIN_TOOL_NAMES, BUILTIN_WRITER_NAMES, TOOL_SPECS, openAiTools } from "./toolspec";
@@ -248,6 +249,10 @@ export default defineProviderIo({
       planLimitedWindow,
       finishToolCalls,
       toolCallScope,
+      formatStatusLine,
+      truncateMiddle,
+      shrinkShellValue,
+      spillText,
       composedPrompt,
       TOOL_SPECS,
       predefinedProfiles,

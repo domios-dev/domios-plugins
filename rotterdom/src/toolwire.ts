@@ -54,7 +54,9 @@ export function finishToolCalls(parts: ToolPart[], scope?: string): NativeToolCa
 }
 
 export function openAiMessage(t: ChatTurn): Json {
-  if (t.role === "tool") return { role: "tool", tool_call_id: t.toolCallId, content: t.content };
+  if (t.role === "tool") {
+    return { role: "tool", tool_call_id: t.toolCallId, content: t.meter ? `${t.content}\n${t.meter}` : t.content };
+  }
   if (t.role === "assistant" && t.toolCalls && t.toolCalls.length) {
     return {
       role: "assistant",

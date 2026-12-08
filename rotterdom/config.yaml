@@ -2,6 +2,9 @@
 root: ''
 model: ''
 defaultProfile: coding
+# After each tool round the model sees one line: turn, context used / window, cached %, elapsed.
+# Set false here (or statusLine: false on a profile) to turn it off.
+# statusLine: true
 endpoints:
   - id: local
     kind: openai_chat
@@ -9,6 +12,8 @@ endpoints:
     # Entries may be shorthand model ids or structured declarations:
     # - { id: my-model, displayName: My Model, contextWindow: 32768, capabilities: { toolCalls: true, streaming: true, reasoning: false } }
     models: []
+    # promptCacheKey: true   # send the session id as prompt_cache_key (OpenAI cache affinity); off by default
+    #                        # because strict OpenAI-compatible servers may reject unknown request fields
   # Optional built-in decision-only endpoint (TypeSafe Jev / System One wire protocol; never offers tools or chat):
   # - id: typesafe-jev
   #   kind: decision_only
