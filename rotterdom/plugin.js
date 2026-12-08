@@ -1730,6 +1730,11 @@ var commitObservers = /* @__PURE__ */ new Map();
 var generation = 0;
 var SAVE_WAIT_STEPS = 4096;
 var CHECKPOINTS_KEPT = 4;
+var LOCATE_GAP_PROBES = 8;
+function observeCommits(id, observer) {
+  if (observer) commitObservers.set(id, observer);
+  else commitObservers.delete(id);
+}
 function bumpWrites(id) {
   writeCounts.set(id, (writeCounts.get(id) ?? 0) + 1);
 }
@@ -2481,18 +2486,29 @@ function* locateLog(id, base) {
   const gen = header.gen;
   const headers = /* @__PURE__ */ new Map([[0, header]]);
   let lo = 0;
-  let step = 1;
-  while (yield* probeHeader(base, id, gen, lo + step, headers)) {
-    lo += step;
-    step *= 2;
+  for (; ; ) {
+    let step = 1;
+    while (yield* probeHeader(base, id, gen, lo + step, headers)) {
+      lo += step;
+      step *= 2;
+    }
+    let hi = lo + step;
+    while (hi - lo > 1) {
+      const mid = lo + hi >> 1;
+      if (yield* probeHeader(base, id, gen, mid, headers)) lo = mid;
+      else hi = mid;
+    }
+    let next = -1;
+    for (let seg = lo + 2; seg <= lo + LOCATE_GAP_PROBES; seg++) {
+      if (yield* probeHeader(base, id, gen, seg, headers)) {
+        next = seg;
+        break;
+      }
+    }
+    if (next < 0) return { gen, last: lo, headers };
+    logWarning(`segment ${lo + 1} of session ${id} is missing or unreadable; continuing from segment ${next}`);
+    lo = next;
   }
-  let hi = lo + step;
-  while (hi - lo > 1) {
-    const mid = lo + hi >> 1;
-    if (yield* probeHeader(base, id, gen, mid, headers)) lo = mid;
-    else hi = mid;
-  }
-  return { gen, last: lo, headers };
 }
 function* segmentOfTx(base, id, loc, tx, hi) {
   let lo = 0;
@@ -2833,22 +2849,30 @@ function decodeLog(id, raws) {
   r.h.turns = turns;
   return { history: validated(id, r.h), transcript: all.map((tx) => r.turns.get(tx)) };
 }
-function* readTranscriptPage(id, beforeTx, maxRows) {
+function* readTranscriptPage(id, beforeTx, maxRows, gen) {
   const cursor = cursors.get(id);
   if (!cursor) throw new Error("session is not open");
-  if (!isOrdinal(beforeTx) || beforeTx === 0) return { records: [], cursor: null };
+  if (gen !== void 0 && (gen !== cursor.gen || !isOrdinal(beforeTx) || beforeTx > cursor.state.nextTx)) {
+    throw new Error("invalid cursor");
+  }
+  if (!isOrdinal(beforeTx) || beforeTx === 0) return { records: [], cursor: null, gen: cursor.gen };
   const loc = { gen: cursor.gen, last: cursor.seg, headers: cursor.headers };
   let seg = yield* segmentOfTx(cursor.base, id, loc, beforeTx - 1, cursor.seg);
   const collected = [];
   let rows = 0;
   let full = false;
+  let retry = null;
   while (seg !== null && seg >= 0 && !full) {
     let records;
     if (cursor.page?.seg === seg) records = cursor.page.records;
     else {
       const parsed = yield* readSegment(cursor.base, id, cursor.gen, seg);
+      if (!parsed) {
+        retry = collected.length ? recordTx(collected[collected.length - 1]) : beforeTx;
+        break;
+      }
       const r = newReplay(id);
-      if (parsed) replaySegment(r, parsed, { state: false, rows: true });
+      replaySegment(r, parsed, { state: false, rows: true });
       records = r.records.sort((a, b) => recordTx(a) - recordTx(b));
       if (seg !== cursor.seg) cursor.page = { seg, records };
     }
@@ -2866,8 +2890,9 @@ function* readTranscriptPage(id, beforeTx, maxRows) {
     seg--;
   }
   collected.reverse();
+  if (retry !== null) return { records: collected, cursor: retry, gen: cursor.gen };
   const oldest = collected.length ? recordTx(collected[0]) : 0;
-  return { records: collected, cursor: oldest > 0 ? oldest : null };
+  return { records: collected, cursor: oldest > 0 ? oldest : null, gen: cursor.gen };
 }
 function validated(id, h) {
   if (h.id !== id || !Array.isArray(h.turns) || !h.ledger || typeof h.ledger !== "object" || Array.isArray(h.ledger) || !h.profile) {
@@ -3871,12 +3896,14 @@ ${t.meter}` : t.content };
   return { role: t.role, content: t.content };
 }
 function newPartialJsonScan() {
-  return { scanned: 0, inString: false, escaped: false, closers: [] };
+  return { scanned: 0, inString: false, escaped: false, closers: [], seps: [] };
 }
+var REPAIR_SEPARATORS = 9;
 function scanPartialJson(scan, text) {
-  if (text.length < scan.scanned) Object.assign(scan, newPartialJsonScan());
+  if (text.length < scan.scanned || !scan.seps) Object.assign(scan, newPartialJsonScan());
   let { inString, escaped } = scan;
   const closers = scan.closers;
+  const seps = scan.seps;
   for (let i = scan.scanned; i < text.length; i++) {
     const ch = text[i];
     if (inString) {
@@ -3886,10 +3913,15 @@ function scanPartialJson(scan, text) {
       continue;
     }
     if (ch === '"') inString = true;
-    else if (ch === "{") closers.push("}");
-    else if (ch === "[") closers.push("]");
+    else if (ch === "{") {
+      closers.push("}");
+      seps.push(i);
+    } else if (ch === "[") closers.push("]");
     else if (ch === "}" || ch === "]") closers.pop();
+    else if (ch === ",") seps.push(i);
+    if (seps.length > REPAIR_SEPARATORS * 2) seps.splice(0, seps.length - REPAIR_SEPARATORS);
   }
+  if (seps.length > REPAIR_SEPARATORS) seps.splice(0, seps.length - REPAIR_SEPARATORS);
   scan.scanned = text.length;
   scan.inString = inString;
   scan.escaped = escaped;
@@ -3903,7 +3935,9 @@ function partialJsonObject(text, scan) {
   } catch {
   }
   const state = scanPartialJson(scan ?? newPartialJsonScan(), text);
-  const cut = Math.max(0, text.length - PARTIAL_REPAIR_WINDOW);
+  const seps = state.seps;
+  const reach = seps.length < REPAIR_SEPARATORS ? 0 : seps[0];
+  const cut = Math.max(0, Math.min(text.length - PARTIAL_REPAIR_WINDOW, reach));
   const head = text.slice(0, cut);
   let end = text.slice(cut);
   if (state.inString) {
@@ -3916,7 +3950,7 @@ function partialJsonObject(text, scan) {
       return asObject(JSON.parse(head + end + close2));
     } catch {
     }
-    const trimmed = end.replace(/\s+$/, "").replace(/,$/, "").replace(/(?:,|\{)\s*"(?:[^"\\]|\\.)*"\s*:?$/, (match) => match.startsWith("{") ? "{" : "").replace(/:\s*$/, ": null");
+    const trimmed = end.trimEnd().replace(/,$/, "").replace(/(?:,|\{)\s*"(?:[^"\\]|\\.)*"\s*:?$/, (match) => match.startsWith("{") ? "{" : "").replace(/:\s*$/, ": null");
     if (trimmed === end) break;
     end = trimmed;
   }
@@ -7332,29 +7366,44 @@ function liveOutput(s, pending, polled, clear = false) {
   }
 }
 var MAX_IN_MEMORY_ROWS = 2e3;
-function rowSourceTx(s, id) {
-  const restored = s.restoredSources.get(id);
-  if (restored) {
-    s.restoredSources.delete(id);
-    return restored.tx;
+function noteCommitted(s, stamps) {
+  for (const [target, tx] of stamps) {
+    const entry = target;
+    if (entry.role === void 0) {
+      if (entry.id !== void 0) s.rowTx.set(entry.id, tx);
+      continue;
+    }
+    if (entry.sourceId !== void 0) s.rowTx.set(entry.sourceId, tx);
+    for (const call of entry.toolCalls ?? []) if (call.sourceId !== void 0) s.rowTx.set(call.sourceId, tx);
   }
-  for (const turn of s.history.turns) {
-    if (turn.sourceId === id || turn.toolCalls?.some((call) => call.sourceId === id)) return turn.tx;
-  }
-  return s.history.events?.find((event) => event.id === id)?.tx;
 }
 function trimRowsInMemory(s) {
   if (s.rows.length <= MAX_IN_MEMORY_ROWS) return;
   const drop = s.rows.length - MAX_IN_MEMORY_ROWS;
+  let dropped;
   for (let i = 0; i < drop; i++) {
-    const tx = rowSourceTx(s, s.rows[i].id);
-    if (tx !== void 0) s.pageFloor = Math.max(s.pageFloor ?? 0, tx + 1);
+    const tx = s.rowTx.get(s.rows[i].id);
+    s.rowTx.delete(s.rows[i].id);
+    if (tx !== void 0) dropped = Math.max(dropped ?? 0, tx);
   }
   s.rows.splice(0, drop);
   s.revisions.splice(0, drop);
   if (s.request?.row !== void 0) {
     s.request.row = s.request.row >= drop ? s.request.row - drop : void 0;
   }
+  if (s.request?.thinkingRow !== void 0) {
+    s.request.thinkingRow = s.request.thinkingRow >= drop ? s.request.thinkingRow - drop : void 0;
+  }
+  if (dropped === void 0) return;
+  let floor = dropped + 1;
+  for (const entry of s.rows) {
+    const tx = s.rowTx.get(entry.id);
+    if (tx !== void 0) {
+      floor = tx > dropped ? tx : dropped + 1;
+      break;
+    }
+  }
+  s.pageFloor = Math.max(s.pageFloor ?? 0, floor);
 }
 function addRow(s, type, content, extra = {}) {
   const seq = extra.seq ?? (s.history.nextRow ?? 0);
@@ -7431,7 +7480,7 @@ function emitRecordRows(records, maxSeqStart, emit) {
         seq,
         systemSubtype: event.systemSubtype,
         ...event.timelineMarker ? { timelineMarker: event.timelineMarker } : {}
-      }, record);
+      }, record, 0);
       continue;
     }
     const turn = record.turn;
@@ -7443,8 +7492,8 @@ function emitRecordRows(records, maxSeqStart, emit) {
       toolId: turn.toolCallId,
       ...turn.role === "tool" ? { toolResult: turn.content } : {},
       ...rowAttachments ? { attachments: rowAttachments } : {}
-    }, record);
-    for (const c of turn.toolCalls || []) {
+    }, record, 0);
+    (turn.toolCalls || []).forEach((c, i) => {
       let parsedInput;
       try {
         parsedInput = JSON.parse(c.arguments);
@@ -7460,54 +7509,73 @@ function emitRecordRows(records, maxSeqStart, emit) {
         toolInput: parsedInput,
         ...toolPresentation(c.name, parsedInput),
         replyId
-      }, record);
-    }
+      }, record, i + 1);
+    });
   }
   return maxSeq;
 }
+function stableRowId(sessionId, record, index, seq) {
+  const tx = (record.turn ?? record.event).tx;
+  return tx !== void 0 ? `${sessionId}-tx${tx}-${index}` : `${sessionId}-s${seq ?? 0}-${index}`;
+}
+function recordTimes(records) {
+  const times = /* @__PURE__ */ new Map();
+  let next = host.unixNowMs();
+  for (let i = records.length - 1; i >= 0; i--) {
+    const at = records[i].at;
+    if (at !== void 0 && at <= next) next = at;
+    times.set(records[i], new Date(next).toISOString());
+  }
+  return times;
+}
 function restoredRows(s, records) {
   const seen = /* @__PURE__ */ new Set();
-  const maxSeq = emitRecordRows(records, (s.history.nextRow ?? 0) - 1, (type, content, extra, record) => {
-    const id = extra.id ?? `${s.history.id}-${s.rows.length}`;
+  const times = recordTimes(records);
+  const maxSeq = emitRecordRows(records, (s.history.nextRow ?? 0) - 1, (type, content, extra, record, index) => {
+    const id = extra.id ?? stableRowId(s.history.id, record, index, extra.seq);
     if (seen.has(id)) return id;
     seen.add(id);
-    row(s, type, content, { ...extra, id });
-    s.restoredSources.set(id, record.turn ?? record.event);
+    row(s, type, content, { ...extra, id, timestamp: times.get(record) });
+    const source = record.turn ?? record.event;
+    if (source.tx !== void 0) s.rowTx.set(id, source.tx);
+    else if (record.turn) {
+      if (index === 0) record.turn.sourceId = id;
+      else record.turn.toolCalls[index - 1].sourceId = id;
+    }
     return id;
   });
-  s.pageFloorRef = records.length ? records[0].turn ?? records[0].event : void 0;
+  const oldest = records.length ? (records[0].turn ?? records[0].event).tx : void 0;
+  if (oldest !== void 0) s.pageFloor = oldest;
   s.history.nextRow = Math.max(s.history.nextRow ?? 0, maxSeq + 1);
 }
-function pageFloor(s) {
-  const restored = s.pageFloorRef?.tx;
-  if (restored === void 0) return s.pageFloor;
-  return s.pageFloor === void 0 ? restored : Math.max(restored, s.pageFloor);
-}
+var PAGE_CURSOR = /^([0-9]{1,15})\.([A-Za-z0-9-]{1,64})$/;
 function* historyPage(id, cursor, limit) {
   const s = session(id);
   const max = typeof limit === "number" && Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : 50;
   let before;
-  if (cursor === null || cursor === void 0) before = pageFloor(s);
+  let gen;
+  if (cursor === null || cursor === void 0) before = s.pageFloor;
   else {
-    if (typeof cursor !== "string" || !/^[0-9]{1,15}$/.test(cursor)) throw new Error("invalid cursor");
-    before = Number(cursor);
+    const parsed = typeof cursor === "string" ? PAGE_CURSOR.exec(cursor) : null;
+    if (!parsed) throw new Error("invalid cursor");
+    before = Number(parsed[1]);
+    gen = parsed[2];
   }
-  if (before === void 0 || before <= 0) return { messages: [], cursor: null };
-  const page = yield* readTranscriptPage(id, before, max);
+  if (before === void 0 || gen === void 0 && before <= 0) return { messages: [], cursor: null };
+  const page = yield* readTranscriptPage(id, before, max, gen);
   const messages = [];
   const seen = /* @__PURE__ */ new Set();
-  const timestamp = new Date(host.unixNowMs()).toISOString();
-  let ordinal = 0;
-  emitRecordRows(page.records, -1, (type, content, extra, record) => {
-    const { seq: _seq, ...rest } = extra;
-    const rowId = rest.id ?? `${s.history.id}-tx${(record.turn ?? record.event).tx ?? 0}-${ordinal++}`;
+  const times = recordTimes(page.records);
+  emitRecordRows(page.records, -1, (type, content, extra, record, index) => {
+    const { seq, ...rest } = extra;
+    const rowId = rest.id ?? stableRowId(s.history.id, record, index, seq);
     if (!seen.has(rowId)) {
       seen.add(rowId);
-      messages.push({ ...rest, id: rowId, type, content, timestamp });
+      messages.push({ ...rest, id: rowId, type, content, timestamp: times.get(record) });
     }
     return rowId;
   });
-  return { messages, cursor: page.cursor === null ? null : String(page.cursor) };
+  return { messages, cursor: page.cursor === null ? null : `${page.cursor}.${page.gen}` };
 }
 function session(id) {
   const s = sessions.get(id);
@@ -7600,7 +7668,7 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
     rows: [],
     revisions: [],
     revision: 0,
-    restoredSources: /* @__PURE__ */ new Map(),
+    rowTx: /* @__PURE__ */ new Map(),
     endpoint,
     contextWindow,
     deadline: 0,
@@ -7628,6 +7696,7 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
     s.deadline = saved.deadline;
   }
   loaded?.adopt();
+  observeCommits(id, (stamps) => noteCommitted(s, stamps));
   yield* save(history);
   sessions.set(id, s);
   return id;
@@ -7666,36 +7735,58 @@ var StreamInterrupted = class extends Error {
     this.classification = classification;
   }
 };
-function partial(s, current) {
+function textDue(shown, len, now, final) {
+  if (len === shown.len) return false;
+  return final || len <= PREVIEW_EVERY_POLL_CHARS || len >= shown.len * PREVIEW_GROWTH || now - shown.at >= len * PREVIEW_MS_PER_CHAR;
+}
+function partial(s, current, final = false) {
   var _a;
   if (current.firstTokenAt === void 0 && (current.stream.reasoning || current.stream.content || current.stream.inflightCalls().length > 0)) {
     current.firstTokenAt = host.unixNowMs();
   }
-  const reasoning = current.stream.reasoning.trim();
-  if (reasoning && current.thinkingRow === void 0 && current.row === void 0) {
-    addRow(s, "thinking", reasoning);
-    current.thinkingRow = s.rows.length - 1;
-  } else if (reasoning && current.thinkingRow !== void 0 && s.rows[current.thinkingRow]?.content !== reasoning) {
-    s.rows[current.thinkingRow].content = reasoning;
-    s.revisions[current.thinkingRow] = ++s.revision;
+  const now = host.unixNowMs();
+  const shown = current.shown ?? (current.shown = { reasoning: { len: 0, at: now }, content: { len: 0, at: now } });
+  const reasoning = current.stream.reasoning;
+  if (reasoning.length !== shown.reasoning.len) {
+    if (current.thinkingRow === void 0) {
+      if (current.row === void 0 && /\S/.test(reasoning)) {
+        addRow(s, "thinking", reasoning.trim());
+        current.thinkingRow = s.rows.length - 1;
+        shown.reasoning = { len: reasoning.length, at: now };
+      }
+    } else if (textDue(shown.reasoning, reasoning.length, now, final)) {
+      const text = reasoning.trim();
+      const at = current.thinkingRow;
+      if (s.rows[at] && s.rows[at].content !== text) {
+        s.rows[at].content = text;
+        s.revisions[at] = ++s.revision;
+      }
+      shown.reasoning = { len: reasoning.length, at: now };
+    }
   }
-  if (current.stream.content && current.row === void 0) {
-    const meta = addRow(s, "assistant", current.stream.content);
+  const content = current.stream.content;
+  if (content && current.row === void 0) {
+    const meta = addRow(s, "assistant", content);
     current.row = s.rows.length - 1;
     current.rowSeq = meta.seq;
-  } else if (current.row !== void 0 && s.rows[current.row].content !== current.stream.content) {
-    s.rows[current.row].content = current.stream.content;
-    s.revisions[current.row] = ++s.revision;
+    shown.content = { len: content.length, at: now };
+  } else if (current.row !== void 0 && textDue(shown.content, content.length, now, final)) {
+    if (s.rows[current.row].content !== content) {
+      s.rows[current.row].content = content;
+      s.revisions[current.row] = ++s.revision;
+    }
+    shown.content = { len: content.length, at: now };
   }
-  const now = host.unixNowMs();
   for (const part of current.stream.inflightCalls()) {
     const rowId = current.provisional?.[part.index];
     const previews = current.presented ?? (current.presented = {});
     const preview = previews[_a = part.index] ?? (previews[_a] = { len: -1, scan: newPartialJsonScan(), shownLen: 0, shownAt: now });
-    if (rowId && part.args.length === preview.len) continue;
-    preview.len = part.args.length;
-    scanPartialJson(preview.scan, part.args);
-    const due = !rowId || preview.len <= PREVIEW_EVERY_POLL_CHARS || preview.len >= preview.shownLen * PREVIEW_GROWTH || now - preview.shownAt >= preview.len * PREVIEW_MS_PER_CHAR;
+    if (rowId && part.args.length === preview.shownLen) continue;
+    if (part.args.length !== preview.len) {
+      preview.len = part.args.length;
+      scanPartialJson(preview.scan, part.args);
+    }
+    const due = !rowId || final || preview.len <= PREVIEW_EVERY_POLL_CHARS || preview.len >= preview.shownLen * PREVIEW_GROWTH || now - preview.shownAt >= preview.len * PREVIEW_MS_PER_CHAR;
     if (!due) continue;
     preview.shownLen = preview.len;
     preview.shownAt = now;
@@ -7913,7 +8004,7 @@ function* pump(id) {
       } catch {
         throw new StreamInterrupted("invalid_sse");
       } finally {
-        partial(s, current);
+        partial(s, current, Boolean(pollResult.done || pollResult.error));
       }
       if (pollResult.error) {
         throw new StreamInterrupted(

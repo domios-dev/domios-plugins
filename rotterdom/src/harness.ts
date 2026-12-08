@@ -14,6 +14,7 @@ import {
   createHistory,
   forget,
   loadSession,
+  observeCommits,
   readTranscriptPage,
   save,
   type History,
@@ -65,13 +66,11 @@ interface Session extends LoopState, inbound.BoundarySession {
   revisions: number[];
   revision: number;
   done: boolean;
-  request?: { job: string; stream: CompletionStream; scope: string; maxOutputTokens: number; startedAt: number; firstTokenAt?: number; row?: number; rowSeq?: number; thinkingRow?: number; provisional?: Record<number, string>; presented?: Record<number, CallPreview> };
-  /** Rows older than this transcript ordinal are not in `rows` (trimmed from memory); `historyPage` serves them. */
+  request?: { job: string; stream: CompletionStream; scope: string; maxOutputTokens: number; startedAt: number; firstTokenAt?: number; row?: number; rowSeq?: number; thinkingRow?: number; provisional?: Record<number, string>; presented?: Record<number, CallPreview>; shown?: StreamShown };
+  /** Rows older than this transcript ordinal are not in `rows` (restored or trimmed); `historyPage` serves them. */
   pageFloor?: number;
-  /** The oldest restored transcript entry; its ordinal (stamped once persisted) bounds `rows` from below. */
-  pageFloorRef?: { tx?: number };
-  /** Transcript entries behind restored rows, by row id, so a trimmed row moves the page floor. */
-  restoredSources: Map<string, { tx?: number }>;
+  /** Transcript ordinal of the record behind each persisted row in `rows`, by row id (set as records commit). */
+  rowTx: Map<string, number>;
   genTokens?: number;
   genMs?: number;
   calls: NativeToolCall[];
@@ -83,6 +82,12 @@ interface Session extends LoopState, inbound.BoundarySession {
  * Live preview state of one streaming tool call. Its arguments only grow, so the JSON scan advances over the new
  * characters alone; the full parse and diff (linear in the arguments) re-run only on a growth or time step.
  */
+/** How much of the streamed answer and thinking their rows show, and when they last re-rendered. */
+interface StreamShown {
+  reasoning: { len: number; at: number };
+  content: { len: number; at: number };
+}
+
 interface CallPreview {
   len: number;
   scan: PartialJsonScan;
@@ -268,32 +273,48 @@ function liveOutput(s: Session, pending: NonNullable<Session["execution"]>, poll
 
 const MAX_IN_MEMORY_ROWS = 2000;
 
-/** Transcript ordinal of the entry behind a row, when it is persisted and still known in memory. */
-function rowSourceTx(s: Session, id: string): number | undefined {
-  const restored = s.restoredSources.get(id);
-  if (restored) {
-    s.restoredSources.delete(id);
-    return restored.tx;
+/** Records the ordinals of committed transcript records against the rows they show (row ids are source ids). */
+function noteCommitted(s: Session, stamps: readonly (readonly [{ tx?: number }, number])[]): void {
+  for (const [target, tx] of stamps) {
+    const entry = target as Partial<ChatTurn> & Partial<PersistedTimelineEvent>;
+    if (entry.role === undefined) {
+      if (entry.id !== undefined) s.rowTx.set(entry.id, tx);
+      continue;
+    }
+    if (entry.sourceId !== undefined) s.rowTx.set(entry.sourceId, tx);
+    for (const call of entry.toolCalls ?? []) if (call.sourceId !== undefined) s.rowTx.set(call.sourceId, tx);
   }
-  for (const turn of s.history.turns) {
-    if (turn.sourceId === id || turn.toolCalls?.some((call) => call.sourceId === id)) return turn.tx;
-  }
-  return s.history.events?.find((event) => event.id === id)?.tx;
 }
 
 function trimRowsInMemory(s: Session): void {
   if (s.rows.length <= MAX_IN_MEMORY_ROWS) return;
   const drop = s.rows.length - MAX_IN_MEMORY_ROWS;
-  // Trimmed rows stay reachable through historyPage: the page floor moves above them.
+  let dropped: number | undefined;
   for (let i = 0; i < drop; i++) {
-    const tx = rowSourceTx(s, s.rows[i].id);
-    if (tx !== undefined) s.pageFloor = Math.max(s.pageFloor ?? 0, tx + 1);
+    const tx = s.rowTx.get(s.rows[i].id);
+    s.rowTx.delete(s.rows[i].id);
+    if (tx !== undefined) dropped = Math.max(dropped ?? 0, tx);
   }
   s.rows.splice(0, drop);
   s.revisions.splice(0, drop);
   if (s.request?.row !== undefined) {
     s.request.row = s.request.row >= drop ? s.request.row - drop : undefined;
   }
+  if (s.request?.thinkingRow !== undefined) {
+    s.request.thinkingRow = s.request.thinkingRow >= drop ? s.request.thinkingRow - drop : undefined;
+  }
+  if (dropped === undefined) return;
+  // Trimmed rows stay reachable through historyPage: the floor rises to the oldest record still held. A record
+  // whose rows were split by the trim is served whole by the page (its rows keep their ids).
+  let floor = dropped + 1;
+  for (const entry of s.rows) {
+    const tx = s.rowTx.get(entry.id);
+    if (tx !== undefined) {
+      floor = tx > dropped ? tx : dropped + 1;
+      break;
+    }
+  }
+  s.pageFloor = Math.max(s.pageFloor ?? 0, floor);
 }
 
 function addRow(
@@ -397,7 +418,7 @@ type RowExtra = NonNullable<Parameters<typeof addRow>[3]>;
 function emitRecordRows(
   records: readonly TranscriptRecord[],
   maxSeqStart: number,
-  emit: (type: string, content: string, extra: RowExtra, record: TranscriptRecord) => string,
+  emit: (type: string, content: string, extra: RowExtra, record: TranscriptRecord, index: number) => string,
 ): number {
   let maxSeq = maxSeqStart;
   for (const record of records) {
@@ -418,7 +439,7 @@ function emitRecordRows(
         seq,
         systemSubtype: event.systemSubtype,
         ...(event.timelineMarker ? { timelineMarker: event.timelineMarker } : {}),
-      }, record);
+      }, record, 0);
       continue;
     }
     const turn = record.turn!;
@@ -430,8 +451,8 @@ function emitRecordRows(
       toolId: turn.toolCallId,
       ...(turn.role === "tool" ? { toolResult: turn.content } : {}),
       ...(rowAttachments ? { attachments: rowAttachments } : {}),
-    }, record);
-    for (const c of turn.toolCalls || []) {
+    }, record, 0);
+    (turn.toolCalls || []).forEach((c, i) => {
       let parsedInput: unknown;
       try {
         parsedInput = JSON.parse(c.arguments);
@@ -447,37 +468,64 @@ function emitRecordRows(
         toolInput: parsedInput,
         ...toolPresentation(c.name, parsedInput),
         replyId,
-      }, record);
-    }
+      }, record, i + 1);
+    });
   }
   return maxSeq;
+}
+
+/**
+ * Id of a row whose record has no source id (rows from logs before source ids): its record's ordinal and its
+ * place among the record's rows, the same whether the row is restored or paged in.
+ */
+function stableRowId(sessionId: string, record: TranscriptRecord, index: number, seq: number | undefined): string {
+  const tx = (record.turn ?? record.event)!.tx;
+  return tx !== undefined ? `${sessionId}-tx${tx}-${index}` : `${sessionId}-s${seq ?? 0}-${index}`;
+}
+
+/** When each record was written, for its rows: its own stored time, else the next later one's, else now. */
+function recordTimes(records: readonly TranscriptRecord[]): Map<TranscriptRecord, string> {
+  const times = new Map<TranscriptRecord, string>();
+  let next = host.unixNowMs();
+  for (let i = records.length - 1; i >= 0; i--) {
+    const at = records[i].at;
+    if (at !== undefined && at <= next) next = at;
+    times.set(records[i], new Date(next).toISOString());
+  }
+  return times;
 }
 
 /** The reopened session's rows: the newest transcript records, read from the log tail (the UI's first page). */
 function restoredRows(s: Session, records: readonly TranscriptRecord[]): void {
   const seen = new Set<string>();
-  const maxSeq = emitRecordRows(records, (s.history.nextRow ?? 0) - 1, (type, content, extra, record) => {
-    const id = extra.id ?? `${s.history.id}-${s.rows.length}`;
+  const times = recordTimes(records);
+  const maxSeq = emitRecordRows(records, (s.history.nextRow ?? 0) - 1, (type, content, extra, record, index) => {
+    const id = extra.id ?? stableRowId(s.history.id, record, index, extra.seq);
     if (seen.has(id)) return id;
     seen.add(id);
-    row(s, type, content, { ...extra, id });
-    s.restoredSources.set(id, (record.turn ?? record.event)!);
+    row(s, type, content, { ...extra, id, timestamp: times.get(record) });
+    const source = record.turn ?? record.event!;
+    if (source.tx !== undefined) s.rowTx.set(id, source.tx);
+    else if (record.turn) {
+      // Not persisted yet (a recovered result): the row id becomes its source id, so it is kept on save.
+      if (index === 0) record.turn.sourceId = id;
+      else record.turn.toolCalls![index - 1].sourceId = id;
+    }
     return id;
   });
-  s.pageFloorRef = records.length ? (records[0].turn ?? records[0].event) : undefined;
+  const oldest = records.length ? (records[0].turn ?? records[0].event)!.tx : undefined;
+  if (oldest !== undefined) s.pageFloor = oldest;
   s.history.nextRow = Math.max(s.history.nextRow ?? 0, maxSeq + 1);
 }
 
-function pageFloor(s: Session): number | undefined {
-  const restored = s.pageFloorRef?.tx;
-  if (restored === undefined) return s.pageFloor;
-  return s.pageFloor === undefined ? restored : Math.max(restored, s.pageFloor);
-}
+/** A historyPage cursor: the ordinal to page below, bound to the log generation it came from. */
+const PAGE_CURSOR = /^([0-9]{1,15})\.([A-Za-z0-9-]{1,64})$/;
 
 /**
  * Older transcript rows, read on demand from the log (host contract `historyPage`): up to `limit` rows strictly
  * older than `cursor` (null: older than the rows `poll` holds), oldest first, never splitting one record's rows.
- * The returned cursor pages further back; null means the transcript starts here.
+ * The returned cursor pages further back; null means the transcript starts here. A cursor from another session
+ * or log generation, or past the log's end, is refused.
  */
 export function* historyPage(
   id: string,
@@ -487,27 +535,29 @@ export function* historyPage(
   const s = session(id);
   const max = typeof limit === "number" && Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : 50;
   let before: number | undefined;
-  if (cursor === null || cursor === undefined) before = pageFloor(s);
+  let gen: string | undefined;
+  if (cursor === null || cursor === undefined) before = s.pageFloor;
   else {
-    if (typeof cursor !== "string" || !/^[0-9]{1,15}$/.test(cursor)) throw new Error("invalid cursor");
-    before = Number(cursor);
+    const parsed = typeof cursor === "string" ? PAGE_CURSOR.exec(cursor) : null;
+    if (!parsed) throw new Error("invalid cursor");
+    before = Number(parsed[1]);
+    gen = parsed[2];
   }
-  if (before === undefined || before <= 0) return { messages: [], cursor: null };
-  const page = yield* readTranscriptPage(id, before, max);
+  if (before === undefined || (gen === undefined && before <= 0)) return { messages: [], cursor: null };
+  const page = yield* readTranscriptPage(id, before, max, gen);
   const messages: NormalizedChatMessage[] = [];
   const seen = new Set<string>();
-  const timestamp = new Date(host.unixNowMs()).toISOString();
-  let ordinal = 0;
-  emitRecordRows(page.records, -1, (type, content, extra, record) => {
-    const { seq: _seq, ...rest } = extra;
-    const rowId = rest.id ?? `${s.history.id}-tx${(record.turn ?? record.event)!.tx ?? 0}-${ordinal++}`;
+  const times = recordTimes(page.records);
+  emitRecordRows(page.records, -1, (type, content, extra, record, index) => {
+    const { seq, ...rest } = extra;
+    const rowId = rest.id ?? stableRowId(s.history.id, record, index, seq);
     if (!seen.has(rowId)) {
       seen.add(rowId);
-      messages.push({ ...rest, id: rowId, type, content, timestamp } as NormalizedChatMessage);
+      messages.push({ ...rest, id: rowId, type, content, timestamp: times.get(record)! } as NormalizedChatMessage);
     }
     return rowId;
   });
-  return { messages, cursor: page.cursor === null ? null : String(page.cursor) };
+  return { messages, cursor: page.cursor === null ? null : `${page.cursor}.${page.gen}` };
 }
 
 function session(id: string): Session {
@@ -630,7 +680,7 @@ export function* open(
     rows: [],
     revisions: [],
     revision: 0,
-    restoredSources: new Map(),
+    rowTx: new Map(),
     endpoint,
     contextWindow,
     deadline: 0,
@@ -659,6 +709,7 @@ export function* open(
   }
   // The loaded log becomes the save base; without one, the save adopts or starts the log itself.
   loaded?.adopt();
+  observeCommits(id, (stamps) => noteCommitted(s, stamps));
   yield* save(history);
   sessions.set(id, s);
   return id;
@@ -702,43 +753,79 @@ class StreamInterrupted extends Error {
   }
 }
 
-function partial(s: Session, current: NonNullable<Session["request"]>): void {
+/** Whether a streamed text row (answer or thinking) re-renders now: the same steps as a large tool preview. */
+function textDue(shown: { len: number; at: number }, len: number, now: number, final: boolean): boolean {
+  if (len === shown.len) return false;
+  return (
+    final ||
+    len <= PREVIEW_EVERY_POLL_CHARS ||
+    len >= shown.len * PREVIEW_GROWTH ||
+    now - shown.at >= len * PREVIEW_MS_PER_CHAR
+  );
+}
+
+/**
+ * Projects the stream so far onto rows. Rows re-render on every poll while small; larger ones on a growth or time
+ * step (a revision bump re-sends the whole row, so per-poll bumps would cost O(L^2) over a long answer), and
+ * always on the `final` poll of the response.
+ */
+function partial(s: Session, current: NonNullable<Session["request"]>, final = false): void {
   if (
     current.firstTokenAt === undefined &&
     (current.stream.reasoning || current.stream.content || current.stream.inflightCalls().length > 0)
   ) {
     current.firstTokenAt = host.unixNowMs();
   }
+  const now = host.unixNowMs();
+  const shown = (current.shown ??= { reasoning: { len: 0, at: now }, content: { len: 0, at: now } });
   // The model's reasoning shows as a live thinking row ahead of its answer, growing in place.
-  const reasoning = current.stream.reasoning.trim();
-  if (reasoning && current.thinkingRow === undefined && current.row === undefined) {
-    addRow(s, "thinking", reasoning);
-    current.thinkingRow = s.rows.length - 1;
-  } else if (reasoning && current.thinkingRow !== undefined && s.rows[current.thinkingRow]?.content !== reasoning) {
-    s.rows[current.thinkingRow].content = reasoning;
-    s.revisions[current.thinkingRow] = ++s.revision;
+  const reasoning = current.stream.reasoning;
+  if (reasoning.length !== shown.reasoning.len) {
+    if (current.thinkingRow === undefined) {
+      if (current.row === undefined && /\S/.test(reasoning)) {
+        addRow(s, "thinking", reasoning.trim());
+        current.thinkingRow = s.rows.length - 1;
+        shown.reasoning = { len: reasoning.length, at: now };
+      }
+    } else if (textDue(shown.reasoning, reasoning.length, now, final)) {
+      const text = reasoning.trim();
+      const at = current.thinkingRow;
+      if (s.rows[at] && s.rows[at].content !== text) {
+        s.rows[at].content = text;
+        s.revisions[at] = ++s.revision;
+      }
+      shown.reasoning = { len: reasoning.length, at: now };
+    }
   }
-  if (current.stream.content && current.row === undefined) {
-    const meta = addRow(s, "assistant", current.stream.content);
+  const content = current.stream.content;
+  if (content && current.row === undefined) {
+    const meta = addRow(s, "assistant", content);
     current.row = s.rows.length - 1;
     current.rowSeq = meta.seq;
-  } else if (current.row !== undefined && s.rows[current.row].content !== current.stream.content) {
-    s.rows[current.row].content = current.stream.content;
-    s.revisions[current.row] = ++s.revision;
+    shown.content = { len: content.length, at: now };
+  } else if (current.row !== undefined && textDue(shown.content, content.length, now, final)) {
+    if (s.rows[current.row].content !== content) {
+      s.rows[current.row].content = content;
+      s.revisions[current.row] = ++s.revision;
+    }
+    shown.content = { len: content.length, at: now };
   }
   // Tool calls show up while the model is still writing their arguments: a provisional row per call that grows
   // with the arguments (an edit's diff is visible before the response ends) and becomes the real call row.
-  // A poll that brought nothing new for a call costs nothing; a large call re-renders on a growth or time step.
-  const now = host.unixNowMs();
+  // A poll that brought nothing new for a call costs nothing; a large call re-renders on a growth or time step,
+  // so a stalled stream still catches up with what it already received.
   for (const part of current.stream.inflightCalls()) {
     const rowId = current.provisional?.[part.index];
     const previews = (current.presented ??= {});
     const preview = (previews[part.index] ??= { len: -1, scan: newPartialJsonScan(), shownLen: 0, shownAt: now });
-    if (rowId && part.args.length === preview.len) continue;
-    preview.len = part.args.length;
-    scanPartialJson(preview.scan, part.args);
+    if (rowId && part.args.length === preview.shownLen) continue;
+    if (part.args.length !== preview.len) {
+      preview.len = part.args.length;
+      scanPartialJson(preview.scan, part.args);
+    }
     const due =
       !rowId ||
+      final ||
       preview.len <= PREVIEW_EVERY_POLL_CHARS ||
       preview.len >= preview.shownLen * PREVIEW_GROWTH ||
       now - preview.shownAt >= preview.len * PREVIEW_MS_PER_CHAR;
@@ -1004,7 +1091,7 @@ export function* pump(id: string): HostIoSteps<void> {
       } catch {
         throw new StreamInterrupted("invalid_sse");
       } finally {
-        partial(s, current);
+        partial(s, current, Boolean(pollResult.done || pollResult.error));
       }
       if (pollResult.error) {
         throw new StreamInterrupted(

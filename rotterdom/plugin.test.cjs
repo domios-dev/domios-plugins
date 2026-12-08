@@ -1015,10 +1015,40 @@ test('historyPage pages the transcript older than the restored rows from the log
  assert.deepEqual(all.map(m=>m.content),Array.from({length:2*rounds},(_,i)=>i%2?`answer ${(i-1)/2}`:`message ${i/2}`));
  assert.equal(new Set(all.map(m=>m.id)).size,all.length);
  assert.ok(all.every(m=>typeof m.timestamp==='string'&&typeof m.type==='string'));
+ // Rows restored and paged in carry the time their record was written, not the time of the read.
+ assert.ok(all.every(m=>Date.parse(m.timestamp)<=100),'fixture clock: every record was written at t=100');
+ // Cursors are opaque and bound to the log generation: bare ordinals, other generations and ordinals past the
+ // log's end are refused.
+ const gen=p.historyPage(id,null,1).cursor.split('.')[1];
  assert.throws(()=>p.historyPage(id,'not-a-cursor',10),/invalid cursor/);
+ assert.throws(()=>p.historyPage(id,'0',10),/invalid cursor/);
+ assert.throws(()=>p.historyPage(id,`${2*rounds}.other-gen`,10),/invalid cursor/);
+ assert.throws(()=>p.historyPage(id,`${2*rounds+1}.${gen}`,10),/invalid cursor/);
  assert.throws(()=>p.historyPage('never-opened',null,10),/session is not open/);
- assert.deepEqual(JSON.parse(JSON.stringify(p.historyPage(id,'0',10))),{messages:[],cursor:null});
- assert.equal(p.historyPage(id,'999999',1000).messages.length,200,'limit clamps to 200');
+ assert.deepEqual(JSON.parse(JSON.stringify(p.historyPage(id,`0.${gen}`,10))),{messages:[],cursor:null});
+ assert.equal(p.historyPage(id,`${2*rounds}.${gen}`,1000).messages.length,200,'limit clamps to 200');
+ // The same record keeps its row ids whether it is restored or paged in.
+ const repaged=p.historyPage(id,`${2*rounds}.${gen}`,1000).messages;
+ const byContent=new Map(first.map(m=>[m.content,m.id]));
+ assert.ok(repaged.filter(m=>byContent.has(m.content)).every(m=>byContent.get(m.content)===m.id));
+});
+
+test('historyPage still reaches rows trimmed from memory after compaction removed their turns from the context',()=>{
+ const N1=600,N2=500,id='gap';
+ const f=fixture(Array.from({length:N1+N2},(_,i)=>reply(`answer ${i}`))),p=f.plugin;
+ withLogPrimitives(f);
+ f.host.fetch.async=(req,then)=>then({status:200,body:JSON.stringify(reply('GAP_SUMMARY'))});
+ openChat(p,id,'coding');
+ for(let i=0;i<N1;i++){p.sendMessage(id,`message ${i}`);p.pump(id)}
+ assert.equal(JSON.parse(JSON.stringify(p.compactSession(id))).compacted,true);
+ for(let i=N1;i<N1+N2;i++){p.sendMessage(id,`message ${i}`);p.pump(id)}
+ const rows=p.poll(id).messages;
+ assert.equal(rows[0].content,'message 101','rows are trimmed to the in-memory limit');
+ const page=p.historyPage(id,null,50);
+ assert.equal(page.messages.length,50);
+ assert.deepEqual(Array.from(page.messages.slice(-2),m=>m.content),['message 100','answer 100']);
+ assert.notEqual(page.cursor,null);
+ p.closeSession(id);
 });
 
 /** Streams one write_file call in 64-character argument fragments, one per poll; records every preview re-render. */
@@ -1590,4 +1620,37 @@ test('compaction retries an empty or reasoning-only summary once (strict, no thi
   assert.equal(sent.includes('long deliberation'),false,'thinking is never kept as the summary');
   p.closeSession(id);
  }
+});
+
+test('a long streamed answer and its thinking re-render on growth steps, not every poll, and end exact',()=>{
+ const f=fixture(),p=f.plugin,id='text-throttle';
+ const thinking='  weigh the options; '.repeat(6000),answer='The answer, line by line.\n'.repeat(8000);
+ const ev=x=>`data: ${JSON.stringify(x)}\n\n`,chunk=(delta)=>ev({choices:[{index:0,delta,finish_reason:null}]});
+ const events=[];
+ for(let i=0;i<thinking.length;i+=64)events.push(chunk({reasoning_content:thinking.slice(i,i+64)}));
+ for(let i=0;i<answer.length;i+=64)events.push(chunk({content:answer.slice(i,i+64)}));
+ events.push(ev({choices:[{index:0,delta:{},finish_reason:'stop'}]})+ev({choices:[],usage:{total_tokens:10}})+'data: [DONE]\n\n');
+ let streaming=true;
+ f.host.fetch.streamPoll=()=>{const next=events.shift();streaming=events.length>0;return {done:!streaming,status:200,chunks:[next]}};
+ openChat(p,id,'coding');p.sendMessage(id,'think, then answer');
+ const shown={thinking:[],assistant:[]};let polls=0;
+ while(streaming){
+  p.pump(id);polls++;
+  for(const m of p.poll(id).messages){
+   const seen=shown[m.type];
+   if(seen&&m.content.length!==seen.at(-1))seen.push(m.content.length);
+  }
+ }
+ assert.ok(polls>5000,`${polls} polls`);
+ for(const [kind,full] of [['thinking',thinking.trim()],['assistant',answer]]){
+  const lens=shown[kind];
+  const work=lens.reduce((a,b)=>a+b,0);
+  // Every poll while small, then geometric steps: total re-rendered text is a constant multiple of its size.
+  assert.ok(lens.filter(len=>len>4096).length<40,`${kind}: ${lens.length} re-renders`);
+  assert.ok(work<=12*full.length,`${kind}: re-rendered ${work} chars for ${full.length}`);
+ }
+ const rows=p.poll(id).messages;
+ assert.equal(rows.find(m=>m.type==='thinking').content,thinking.trim());
+ assert.equal(rows.find(m=>m.type==='assistant').content,answer);
+ p.closeSession(id);
 });

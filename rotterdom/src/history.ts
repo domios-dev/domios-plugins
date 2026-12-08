@@ -586,6 +586,8 @@ let generation = 0;
 const SAVE_WAIT_STEPS = 4096;
 /** Checkpoints kept behind the tail segment; older ones are removed (segments are never removed). */
 const CHECKPOINTS_KEPT = 4;
+/** Segments probed past an apparent end of the log, so a missing or unreadable one does not hide later ones. */
+const LOCATE_GAP_PROBES = 8;
 
 /** Calls `observer` with every committed record of session `id` (its object and ordinal); null unregisters. */
 export function observeCommits(id: string, observer: ((stamps: readonly Stamp[]) => void) | null): void {
@@ -1497,18 +1499,30 @@ function* locateLog(id: string, base: string): HostIoSteps<LogLocation | null> {
   const gen = header.gen;
   const headers = new Map<number, SegmentHeader>([[0, header as unknown as SegmentHeader]]);
   let lo = 0;
-  let step = 1;
-  while (yield* probeHeader(base, id, gen, lo + step, headers)) {
-    lo += step;
-    step *= 2;
+  for (;;) {
+    let step = 1;
+    while (yield* probeHeader(base, id, gen, lo + step, headers)) {
+      lo += step;
+      step *= 2;
+    }
+    let hi = lo + step;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (yield* probeHeader(base, id, gen, mid, headers)) lo = mid;
+      else hi = mid;
+    }
+    // The search assumes contiguous segments; one that is missing or unreadable must not hide later ones.
+    let next = -1;
+    for (let seg = lo + 2; seg <= lo + LOCATE_GAP_PROBES; seg++) {
+      if (yield* probeHeader(base, id, gen, seg, headers)) {
+        next = seg;
+        break;
+      }
+    }
+    if (next < 0) return { gen, last: lo, headers };
+    logWarning(`segment ${lo + 1} of session ${id} is missing or unreadable; continuing from segment ${next}`);
+    lo = next;
   }
-  let hi = lo + step;
-  while (hi - lo > 1) {
-    const mid = (lo + hi) >> 1;
-    if (yield* probeHeader(base, id, gen, mid, headers)) lo = mid;
-    else hi = mid;
-  }
-  return { gen, last: lo, headers };
 }
 
 /** The segment whose ordinals cover `tx`, searching segments 0..`hi` by their headers. */
@@ -1910,25 +1924,40 @@ function decodeLog(id: string, raws: (string | null)[]): { history: History; tra
 }
 
 /**
- * Up to `maxRows` rows' worth of transcript records strictly older than ordinal `beforeTx`, oldest first, read
- * from the segments that hold them; `cursor` is the ordinal to page from next, or null at the log's start.
+ * Up to `maxRows` rows of records strictly older than `beforeTx`, oldest first. A `gen` (from a cursor handed out
+ * earlier) must name the live log generation and `beforeTx` lie within it, or the cursor is invalid. A segment
+ * that cannot be read ends the page early with a cursor that retries it.
  */
-export function* readTranscriptPage(id: string, beforeTx: number, maxRows: number): HostIoSteps<{ records: TranscriptRecord[]; cursor: number | null }> {
+export function* readTranscriptPage(
+  id: string,
+  beforeTx: number,
+  maxRows: number,
+  gen?: string,
+): HostIoSteps<{ records: TranscriptRecord[]; cursor: number | null; gen: string }> {
   const cursor = cursors.get(id);
   if (!cursor) throw new Error("session is not open");
-  if (!isOrdinal(beforeTx) || beforeTx === 0) return { records: [], cursor: null };
+  if (gen !== undefined && (gen !== cursor.gen || !isOrdinal(beforeTx) || beforeTx > cursor.state.nextTx)) {
+    throw new Error("invalid cursor");
+  }
+  if (!isOrdinal(beforeTx) || beforeTx === 0) return { records: [], cursor: null, gen: cursor.gen };
   const loc: LogLocation = { gen: cursor.gen, last: cursor.seg, headers: cursor.headers };
   let seg = yield* segmentOfTx(cursor.base, id, loc, beforeTx - 1, cursor.seg);
   const collected: TranscriptRecord[] = [];
   let rows = 0;
   let full = false;
+  let retry: number | null = null;
   while (seg !== null && seg >= 0 && !full) {
     let records: TranscriptRecord[];
     if (cursor.page?.seg === seg) records = cursor.page.records;
     else {
       const parsed = yield* readSegment(cursor.base, id, cursor.gen, seg);
+      if (!parsed) {
+        // Unreadable now (a host error or a missing file): what was read so far, and a cursor that retries here.
+        retry = collected.length ? recordTx(collected[collected.length - 1]) : beforeTx;
+        break;
+      }
       const r = newReplay(id);
-      if (parsed) replaySegment(r, parsed, { state: false, rows: true });
+      replaySegment(r, parsed, { state: false, rows: true });
       records = r.records.sort((a, b) => recordTx(a) - recordTx(b));
       if (seg !== cursor.seg) cursor.page = { seg, records };
     }
@@ -1946,8 +1975,9 @@ export function* readTranscriptPage(id: string, beforeTx: number, maxRows: numbe
     seg--;
   }
   collected.reverse();
+  if (retry !== null) return { records: collected, cursor: retry, gen: cursor.gen };
   const oldest = collected.length ? recordTx(collected[0]) : 0;
-  return { records: collected, cursor: oldest > 0 ? oldest : null };
+  return { records: collected, cursor: oldest > 0 ? oldest : null, gen: cursor.gen };
 }
 
 function validated(id: string, h: History): History {

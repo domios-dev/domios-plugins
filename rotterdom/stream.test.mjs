@@ -110,3 +110,34 @@ test('incremental partial JSON scan matches the whole-text parse on every prefix
  // A shorter text (a new call in the slot) rescans from the start.
  assert.deepEqual(partialJsonObject('{"path":"b',scan),{path:'b'});
 });
+
+test('partial JSON repair equals the whole-text repair when a dangling key, whitespace or open string outgrows the 4 KiB window',()=>{
+ let seed=7;const rnd=n=>{seed=(seed*1103515245+12345)&0x7fffffff;return seed%n};
+ const pieces=['a','"','\\','\\\\','\\"','\\u00e9','\\ud83d\\ude00','\u{1F600}','\u00e9','{','}','[',']',',',':',' ','\n','\\n','x'.repeat(50),'\\u12','\ud83d'];
+ const randVal=d=>{
+  const k=rnd(d>3?3:6);
+  if(k===0)return 'str '+Array.from({length:rnd(30)},()=>pieces[rnd(pieces.length)]).join('');
+  if(k===1)return rnd(1000)/7;
+  if(k===2)return rnd(2)===0;
+  if(k===3)return Array.from({length:rnd(4)},()=>randVal(d+1));
+  const o={};for(let i=0;i<rnd(4);i++)o['k'+i+pieces[rnd(pieces.length)]]=randVal(d+1);return o;
+ };
+ const docs=[];
+ for(let i=0;i<400;i++)docs.push(JSON.stringify({path:'p',content:randVal(0),extra:randVal(1)}));
+ docs.push(JSON.stringify({path:'p',['k'.repeat(5000)]:'v'}));
+ docs.push(JSON.stringify({content:'\\'.repeat(5000)+'\u{1F600}'.repeat(3000)}));
+ docs.push(JSON.stringify({a:'x'.repeat(5000),b:{c:[1,2,'y'.repeat(4500)]}}));
+ docs.push(JSON.stringify({a:['s1','s2','s3','s4','s5','s6','s7','s8','s9','s10'],b:'z'.repeat(5000)}));
+ docs.push('{"a":1,'+' '.repeat(6000));
+ let checks=0;
+ for(const doc of docs){
+  const scan=newPartialJsonScan();
+  for(let i=0;i<doc.length;){
+   i=Math.min(doc.length,i+1+rnd(doc.length>4000?300:7));
+   const prefix=doc.slice(0,i);
+   assert.deepEqual(partialJsonObject(prefix,scan),referencePartialJsonObject(prefix),`prefix ${i} of a ${doc.length}-char document`);
+   checks++;
+  }
+ }
+ assert.ok(checks>9000,`${checks} prefixes`);
+});

@@ -109,17 +109,26 @@ export interface PartialJsonScan {
   inString: boolean;
   escaped: boolean;
   closers: string[];
+  /** Offsets of the last few `,` and `{` outside strings, oldest first: where end repairs can reach back to. */
+  seps?: number[];
 }
 
 export function newPartialJsonScan(): PartialJsonScan {
-  return { scanned: 0, inString: false, escaped: false, closers: [] };
+  return { scanned: 0, inString: false, escaped: false, closers: [], seps: [] };
 }
+
+/**
+ * Separators an end repair can consume: each of the 4 repair rounds drops at most a trailing comma and one
+ * `,"key"` / `{"key"`, so the repair never reaches past the 9th separator from the end.
+ */
+const REPAIR_SEPARATORS = 9;
 
 /** Advances `scan` over the characters `text` gained since the last call (a shorter text rescans from the start). */
 export function scanPartialJson(scan: PartialJsonScan, text: string): PartialJsonScan {
-  if (text.length < scan.scanned) Object.assign(scan, newPartialJsonScan());
+  if (text.length < scan.scanned || !scan.seps) Object.assign(scan, newPartialJsonScan());
   let { inString, escaped } = scan;
   const closers = scan.closers;
+  const seps = scan.seps!;
   for (let i = scan.scanned; i < text.length; i++) {
     const ch = text[i];
     if (inString) {
@@ -129,10 +138,15 @@ export function scanPartialJson(scan: PartialJsonScan, text: string): PartialJso
       continue;
     }
     if (ch === '"') inString = true;
-    else if (ch === "{") closers.push("}");
-    else if (ch === "[") closers.push("]");
+    else if (ch === "{") {
+      closers.push("}");
+      seps.push(i);
+    } else if (ch === "[") closers.push("]");
     else if (ch === "}" || ch === "]") closers.pop();
+    else if (ch === ",") seps.push(i);
+    if (seps.length > REPAIR_SEPARATORS * 2) seps.splice(0, seps.length - REPAIR_SEPARATORS);
   }
+  if (seps.length > REPAIR_SEPARATORS) seps.splice(0, seps.length - REPAIR_SEPARATORS);
   scan.scanned = text.length;
   scan.inString = inString;
   scan.escaped = escaped;
@@ -144,12 +158,15 @@ const PARTIAL_REPAIR_WINDOW = 4096;
 
 /** Best-effort parse of a JSON object whose text is still streaming: closes an open string and open brackets and
  *  drops a dangling key or comma. Returns undefined when nothing usable can be recovered yet. With a `scan`
- *  kept for the same growing text, only the new characters are scanned. */
+ *  kept for the same growing text, only the new characters are scanned. The repairs see the last 4 KiB, widened
+ *  to every separator they can reach, so the result equals repairing the whole text. */
 export function partialJsonObject(text: string, scan?: PartialJsonScan): Record<string, unknown> | undefined {
   const asObject = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
   try { return asObject(JSON.parse(text)); } catch { /* still streaming */ }
   const state = scanPartialJson(scan ?? newPartialJsonScan(), text);
-  const cut = Math.max(0, text.length - PARTIAL_REPAIR_WINDOW);
+  const seps = state.seps!;
+  const reach = seps.length < REPAIR_SEPARATORS ? 0 : seps[0];
+  const cut = Math.max(0, Math.min(text.length - PARTIAL_REPAIR_WINDOW, reach));
   const head = text.slice(0, cut);
   let end = text.slice(cut);
   if (state.inString) {
@@ -160,7 +177,7 @@ export function partialJsonObject(text: string, scan?: PartialJsonScan): Record<
   for (let attempt = 0; attempt < 4; attempt += 1) {
     try { return asObject(JSON.parse(head + end + close)); } catch { /* trim and retry */ }
     const trimmed = end
-      .replace(/\s+$/, "")
+      .trimEnd()
       .replace(/,$/, "")
       .replace(/(?:,|\{)\s*"(?:[^"\\]|\\.)*"\s*:?$/, (match) => (match.startsWith("{") ? "{" : ""))
       .replace(/:\s*$/, ": null");

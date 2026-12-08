@@ -3085,3 +3085,48 @@ test("29. A load never moves the save base; a save without a live cursor continu
   assert.deepEqual(reloaded.history.turns.map((turn) => turn.content), ["one", "a", "two"]);
   forget(id);
 });
+
+test("30. An unreadable segment does not hide later ones, and a rotation never overwrites a segment of the log", () => {
+  const env = installRuntime(storageCfg);
+  withLogPrimitives(env);
+  const id = "holes";
+  const base = `/instance/rotterdom/session-${id}`;
+  const h = createHistory(id, baseProfile);
+  const TURNS = 400;
+  for (let i = 0; i < TURNS; i++) {
+    h.turns.push({ role: i % 2 ? "assistant" : "user", content: `turn ${i} ${"h".repeat(3000)}`, rowSeq: i });
+    h.nextRow = i + 1;
+    runIo(save(h));
+  }
+  forget(id);
+  const segs = historySegments(env, id);
+  const last = segs.length - 1;
+  assert.ok(last >= 4, `${segs.length} segments`);
+  const gen = JSON.parse(segs[0].split("\n")[0]).gen;
+  // Segment 2's header becomes unreadable; the search must still find the true end of the log.
+  const hole = `${base}.t2.jsonl`;
+  env.files.set(hole, `{}\n${segs[2].slice(segs[2].indexOf("\n") + 1)}`);
+  const holed = env.files.get(hole);
+  const loaded = runIo(loadSession(id));
+  assert.equal(loaded.history.turns.at(-1).content, `turn ${TURNS - 1} ${"h".repeat(3000)}`);
+  assert.equal(loaded.records.at(-1).turn.content, `turn ${TURNS - 1} ${"h".repeat(3000)}`);
+
+  // A torn tail makes the next save rotate; a segment already at the next index is never overwritten.
+  env.files.set(`${base}.t${last}.jsonl`, `${segs[last]}{"t":"tur`);
+  const tornLoad = runIo(loadSession(id));
+  tornLoad.adopt();
+  const planted = `${JSON.stringify({ t: "header", v: 4, id, gen, seg: last + 1, tx: TURNS })}\n`;
+  env.files.set(`${base}.t${last + 1}.jsonl`, planted);
+  tornLoad.history.turns.push({ role: "user", content: "after guard", rowSeq: TURNS });
+  tornLoad.history.nextRow = TURNS + 1;
+  assert.throws(() => runIo(save(tornLoad.history)), /history log changed on disk/);
+  assert.equal(env.files.get(`${base}.t${last + 1}.jsonl`), planted);
+  // The next save re-reads the log (finding the planted segment) and continues after it.
+  runIo(save(tornLoad.history));
+  assert.equal(env.files.get(`${base}.t${last + 1}.jsonl`), planted);
+  assert.match(env.files.get(`${base}.t${last + 2}.jsonl`), /after guard/);
+  assert.equal(env.files.get(hole), holed, "an unreadable segment is left as it is");
+  forget(id);
+  assert.equal(runIo(loadSession(id)).history.turns.at(-1).content, "after guard");
+  forget(id);
+});
