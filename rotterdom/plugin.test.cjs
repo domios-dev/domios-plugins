@@ -1240,3 +1240,43 @@ test('built bundle enforces bounded truncation retry cap and stops cleanly on 4t
  assert.equal(polled.messages.at(-1).systemSubtype,'turn_stop_reason');
  assert.match(polled.messages.at(-1).content,/output token limit \(32768 tokens\) 4 consecutive times/);
 });
+
+test('built bundle closeSession returns ChatBackendCloseReceipt for idle and busy sessions',()=>{
+ const f=fixture([reply('ok')]);
+ const p=f.plugin;
+ openChat(p,'close-idle','coding');
+ assert.deepEqual(JSON.parse(JSON.stringify(p.closeSession('close-idle'))),{sessionId:'close-idle',processExited:true});
+ openChat(p,'close-busy','coding');
+ p.sendMessage('close-busy','running');
+ assert.deepEqual(JSON.parse(JSON.stringify(p.closeSession('close-busy'))),{sessionId:'close-busy',processExited:true});
+});
+
+test('built bundle compacts proactively at tool boundary, bounds compaction input, and falls back to trimming on compaction failure',()=>{
+ const f=fixture([
+  {choices:[{message:{content:'r1',tool_calls:[call('p1','read_file',{path:'a.txt'})]},finish_reason:'tool_calls'}],usage:{total_tokens:60040,prompt_tokens:60000,completion_tokens:40}},
+  {choices:[{message:{content:'r2',tool_calls:[call('p2','read_file',{path:'b.txt'})]},finish_reason:'tool_calls'}],usage:{total_tokens:180040,prompt_tokens:180000,completion_tokens:40}},
+  {choices:[{message:{content:'done after fallback'},finish_reason:'stop'}],usage:{total_tokens:12030,prompt_tokens:12000,completion_tokens:30}},
+ ]);
+ f.files.set('/project/a.txt','HEAD_A_'+'a'.repeat(24000)+'_TAIL_A');
+ f.files.set('/project/b.txt','HEAD_B_'+'b'.repeat(24000)+'_TAIL_B');
+ f.config.endpoints[0].models=[{id:'fixture',contextWindow:262144}];
+ const compReqs=[];
+ f.host.fetch.async=(req,then)=>{
+  compReqs.push(JSON.parse(req.body));
+  return then({status:0,error:'request failed: error sending request for url (http://127.0.0.1:18084/v1/chat/completions)',body:''});
+ };
+ const p=f.plugin;
+ openChat(p,'bundle-compact-fb','coding');
+ assert.equal(p.sessionInfo('bundle-compact-fb').context.compaction_threshold_tokens,Math.floor((262144-32768)*0.8));
+ p.sendMessage('bundle-compact-fb','read both large files');
+ for(let i=0;i<20&&!p.poll('bundle-compact-fb').done;i++)p.pump('bundle-compact-fb');
+ const polled=p.poll('bundle-compact-fb');
+ assert.equal(polled.done,true);
+ assert.equal(polled.messages.at(-1).content,'done after fallback');
+ assert.equal(compReqs.length,1);
+ assert.equal(polled.messages.filter(m=>m.systemSubtype==='warning').length,1);
+ assert.equal(polled.messages.filter(m=>m.systemSubtype==='turn_stop_reason').length,0);
+ assert.ok(toolWire(f.requests[2],'p1').content.startsWith(p.__test.ELIDED_TOOL_MARKER_PREFIX));
+ assert.ok(toolWire(f.requests[2],'p2').content.includes('HEAD_B_'));
+ assert.deepEqual(JSON.parse(JSON.stringify(p.closeSession('bundle-compact-fb'))),{sessionId:'bundle-compact-fb',processExited:true});
+});

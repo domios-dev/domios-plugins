@@ -1,4 +1,4 @@
-import { ioValue, type ChatSessionInfo, type ChatTimelineMarker, type HostIoResult, type HostIoSteps, type NormalizedChatMessage } from "@codeterm/plugin-sdk";
+import { ioValue, type ChatBackendCloseReceipt, type ChatSessionInfo, type ChatTimelineMarker, type HostIoResult, type HostIoSteps, type NormalizedChatMessage } from "@codeterm/plugin-sdk";
 import type { ChatTurn, Endpoint, NativeToolCall, Profile } from "./types";
 import { CompletionStream } from "./stream";
 import { partialJsonObject } from "./toolwire";
@@ -1079,12 +1079,13 @@ export function* cancelTurn(id: string): HostIoSteps<{ cancelled: boolean }> {
   return { cancelled: true };
 }
 
-export function* close(id: string): HostIoSteps<void> {
+export function* close(id: string): HostIoSteps<ChatBackendCloseReceipt> {
   const s = session(id);
   if (s.frozen) yield* cancel(s);
   else if (!s.done) yield* stop(s, "Turn cancelled; uncertain calls will not replay.");
   sessions.delete(id);
   forget(id);
+  return { sessionId: id, processExited: true };
 }
 
 export function info(id: string): ChatSessionInfo {

@@ -25,8 +25,15 @@ import {
 } from "./src/history.ts";
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
+  ELIDED_TOOL_MARKER_PREFIX,
+  MAX_COMPACTION_INPUT_TOKENS,
   buildCompactionSystemPrompt,
   buildTurnContext,
+  buildWireTurns,
+  computeCompactionInputBudget,
+  estimateRequestPromptTokens,
+  estimateTextTokens,
+  formatTurnsForSummaryBounded,
   groupAtomicTurns,
   planLimitedWindow,
   resolveContextSettings,
@@ -515,7 +522,7 @@ test("3 & 4. Compaction triggers at threshold, preserves 4-layer prompt/pinnedSt
   plugin.closeSession("compact-sess");
 });
 
-test("5. Compaction failure fails truthfully without corrupting history, losing pending tool results, or replaying tool calls", () => {
+test("5. Compaction failure falls back to deterministic trimming with a warning row, preserves pending tool results and call ledger without replaying tool calls, and continues the turn", () => {
   const config = {
     endpoints: [
       {
@@ -541,13 +548,15 @@ test("5. Compaction failure fails truthfully without corrupting history, losing 
     fetchHandler: () => ({ status: 503, error: "upstream unavailable", body: "" }),
     streamReplies: [
       makeReply("turn1", { promptTokens: 400, completionTokens: 20 }),
-      // Turn 2 emits a write_file tool call with high occupancy (2400).
-      // After write_file succeeds, next request crosses 2450 -> compaction triggers and fails with HTTP 503!
+      // Turn 2 emits a write_file tool call with high occupancy (2440).
+      // After write_file succeeds, next request crosses 2450 -> compaction triggers and fails with HTTP 503 ->
+      // fallback deterministic trimming runs, emits a warning row, preserves call-write-once, and continues!
       makeReply("", {
         calls: [makeToolCall("call-write-once", "write_file", { path: "out.txt", content: "durable", expected: "" })],
         promptTokens: 2_440,
         completionTokens: 25,
       }),
+      makeReply("completed after fallback trim", { promptTokens: 700, completionTokens: 20 }),
     ],
   });
   const origWrite = globalThis.host.writeFileAtomic;
@@ -564,21 +573,29 @@ test("5. Compaction failure fails truthfully without corrupting history, losing 
 
   assert.equal(polled.done, true);
   assert.equal(fileWrites, 1);
-  // Truthful system error row emitted; no fake compaction marker or summary!
+  // Visible warning row emitted; no fake compaction marker or summary and no terminal turn_stop_reason!
   assert.equal(polled.messages.filter((m) => m.timelineMarker?.kind === "context_compaction").length, 0);
   assert.equal(polled.messages.filter((m) => m.systemSubtype === "compact_summary").length, 0);
-  const stopRow = polled.messages.at(-1);
-  assert.equal(stopRow.type, "system");
-  assert.match(stopRow.content, /compaction failed/i);
+  assert.equal(polled.messages.filter((m) => m.systemSubtype === "turn_stop_reason").length, 0);
+  const warnings = polled.messages.filter((m) => m.type === "system" && m.systemSubtype === "warning");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0].content, /compaction failed/i);
+  assert.equal(polled.messages.at(-1).content, "completed after fallback trim");
 
-  // Persisted history stays uncorrupted and preserves the pending tool result and settled call ledger!
+  // Pending tool result stayed intact on the wire request sent after fallback trimming!
+  const continuedReq = env.streamRequests.at(-1);
+  const wireTool = continuedReq.messages.find((m) => m.role === "tool" && m.tool_call_id === "call-write-once");
+  assert.ok(wireTool, "pending tool result must stay on the wire after fallback trim");
+  assert.equal(JSON.parse(wireTool.content.split("\n")[0]).written, true);
+
+  // Persisted history stays uncorrupted, has no fabricated summary, and preserves pending tool result & settled ledger!
   const persisted = readHistory(env, "fail-sess");
-  assert.equal(persisted.compaction, undefined);
+  assert.equal(persisted.compaction.summary, undefined);
   assert.equal(persisted.ledger["call-write-once"].state, "completed");
   const pendingToolTurn = persisted.turns.find((t) => t.role === "tool" && t.toolCallId === "call-write-once");
   assert.ok(pendingToolTurn, "pending tool result must not be lost on compaction failure");
   assert.ok(JSON.parse(pendingToolTurn.content).written === true);
-  plugin.closeSession("fail-sess");
+  assert.deepEqual(plugin.closeSession("fail-sess"), { sessionId: "fail-sess", processExited: true });
 });
 
 test("6. Bounded call ledger folds older calls into compact fingerprints, preserves at-most-once & collision refusal across reload, and refuses at fingerprint cap with zero silent eviction", () => {
@@ -1783,4 +1800,413 @@ test("18. Non-streaming runAgentTask recovers from truncated tool call and keeps
   const dec = plugin.decide({ state: { ok: true }, instructions: "check", question: { type: "noul", criteria: null } }, 1000);
   assert.deepEqual(dec, { type: "noul", p: 0.75 });
   assert.equal(decisionBodies[0].max_tokens, 4096);
+});
+
+test("19. Long multi-tool turn whose tool results cross 80% compacts proactively at the next tool boundary inside the running turn (including default coding keepRecentTurns=4)", () => {
+  // Reproduces the Scribe failure pattern: bundled coding profile (keepRecentTurns=4, threshold=0.8) on a 262K model
+  // (where reserveOutputTokens scales to 32768, usableWindow=229376, threshold=183500) running tool after tool
+  // inside a single turn until appended tool results cross 80% before the next model request.
+  const files = [
+    ["/project/part1.txt", "P1\n" + "a".repeat(24_000)],
+    ["/project/part2.txt", "P2\n" + "b".repeat(24_000)],
+    ["/project/part3.txt", "P3\n" + "c".repeat(24_000)],
+  ];
+  const config = {
+    endpoints: [
+      {
+        id: "local",
+        baseUrl: "http://127.0.0.1:18084/v1",
+        discoverModels: false,
+        models: [{ id: "qwen4-35b-a3b", contextWindow: 262_144 }],
+      },
+    ],
+    root: "/project",
+    model: "qwen4-35b-a3b",
+  };
+  const summaryReqs = [];
+  const env = installRuntime(config, {
+    files,
+    fetchHandler: (req) => {
+      const body = JSON.parse(req.body);
+      summaryReqs.push(body);
+      return {
+        status: 200,
+        body: JSON.stringify(makeReply("MID_TURN_SUMMARY: read part1 and part2", { promptTokens: 4_000, completionTokens: 60 })),
+      };
+    },
+    streamReplies: [
+      // Round 1: well below threshold -> reads part1.txt
+      makeReply("inspecting part1", {
+        calls: [makeToolCall("mt-1", "read_file", { path: "part1.txt" })],
+        promptTokens: 60_000,
+        completionTokens: 40,
+      }),
+      // Round 2: still below threshold (183,500) -> reads part2.txt
+      makeReply("inspecting part2", {
+        calls: [makeToolCall("mt-2", "read_file", { path: "part2.txt" })],
+        promptTokens: 120_000,
+        completionTokens: 40,
+      }),
+      // Round 3: server reports 178,000 prompt tokens (still < 183,500), emits read_file(part3.txt).
+      // Appended tool result (~8,000 tokens) pushes estimated occupancy to ~186,000 >= 183,500!
+      // MUST compact proactively RIGHT HERE at the tool boundary BEFORE sending Round 4!
+      makeReply("inspecting part3", {
+        calls: [makeToolCall("mt-3", "read_file", { path: "part3.txt" })],
+        promptTokens: 178_000,
+        completionTokens: 40,
+      }),
+      // Round 4: post-compaction final answer inside the SAME turn!
+      makeReply("all three parts analyzed", { promptTokens: 18_000, completionTokens: 50 }),
+    ],
+  });
+
+  plugin.openSession({ tabId: "proactive-mid-turn", config: { profile: "coding" } });
+  const initialCtx = plugin.sessionInfo("proactive-mid-turn").context;
+  assert.equal(initialCtx.window_tokens, 262_144);
+  // Reserve output scales to 32768 -> usable = 229376 -> threshold = floor(229376 * 0.8) = 183500.
+  assert.equal(initialCtx.compaction_threshold_tokens, Math.floor((262_144 - 32_768) * 0.8));
+
+  plugin.sendMessage("proactive-mid-turn", "audit all three large parts in one turn");
+  const polled = drain("proactive-mid-turn", 40);
+
+  assert.equal(polled.done, true);
+  assert.equal(polled.messages.at(-1).content, "all three parts analyzed");
+  // Compaction fired proactively inside the single turn before Round 4!
+  assert.equal(summaryReqs.length, 1);
+  assert.equal(env.streamRequests.length, 4);
+
+  // Round 4 request carries the compaction summary + active pending tool result mt-3 while earlier mt-1 was compacted!
+  const round4 = env.streamRequests[3];
+  assert.ok(round4.messages.some((m) => (m.content || "").includes("MID_TURN_SUMMARY")));
+  assert.ok(round4.messages.some((m) => m.role === "tool" && m.tool_call_id === "mt-3"));
+  assert.equal(round4.messages.some((m) => m.role === "tool" && m.tool_call_id === "mt-1"), false);
+  // Every request obeys prompt + max_tokens <= window.
+  for (const req of env.streamRequests) {
+    assert.ok(req.max_tokens <= 32_768);
+  }
+  assert.deepEqual(plugin.closeSession("proactive-mid-turn"), { sessionId: "proactive-mid-turn", processExited: true });
+});
+
+test("20. Oversized history compacts with a strictly bounded request that always fits inside contextWindow", () => {
+  // 20a. Direct unit proof of computeCompactionInputBudget + formatTurnsForSummaryBounded on massive tool outputs and many turns.
+  const sysPrompt = buildCompactionSystemPrompt(undefined);
+  const smallBudget = computeCompactionInputBudget(4_000, sysPrompt, 500);
+  const largeBudget = computeCompactionInputBudget(262_144, sysPrompt, 1_024);
+  assert.ok(smallBudget + estimateTextTokens(sysPrompt) + 500 < 4_000);
+  assert.ok(largeBudget <= MAX_COMPACTION_INPUT_TOKENS);
+  assert.ok(largeBudget + estimateTextTokens(sysPrompt) + 1_024 < 262_144);
+
+  const hugeTurns = [];
+  for (let i = 0; i < 40; i++) {
+    hugeTurns.push({
+      role: "assistant",
+      content: `step ${i} analysis ` + "x".repeat(400),
+      toolCalls: [{ id: `big-${i}`, name: "read_file", arguments: JSON.stringify({ path: `file-${i}.ts`, extra: "z".repeat(1500) }) }],
+    });
+    hugeTurns.push({
+      role: "tool",
+      toolCallId: `big-${i}`,
+      content: `HEAD_${i}_` + "payload-data-".repeat(2000) + `_TAIL_${i}`,
+    });
+  }
+  const hugeGroups = groupAtomicTurns(hugeTurns);
+  const boundedSmall = formatTurnsForSummaryBounded("PRIOR_SUMMARY_KEY_FACT", hugeGroups, smallBudget);
+  const boundedLarge = formatTurnsForSummaryBounded("PRIOR_SUMMARY_KEY_FACT", hugeGroups, largeBudget);
+  assert.ok(estimateTextTokens(boundedSmall) <= smallBudget, `small compaction input ${estimateTextTokens(boundedSmall)} exceeded ${smallBudget}`);
+  assert.ok(estimateTextTokens(boundedLarge) <= largeBudget, `large compaction input ${estimateTextTokens(boundedLarge)} exceeded ${largeBudget}`);
+  assert.ok(boundedSmall.includes("PRIOR_SUMMARY_KEY_FACT"));
+  assert.ok(boundedLarge.includes("PRIOR_SUMMARY_KEY_FACT"));
+  // Head/tail excerption preserves head/tail markers instead of raw 26KB dumps.
+  assert.ok(boundedLarge.includes("HEAD_0_") && boundedLarge.includes("_TAIL_0"));
+  assert.ok(boundedLarge.includes("omitted"));
+
+  // 20b. End-to-end session with a persisted history FAR larger than contextWindow (4,000 tokens):
+  // compaction request MUST be strictly smaller than the 4,000-token window and succeed cleanly!
+  const config = {
+    endpoints: [
+      {
+        id: "local",
+        baseUrl: "http://127.0.0.1:1234/v1",
+        discoverModels: false,
+        models: [{ id: "m-4k", contextWindow: 4_000 }],
+      },
+    ],
+    profiles: [
+      {
+        ...baseProfile,
+        id: "compact-4k",
+        model: "m-4k",
+        context: { mode: "compact", compactThreshold: 0.8, reserveOutputTokens: 500, keepRecentTurns: 1 },
+      },
+    ],
+    defaultProfile: "compact-4k",
+  };
+  const compactionRequests = [];
+  const env = installRuntime(config, {
+    fetchHandler: (req) => {
+      const body = JSON.parse(req.body);
+      compactionRequests.push(body);
+      return {
+        status: 200,
+        body: JSON.stringify(makeReply("BOUNDED_SUMMARY: condensed oversized history safely.", { promptTokens: 1_500, completionTokens: 40 })),
+      };
+    },
+    streamReplies: [makeReply("recovered from oversized history", { promptTokens: 900, completionTokens: 20 })],
+  });
+
+  plugin.openSession({ tabId: "oversized-sess", config: { profile: "compact-4k" } });
+  plugin.closeSession("oversized-sess");
+
+  // Seed persisted history with > 40,000 tokens (>10x the 4,000-token window!) of old tool outputs.
+  const seeded = readHistory(env, "oversized-sess");
+  seeded.turns = [{ role: "user", content: "initial oversized task", sourceId: "u0", rowSeq: 0 }];
+  let seq = 1;
+  for (let i = 0; i < 6; i++) {
+    seeded.turns.push({
+      role: "assistant",
+      content: `reading chunk ${i}`,
+      toolCalls: [{ id: `ov-${i}`, name: "read_file", arguments: JSON.stringify({ path: `chunk-${i}.log` }) }],
+      sourceId: `a-${i}`,
+      rowSeq: seq++,
+    });
+    seeded.turns.push({
+      role: "tool",
+      toolCallId: `ov-${i}`,
+      content: `START_CHUNK_${i}\n` + "L".repeat(20_000) + `\nEND_CHUNK_${i}`,
+      sourceId: `t-${i}`,
+      rowSeq: seq++,
+    });
+  }
+  seeded.nextRow = seq;
+  writeHistory(env, seeded);
+
+  plugin.openSession({ tabId: "oversized-sess", config: { profile: "compact-4k" } });
+  plugin.sendMessage("oversized-sess", "continue cleanly");
+  const polled = drain("oversized-sess");
+
+  assert.equal(polled.done, true);
+  assert.equal(polled.messages.at(-1).content, "recovered from oversized history");
+  assert.equal(compactionRequests.length, 1);
+
+  const compReq = compactionRequests[0];
+  const compSysTokens = estimateTextTokens(compReq.messages[0].content);
+  const compUserTokens = estimateTextTokens(compReq.messages[1].content);
+  assert.ok(
+    compSysTokens + compUserTokens + compReq.max_tokens < 4_000,
+    `compaction request (${compSysTokens} + ${compUserTokens} + ${compReq.max_tokens}) must fit inside 4000-token window`,
+  );
+  assert.ok(env.streamRequests[0].messages.some((m) => (m.content || "").includes("BOUNDED_SUMMARY")));
+  assert.deepEqual(plugin.closeSession("oversized-sess"), { sessionId: "oversized-sess", processExited: true });
+});
+
+test("21. Compaction failure on a multi-tool turn elides old tool outputs with marker, preserves system prompt + summary + recent turns, emits warning row, and continues (plus reload safety)", () => {
+  const files = [
+    ["/project/a.txt", "ALPHA_BODY_" + "A".repeat(4_500)],
+    ["/project/b.txt", "BETA_BODY_" + "B".repeat(4_500)],
+    ["/project/c.txt", "GAMMA_RECENT_VERBATIM"],
+  ];
+  const config = {
+    endpoints: [
+      {
+        id: "local",
+        baseUrl: "http://127.0.0.1:18084/v1",
+        discoverModels: false,
+        models: [{ id: "m-fallback", contextWindow: 8_000 }],
+      },
+    ],
+    profiles: [
+      {
+        ...baseProfile,
+        id: "fallback-prof",
+        model: "m-fallback",
+        allow: ["read_file"],
+        context: { mode: "compact", compactThreshold: 0.75, reserveOutputTokens: 1_000, keepRecentTurns: 2 },
+      },
+    ],
+    defaultProfile: "fallback-prof",
+  };
+  // Usable = 7000, threshold = floor(7000 * 0.75) = 5250.
+  let compactionCalls = 0;
+  const env = installRuntime(config, {
+    files,
+    fetchHandler: () => {
+      compactionCalls++;
+      return {
+        status: 0,
+        error: "request failed: error sending request for url (http://127.0.0.1:18084/v1/chat/completions)",
+        body: "",
+      };
+    },
+    streamReplies: [
+      // Round 1: read a.txt (~1500 tokens)
+      makeReply("reading a", {
+        calls: [makeToolCall("fb-1", "read_file", { path: "a.txt" })],
+        promptTokens: 2_000,
+        completionTokens: 25,
+      }),
+      // Round 2: read b.txt (~1500 tokens); measured promptTokens=3,600
+      makeReply("reading b", {
+        calls: [makeToolCall("fb-2", "read_file", { path: "b.txt" })],
+        promptTokens: 3_600,
+        completionTokens: 25,
+      }),
+      // Round 3: measured promptTokens=5,220 -> calls read_file(c.txt). Appended turn + tool result push > 5250 ->
+      // compaction fires, fails with transport error -> fallback trims old tool outputs (fb-1, fb-2), emits warning, continues!
+      makeReply("reading c", {
+        calls: [makeToolCall("fb-3", "read_file", { path: "c.txt" })],
+        promptTokens: 5_220,
+        completionTokens: 25,
+      }),
+      // Round 4: turn continues smoothly and finishes!
+      makeReply("finished after eliding old tool outputs", { promptTokens: 1_400, completionTokens: 25 }),
+    ],
+  });
+
+  plugin.openSession({
+    tabId: "fallback-elide",
+    systemPrompt: "HOST_SYSTEM_MUST_STAY",
+    config: { profile: "fallback-prof" },
+  });
+  // Seed a prior compaction summary to verify fallback trimming preserves it verbatim.
+  plugin.closeSession("fallback-elide");
+  const pre = readHistory(env, "fallback-elide");
+  pre.compaction = { mode: "compact", epoch: 1, summary: "EXISTING_SUMMARY_PRESERVED", compactedTurnCount: 2, compactedAt: 9_000 };
+  writeHistory(env, pre);
+
+  plugin.openSession({
+    tabId: "fallback-elide",
+    systemPrompt: "HOST_SYSTEM_MUST_STAY",
+    config: { profile: "fallback-prof" },
+  });
+  plugin.sendMessage("fallback-elide", "read a, b, c and finish");
+  const polled = drain("fallback-elide", 40);
+
+  assert.equal(polled.done, true);
+  assert.equal(compactionCalls, 1);
+  assert.equal(polled.messages.at(-1).content, "finished after eliding old tool outputs");
+  assert.equal(polled.messages.filter((m) => m.systemSubtype === "turn_stop_reason").length, 0);
+  const warnings = polled.messages.filter((m) => m.type === "system" && m.systemSubtype === "warning");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0].content, /compaction failed/i);
+  assert.match(warnings[0].content, /elided/i);
+
+  // Verify wire request after fallback trimming:
+  const postFallbackReq = env.streamRequests.at(-1);
+  // 1. System prompt kept intact.
+  assert.ok(postFallbackReq.messages[0].content.includes("HOST_SYSTEM_MUST_STAY"));
+  // 2. Prior summary preserved!
+  assert.ok(postFallbackReq.messages.some((m) => (m.content || "").includes("EXISTING_SUMMARY_PRESERVED")));
+  // 3. Old tool outputs elided with marker (bulky payloads gone)!
+  const fb1Wire = postFallbackReq.messages.find((m) => m.role === "tool" && m.tool_call_id === "fb-1");
+  const fb2Wire = postFallbackReq.messages.find((m) => m.role === "tool" && m.tool_call_id === "fb-2");
+  assert.ok(fb1Wire && fb1Wire.content.startsWith(ELIDED_TOOL_MARKER_PREFIX), `expected elided fb-1, got ${fb1Wire?.content}`);
+  assert.ok(fb2Wire && fb2Wire.content.startsWith(ELIDED_TOOL_MARKER_PREFIX), `expected elided fb-2, got ${fb2Wire?.content}`);
+  assert.equal(fb1Wire.content.includes("ALPHA_BODY_"), false);
+  // 4. Recent pending tool result kept verbatim!
+  const fb3Wire = postFallbackReq.messages.find((m) => m.role === "tool" && m.tool_call_id === "fb-3");
+  assert.ok(fb3Wire && fb3Wire.content.includes("GAMMA_RECENT_VERBATIM"));
+
+  // Reload preserves elided turns, summary, and single warning row without error.
+  assert.deepEqual(plugin.closeSession("fallback-elide"), { sessionId: "fallback-elide", processExited: true });
+  plugin.openSession({
+    tabId: "fallback-elide",
+    systemPrompt: "HOST_SYSTEM_MUST_STAY",
+    config: { profile: "fallback-prof" },
+  });
+  const reloaded = plugin.poll("fallback-elide");
+  assert.equal(reloaded.messages.filter((m) => m.systemSubtype === "warning").length, 1);
+  assert.equal(readHistory(env, "fallback-elide").compaction.summary, "EXISTING_SUMMARY_PRESERVED");
+  assert.deepEqual(plugin.closeSession("fallback-elide"), { sessionId: "fallback-elide", processExited: true });
+});
+
+test("22. Occupancy estimate includes turns appended since last measurement, and output reserve stays consistent with compaction threshold (prompt + reserve <= window)", () => {
+  const endpoint = {
+    id: "local",
+    baseUrl: "http://127.0.0.1:1234/v1",
+    models: [
+      { id: "m-2k", contextWindow: 2_048 },
+      { id: "m-8k", contextWindow: 8_192 },
+      { id: "m-32k", contextWindow: 32_768 },
+      { id: "m-64k", contextWindow: 65_536, maxOutputTokens: 16_384 },
+      { id: "m-262k", contextWindow: 262_144 },
+      { id: "m-512k", contextWindow: 524_288, maxOutputTokens: 65_536 },
+    ],
+  };
+
+  // Output reserve scales consistently with model maxOutputTokens (capped at 25% of contextWindow)
+  // so compactionThresholdTokens + reserveOutputTokens <= usableWindow + reserveOutputTokens === contextWindow ALWAYS.
+  const expectations = [
+    ["m-2k", 512],
+    ["m-8k", 2_048],
+    ["m-32k", 8_192],
+    ["m-64k", 16_384],
+    ["m-262k", 32_768],
+    ["m-512k", 65_536],
+  ];
+  for (const [model, expectedReserve] of expectations) {
+    const resolved = resolveContextSettings({ ...baseProfile, model }, endpoint);
+    assert.equal(resolved.reserveOutputTokens, expectedReserve, `wrong default reserve for ${model}`);
+    assert.equal(resolved.usableWindow + resolved.reserveOutputTokens, resolved.contextWindow);
+    assert.ok(resolved.compactionThresholdTokens + resolved.reserveOutputTokens <= resolved.contextWindow);
+  }
+
+  // Occupancy estimate adds turns appended since last measured completion (assistant + tool results + meter).
+  const hist = createHistory("occ-est", { ...baseProfile, model: "m-262k" }, [
+    { role: "user", content: "initial request" },
+  ]);
+  hist.occupancy = {
+    usedTokens: 150_000,
+    windowTokens: 262_144,
+    compactionThresholdTokens: 183_500,
+    mode: "compact",
+    updatedAt: 1_000,
+    atTurnCount: 1,
+    compactionEpoch: 0,
+    measured: true,
+    systemPromptTokens: 500,
+  };
+  const resolved262 = resolveContextSettings(hist.profile, endpoint);
+  const beforeAppend = estimateRequestPromptTokens("sys", buildWireTurns(hist.turns, resolved262), [], hist);
+  assert.equal(beforeAppend.estimatedPromptTokens, 150_000);
+  assert.equal(beforeAppend.deltaTokens, 0);
+
+  // Append assistant tool call + two large tool results (~20,000 tokens) since the last measurement.
+  hist.turns.push({
+    role: "assistant",
+    content: "calling tools",
+    toolCalls: [
+      { id: "c1", name: "read_file", arguments: '{"path":"a.ts"}' },
+      { id: "c2", name: "read_file", arguments: '{"path":"b.ts"}' },
+    ],
+  });
+  hist.turns.push({ role: "tool", toolCallId: "c1", content: "X".repeat(30_000) });
+  hist.turns.push({ role: "tool", toolCallId: "c2", content: "Y".repeat(30_000), meter: "[rotterdom] turn 1" });
+
+  const afterAppend = estimateRequestPromptTokens("sys", buildWireTurns(hist.turns, resolved262), [], hist);
+  assert.ok(afterAppend.deltaTokens >= 20_000, `expected >= 20000 delta tokens, got ${afterAppend.deltaTokens}`);
+  assert.equal(afterAppend.estimatedPromptTokens, 150_000 + afterAppend.deltaTokens);
+  assert.ok(afterAppend.estimatedPromptTokens + resolved262.reserveOutputTokens <= resolved262.contextWindow);
+});
+
+test("23. closeSession returns ChatBackendCloseReceipt for idle and active sessions", () => {
+  const config = {
+    endpoints: [{ id: "local", baseUrl: "http://127.0.0.1:1234/v1", discoverModels: false, models: [{ id: "m1", contextWindow: 16_000 }] }],
+    profiles: [{ ...baseProfile, id: "coding", model: "m1" }],
+    defaultProfile: "coding",
+  };
+  installRuntime(config, {
+    streamReplies: [makeReply("ok")],
+  });
+
+  // Idle session close
+  plugin.openSession({ tabId: "close-idle", config: { profile: "coding" } });
+  const idleReceipt = plugin.closeSession("close-idle");
+  assert.deepEqual(idleReceipt, { sessionId: "close-idle", processExited: true });
+  assert.deepEqual(Object.keys(idleReceipt).sort(), ["processExited", "sessionId"]);
+
+  // Active/in-flight session close
+  plugin.openSession({ tabId: "close-busy", config: { profile: "coding" } });
+  plugin.sendMessage("close-busy", "in-flight request");
+  const busyReceipt = plugin.closeSession("close-busy");
+  assert.deepEqual(busyReceipt, { sessionId: "close-busy", processExited: true });
 });
