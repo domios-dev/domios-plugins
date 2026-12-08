@@ -10,7 +10,7 @@ endpoints:
     kind: openai_chat
     baseUrl: http://127.0.0.1:1234/v1
     # Entries may be shorthand model ids or structured declarations:
-    # - { id: my-model, displayName: My Model, contextWindow: 32768, capabilities: { toolCalls: true, streaming: true, reasoning: false } }
+    # - { id: my-model, displayName: My Model, contextWindow: 32768, maxOutputTokens: 16384, capabilities: { toolCalls: true, streaming: true, reasoning: false } }
     models: []
     # promptCacheKey: true   # send the session id as prompt_cache_key (OpenAI cache affinity); off by default
     #                        # because strict OpenAI-compatible servers may reject unknown request fields

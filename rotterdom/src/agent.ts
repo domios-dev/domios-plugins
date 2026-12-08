@@ -1,7 +1,7 @@
 import { ioValue, ioEncoded, ioThen, type HostIoSteps, type HostIoResult } from "@codeterm/plugin-sdk";
 import type { AgentTaskInput, AgentTaskResult, FetchResult } from "@codeterm/plugin-sdk";
 import { resolve, settings } from "./config";
-import { response } from "./adapters";
+import { response, truncatedResponse } from "./adapters";
 import { CallLedgerLimitError, createHistory, forget, load, save, type History } from "./history";
 import { assertModelChatCapable } from "./catalog";
 import { assertChatCapableEndpoint } from "./providers";
@@ -12,11 +12,18 @@ import {
   resolveEffectiveContextWindow,
 } from "./context";
 import {
+  MAX_CONSECUTIVE_TRUNCATIONS,
+  TRUNCATED_TEXT_CONTINUE_PROMPT,
+  buildSyntheticTruncatedCalls,
   claimAndExecuteTool,
+  collectKnownCallIds,
+  effectiveOutputLimit,
   finalizeToolOutcome,
   prepareModelRequest,
   recordAssistantCompletion,
   recoverLoopHistory,
+  truncatedReasoningRetryPrompt,
+  truncatedToolErrorText,
   type LoopState,
 } from "./loop";
 import type { NativeToolCall } from "./types";
@@ -119,6 +126,7 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
     jobs: new Set(),
     tokens: 0,
     rounds: 0,
+    consecutiveTruncations: 0,
     cancelled: false,
   };
   yield* save(history);
@@ -184,7 +192,7 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
       return yield* finish(input.runId, { status: "deadline_exceeded", output: null, error: "task deadline exceeded" });
     }
     try {
-      const { opts, scope } = yield* prepareModelRequest(run, false);
+      const { opts, scope, maxOutputTokens } = yield* prepareModelRequest(run, false);
       const started = JSON.parse(
         yield* ioEncoded(ioValue<HostIoResult<"fetchStart">>({ op: "fetchStart", options: opts })),
       ) as { jobId?: string; error?: string };
@@ -207,7 +215,49 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
             if (value.error || !value.status || value.status < 200 || value.status >= 300) {
               throw new Error(value.error || `endpoint HTTP ${value.status}`);
             }
+            const truncated = truncatedResponse(value.body || "");
+            if (truncated) {
+              yield* recordAssistantCompletion(run, {
+                turn: { role: "assistant", content: truncated.content },
+                tokens: truncated.tokens,
+                usage: truncated.usage,
+              });
+              const effectiveLimit = effectiveOutputLimit(maxOutputTokens, truncated.usage);
+              const attempt = (run.consecutiveTruncations ?? 0) + 1;
+              run.consecutiveTruncations = attempt;
+              if (attempt > MAX_CONSECUTIVE_TRUNCATIONS) {
+                throw new Error(
+                  `Response hit the output token limit (${effectiveLimit} tokens) ${attempt} consecutive times (recovery limit: ${MAX_CONSECUTIVE_TRUNCATIONS}); split large edits or outputs into smaller steps.`,
+                );
+              }
+              if (truncated.calls.length > 0) {
+                const syntheticCalls = buildSyntheticTruncatedCalls(
+                  truncated.calls,
+                  scope,
+                  collectKnownCallIds(run.history),
+                ).map((item) => item.call);
+                const toolErrorText = truncatedToolErrorText(effectiveLimit);
+                const rawToolError = JSON.stringify({ error: toolErrorText });
+                if (syntheticCalls.length > 0) {
+                  run.history.turns.push({ role: "assistant", content: truncated.content, toolCalls: syntheticCalls });
+                  for (const call of syntheticCalls) {
+                    run.history.turns.push({ role: "tool", toolCallId: call.id, content: rawToolError });
+                  }
+                } else {
+                  if (truncated.content) run.history.turns.push({ role: "assistant", content: truncated.content });
+                  run.history.turns.push({ role: "user", content: toolErrorText, synthetic: true });
+                }
+              } else if (truncated.content) {
+                run.history.turns.push({ role: "assistant", content: truncated.content });
+                run.history.turns.push({ role: "user", content: TRUNCATED_TEXT_CONTINUE_PROMPT, synthetic: true });
+              } else {
+                run.history.turns.push({ role: "user", content: truncatedReasoningRetryPrompt(effectiveLimit), synthetic: true });
+              }
+              yield* save(run.history);
+              return yield* next();
+            }
             const completed = response(value.body || "", scope);
+            run.consecutiveTruncations = 0;
             yield* recordAssistantCompletion(run, completed);
             const { turn } = completed;
             run.history.turns.push(turn);

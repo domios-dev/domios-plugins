@@ -1,6 +1,6 @@
 {
   "id": "rotterdom",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "minCodeterm": "1.24.0",
   "hostApi": 2,
   "displayName": "Rotterdom",
@@ -51,7 +51,7 @@
     "profile show <id>",
     "profile set <id> --from-pad -"
   ],
-  "configHelp": "Configure endpoints (kind: openai_chat | decision_only) and profiles. Structured model declarations may specify contextWindow and capabilities; unreported context windows remain null. Inspect profiles with `domios plugin rotterdom profile list|show|set`. Host grants remain the ceiling; decision_only models never offer tools or enter chat/agent loops.",
+  "configHelp": "Configure endpoints (kind: openai_chat | decision_only) and profiles. Structured model declarations may specify contextWindow, maxOutputTokens (default 32768, bounded by remaining context/budget), and capabilities; unreported context windows remain null. Inspect profiles with `domios plugin rotterdom profile list|show|set`. Host grants remain the ceiling; decision_only models never offer tools or enter chat/agent loops.",
   "modelCatalogue": {
     "authority": "free_form"
   },

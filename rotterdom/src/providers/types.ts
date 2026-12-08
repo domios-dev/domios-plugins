@@ -20,6 +20,7 @@ export interface StructuredModelDeclaration {
   id: string;
   displayName?: string;
   contextWindow?: number | null;
+  maxOutputTokens?: number | null;
   capabilities?: Partial<ModelCapabilities>;
   group?: string;
   description?: string;
@@ -49,6 +50,7 @@ export interface ModelSpec {
   endpointId: string;
   providerKind: ProviderKind;
   contextWindow: number | null;
+  maxOutputTokens?: number | null;
   capabilities: ModelCapabilities;
   available: boolean;
   group?: string;
@@ -59,6 +61,7 @@ export interface DiscoveredModel {
   id: string;
   displayName?: string;
   contextWindow: number | null;
+  maxOutputTokens?: number | null;
   capabilities?: Partial<ModelCapabilities>;
   group?: string;
   description?: string;
@@ -177,6 +180,15 @@ export function extractContextWindow(raw: Record<string, unknown>): number | nul
   return null;
 }
 
+/** Extracts a reported max output token limit without ever fabricating an estimate. */
+export function extractMaxOutputTokens(raw: Record<string, unknown>): number | null {
+  for (const field of ["max_output_tokens", "max_completion_tokens"]) {
+    const parsed = positiveInt(raw[field]);
+    if (parsed !== null) return parsed;
+  }
+  return null;
+}
+
 export function parseDiscoveredModelsPayload(body: string | undefined): DiscoveredModel[] | null {
   try {
     const parsed = JSON.parse(body || "{}") as { data?: unknown };
@@ -190,6 +202,7 @@ export function parseDiscoveredModelsPayload(body: string | undefined): Discover
       seen.add(item.id);
       const displayName = typeof item.name === "string" && item.name ? item.name : item.id;
       const contextWindow = extractContextWindow(item);
+      const maxOutputTokens = extractMaxOutputTokens(item);
       const capabilities: Partial<ModelCapabilities> = {};
       if (typeof item.supports_tools === "boolean") capabilities.toolCalls = item.supports_tools;
       if (typeof item.supports_streaming === "boolean") capabilities.streaming = item.supports_streaming;
@@ -206,6 +219,7 @@ export function parseDiscoveredModelsPayload(body: string | undefined): Discover
         id: item.id,
         displayName,
         contextWindow,
+        ...(maxOutputTokens !== null ? { maxOutputTokens } : {}),
         ...(Object.keys(capabilities).length ? { capabilities } : {}),
         ...(typeof item.group === "string" && item.group ? { group: item.group } : {}),
         ...(typeof item.description === "string" && item.description ? { description: item.description } : {}),

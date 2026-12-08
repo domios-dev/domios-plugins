@@ -1,6 +1,6 @@
 import { ioValue, type HostIoSteps, type UsageTokens } from "@codeterm/plugin-sdk";
 import type { ChatTurn, Endpoint, Profile } from "./types";
-import type { ContextPreparedPrompt } from "./context";
+import { resolveMaxOutputTokens, type ContextPreparedPrompt } from "./context";
 import { offeredTools } from "./policy";
 import { openAiTools } from "./toolspec";
 import { composedPrompt } from "./prompt";
@@ -11,6 +11,8 @@ import {
   openaiChatAdapter,
   resolveEndpointKey,
 } from "./providers";
+import { parseTruncatedChatResponse } from "./providers/openai";
+import type { TruncatedStreamResult } from "./stream";
 
 export function endpointRequest(endpoint: Endpoint, path: string, key: string | null) {
   return buildEndpointRequest(endpoint, path, key);
@@ -96,7 +98,7 @@ export function* request(
     systemPrompt: prompt.text,
     turns,
     tools,
-    maxTokens: Math.min(4096, remainingTokens),
+    maxTokens: Math.max(1, Math.min(resolveMaxOutputTokens(profile, endpoint), remainingTokens)),
     timeoutMs: profile.budgets.deadlineMs,
     stream,
     params: profile.params,
@@ -106,4 +108,8 @@ export function* request(
 
 export function response(raw: string, scope?: string): { turn: ChatTurn; tokens: number; usage?: UsageTokens } {
   return openaiChatAdapter.parseChatResponse!(raw, scope);
+}
+
+export function truncatedResponse(raw: string): TruncatedStreamResult | null {
+  return parseTruncatedChatResponse(raw);
 }

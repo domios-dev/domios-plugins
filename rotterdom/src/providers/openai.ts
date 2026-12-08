@@ -9,7 +9,7 @@ import type {
 } from "@codeterm/plugin-sdk";
 import type { ChatTurn } from "../types";
 import { finishToolCalls, openAiMessage, pairToolCalls } from "../toolwire";
-import { usageTokens } from "../stream";
+import { usageTokens, type TruncatedStreamResult, type TruncatedToolCall } from "../stream";
 import {
   buildEndpointRequest,
   parseDiscoveredModelsPayload,
@@ -133,6 +133,50 @@ function* executeOpenAiDecision<T>(
   }
 }
 
+export function parseTruncatedChatResponse(raw: string): TruncatedStreamResult | null {
+  let data: {
+    error?: { message?: string };
+    choices?: { finish_reason?: unknown; message?: { content?: unknown; reasoning_content?: unknown; reasoning?: unknown; tool_calls?: unknown } }[];
+    usage?: { total_tokens?: number };
+  };
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== "object" || data.error) return null;
+  const choice = data.choices?.[0];
+  if (choice?.finish_reason !== "length") return null;
+  const message = choice.message;
+  if (!message || (message.content != null && typeof message.content !== "string")) return null;
+  const tokens = data.usage?.total_tokens;
+  if (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 0) return null;
+  const rawCalls = message.tool_calls;
+  if (rawCalls !== undefined && (!Array.isArray(rawCalls) || rawCalls.length > 16)) return null;
+  const calls: TruncatedToolCall[] = [];
+  for (let index = 0; index < (rawCalls || []).length; index++) {
+    const item = rawCalls![index];
+    if (!item || typeof item !== "object") return null;
+    const c = item as { id?: unknown; type?: unknown; function?: { name?: unknown; arguments?: unknown } };
+    if (c.type != null && c.type !== "function") return null;
+    calls.push({
+      index,
+      id: typeof c.id === "string" ? c.id : "",
+      name: typeof c.function?.name === "string" ? c.function.name : "",
+      args: typeof c.function?.arguments === "string" ? c.function.arguments : "",
+    });
+  }
+  const reasoningRaw = message.reasoning_content ?? message.reasoning;
+  const usage = usageTokens(data.usage);
+  return {
+    content: typeof message.content === "string" ? message.content : "",
+    reasoning: typeof reasoningRaw === "string" ? reasoningRaw : "",
+    calls,
+    tokens,
+    ...(usage ? { usage } : {}),
+  };
+}
+
 export const openaiChatAdapter: ProviderAdapter = {
   kind: "openai_chat",
   ids: ["openai_chat", "openai"],
@@ -182,7 +226,7 @@ export const openaiChatAdapter: ProviderAdapter = {
       ...(input.params?.enable_thinking === undefined
         ? {}
         : { chat_template_kwargs: { enable_thinking: input.params.enable_thinking } }),
-      max_tokens: Math.max(1, Math.min(65536, input.maxTokens)),
+      max_tokens: Math.max(1, Math.min(10_000_000, Math.floor(input.maxTokens))),
       messages: [
         { role: "system", content: input.systemPrompt },
         ...pairToolCalls(input.turns).map(openAiMessage),

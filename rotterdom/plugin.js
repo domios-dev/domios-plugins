@@ -24,7 +24,7 @@ __export(plugin_exports, {
 });
 module.exports = __toCommonJS(plugin_exports);
 
-// ../../codeterm/codeterm/packages/plugin-sdk/src/ioPrograms.ts
+// ../../codeterm/packages/plugin-sdk/src/ioPrograms.ts
 function* ioValue(request2) {
   return yield request2;
 }
@@ -1161,6 +1161,13 @@ function extractContextWindow(raw) {
   }
   return null;
 }
+function extractMaxOutputTokens(raw) {
+  for (const field of ["max_output_tokens", "max_completion_tokens"]) {
+    const parsed = positiveInt(raw[field]);
+    if (parsed !== null) return parsed;
+  }
+  return null;
+}
 function parseDiscoveredModelsPayload(body) {
   try {
     const parsed = JSON.parse(body || "{}");
@@ -1174,6 +1181,7 @@ function parseDiscoveredModelsPayload(body) {
       seen.add(item.id);
       const displayName = typeof item.name === "string" && item.name ? item.name : item.id;
       const contextWindow = extractContextWindow(item);
+      const maxOutputTokens = extractMaxOutputTokens(item);
       const capabilities = {};
       if (typeof item.supports_tools === "boolean") capabilities.toolCalls = item.supports_tools;
       if (typeof item.supports_streaming === "boolean") capabilities.streaming = item.supports_streaming;
@@ -1190,6 +1198,7 @@ function parseDiscoveredModelsPayload(body) {
         id: item.id,
         displayName,
         contextWindow,
+        ...maxOutputTokens !== null ? { maxOutputTokens } : {},
         ...Object.keys(capabilities).length ? { capabilities } : {},
         ...typeof item.group === "string" && item.group ? { group: item.group } : {},
         ...typeof item.description === "string" && item.description ? { description: item.description } : {}
@@ -1316,6 +1325,13 @@ function parseOpenAiDecisionUsage(raw) {
 
 // rotterdom/src/toolwire.ts
 var TOOL_NAME_RE = /^(?:[A-Za-z0-9_-]{1,128}|plugin:[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63})$/;
+var TOOL_ID_RE = /^[A-Za-z0-9_.:-]+$/;
+function isValidToolName(name) {
+  return Boolean(name) && TOOL_NAME_RE.test(name);
+}
+function isValidToolCallId(id) {
+  return Boolean(id) && id.length <= 256 && TOOL_ID_RE.test(id);
+}
 function pairToolCalls(turns) {
   const answered = /* @__PURE__ */ new Set();
   for (const t of turns) if (t.role === "tool" && t.toolCallId) answered.add(t.toolCallId);
@@ -1355,7 +1371,7 @@ function finishToolCalls(parts, scope) {
     indexes.add(part.index);
     if (!part.id && (!scope || !/^[A-Za-z0-9_-]{1,220}$/.test(scope))) throw new Error("missing scoped tool identity");
     const id = part.id || `call_${scope}_${part.index}`;
-    if (id.length > 256 || !/^[A-Za-z0-9_.:-]+$/.test(id) || ids.has(id)) throw new Error("invalid or duplicate tool identity");
+    if (!isValidToolCallId(id) || ids.has(id)) throw new Error("invalid or duplicate tool identity");
     ids.add(id);
     const args = JSON.parse(part.args);
     if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("invalid tool arguments");
@@ -1447,6 +1463,25 @@ var CompletionStream = class {
   }
   summary() {
     return { finish: this.finish ?? "pending", calls: this.calls.length };
+  }
+  /** Extracts a structurally complete SSE stream that terminated with `finish_reason === "length"`. */
+  truncated() {
+    if (this.buffer || this.data.length || !this.ended || this.finish !== "length" || this.tokens === null) {
+      return null;
+    }
+    const calls = [];
+    for (let index = 0; index < this.calls.length; index++) {
+      const slot = this.calls[index];
+      if (!slot) continue;
+      calls.push({ index, id: slot.id, name: slot.name, args: slot.args });
+    }
+    return {
+      content: this.content,
+      reasoning: this.reasoning,
+      calls,
+      tokens: this.tokens,
+      ...this.usage ? { usage: this.usage } : {}
+    };
   }
   push(chunk) {
     this.size += chunk.length;
@@ -1609,6 +1644,45 @@ function* executeOpenAiDecision(input, batch, decode) {
     return { error: "transport" };
   }
 }
+function parseTruncatedChatResponse(raw) {
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== "object" || data.error) return null;
+  const choice = data.choices?.[0];
+  if (choice?.finish_reason !== "length") return null;
+  const message = choice.message;
+  if (!message || message.content != null && typeof message.content !== "string") return null;
+  const tokens = data.usage?.total_tokens;
+  if (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 0) return null;
+  const rawCalls = message.tool_calls;
+  if (rawCalls !== void 0 && (!Array.isArray(rawCalls) || rawCalls.length > 16)) return null;
+  const calls = [];
+  for (let index = 0; index < (rawCalls || []).length; index++) {
+    const item = rawCalls[index];
+    if (!item || typeof item !== "object") return null;
+    const c = item;
+    if (c.type != null && c.type !== "function") return null;
+    calls.push({
+      index,
+      id: typeof c.id === "string" ? c.id : "",
+      name: typeof c.function?.name === "string" ? c.function.name : "",
+      args: typeof c.function?.arguments === "string" ? c.function.arguments : ""
+    });
+  }
+  const reasoningRaw = message.reasoning_content ?? message.reasoning;
+  const usage = usageTokens(data.usage);
+  return {
+    content: typeof message.content === "string" ? message.content : "",
+    reasoning: typeof reasoningRaw === "string" ? reasoningRaw : "",
+    calls,
+    tokens,
+    ...usage ? { usage } : {}
+  };
+}
 var openaiChatAdapter = {
   kind: "openai_chat",
   ids: ["openai_chat", "openai"],
@@ -1647,7 +1721,7 @@ var openaiChatAdapter = {
       stream: input.stream,
       ...input.stream ? { stream_options: { include_usage: true } } : {},
       ...input.params?.enable_thinking === void 0 ? {} : { chat_template_kwargs: { enable_thinking: input.params.enable_thinking } },
-      max_tokens: Math.max(1, Math.min(65536, input.maxTokens)),
+      max_tokens: Math.max(1, Math.min(1e7, Math.floor(input.maxTokens))),
       messages: [
         { role: "system", content: input.systemPrompt },
         ...pairToolCalls(input.turns).map(openAiMessage)
@@ -1901,6 +1975,9 @@ function normalizeModelDeclaration(entry, endpoint) {
   if (entry.contextWindow !== void 0 && entry.contextWindow !== null && (typeof entry.contextWindow !== "number" || !Number.isSafeInteger(entry.contextWindow) || entry.contextWindow <= 0)) {
     throw new Error(`invalid contextWindow for model ${entry.id}`);
   }
+  if (entry.maxOutputTokens !== void 0 && entry.maxOutputTokens !== null && (typeof entry.maxOutputTokens !== "number" || !Number.isSafeInteger(entry.maxOutputTokens) || entry.maxOutputTokens <= 0)) {
+    throw new Error(`invalid maxOutputTokens for model ${entry.id}`);
+  }
   if (entry.capabilities !== void 0) {
     if (!entry.capabilities || typeof entry.capabilities !== "object" || Array.isArray(entry.capabilities)) {
       throw new Error(`invalid capabilities for model ${entry.id}`);
@@ -1942,6 +2019,7 @@ function catalogFingerprint(endpoints, extraFingerprint) {
         id: m.id,
         displayName: m.displayName ?? null,
         contextWindow: m.contextWindow ?? null,
+        maxOutputTokens: m.maxOutputTokens ?? null,
         capabilities: m.capabilities ?? null,
         group: m.group ?? null,
         description: m.description ?? null,
@@ -1995,6 +2073,7 @@ function buildEndpointSpecs(endpoint, discovered, secretAvailable) {
     seen.add(decl.id);
     const live = discoveredById.get(decl.id);
     const contextWindow = decl.contextWindow !== void 0 ? decl.contextWindow : live?.contextWindow ?? null;
+    const maxOutputTokens = decl.maxOutputTokens !== void 0 ? decl.maxOutputTokens : live?.maxOutputTokens ?? null;
     const capabilities = mergeCapabilities(defaults, providerKind, live?.capabilities, decl.capabilities);
     const group = decl.group ?? live?.group ?? endpoint.group ?? endpoint.id;
     const description = decl.description ?? live?.description;
@@ -2004,6 +2083,7 @@ function buildEndpointSpecs(endpoint, discovered, secretAvailable) {
       endpointId: endpoint.id,
       providerKind,
       contextWindow,
+      ...maxOutputTokens !== null ? { maxOutputTokens } : {},
       capabilities,
       available: secretAvailable && (decl.available ?? true),
       ...group ? { group } : {},
@@ -2022,6 +2102,7 @@ function buildEndpointSpecs(endpoint, discovered, secretAvailable) {
         endpointId: endpoint.id,
         providerKind,
         contextWindow: live.contextWindow ?? null,
+        ...live.maxOutputTokens !== void 0 && live.maxOutputTokens !== null ? { maxOutputTokens: live.maxOutputTokens } : {},
         capabilities,
         available: secretAvailable,
         ...group ? { group } : {},
@@ -2153,6 +2234,25 @@ function cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints) {
     if (found) return found.contextWindow;
   }
   return void 0;
+}
+function cachedDiscoveredMaxOutputTokens(endpoint, modelId, allEndpoints) {
+  const now = host.unixNowMs();
+  const buckets = allEndpoints ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) : [...discoveryCache.values()];
+  for (const bucket of buckets) {
+    const cached = bucket.byEndpoint.get(endpoint.id);
+    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
+    const found = cached.models.find((m) => m.id === modelId);
+    if (found && found.maxOutputTokens !== void 0) return found.maxOutputTokens;
+  }
+  return void 0;
+}
+function resolveModelMaxOutputTokens(endpoint, modelId, allEndpoints) {
+  const declared = findDeclaredModel(endpoint, modelId);
+  if (declared && declared.maxOutputTokens !== void 0) {
+    return declared.maxOutputTokens;
+  }
+  const cached = cachedDiscoveredMaxOutputTokens(endpoint, modelId, allEndpoints);
+  return cached ?? null;
 }
 function* resolveCatalogContextWindow(endpoint, modelId, allEndpoints) {
   const declared = findDeclaredModel(endpoint, modelId);
@@ -3431,6 +3531,7 @@ function globPattern(pattern) {
 var DEFAULT_CONTEXT_MODE = "compact";
 var DEFAULT_COMPACT_THRESHOLD = 0.8;
 var DEFAULT_RESERVE_OUTPUT_TOKENS = 4096;
+var DEFAULT_MAX_OUTPUT_TOKENS = 32768;
 var DEFAULT_KEEP_RECENT_TURNS = 4;
 var MAX_SUMMARY_CHARS = 16384;
 var MAX_COMPACTION_OUTPUT_TOKENS = 1024;
@@ -3458,6 +3559,17 @@ function extractContextConfig(profile) {
     return profile.context;
   }
   return null;
+}
+function resolveMaxOutputTokens(profile, endpoint) {
+  const declared = resolveModelMaxOutputTokens(endpoint, profile.model);
+  if (declared !== null && Number.isSafeInteger(declared) && declared > 0) {
+    return clampReportedTokens(declared);
+  }
+  const cfg = extractContextConfig(profile);
+  if (cfg?.reserveOutputTokens !== void 0 && Number.isSafeInteger(cfg.reserveOutputTokens) && cfg.reserveOutputTokens > DEFAULT_MAX_OUTPUT_TOKENS) {
+    return clampReportedTokens(cfg.reserveOutputTokens);
+  }
+  return DEFAULT_MAX_OUTPUT_TOKENS;
 }
 function resolveContextWindow(profile, endpoint, discoveredContextWindow = null) {
   const cfg = extractContextConfig(profile);
@@ -3917,6 +4029,7 @@ ${resolved.pinnedState}` }) : 0);
           `context window exceeded: active prompt requires ~${full.total} tokens, exceeding usable window ${resolved.usableWindow}`
         );
       }
+      estimate = { estimatedPromptTokens: full.total, systemPromptTokens: full.systemPromptTokens };
     }
   } else if (resolved.contextWindow !== null && resolved.compactionThresholdTokens !== null && !groups.some((g) => g.hasUnresolvedToolCalls) && estimate.estimatedPromptTokens >= resolved.compactionThresholdTokens) {
     const plan = planCompactionPartition(groups, resolved, baseOverheadTokens);
@@ -4025,13 +4138,16 @@ ${resolved.pinnedState}` }) : 0);
           `context window exceeded with no older completed turns to compact (~${full.total} > ${resolved.usableWindow})`
         );
       }
+      estimate = { estimatedPromptTokens: full.total, systemPromptTokens: full.systemPromptTokens };
     }
   }
   const remainingRunBudget = input.unlimitedBudgets ? Number.MAX_SAFE_INTEGER : history.profile.budgets.tokens - tokensUsed;
   if (!input.unlimitedBudgets && remainingRunBudget <= 0) {
     throw new Error("token budget exhausted");
   }
-  const maxOutputTokens = resolved.contextWindow !== null ? Math.max(1, Math.min(remainingRunBudget, resolved.reserveOutputTokens)) : Math.max(1, Math.min(remainingRunBudget, DEFAULT_RESERVE_OUTPUT_TOKENS));
+  const desiredOutputTokens = resolveMaxOutputTokens(history.profile, endpoint);
+  const remainingContext = resolved.contextWindow !== null ? Math.max(1, resolved.contextWindow - estimate.estimatedPromptTokens) : Number.MAX_SAFE_INTEGER;
+  const maxOutputTokens = Math.max(1, Math.min(remainingRunBudget, remainingContext, desiredOutputTokens));
   return {
     resolved,
     offeredNames,
@@ -4088,7 +4204,7 @@ function* request(endpoint, profile, turns, key, remainingTokens, enableTools = 
     systemPrompt: prompt.text,
     turns,
     tools,
-    maxTokens: Math.min(4096, remainingTokens),
+    maxTokens: Math.max(1, Math.min(resolveMaxOutputTokens(profile, endpoint), remainingTokens)),
     timeoutMs: profile.budgets.deadlineMs,
     stream,
     params: profile.params,
@@ -4097,6 +4213,9 @@ function* request(endpoint, profile, turns, key, remainingTokens, enableTools = 
 }
 function response(raw, scope) {
   return openaiChatAdapter.parseChatResponse(raw, scope);
+}
+function truncatedResponse(raw) {
+  return parseTruncatedChatResponse(raw);
 }
 
 // rotterdom/src/instanceCli.ts
@@ -4757,6 +4876,44 @@ function* boundShellResult(profile, turn, callId, value, limit = TOOL_RESULT_CHA
 
 // rotterdom/src/loop.ts
 var COMPLETED_USAGE_LIMIT = 1024;
+var MAX_CONSECUTIVE_TRUNCATIONS = 3;
+var TRUNCATED_TEXT_CONTINUE_PROMPT = "continue exactly where you stopped";
+function truncatedToolErrorText(limitTokens) {
+  return `your tool call was cut off at the output limit (${limitTokens} tokens); nothing was executed; split the content into smaller calls (for example write a skeleton, then edit_file section by section)`;
+}
+function truncatedReasoningRetryPrompt(limitTokens) {
+  return `Your previous response hit the output token limit (${limitTokens} tokens) before producing visible output or a tool call. Keep reasoning brief and emit your answer or next small tool call directly.`;
+}
+function effectiveOutputLimit(requestedMaxTokens, usage) {
+  return usage?.output && usage.output > 0 ? Math.min(requestedMaxTokens, usage.output) : requestedMaxTokens;
+}
+function collectKnownCallIds(history) {
+  const known = new Set(Object.keys(history.ledger));
+  for (const fp of history.callFingerprints ?? []) known.add(fp.id);
+  for (const turn of history.turns) {
+    for (const call of turn.toolCalls ?? []) known.add(call.id);
+    if (turn.toolCallId) known.add(turn.toolCallId);
+  }
+  return known;
+}
+function buildSyntheticTruncatedCalls(calls, scope, existingIds) {
+  const used = new Set(existingIds);
+  const out = [];
+  for (const slot of calls) {
+    if (!isValidToolName(slot.name)) continue;
+    let id = slot.id && isValidToolCallId(slot.id) && !used.has(slot.id) ? slot.id : `call_${scope}_${slot.index}`;
+    let suffix = 1;
+    while (used.has(id)) {
+      id = `call_${scope}_${slot.index}_${suffix++}`;
+    }
+    used.add(id);
+    out.push({
+      slotIndex: slot.index,
+      call: { id, name: slot.name, arguments: "{}" }
+    });
+  }
+  return out;
+}
 function attachStatusLine(state, completedRound) {
   const history = state.history;
   if (history.profile.statusLine === false) return;
@@ -4815,7 +4972,7 @@ function* prepareModelRequest(state, stream) {
   const opts = buildPreparedRequest(state.endpoint, state.history.profile, key, prepared, stream, state.history.id);
   opts.timeoutMs = Math.max(1, Math.min(opts.timeoutMs, state.deadline - host.unixNowMs()));
   const scope = toolCallScope(state.history.id, state.history.run, state.rounds);
-  return { opts, scope };
+  return { opts, scope, maxOutputTokens: prepared.maxOutputTokens };
 }
 function* recordAssistantCompletion(state, completed) {
   var _a;
@@ -5175,6 +5332,23 @@ function emitCommittedEvents(s, events) {
     });
   }
 }
+function emitWarningEvent(s, content) {
+  const seq = s.history.nextRow ?? 0;
+  s.history.nextRow = seq + 1;
+  const event = {
+    id: `row_${s.history.id}_${seq}`,
+    type: "system",
+    content,
+    systemSubtype: "warning",
+    seq
+  };
+  appendPersistedEvent(s.history, event);
+  addRow(s, event.type, event.content, {
+    id: event.id,
+    seq: event.seq,
+    systemSubtype: event.systemSubtype
+  });
+}
 function restoredRows(s) {
   const items = [];
   let maxSeq = (s.history.nextRow ?? 0) - 1;
@@ -5207,6 +5381,7 @@ function restoredRows(s) {
       continue;
     }
     const turn = item.turn;
+    if (turn.synthetic) continue;
     const replyId = row(s, turn.role === "tool" ? "tool_result" : turn.role, turn.content, {
       id: turn.sourceId ?? `${s.history.id}-${s.rows.length}`,
       seq: item.seq,
@@ -5323,6 +5498,7 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
     deadline: 0,
     tokens: 0,
     rounds: 0,
+    consecutiveTruncations: 0,
     unlimitedBudgets: true,
     done: true,
     calls: [],
@@ -5369,6 +5545,7 @@ function* stop(s, reason, systemRow = false) {
   recoverLoopHistory(s.history);
   s.boundary = void 0;
   s.candidate = void 0;
+  s.consecutiveTruncations = 0;
   if (s.history.inbound) s.history.inbound = { ...s.history.inbound, ready: void 0, continuation: void 0 };
   row(s, systemRow ? "system" : "assistant", reason, systemRow ? { systemSubtype: "turn_stop_reason" } : {});
   s.done = true;
@@ -5417,10 +5594,10 @@ function partial(s, current) {
   }
 }
 function* startRequest(s) {
-  const { opts, scope } = yield* prepareModelRequest(s, true);
+  const { opts, scope, maxOutputTokens } = yield* prepareModelRequest(s, true);
   const job = yield* ioValue({ op: "fetchStreamStart", options: opts });
   if (!job.jobId) throw new Error(job.error || "request start failed");
-  s.request = { job: job.jobId, stream: new CompletionStream(scope), startedAt: host.unixNowMs() };
+  s.request = { job: job.jobId, stream: new CompletionStream(scope), scope, maxOutputTokens, startedAt: host.unixNowMs() };
 }
 function* send(id, text) {
   const s = session(id);
@@ -5433,6 +5610,7 @@ function* send(id, text) {
   s.candidate = void 0;
   s.rounds = 0;
   s.tokens = 0;
+  s.consecutiveTruncations = 0;
   s.done = false;
   yield* save(s.history);
   try {
@@ -5513,24 +5691,199 @@ function* pump(id) {
       }
       if (!pollResult.done) return;
       if (!pollResult.status) throw new StreamInterrupted("http_status_unavailable");
+      const summary = current.stream.summary();
+      if (summary.finish === "length") {
+        const truncated = current.stream.truncated();
+        if (!truncated) {
+          host.log("debug", `[rotterdom.response] parser=refused finish=${summary.finish} calls=${summary.calls}`);
+          throw new StreamInterrupted("incomplete_response");
+        }
+        host.log("debug", `[rotterdom.response] parser=truncated finish=length calls=${truncated.calls.length}`);
+        yield* ioValue({ op: "fetchStreamClose", job: current.job });
+        s.request = void 0;
+        try {
+          yield* recordAssistantCompletion(s, {
+            turn: { role: "assistant", content: truncated.content },
+            tokens: truncated.tokens,
+            usage: truncated.usage
+          });
+        } catch (err) {
+          abandonProvisional(s, current.provisional);
+          throw err;
+        }
+        const outTokens2 = truncated.usage?.output ?? 0;
+        const elapsedMs2 = host.unixNowMs() - (current.firstTokenAt ?? current.startedAt);
+        if (outTokens2 > 0 && elapsedMs2 >= 20) {
+          s.genTokens = (s.genTokens ?? 0) + outTokens2;
+          s.genMs = (s.genMs ?? 0) + elapsedMs2;
+        }
+        const effectiveLimit = effectiveOutputLimit(current.maxOutputTokens, truncated.usage);
+        const attempt = (s.consecutiveTruncations ?? 0) + 1;
+        s.consecutiveTruncations = attempt;
+        if (attempt > MAX_CONSECUTIVE_TRUNCATIONS) {
+          abandonProvisional(s, current.provisional);
+          yield* stop(
+            s,
+            `Response hit the output token limit (${effectiveLimit} tokens) ${attempt} consecutive times (recovery limit: ${MAX_CONSECUTIVE_TRUNCATIONS}); split large edits or outputs into smaller steps.`,
+            true
+          );
+          return;
+        }
+        if (truncated.calls.length > 0) {
+          const syntheticWithSlot = buildSyntheticTruncatedCalls(
+            truncated.calls,
+            current.scope,
+            collectKnownCallIds(s.history)
+          );
+          const toolErrorText = truncatedToolErrorText(effectiveLimit);
+          const rawToolError = JSON.stringify({ error: toolErrorText });
+          if (syntheticWithSlot.length > 0) {
+            if (current.row === void 0) {
+              const meta = addRow(s, "assistant", truncated.content);
+              current.row = s.rows.length - 1;
+              current.rowSeq = meta.seq;
+            }
+            const replyId2 = s.rows[current.row].id;
+            const syntheticCalls = syntheticWithSlot.map((item) => item.call);
+            s.history.turns.push({
+              role: "assistant",
+              content: truncated.content,
+              toolCalls: syntheticCalls,
+              sourceId: replyId2,
+              rowSeq: current.rowSeq
+            });
+            const provisional2 = current.provisional ?? {};
+            const usedProvisional = /* @__PURE__ */ new Set();
+            for (const item of syntheticWithSlot) {
+              const provId = provisional2[item.slotIndex];
+              const at = provId ? s.rows.findIndex((entry) => entry.id === provId) : -1;
+              const fields = {
+                toolId: item.call.id,
+                toolName: item.call.name,
+                toolArgs: item.call.arguments,
+                toolInput: {},
+                toolStatus: "failed",
+                replyId: replyId2
+              };
+              if (at >= 0) {
+                Object.assign(s.rows[at], { content: item.call.arguments, ...fields });
+                s.revisions[at] = ++s.revision;
+                item.call.sourceId = s.rows[at].id;
+                usedProvisional.add(provId);
+              } else {
+                item.call.sourceId = row(s, "tool_call", item.call.arguments, fields);
+              }
+            }
+            for (const rowId of Object.values(provisional2)) {
+              if (usedProvisional.has(rowId)) continue;
+              const at = s.rows.findIndex((entry) => entry.id === rowId);
+              if (at >= 0 && s.rows[at].toolStatus === "running") {
+                s.rows[at].toolStatus = "abandoned";
+                s.revisions[at] = ++s.revision;
+              }
+            }
+            for (const call2 of syntheticCalls) {
+              const meta = addRow(s, "tool_result", rawToolError, {
+                toolId: call2.id,
+                toolResult: rawToolError,
+                toolError: true,
+                toolStatus: "failed"
+              });
+              s.history.turns.push({
+                role: "tool",
+                toolCallId: call2.id,
+                content: rawToolError,
+                sourceId: meta.id,
+                rowSeq: meta.seq
+              });
+            }
+            const callLabel = syntheticCalls.map((c) => c.name).join(", ");
+            emitWarningEvent(
+              s,
+              `Tool call (${callLabel}) hit the output token limit (${effectiveLimit} tokens) and was not executed; continuing automatically (${attempt}/${MAX_CONSECUTIVE_TRUNCATIONS}).`
+            );
+          } else {
+            abandonProvisional(s, current.provisional);
+            if (truncated.content) {
+              if (current.row === void 0) {
+                const meta = addRow(s, "assistant", truncated.content);
+                current.row = s.rows.length - 1;
+                current.rowSeq = meta.seq;
+              }
+              s.history.turns.push({
+                role: "assistant",
+                content: truncated.content,
+                sourceId: s.rows[current.row].id,
+                rowSeq: current.rowSeq
+              });
+            }
+            const seq = s.history.nextRow ?? 0;
+            s.history.nextRow = seq + 1;
+            s.history.turns.push({
+              role: "user",
+              content: toolErrorText,
+              synthetic: true,
+              rowSeq: seq
+            });
+            emitWarningEvent(
+              s,
+              `Tool call hit the output token limit (${effectiveLimit} tokens) and was not executed; continuing automatically (${attempt}/${MAX_CONSECUTIVE_TRUNCATIONS}).`
+            );
+          }
+        } else if (truncated.content) {
+          if (current.row === void 0) {
+            const meta = addRow(s, "assistant", truncated.content);
+            current.row = s.rows.length - 1;
+            current.rowSeq = meta.seq;
+          }
+          s.history.turns.push({
+            role: "assistant",
+            content: truncated.content,
+            sourceId: s.rows[current.row].id,
+            rowSeq: current.rowSeq
+          });
+          emitWarningEvent(
+            s,
+            `Response reached the output token limit (${effectiveLimit} tokens); continuing automatically (${attempt}/${MAX_CONSECUTIVE_TRUNCATIONS}).`
+          );
+          const seq = s.history.nextRow ?? 0;
+          s.history.nextRow = seq + 1;
+          s.history.turns.push({
+            role: "user",
+            content: TRUNCATED_TEXT_CONTINUE_PROMPT,
+            synthetic: true,
+            rowSeq: seq
+          });
+        } else {
+          abandonProvisional(s, current.provisional);
+          emitWarningEvent(
+            s,
+            `Response hit the output token limit (${effectiveLimit} tokens) before visible output; retrying automatically (${attempt}/${MAX_CONSECUTIVE_TRUNCATIONS}).`
+          );
+          const seq = s.history.nextRow ?? 0;
+          s.history.nextRow = seq + 1;
+          s.history.turns.push({
+            role: "user",
+            content: truncatedReasoningRetryPrompt(effectiveLimit),
+            synthetic: true,
+            rowSeq: seq
+          });
+        }
+        yield* save(s.history);
+        yield* startRequest(s);
+        return;
+      }
       let completed;
       try {
         completed = current.stream.result();
       } catch {
-        const summary2 = current.stream.summary();
-        host.log("debug", `[rotterdom.response] parser=refused finish=${summary2.finish} calls=${summary2.calls}`);
-        if (summary2.finish === "length") {
-          throw new StreamInterrupted(
-            "output_token_limit",
-            "Response hit output token limit while generating a tool call; split large edits into smaller steps"
-          );
-        }
+        host.log("debug", `[rotterdom.response] parser=refused finish=${summary.finish} calls=${summary.calls}`);
         throw new StreamInterrupted("incomplete_response");
       }
-      const summary = current.stream.summary();
       host.log("debug", `[rotterdom.response] parser=accepted finish=${summary.finish} calls=${summary.calls}`);
       yield* ioValue({ op: "fetchStreamClose", job: current.job });
       s.request = void 0;
+      s.consecutiveTruncations = 0;
       yield* recordAssistantCompletion(s, completed);
       const outTokens = completed.usage?.output ?? 0;
       const elapsedMs = host.unixNowMs() - (current.firstTokenAt ?? current.startedAt);
@@ -5851,6 +6204,7 @@ function* runAgentTask(input) {
     jobs: /* @__PURE__ */ new Set(),
     tokens: 0,
     rounds: 0,
+    consecutiveTruncations: 0,
     cancelled: false
   };
   yield* save(history);
@@ -5913,7 +6267,7 @@ function* runAgentTask(input) {
       return yield* finish(input.runId, { status: "deadline_exceeded", output: null, error: "task deadline exceeded" });
     }
     try {
-      const { opts, scope } = yield* prepareModelRequest(run, false);
+      const { opts, scope, maxOutputTokens } = yield* prepareModelRequest(run, false);
       const started = JSON.parse(
         yield* ioEncoded(ioValue({ op: "fetchStart", options: opts }))
       );
@@ -5936,7 +6290,49 @@ function* runAgentTask(input) {
             if (value.error || !value.status || value.status < 200 || value.status >= 300) {
               throw new Error(value.error || `endpoint HTTP ${value.status}`);
             }
+            const truncated = truncatedResponse(value.body || "");
+            if (truncated) {
+              yield* recordAssistantCompletion(run, {
+                turn: { role: "assistant", content: truncated.content },
+                tokens: truncated.tokens,
+                usage: truncated.usage
+              });
+              const effectiveLimit = effectiveOutputLimit(maxOutputTokens, truncated.usage);
+              const attempt = (run.consecutiveTruncations ?? 0) + 1;
+              run.consecutiveTruncations = attempt;
+              if (attempt > MAX_CONSECUTIVE_TRUNCATIONS) {
+                throw new Error(
+                  `Response hit the output token limit (${effectiveLimit} tokens) ${attempt} consecutive times (recovery limit: ${MAX_CONSECUTIVE_TRUNCATIONS}); split large edits or outputs into smaller steps.`
+                );
+              }
+              if (truncated.calls.length > 0) {
+                const syntheticCalls = buildSyntheticTruncatedCalls(
+                  truncated.calls,
+                  scope,
+                  collectKnownCallIds(run.history)
+                ).map((item) => item.call);
+                const toolErrorText = truncatedToolErrorText(effectiveLimit);
+                const rawToolError = JSON.stringify({ error: toolErrorText });
+                if (syntheticCalls.length > 0) {
+                  run.history.turns.push({ role: "assistant", content: truncated.content, toolCalls: syntheticCalls });
+                  for (const call of syntheticCalls) {
+                    run.history.turns.push({ role: "tool", toolCallId: call.id, content: rawToolError });
+                  }
+                } else {
+                  if (truncated.content) run.history.turns.push({ role: "assistant", content: truncated.content });
+                  run.history.turns.push({ role: "user", content: toolErrorText, synthetic: true });
+                }
+              } else if (truncated.content) {
+                run.history.turns.push({ role: "assistant", content: truncated.content });
+                run.history.turns.push({ role: "user", content: TRUNCATED_TEXT_CONTINUE_PROMPT, synthetic: true });
+              } else {
+                run.history.turns.push({ role: "user", content: truncatedReasoningRetryPrompt(effectiveLimit), synthetic: true });
+              }
+              yield* save(run.history);
+              return yield* next();
+            }
             const completed = response(value.body || "", scope);
+            run.consecutiveTruncations = 0;
             yield* recordAssistantCompletion(run, completed);
             const { turn } = completed;
             run.history.turns.push(turn);
@@ -6459,8 +6855,11 @@ var plugin_default = defineProviderIo({
       HISTORY_VERSION,
       LEDGER_RECENT_LIMIT,
       CALL_FINGERPRINT_LIMIT,
+      DEFAULT_MAX_OUTPUT_TOKENS,
+      MAX_CONSECUTIVE_TRUNCATIONS,
       resolveContextWindow,
       resolveContextSettings,
+      resolveMaxOutputTokens,
       buildTurnContext,
       buildWireTurns,
       estimateRequestPromptTokens,

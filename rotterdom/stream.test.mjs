@@ -46,3 +46,37 @@ test('missing call identities are scoped by run and malformed argument batches a
  malformed.push(delta({tool_calls:[{index:0,id:'good',type:'function',function:{name:'tab_list',arguments:'{}'}},{index:1,id:'bad',type:'function',function:{name:'read_file',arguments:'{"path":'}}]},'tool_calls')+usage+done);
  assert.throws(()=>malformed.result());
 });
+
+test('truncated() extracts complete finish=length streams while refusing incomplete or non-length streams', () => {
+ const cutTool = new CompletionStream('session_run_1_round_1');
+ cutTool.push(
+  delta({ content: 'Starting write', tool_calls: [{ index: 0, id: 'call_cut', type: 'function', function: { name: 'write_file', arguments: '{"path":"big.ts","content":"line1' } }] }, 'length')
+  + event({ choices: [], usage: { total_tokens: 4200, prompt_tokens: 100, completion_tokens: 4100 } })
+  + done,
+ );
+ assert.throws(() => cutTool.result());
+ assert.deepEqual(cutTool.truncated(), {
+  content: 'Starting write',
+  reasoning: '',
+  calls: [{ index: 0, id: 'call_cut', name: 'write_file', args: '{"path":"big.ts","content":"line1' }],
+  tokens: 4200,
+  usage: { input: 100, uncached_input: 100, output: 4100 },
+ });
+
+ const cutReasoning = new CompletionStream();
+ cutReasoning.push(delta({ reasoning_content: 'thinking...' }, 'length') + usage + done);
+ assert.throws(() => cutReasoning.result());
+ assert.deepEqual(cutReasoning.truncated(), { content: '', reasoning: 'thinking...', calls: [], tokens: 12 });
+
+ const notLength = new CompletionStream();
+ notLength.push(delta({ content: 'ok' }, 'stop') + usage + done);
+ assert.equal(notLength.truncated(), null);
+
+ const noDone = new CompletionStream();
+ noDone.push(delta({ content: 'partial' }, 'length') + usage);
+ assert.equal(noDone.truncated(), null);
+
+ const noUsage = new CompletionStream();
+ noUsage.push(delta({ content: 'partial' }, 'length') + done);
+ assert.equal(noUsage.truncated(), null);
+});

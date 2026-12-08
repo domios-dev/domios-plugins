@@ -2,6 +2,15 @@ import type { ChatTurn, NativeToolCall, ToolPart } from "./types";
 
 type Json = Record<string, unknown>;
 const TOOL_NAME_RE = /^(?:[A-Za-z0-9_-]{1,128}|plugin:[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63})$/;
+const TOOL_ID_RE = /^[A-Za-z0-9_.:-]+$/;
+
+export function isValidToolName(name: string): boolean {
+  return Boolean(name) && TOOL_NAME_RE.test(name);
+}
+
+export function isValidToolCallId(id: string): boolean {
+  return Boolean(id) && id.length <= 256 && TOOL_ID_RE.test(id);
+}
 
 /** Drops calls without a result and results without a call; OpenAI wire format 400s on either. */
 export function pairToolCalls(turns: ChatTurn[]): ChatTurn[] {
@@ -45,7 +54,7 @@ export function finishToolCalls(parts: ToolPart[], scope?: string): NativeToolCa
     indexes.add(part.index);
     if (!part.id && (!scope || !/^[A-Za-z0-9_-]{1,220}$/.test(scope))) throw new Error("missing scoped tool identity");
     const id = part.id || `call_${scope}_${part.index}`;
-    if (id.length > 256 || !/^[A-Za-z0-9_.:-]+$/.test(id) || ids.has(id)) throw new Error("invalid or duplicate tool identity");
+    if (!isValidToolCallId(id) || ids.has(id)) throw new Error("invalid or duplicate tool identity");
     ids.add(id);
     const args = JSON.parse(part.args);
     if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("invalid tool arguments");
