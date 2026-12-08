@@ -1654,3 +1654,110 @@ test('a long streamed answer and its thinking re-render on growth steps, not eve
  assert.equal(rows.find(m=>m.type==='assistant').content,answer);
  p.closeSession(id);
 });
+
+const largeTurn=i=>`message ${i} `+'x'.repeat(20000);
+/** The segments of the log's live generation (a stale segment of an older one ends it). */
+function liveSegments(f,id){const s=historySegments(f,id);const gen=JSON.parse(s[0].split('\n')[0]).gen;const out=[];for(const x of s){if(JSON.parse(x.split('\n')[0]).gen!==gen)break;out.push(x)}return out}
+function liveUserTurns(f,id){return Array.from(f.plugin.__test.decodeTranscript(id,liveSegments(f,id)).filter(t=>t.role==='user'),t=>t.content.split(' ').slice(0,2).join(' '))}
+
+for (const mode of ['append','rewrite-1.24.0']) test(`${mode}: a segment 0 that exists but cannot be read fails closed: no new log generation, no empty session`,()=>{
+ const n=30,f=fixture(Array.from({length:n+20},(_,i)=>reply(`answer ${i}`))),p=f.plugin,id='unreadable';
+ if(mode==='append')withLogPrimitives(f);
+ f.host.fetch.async=(req,then)=>then({status:200,body:JSON.stringify(reply('SUMMARY'))});
+ openChat(p,id,'coding');for(let i=0;i<n;i++){p.sendMessage(id,largeTurn(i));p.pump(id)}
+ assert.equal(p.compactSession(id).compacted,true);
+ for(let i=n;i<n+3;i++){p.sendMessage(id,largeTurn(i));p.pump(id)}
+ const before=liveUserTurns(f,id),t0=`/instance/rotterdom/session-${id}.t0.jsonl`,head0=f.files.get(t0).split('\n')[0];
+ const io=f.host.io.fs,realHead=io.readFileHead;let headFails=0;
+ io.readFileHead=function*(path,m){if(headFails>0&&path===t0){headFails--;return null}return yield* realHead(path,m)};
+ const wkey=mode==='append'?'appendFile':'writeFileAtomic',realWrite=io[wkey];let failWrite=true;
+ io[wkey]=function*(path,s){if(failWrite&&/\.t\d+\.jsonl$/.test(path)){failWrite=false;return false}return yield* realWrite(path,s)};
+ // A write fails; the save after it re-reads the log while segment 0 cannot be read (a lock, a sandbox refusal).
+ headFails=1;
+ const errors=[];
+ try{p.sendMessage(id,largeTurn(100));p.pump(id)}catch(e){errors.push(e.message)}
+ for(let i=0;i<3;i++)try{p.pump(id)}catch(e){errors.push(e.message)}
+ assert.equal(headFails,0,'the save after the failed write re-read the log');
+ // The turn stops on it (an error, or the stop row) and nothing is written over the log.
+ const stops=p.poll(id).messages.filter(m=>m.systemSubtype==='turn_stop_reason').map(m=>m.content);
+ assert.ok([...errors,...stops].some(m=>/history unreadable/.test(m)),JSON.stringify([...errors,...stops]));
+ assert.equal(f.files.get(t0).split('\n')[0],head0,'segment 0 keeps its generation');
+ p.sendMessage(id,largeTurn(101));p.pump(id);
+ p.closeSession(id);
+ // An open over an unreadable segment 0 fails instead of starting an empty session; the retried open has every turn.
+ headFails=1;
+ assert.throws(()=>openChat(p,id,'coding'),/history unreadable/);
+ assert.equal(headFails,0);
+ assert.equal(f.files.get(t0).split('\n')[0],head0);
+ openChat(p,id,'coding');
+ assert.ok(p.poll(id).messages.some(m=>m.type==='user'&&m.content.startsWith('message 101 ')));
+ const after=liveUserTurns(f,id);
+ assert.deepEqual(after.slice(0,before.length),before,'every earlier turn is kept');
+ assert.equal(after.at(-1),'message 101');
+ p.closeSession(id);
+});
+
+for (const mode of ['append','rewrite-1.24.0']) test(`${mode}: after a failed write only the next save re-reads the log, and no turn is lost or doubled`,()=>{
+ const f=fixture(Array.from({length:60},(_,i)=>reply(`answer ${i}`))),p=f.plugin,id='reread';
+ if(mode==='append')withLogPrimitives(f);
+ openChat(p,id,'coding');for(let i=0;i<10;i++){p.sendMessage(id,'m'+i);p.pump(id)}
+ const io=f.host.io.fs;let reads=0;
+ for(const k of ['readFileHead','readFileTail','readFileRange','readFile']){const r=io[k];if(!r)continue;io[k]=function*(...a){reads++;return yield* r(...a)}}
+ const turn=text=>{const r0=reads;p.sendMessage(id,text);p.pump(id);return reads-r0};
+ assert.deepEqual([turn('x1'),turn('x2')],[0,0]);
+ const wkey=mode==='append'?'appendFile':'writeFileAtomic',realWrite=io[wkey];let failWrite=true;
+ io[wkey]=function*(path,s){if(failWrite&&/\.t\d+\.jsonl$/.test(path)){failWrite=false;return false}return yield* realWrite(path,s)};
+ const r0=reads;
+ try{turn('x3')}catch{}
+ for(let i=0;i<5;i++)try{p.pump(id)}catch{}
+ assert.ok(reads>r0,'the save after the failure re-reads the log');
+ assert.deepEqual([turn('x4'),turn('x5'),turn('x6'),turn('x7')],[0,0,0,0]);
+ p.closeSession(id);
+ assert.deepEqual(Array.from(storedTranscript(f,id).filter(t=>t.role==='user'&&/^x/.test(t.content)),t=>t.content),['x1','x2','x3','x4','x5','x6','x7']);
+});
+
+for (const cut of ['up to the turn','half a turn','receipt without the turn']) test(`an inbound consume cut short (${cut}) never reports consumed without its user turn`,()=>{
+ const f=fixture([reply('answer')]),p=f.plugin,id='cut';withLogPrimitives(f);openBound(f,id);
+ const ready=p.inboundBoundary(id),io=f.host.io.fs,real=io.appendFile;let armed=true,written='';
+ io.appendFile=function*(path,s){
+  if(!armed)return yield* real(path,s);
+  armed=false;written=s;
+  const lines=s.split('\n'),turnAt=lines.findIndex(l=>l.startsWith('{"t":"turn"'));
+  const keep=cut==='up to the turn'?lines.slice(0,turnAt).join('\n')
+   :cut==='half a turn'?lines.slice(0,turnAt).join('\n')+lines[turnAt].slice(0,lines[turnAt].length>>1)
+   // What an append in the old record order (state first) could leave: the receipt, not the turn.
+   :lines.filter(l=>!l.startsWith('{"t":"turn"')).join('\n');
+  f.files.set(path,(f.files.get(path)??'')+keep);return false};
+ const outcome=consume(p,id,ready,[{sendId:'orig-1',text:'IMPORTANT USER MESSAGE'}]);
+ assert.equal(outcome.state,'unknown');
+ const types=written.split('\n').filter(Boolean).map(l=>JSON.parse(l).t);
+ assert.ok(types.indexOf('turn')>=0&&types.indexOf('turn')<types.indexOf('state'),`turns are written before the state that refers to them: ${types}`);
+ const status=p.inboundBoundaryStatus(id,ready.boundaryId);
+ assert.equal(status.state,'unknown');
+ assert.equal(p.poll(id).messages.some(r=>r.id==='orig-1'),false);
+});
+
+for (const end of ['done','cancelTurn','http500-next','transport-error','deadline']) test(`a long throttled answer ended by ${end} still shows all the text it received`,()=>{
+ const f=fixture([]),p=f.plugin,id='ended';openChat(p,id,'coding');
+ const sseData=o=>`data: ${JSON.stringify(o)}\n\n`;
+ const POLLS=120,CHUNK=700;let k=0,received='';
+ f.host.fetch.streamPoll=()=>{
+  k++;
+  if(k>POLLS){
+   if(end==='done')return {done:true,status:200,chunks:[sseData({choices:[{index:0,delta:{},finish_reason:'stop'}]}),sseData({choices:[],usage:{total_tokens:10}}),'data: [DONE]\n\n']};
+   if(end==='http500-next')return {done:true,status:500,chunks:[]};
+   if(end==='transport-error')return {done:false,status:200,error:'connection reset',chunks:[]};
+  }
+  const piece=`[${k}]`+'w'.repeat(CHUNK);received+=piece;
+  return {done:false,status:200,chunks:[sseData({choices:[{index:0,delta:{content:piece}}]})]};
+ };
+ p.sendMessage(id,'go');
+ for(let i=0;i<POLLS;i++)p.pump(id);
+ if(end==='cancelTurn')p.cancelTurn(id);
+ else if(end==='deadline'){for(let i=0;i<6;i++)f.advance();p.pump(id)}
+ else{try{p.pump(id)}catch{};try{p.pump(id)}catch{}}
+ const shown=p.poll(id).messages.find(r=>r.type==='assistant'&&r.content.startsWith('[1]'));
+ assert.equal(shown?.content.length,received.length);
+ assert.equal(shown.content,received);
+ p.closeSession(id);
+});

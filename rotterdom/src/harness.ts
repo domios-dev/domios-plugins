@@ -735,6 +735,14 @@ function abandonProvisional(s: Session, provisional: Record<number, string> | un
 }
 
 function* stop(s: Session, reason: string, systemRow = false): HostIoSteps<void> {
+  if (s.request) {
+    // Throttled rows still show all the stream received before it ends (cancel, HTTP error, deadline).
+    try {
+      partial(s, s.request, true);
+    } catch (error) {
+      host.log("debug", `[rotterdom.stream] final render failed: ${String(error)}`);
+    }
+  }
   abandonProvisional(s, s.request?.provisional);
   yield* cancel(s);
   recoverLoopHistory(s.history);
@@ -1559,13 +1567,25 @@ export function inboundBoundary(id: string) {
   return inbound.inboundBoundary(session(id));
 }
 
-function publishConsumed(s: Session, receipt: inbound.BoundaryReceipt): void {
-  if (receipt.state !== "consumed") return;
-  let minSeq: number | undefined;
+/**
+ * Shows the user rows of a consumed receipt. A receipt whose user turn is neither shown nor held (persisted
+ * without it by a write cut short) reports its outcome as unknown instead of consumed.
+ */
+function publishConsumed(s: Session, receipt: inbound.BoundaryReceipt): inbound.BoundaryReceipt {
+  if (receipt.state !== "consumed") return receipt;
+  const pending: ChatTurn[] = [];
   for (const id of receipt.sendIds) {
     if (s.rows.some((entry) => entry.id === id)) continue;
     const turn = s.history.turns.find((t) => t.role === "user" && t.sourceId === id);
-    if (!turn) throw new Error("persisted consumed source row unavailable");
+    if (!turn) {
+      host.log("warn", `[rotterdom.inbound] receipt ${receipt.boundaryId} has no persisted user turn for ${id}`);
+      return { ...receipt, state: "unknown" };
+    }
+    pending.push(turn);
+  }
+  let minSeq: number | undefined;
+  for (const turn of pending) {
+    const id = turn.sourceId!;
     if (turn.rowSeq !== undefined) {
       minSeq = minSeq === undefined ? turn.rowSeq : Math.min(minSeq, turn.rowSeq);
     }
@@ -1580,6 +1600,7 @@ function publishConsumed(s: Session, receipt: inbound.BoundaryReceipt): void {
     const recentEvents = s.history.events.filter((e) => e.seq >= minSeq!);
     if (recentEvents.length) emitCommittedEvents(s, recentEvents);
   }
+  return receipt;
 }
 
 export function* consumeInboundBoundary(
@@ -1614,15 +1635,13 @@ export function* consumeInboundBoundary(
     }
     return { turns, events, nextRowSeq: seq };
   });
-  publishConsumed(s, receipt);
-  return receipt;
+  return publishConsumed(s, receipt);
 }
 
 export function* inboundBoundaryStatus(id: string, boundaryId: string): HostIoSteps<inbound.BoundaryReceipt> {
   const s = session(id);
   const receipt = yield* inbound.inboundBoundaryStatus(s, boundaryId);
-  publishConsumed(s, receipt);
-  return receipt;
+  return publishConsumed(s, receipt);
 }
 
 export function* setSessionPrompt(id: string, promptSettings: PromptSettings): HostIoSteps<void> {

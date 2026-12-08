@@ -1728,7 +1728,8 @@ var writeCounts = /* @__PURE__ */ new Map();
 var unconfirmed = /* @__PURE__ */ new Map();
 var commitObservers = /* @__PURE__ */ new Map();
 var generation = 0;
-var SAVE_WAIT_STEPS = 4096;
+var SAVE_WAIT_MS = 6e4;
+var SAVE_WAIT_MAX_STEPS = 1 << 20;
 var CHECKPOINTS_KEPT = 4;
 var LOCATE_GAP_PROBES = 8;
 function observeCommits(id, observer) {
@@ -1739,10 +1740,16 @@ function bumpWrites(id) {
   writeCounts.set(id, (writeCounts.get(id) ?? 0) + 1);
 }
 function* awaitSaves(id, base) {
+  if (!saving.has(id)) return;
+  const until = host.unixNowMs() + SAVE_WAIT_MS;
   for (let step = 0; saving.has(id); step++) {
-    if (step >= SAVE_WAIT_STEPS) throw new Error("history persistence busy; execution stopped");
+    if (host.unixNowMs() >= until || step >= SAVE_WAIT_MAX_STEPS) throw new Error("history persistence busy; execution stopped");
     yield* logFs().fileExists(segmentPath(base, 0));
   }
+}
+function unreadable(path) {
+  logWarning(`${path} exists but could not be read`);
+  return new Error("history unreadable; execution stopped");
 }
 function logFs() {
   return host.io.fs;
@@ -2020,9 +2027,10 @@ function encodeHistoryLog(history, gen = newGeneration()) {
 }
 function* startLog(history, base) {
   const id = history.id;
+  const fs = logFs();
+  if (yield* fs.fileExists(segmentPath(base, 0))) throw unreadable(segmentPath(base, 0));
   const gen = newGeneration();
   const delta = diff(emptyState(), history);
-  const fs = logFs();
   const first = delta.head.join("") + delta.tail.join("");
   const segments = [{ tx: 0, lines: [first], bytes: utf8Length(first) }];
   const cap = segmentCap();
@@ -2123,14 +2131,17 @@ function* save(history) {
 function* saveLocked(history, base) {
   const id = history.id;
   let cursor = cursors.get(id);
-  if (!cursor || cursor.broken) cursor = yield* resync(history);
+  if (!cursor || cursor.broken) {
+    cursor = yield* resync(history);
+    if (cursor) cursors.set(id, cursor);
+  }
   if (!cursor) {
     bumpWrites(id);
     yield* startLog(history, base);
     return;
   }
   const delta = diff(cursor.state, history);
-  const text = delta.head.join("") + delta.body.join("") + delta.tail.join("");
+  const text = delta.body.join("") + delta.head.join("") + delta.tail.join("");
   if (!text) return;
   const bytes = utf8Length(text);
   const fs = logFs();
@@ -2139,9 +2150,10 @@ function* saveLocked(history, base) {
   try {
     if (cursor.rotate || cursor.segBytes + bytes > segmentCap() || !append && cursor.tail === void 0) {
       const seg = cursor.seg + 1;
-      if (yield* probeHeader(base, id, cursor.gen, seg, /* @__PURE__ */ new Map())) {
+      const blocked = /* @__PURE__ */ new Set();
+      if ((yield* probeHeader(base, id, cursor.gen, seg, /* @__PURE__ */ new Map(), blocked)) || blocked.size) {
         cursor.broken = true;
-        throw new Error("history log changed on disk; execution stopped");
+        throw blocked.size ? unreadable(segmentPath(base, seg)) : new Error("history log changed on disk; execution stopped");
       }
       const head = headerLine(id, cursor.gen, seg, cursor.state.nextTx, true);
       yield* durable(cursor, fs.writeFileAtomic(checkpointPath(base, seg), checkpointText(id, cursor.gen, seg, cursor.state)));
@@ -2248,10 +2260,13 @@ function parseLines(raw, where) {
   }
   return { records, sizes, complete: torn ? raw.slice(0, raw.length - lines[last].length) : raw, torn };
 }
-function* readSegment(base, id, gen, seg) {
+function* readSegment(base, id, gen, seg, mustRead = false) {
   const path = segmentPath(base, seg);
   const raw = yield* readWhole(path);
-  if (!raw) return null;
+  if (!raw) {
+    if (mustRead && (yield* logFs().fileExists(path))) throw unreadable(path);
+    return null;
+  }
   const header = parseHeader(raw.text);
   if (!header || header.v !== HISTORY_VERSION || header.id !== id || header.gen !== gen || header.seg !== seg || !isOrdinal(header.tx)) {
     logWarning(`${path} has no matching segment header; skipped`);
@@ -2460,10 +2475,12 @@ function mergeBySeq(turns, events) {
   while (e < pending.length) out.push({ event: pending[e++] });
   return out;
 }
-function* probeHeader(base, id, gen, seg, headers) {
+function* probeHeader(base, id, gen, seg, headers, blocked) {
   const known = headers.get(seg);
   if (known) return known;
-  const raw = yield* logFs().readFileHead(segmentPath(base, seg), HEADER_PROBE_BYTES);
+  const path = segmentPath(base, seg);
+  const raw = yield* logFs().readFileHead(path, HEADER_PROBE_BYTES);
+  if (raw === null && blocked && (yield* logFs().fileExists(path))) blocked.add(seg);
   const header = raw === null ? null : parseHeader(raw);
   if (!header || header.v !== HISTORY_VERSION || header.id !== id || header.gen !== gen || header.seg !== seg || !isOrdinal(header.tx)) {
     return null;
@@ -2473,8 +2490,12 @@ function* probeHeader(base, id, gen, seg, headers) {
   return found;
 }
 function* locateLog(id, base) {
-  const raw = yield* logFs().readFileHead(segmentPath(base, 0), HEADER_PROBE_BYTES);
-  if (raw === null) return null;
+  const first = segmentPath(base, 0);
+  const raw = yield* logFs().readFileHead(first, HEADER_PROBE_BYTES);
+  if (raw === null) {
+    if (yield* logFs().fileExists(first)) throw unreadable(first);
+    return null;
+  }
   const header = parseHeader(raw);
   if (!header) throw new Error("invalid persisted history");
   if (header.v !== HISTORY_VERSION) {
@@ -2485,27 +2506,31 @@ function* locateLog(id, base) {
   }
   const gen = header.gen;
   const headers = /* @__PURE__ */ new Map([[0, header]]);
+  const blocked = /* @__PURE__ */ new Set();
   let lo = 0;
   for (; ; ) {
     let step = 1;
-    while (yield* probeHeader(base, id, gen, lo + step, headers)) {
+    while (yield* probeHeader(base, id, gen, lo + step, headers, blocked)) {
       lo += step;
       step *= 2;
     }
     let hi = lo + step;
     while (hi - lo > 1) {
       const mid = lo + hi >> 1;
-      if (yield* probeHeader(base, id, gen, mid, headers)) lo = mid;
+      if (yield* probeHeader(base, id, gen, mid, headers, blocked)) lo = mid;
       else hi = mid;
     }
     let next = -1;
     for (let seg = lo + 2; seg <= lo + LOCATE_GAP_PROBES; seg++) {
-      if (yield* probeHeader(base, id, gen, seg, headers)) {
+      if (yield* probeHeader(base, id, gen, seg, headers, blocked)) {
         next = seg;
         break;
       }
     }
-    if (next < 0) return { gen, last: lo, headers };
+    if (next < 0) {
+      for (let seg = lo + 1; seg <= lo + LOCATE_GAP_PROBES; seg++) if (blocked.has(seg)) throw unreadable(segmentPath(base, seg));
+      return { gen, last: lo, headers };
+    }
     logWarning(`segment ${lo + 1} of session ${id} is missing or unreadable; continuing from segment ${next}`);
     lo = next;
   }
@@ -2556,7 +2581,7 @@ function* readLog(id, maxRows, wait) {
   if (!loc) return yield* loadLegacy(id, base, maxRows, writes);
   const segments = /* @__PURE__ */ new Map();
   const read2 = function* (seg) {
-    if (!segments.has(seg)) segments.set(seg, yield* readSegment(base, id, loc.gen, seg));
+    if (!segments.has(seg)) segments.set(seg, yield* readSegment(base, id, loc.gen, seg, true));
     return segments.get(seg) ?? null;
   };
   let start = loc.last;
@@ -2623,6 +2648,10 @@ function* readLog(id, maxRows, wait) {
   h.turns = turns;
   validated(id, h);
   if (h.occupancy) h.occupancy = { ...h.occupancy, measured: false };
+  let nextRow = h.nextRow ?? 0;
+  for (const turn of r.turns.values()) if (turn.rowSeq !== void 0 && turn.rowSeq >= nextRow) nextRow = turn.rowSeq + 1;
+  for (const event of r.events) if (event.seq >= nextRow) nextRow = event.seq + 1;
+  if (nextRow > (h.nextRow ?? 0)) h.nextRow = nextRow;
   const state = {
     profileRef: h.profile,
     profileJson: JSON.stringify(h.profile),
@@ -2680,7 +2709,10 @@ function* readLog(id, maxRows, wait) {
 }
 function* loadLegacy(id, base, maxRows, writes) {
   const first = yield* readWhole(legacySegmentPath(base, 0));
-  if (first === null) return null;
+  if (first === null) {
+    if (yield* logFs().fileExists(legacySegmentPath(base, 0))) throw unreadable(legacySegmentPath(base, 0));
+    return null;
+  }
   const raws = [first.text];
   const header = parseHeader(first.text);
   if (!header) throw new Error("invalid persisted history");
@@ -5860,10 +5892,12 @@ Domain-specific compaction instructions:
 ${custom}`;
 }
 var SummaryFailure = class extends CompactionError {
-  constructor(message, answered, reasoned = false) {
+  constructor(message, answered, reasoned = false, tokens = 0, usage) {
     super(message);
     this.answered = answered;
     this.reasoned = reasoned;
+    this.tokens = tokens;
+    this.usage = usage;
   }
 };
 function stripThinking(text) {
@@ -5921,22 +5955,25 @@ function* runSummarizationRequest(endpoint, profile, key, priorSummary, groups, 
     throw new SummaryFailure(`compaction response invalid: ${String(error)}`, true, shape.reasoning);
   }
   if (parsed.turn.toolCalls?.length) {
-    throw new SummaryFailure("compaction response unexpectedly emitted tool calls", true, shape.reasoning);
+    throw new SummaryFailure("compaction response unexpectedly emitted tool calls", true, shape.reasoning, parsed.tokens, parsed.usage);
   }
   const raw = parsed.turn.content ?? "";
   const reasoned = shape.reasoning || raw.includes("<think>");
   const summary = stripThinking(raw).slice(0, MAX_SUMMARY_CHARS);
   if (!summary) {
     const why = reasoned ? `only reasoning${shape.finish === "length" ? " before the output limit" : ""}` : shape.finish === "length" ? "nothing before the output limit" : "an empty summary";
-    throw new SummaryFailure(`compaction response returned ${why}`, true, reasoned);
+    throw new SummaryFailure(`compaction response returned ${why}`, true, reasoned, parsed.tokens, parsed.usage);
   }
   return { summary, tokens: parsed.tokens, usage: parsed.usage };
 }
 var EXTRACT_TEXT_CHARS = 280;
 var EXTRACT_ITEMS = 8;
 var EXTRACT_FILES = 40;
-var EXTRACT_PRIOR_CHARS = 4e3;
+var EXTRACT_PRIOR_CHARS = MAX_SUMMARY_CHARS;
 var EXTRACT_MAX_CHARS = 8e3;
+var EXTRACT_MIN_NEW_TOKENS = 128;
+var EXTRACT_HEAD_TOKENS = 32;
+var FALLBACK_SUMMARY_MIN_TOKENS = 64;
 var PATH_ARG_KEYS = ["path", "file_path", "filePath", "file", "target", "cwd"];
 function oneLine(text, chars) {
   return truncateMiddle(text.replace(/\s+/g, " ").trim(), chars);
@@ -5976,9 +6013,7 @@ function extractiveSummary(priorSummary, groups, maxTokens = MAX_COMPACTION_OUTP
       failures.push(`${names.get(turn.toolCallId) ?? "tool"}: ${oneLine(turn.content, 160)}`);
     }
   }
-  const parts = [`Extractive summary of ${turns.length} earlier turns (the model returned no summary).`];
-  if (priorSummary?.trim()) parts.push(`Earlier summary:
-${truncateMiddle(priorSummary.trim(), EXTRACT_PRIOR_CHARS)}`);
+  const parts = [];
   if (asks.length) {
     const picked = asks.length > EXTRACT_ITEMS ? [asks[0], ...asks.slice(-(EXTRACT_ITEMS - 1))] : asks;
     parts.push(`Goals and requests:
@@ -5999,25 +6034,58 @@ ${commands.slice(-EXTRACT_ITEMS).map((command) => `- ${command}`).join("\n")}`);
 ${failures.slice(-EXTRACT_ITEMS).map((line2) => `- ${line2}`).join("\n")}`);
   const last = asks[asks.length - 1];
   if (last) parts.push(`Open task (latest request in this span): ${oneLine(last.content, EXTRACT_TEXT_CHARS * 2)}`);
-  return clampToTokenBudget(truncateMiddle(parts.join("\n\n"), Math.min(MAX_SUMMARY_CHARS, EXTRACT_MAX_CHARS)), maxTokens);
+  const head = `Extractive summary of ${turns.length} earlier turns (the model returned no summary).`;
+  const prior = priorSummary?.trim();
+  const fixed = prior ? `${head}
+
+Earlier summary:
+${truncateMiddle(prior, EXTRACT_PRIOR_CHARS)}` : head;
+  const room = maxTokens - estimateTextTokens(fixed) - 1;
+  if (!parts.length || room < 8) return clampToTokenBudget(fixed, Math.max(1, maxTokens));
+  return `${fixed}
+
+${clampToTokenBudget(truncateMiddle(parts.join("\n\n"), EXTRACT_MAX_CHARS), room)}`;
 }
-function* summarizeWithFallback(...args) {
+function extractiveBudget(priorSummary, maxTokens) {
+  const limit = Math.max(1, Math.min(MAX_COMPACTION_OUTPUT_TOKENS, maxTokens));
+  const prior = priorSummary?.trim();
+  return prior ? Math.max(limit, estimateTextTokens(prior) + EXTRACT_MIN_NEW_TOKENS) : limit;
+}
+function* summarizeWithFallback(args, budget) {
   let first;
   try {
-    return yield* runSummarizationRequest(...args);
+    const done = yield* runSummarizationRequest(...args);
+    return { summary: done.summary, tokens: done.tokens, usage: done.usage ? [done.usage] : [] };
   } catch (error) {
     if (!(error instanceof SummaryFailure)) throw error;
     first = error;
   }
   if (!first.answered) throw first;
+  let tokens = first.tokens;
+  const usage = first.usage ? [first.usage] : [];
+  const extractive = (failure) => ({
+    summary: extractiveSummary(args[3], args[4], extractiveBudget(args[3], args[5])),
+    tokens,
+    usage,
+    failure
+  });
+  const tokensLeft = budget.tokens === null ? null : budget.tokens - tokens;
+  const msLeft = budget.deadline === null ? args[6] : budget.deadline - host.unixNowMs();
+  if (tokensLeft !== null && tokensLeft <= 0 || msLeft <= 0) {
+    return extractive(`${first.message}; no ${msLeft <= 0 ? "time" : "tokens"} left for a retry`);
+  }
   const strictArgs = [...args];
+  if (tokensLeft !== null) strictArgs[5] = Math.min(args[5], tokensLeft);
+  strictArgs[6] = Math.min(args[6], msLeft);
   strictArgs[9] = { noThinking: first.reasoned };
   try {
-    return yield* runSummarizationRequest(...strictArgs);
+    const done = yield* runSummarizationRequest(...strictArgs);
+    return { summary: done.summary, tokens: tokens + done.tokens, usage: done.usage ? [...usage, done.usage] : usage };
   } catch (error) {
     if (!(error instanceof SummaryFailure)) throw error;
-    const reason = error.answered ? error.message : first.message;
-    return { summary: extractiveSummary(args[3], args[4]), tokens: 0, failure: reason };
+    tokens += error.tokens;
+    if (error.usage) usage.push(error.usage);
+    return extractive(error.answered ? error.message : first.message);
   }
 }
 function elideToolOutput(turn) {
@@ -6169,25 +6237,29 @@ function* applyDeterministicFallbackTrimming(params) {
       postFull = estimateFullPromptTokens(promptText, buildWireTurns(candidateTurns, resolved, baseCompaction), tools);
     }
   }
-  const summaryTokens = Math.max(
-    64,
-    Math.min(MAX_COMPACTION_OUTPUT_TOKENS, (targetTokens ?? MAX_COMPACTION_OUTPUT_TOKENS) - postFull.total)
-  );
-  const droppedSummary = droppedCount > 0 ? extractiveSummary(baseCompaction.summary, elidedOlderGroups.slice(0, dropEnd), summaryTokens) : void 0;
-  const nextCompaction = {
+  const droppedGroups = elidedOlderGroups.slice(0, dropEnd);
+  const priorTokens = estimateTextTokens(baseCompaction.summary?.trim() ?? "");
+  const spare = targetTokens === null ? MAX_COMPACTION_OUTPUT_TOKENS : targetTokens - postFull.total;
+  const summaryTokens = priorTokens + EXTRACT_HEAD_TOKENS + Math.min(MAX_COMPACTION_OUTPUT_TOKENS, Math.max(FALLBACK_SUMMARY_MIN_TOKENS, spare));
+  const summarized = (tokens) => droppedCount === 0 ? baseCompaction : {
     ...baseCompaction,
-    ...droppedSummary !== void 0 ? {
-      summary: droppedSummary,
-      compactedTurnCount: (baseCompaction.compactedTurnCount ?? 0) + droppedCount,
-      compactedAt: now
-    } : {}
+    summary: extractiveSummary(baseCompaction.summary, droppedGroups, tokens),
+    compactedTurnCount: (baseCompaction.compactedTurnCount ?? 0) + droppedCount,
+    compactedAt: now
   };
+  let nextCompaction = summarized(summaryTokens);
   let truncatedTailTools = 0;
   if (usableWindow !== null) {
     const tailTrim = truncateOversizedTailTools(candidateTurns, resolved, nextCompaction, promptText, tools, usableWindow);
     candidateTurns = tailTrim.turns;
     postFull = tailTrim.postFull;
     truncatedTailTools = tailTrim.truncatedCount;
+    let tokens = summaryTokens;
+    for (let attempt = 0; attempt < 4 && droppedCount > 0 && postFull.total > usableWindow && tokens > EXTRACT_HEAD_TOKENS; attempt++) {
+      tokens = Math.max(EXTRACT_HEAD_TOKENS, tokens - (postFull.total - usableWindow) - 8);
+      nextCompaction = summarized(tokens);
+      postFull = estimateFullPromptTokens(promptText, buildWireTurns(candidateTurns, resolved, nextCompaction), tools);
+    }
     if (postFull.total > usableWindow) {
       throw new ContextWindowError(
         `context window exceeded after fallback trimming (~${postFull.total} > ${usableWindow})`
@@ -6278,15 +6350,18 @@ function* runCompactModeStep(params) {
     let compactionFailureReason = null;
     try {
       summarized = yield* summarizeWithFallback(
-        endpoint,
-        history.profile,
-        key,
-        history.compaction?.summary,
-        plan.droppedGroups,
-        Math.min(remainingTokens, resolved.reserveOutputTokens),
-        remainingMs,
-        resolved.contextWindow,
-        mergeCompactInstructions(resolved.compactInstructions, extraInstructions)
+        [
+          endpoint,
+          history.profile,
+          key,
+          history.compaction?.summary,
+          plan.droppedGroups,
+          Math.min(remainingTokens, resolved.reserveOutputTokens),
+          remainingMs,
+          resolved.contextWindow,
+          mergeCompactInstructions(resolved.compactInstructions, extraInstructions)
+        ],
+        unlimitedBudgets ? { tokens: null, deadline: null } : { tokens: remainingTokens, deadline }
       );
     } catch (error) {
       if (error instanceof CompactionError) {
@@ -6326,17 +6401,18 @@ function* runCompactModeStep(params) {
     tokensUsed += summarized.tokens;
     onTokensSpent?.(summarized.tokens);
     const updatedUsage = [...history.usage ?? []];
-    if (summarized.usage) {
+    const usageId = `${history.run}:${round}:compact:${(history.compaction?.epoch ?? 0) + 1}`;
+    summarized.usage.forEach((tokens, attempt) => {
       updatedUsage.push({
-        response_id: `${history.run}:${round}:compact:${(history.compaction?.epoch ?? 0) + 1}`,
+        response_id: attempt ? `${usageId}:${attempt + 1}` : usageId,
         timestamp: Math.floor(host.unixNowMs() / 1e3),
         model: history.profile.model,
-        tokens: summarized.usage
+        tokens
       });
-    }
+    });
     const boundedUsage = updatedUsage.slice(-completedUsageLimit);
     if (!unlimitedBudgets && tokensUsed > history.profile.budgets.tokens) {
-      if (summarized.usage) {
+      if (summarized.usage.length) {
         const withUsage = { ...history, usage: boundedUsage };
         yield* save(withUsage);
         onHistoryCommit?.(withUsage, []);
@@ -6383,7 +6459,7 @@ function* runCompactModeStep(params) {
       }
     }
     if (resolved.usableWindow !== null && postFull.total > resolved.usableWindow) {
-      if (summarized.usage) {
+      if (summarized.usage.length) {
         const withUsage = { ...history, usage: boundedUsage };
         yield* save(withUsage);
         onHistoryCommit?.(withUsage, []);
@@ -7216,6 +7292,7 @@ function* inboundBoundaryStatus(s, boundaryId) {
   const held = persisted?.inbound && own(persisted.inbound.receipts, boundaryId);
   if (held) {
     if (s.frozen?.boundaryId === boundaryId && sameIdentity(s.frozen, held)) {
+      if (held.state === "consumed" && held.sendIds.some((id) => !persisted.turns.some((turn) => turn.role === "user" && turn.sourceId === id))) return s.frozen;
       peeked.adopt();
       s.history = persisted;
       s.frozen = void 0;
@@ -7718,6 +7795,13 @@ function abandonProvisional(s, provisional) {
   }
 }
 function* stop(s, reason, systemRow = false) {
+  if (s.request) {
+    try {
+      partial(s, s.request, true);
+    } catch (error) {
+      host.log("debug", `[rotterdom.stream] final render failed: ${String(error)}`);
+    }
+  }
   abandonProvisional(s, s.request?.provisional);
   yield* cancel(s);
   recoverLoopHistory(s.history);
@@ -8441,12 +8525,20 @@ function inboundBoundary2(id) {
   return inboundBoundary(session(id));
 }
 function publishConsumed(s, receipt2) {
-  if (receipt2.state !== "consumed") return;
-  let minSeq;
+  if (receipt2.state !== "consumed") return receipt2;
+  const pending = [];
   for (const id of receipt2.sendIds) {
     if (s.rows.some((entry) => entry.id === id)) continue;
     const turn = s.history.turns.find((t) => t.role === "user" && t.sourceId === id);
-    if (!turn) throw new Error("persisted consumed source row unavailable");
+    if (!turn) {
+      host.log("warn", `[rotterdom.inbound] receipt ${receipt2.boundaryId} has no persisted user turn for ${id}`);
+      return { ...receipt2, state: "unknown" };
+    }
+    pending.push(turn);
+  }
+  let minSeq;
+  for (const turn of pending) {
+    const id = turn.sourceId;
     if (turn.rowSeq !== void 0) {
       minSeq = minSeq === void 0 ? turn.rowSeq : Math.min(minSeq, turn.rowSeq);
     }
@@ -8461,6 +8553,7 @@ function publishConsumed(s, receipt2) {
     const recentEvents = s.history.events.filter((e) => e.seq >= minSeq);
     if (recentEvents.length) emitCommittedEvents(s, recentEvents);
   }
+  return receipt2;
 }
 function* consumeInboundBoundary2(id, request2) {
   const s = session(id);
@@ -8491,14 +8584,12 @@ function* consumeInboundBoundary2(id, request2) {
     }
     return { turns, events, nextRowSeq: seq };
   });
-  publishConsumed(s, receipt2);
-  return receipt2;
+  return publishConsumed(s, receipt2);
 }
 function* inboundBoundaryStatus2(id, boundaryId) {
   const s = session(id);
   const receipt2 = yield* inboundBoundaryStatus(s, boundaryId);
-  publishConsumed(s, receipt2);
-  return receipt2;
+  return publishConsumed(s, receipt2);
 }
 function* setSessionPrompt(id, promptSettings) {
   const s = session(id);

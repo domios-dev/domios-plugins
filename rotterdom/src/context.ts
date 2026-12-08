@@ -802,12 +802,17 @@ export function buildCompactionSystemPrompt(compactInstructions?: string): strin
   return `${DEFAULT_COMPACTION_SYSTEM_PROMPT}\n\nDomain-specific compaction instructions:\n${custom}`;
 }
 
-/** Why a summary request produced no summary; `answered` failures (the model replied, unusably) are retried. */
+/**
+ * Why a summary request produced no summary; `answered` failures (the model replied, unusably) are retried. An
+ * answer that was parsed still spent `tokens` (and reported `usage`): they count against the budgets.
+ */
 class SummaryFailure extends CompactionError {
   constructor(
     message: string,
     readonly answered: boolean,
     readonly reasoned = false,
+    readonly tokens = 0,
+    readonly usage?: UsageTokens,
   ) {
     super(message);
   }
@@ -892,7 +897,7 @@ function* runSummarizationRequest(
   }
 
   if (parsed.turn.toolCalls?.length) {
-    throw new SummaryFailure("compaction response unexpectedly emitted tool calls", true, shape.reasoning);
+    throw new SummaryFailure("compaction response unexpectedly emitted tool calls", true, shape.reasoning, parsed.tokens, parsed.usage);
   }
   const raw = parsed.turn.content ?? "";
   const reasoned = shape.reasoning || raw.includes("<think>");
@@ -903,7 +908,7 @@ function* runSummarizationRequest(
       : shape.finish === "length"
         ? "nothing before the output limit"
         : "an empty summary";
-    throw new SummaryFailure(`compaction response returned ${why}`, true, reasoned);
+    throw new SummaryFailure(`compaction response returned ${why}`, true, reasoned, parsed.tokens, parsed.usage);
   }
   return { summary, tokens: parsed.tokens, usage: parsed.usage };
 }
@@ -911,8 +916,15 @@ function* runSummarizationRequest(
 const EXTRACT_TEXT_CHARS = 280;
 const EXTRACT_ITEMS = 8;
 const EXTRACT_FILES = 40;
-const EXTRACT_PRIOR_CHARS = 4000;
+/** An earlier summary is never cut below a model summary's cap. */
+const EXTRACT_PRIOR_CHARS = MAX_SUMMARY_CHARS;
 const EXTRACT_MAX_CHARS = 8000;
+/** What an extractive summary adds to a kept earlier summary at least (when its budget does not allow more). */
+const EXTRACT_MIN_NEW_TOKENS = 128;
+/** The extractive summary's heading and the earlier summary's label. */
+const EXTRACT_HEAD_TOKENS = 32;
+/** What fallback trimming gives the new facts of its summary at least, where the window has room. */
+const FALLBACK_SUMMARY_MIN_TOKENS = 64;
 const PATH_ARG_KEYS = ["path", "file_path", "filePath", "file", "target", "cwd"];
 
 function oneLine(text: string, chars: number): string {
@@ -963,8 +975,7 @@ export function extractiveSummary(
     }
   }
 
-  const parts: string[] = [`Extractive summary of ${turns.length} earlier turns (the model returned no summary).`];
-  if (priorSummary?.trim()) parts.push(`Earlier summary:\n${truncateMiddle(priorSummary.trim(), EXTRACT_PRIOR_CHARS)}`);
+  const parts: string[] = [];
   if (asks.length) {
     const picked = asks.length > EXTRACT_ITEMS ? [asks[0], ...asks.slice(-(EXTRACT_ITEMS - 1))] : asks;
     parts.push(`Goals and requests:\n${picked.map((turn) => `- ${oneLine(turn.content, EXTRACT_TEXT_CHARS)}`).join("\n")}`);
@@ -980,33 +991,70 @@ export function extractiveSummary(
   if (failures.length) parts.push(`Failed tool calls:\n${failures.slice(-EXTRACT_ITEMS).map((line) => `- ${line}`).join("\n")}`);
   const last = asks[asks.length - 1];
   if (last) parts.push(`Open task (latest request in this span): ${oneLine(last.content, EXTRACT_TEXT_CHARS * 2)}`);
-  return clampToTokenBudget(truncateMiddle(parts.join("\n\n"), Math.min(MAX_SUMMARY_CHARS, EXTRACT_MAX_CHARS)), maxTokens);
+
+  // The earlier summary stays whole (it is the only record of older turns); the new facts take what the budget
+  // leaves. Only an earlier summary larger than the whole budget is cut.
+  const head = `Extractive summary of ${turns.length} earlier turns (the model returned no summary).`;
+  const prior = priorSummary?.trim();
+  const fixed = prior ? `${head}\n\nEarlier summary:\n${truncateMiddle(prior, EXTRACT_PRIOR_CHARS)}` : head;
+  const room = maxTokens - estimateTextTokens(fixed) - 1;
+  if (!parts.length || room < 8) return clampToTokenBudget(fixed, Math.max(1, maxTokens));
+  return `${fixed}\n\n${clampToTokenBudget(truncateMiddle(parts.join("\n\n"), EXTRACT_MAX_CHARS), room)}`;
+}
+
+/** The size an extractive summary may take in place of a model summary limited to `maxTokens` output tokens. */
+function extractiveBudget(priorSummary: string | undefined, maxTokens: number): number {
+  const limit = Math.max(1, Math.min(MAX_COMPACTION_OUTPUT_TOKENS, maxTokens));
+  // The earlier summary was already in the prompt and is kept whole, so the summary may exceed the limit by it.
+  const prior = priorSummary?.trim();
+  return prior ? Math.max(limit, estimateTextTokens(prior) + EXTRACT_MIN_NEW_TOKENS) : limit;
 }
 
 /**
  * The summary of `groups` folded into the prior one: the model's, retried once with a strict prompt (and no
  * thinking when the endpoint reasons) after an unusable answer, then an extractive one. `failure` is set when the
- * summary is not the model's; a request that reached no answer (server down, refused) keeps throwing.
+ * summary is not the model's; a request that reached no answer (server down, refused) keeps throwing. `budget`
+ * is what the run has left (null: unlimited); an unusable answer is paid from it before the retry.
  */
-function* summarizeWithFallback(
-  ...args: Parameters<typeof runSummarizationRequest>
-): HostIoSteps<{ summary: string; tokens: number; usage?: UsageTokens; failure?: string }> {
+export function* summarizeWithFallback(
+  args: Parameters<typeof runSummarizationRequest>,
+  budget: { tokens: number | null; deadline: number | null },
+): HostIoSteps<{ summary: string; tokens: number; usage: UsageTokens[]; failure?: string }> {
   let first: SummaryFailure;
   try {
-    return yield* runSummarizationRequest(...args);
+    const done = yield* runSummarizationRequest(...args);
+    return { summary: done.summary, tokens: done.tokens, usage: done.usage ? [done.usage] : [] };
   } catch (error) {
     if (!(error instanceof SummaryFailure)) throw error;
     first = error;
   }
   if (!first.answered) throw first;
+  // The unusable answer was paid for: it counts, and the retry gets only what the budgets have left.
+  let tokens = first.tokens;
+  const usage = first.usage ? [first.usage] : [];
+  const extractive = (failure: string) => ({
+    summary: extractiveSummary(args[3], args[4], extractiveBudget(args[3], args[5])),
+    tokens,
+    usage,
+    failure,
+  });
+  const tokensLeft = budget.tokens === null ? null : budget.tokens - tokens;
+  const msLeft = budget.deadline === null ? args[6] : budget.deadline - host.unixNowMs();
+  if ((tokensLeft !== null && tokensLeft <= 0) || msLeft <= 0) {
+    return extractive(`${first.message}; no ${msLeft <= 0 ? "time" : "tokens"} left for a retry`);
+  }
   const strictArgs = [...args] as Parameters<typeof runSummarizationRequest>;
+  if (tokensLeft !== null) strictArgs[5] = Math.min(args[5], tokensLeft);
+  strictArgs[6] = Math.min(args[6], msLeft);
   strictArgs[9] = { noThinking: first.reasoned };
   try {
-    return yield* runSummarizationRequest(...strictArgs);
+    const done = yield* runSummarizationRequest(...strictArgs);
+    return { summary: done.summary, tokens: tokens + done.tokens, usage: done.usage ? [...usage, done.usage] : usage };
   } catch (error) {
     if (!(error instanceof SummaryFailure)) throw error;
-    const reason = error.answered ? error.message : first.message;
-    return { summary: extractiveSummary(args[3], args[4]), tokens: 0, failure: reason };
+    tokens += error.tokens;
+    if (error.usage) usage.push(error.usage);
+    return extractive(error.answered ? error.message : first.message);
   }
 }
 
@@ -1212,26 +1260,24 @@ function* applyDeterministicFallbackTrimming(params: {
     }
   }
 
-  // Turns never leave the window without a summary: dropped ones fold into an extractive one. It takes what the
-  // target leaves (at most a model summary's size); the tail stage below makes room for it in the window.
-  const summaryTokens = Math.max(
-    64,
-    Math.min(MAX_COMPACTION_OUTPUT_TOKENS, (targetTokens ?? MAX_COMPACTION_OUTPUT_TOKENS) - postFull.total),
-  );
-  const droppedSummary =
-    droppedCount > 0
-      ? extractiveSummary(baseCompaction.summary, elidedOlderGroups.slice(0, dropEnd), summaryTokens)
-      : undefined;
-  const nextCompaction: CompactionState = {
-    ...baseCompaction,
-    ...(droppedSummary !== undefined
-      ? {
-          summary: droppedSummary,
+  // Turns never leave the window without a summary: dropped ones fold into an extractive one. It replaces the
+  // earlier summary (kept whole inside it, already in the prompt) and adds what the target leaves, between 64
+  // tokens and a model summary's size; the tail stage below makes room for it in the window.
+  const droppedGroups = elidedOlderGroups.slice(0, dropEnd);
+  const priorTokens = estimateTextTokens(baseCompaction.summary?.trim() ?? "");
+  const spare = targetTokens === null ? MAX_COMPACTION_OUTPUT_TOKENS : targetTokens - postFull.total;
+  const summaryTokens =
+    priorTokens + EXTRACT_HEAD_TOKENS + Math.min(MAX_COMPACTION_OUTPUT_TOKENS, Math.max(FALLBACK_SUMMARY_MIN_TOKENS, spare));
+  const summarized = (tokens: number): CompactionState =>
+    droppedCount === 0
+      ? baseCompaction
+      : {
+          ...baseCompaction,
+          summary: extractiveSummary(baseCompaction.summary, droppedGroups, tokens),
           compactedTurnCount: (baseCompaction.compactedTurnCount ?? 0) + droppedCount,
           compactedAt: now,
-        }
-      : {}),
-  };
+        };
+  let nextCompaction = summarized(summaryTokens);
 
   // Stage 3: if active tail itself still exceeds usableWindow, middle-truncate oversized tail tool outputs.
   let truncatedTailTools = 0;
@@ -1240,6 +1286,15 @@ function* applyDeterministicFallbackTrimming(params: {
     candidateTurns = tailTrim.turns;
     postFull = tailTrim.postFull;
     truncatedTailTools = tailTrim.truncatedCount;
+
+    // A prompt at the window's limit: the summary's minimum never pushes it over. The summary shrinks by what the
+    // window lacks, at the limit even below the earlier summary's size (the window wins over keeping it whole).
+    let tokens = summaryTokens;
+    for (let attempt = 0; attempt < 4 && droppedCount > 0 && postFull.total > usableWindow && tokens > EXTRACT_HEAD_TOKENS; attempt++) {
+      tokens = Math.max(EXTRACT_HEAD_TOKENS, tokens - (postFull.total - usableWindow) - 8);
+      nextCompaction = summarized(tokens);
+      postFull = estimateFullPromptTokens(promptText, buildWireTurns(candidateTurns, resolved, nextCompaction), tools);
+    }
 
     if (postFull.total > usableWindow) {
       throw new ContextWindowError(
@@ -1374,19 +1429,22 @@ function* runCompactModeStep(params: {
       throw new CompactionError("deadline budget exhausted before compaction");
     }
 
-    let summarized: { summary: string; tokens: number; usage?: UsageTokens; failure?: string } | null = null;
+    let summarized: { summary: string; tokens: number; usage: UsageTokens[]; failure?: string } | null = null;
     let compactionFailureReason: string | null = null;
     try {
       summarized = yield* summarizeWithFallback(
-        endpoint,
-        history.profile,
-        key,
-        history.compaction?.summary,
-        plan.droppedGroups,
-        Math.min(remainingTokens, resolved.reserveOutputTokens),
-        remainingMs,
-        resolved.contextWindow,
-        mergeCompactInstructions(resolved.compactInstructions, extraInstructions),
+        [
+          endpoint,
+          history.profile,
+          key,
+          history.compaction?.summary,
+          plan.droppedGroups,
+          Math.min(remainingTokens, resolved.reserveOutputTokens),
+          remainingMs,
+          resolved.contextWindow,
+          mergeCompactInstructions(resolved.compactInstructions, extraInstructions),
+        ],
+        unlimitedBudgets ? { tokens: null, deadline: null } : { tokens: remainingTokens, deadline },
       );
     } catch (error) {
       if (error instanceof CompactionError) {
@@ -1428,18 +1486,19 @@ function* runCompactModeStep(params: {
     tokensUsed += summarized.tokens;
     onTokensSpent?.(summarized.tokens);
     const updatedUsage = [...(history.usage ?? [])];
-    if (summarized.usage) {
+    const usageId = `${history.run}:${round}:compact:${(history.compaction?.epoch ?? 0) + 1}`;
+    summarized.usage.forEach((tokens, attempt) => {
       updatedUsage.push({
-        response_id: `${history.run}:${round}:compact:${(history.compaction?.epoch ?? 0) + 1}`,
+        response_id: attempt ? `${usageId}:${attempt + 1}` : usageId,
         timestamp: Math.floor(host.unixNowMs() / 1000),
         model: history.profile.model,
-        tokens: summarized.usage,
+        tokens,
       });
-    }
+    });
     const boundedUsage = updatedUsage.slice(-completedUsageLimit);
 
     if (!unlimitedBudgets && tokensUsed > history.profile.budgets.tokens) {
-      if (summarized.usage) {
+      if (summarized.usage.length) {
         const withUsage: History = { ...history, usage: boundedUsage };
         yield* save(withUsage);
         onHistoryCommit?.(withUsage, []);
@@ -1492,7 +1551,7 @@ function* runCompactModeStep(params: {
       }
     }
     if (resolved.usableWindow !== null && postFull.total > resolved.usableWindow) {
-      if (summarized.usage) {
+      if (summarized.usage.length) {
         const withUsage: History = { ...history, usage: boundedUsage };
         yield* save(withUsage);
         onHistoryCommit?.(withUsage, []);

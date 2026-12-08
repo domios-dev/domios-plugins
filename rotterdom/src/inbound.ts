@@ -163,6 +163,8 @@ export function* inboundBoundaryStatus(s:BoundarySession,boundaryId:string):Host
   const held=persisted?.inbound && own(persisted.inbound.receipts,boundaryId);
   if (held) {
     if (s.frozen?.boundaryId === boundaryId && sameIdentity(s.frozen,held)) {
+      // A receipt whose user turns did not land (a write cut short) never settles as consumed: the outcome stays unknown.
+      if (held.state === "consumed" && held.sendIds.some(id=>!persisted!.turns.some(turn=>turn.role === "user" && turn.sourceId === id))) return s.frozen;
       peeked!.adopt();
       s.history=persisted!;s.frozen=undefined;s.boundary=undefined;s.done=false;
       if (held.kind === "idle") { s.rounds=0;s.tokens=0;s.deadline=host.unixNowMs()+s.history.profile.budgets.deadlineMs; }

@@ -41,11 +41,13 @@ import {
   estimateRequestPromptTokens,
   estimateTextTokens,
   formatTurnsForSummaryBounded,
+  extractiveSummary,
   groupAtomicTurns,
   planLimitedWindow,
   resolveContextSettings,
   resolveContextWindow,
   resolveMaxOutputTokens,
+  summarizeWithFallback,
 } from "./src/context.ts";
 import { parseEndpointPropsVision, propsUrlForEndpoint } from "./src/providers/types.ts";
 import { MAX_CONSECUTIVE_TRUNCATIONS } from "./src/loop.ts";
@@ -3128,5 +3130,137 @@ test("30. An unreadable segment does not hide later ones, and a rotation never o
   assert.equal(env.files.get(hole), holed, "an unreadable segment is left as it is");
   forget(id);
   assert.equal(runIo(loadSession(id)).history.turns.at(-1).content, "after guard");
+  forget(id);
+});
+
+test("31. An unusable summary is paid for: its tokens and usage count, and the retry gets only the budgets left", () => {
+  const endpoint = storageCfg.endpoints[0];
+  const reasoningOnly = {
+    choices: [{ message: { content: "", reasoning_content: "Let me think..." }, finish_reason: "length" }],
+    usage: { prompt_tokens: 300, completion_tokens: 1024, total_tokens: 1324 },
+  };
+  const empty = { choices: [{ message: { content: "" }, finish_reason: "stop" }], usage: { prompt_tokens: 120, completion_tokens: 0, total_tokens: 120 } };
+  const answers = [];
+  const sent = [];
+  let env;
+  env = installRuntime(storageCfg, {
+    fetchHandler: (req) => {
+      sent.push({ body: JSON.parse(req.body), timeoutMs: req.timeoutMs });
+      env.advance(20_000);
+      return { status: 200, body: JSON.stringify(answers.shift()) };
+    },
+  });
+  const groups = groupAtomicTurns([
+    { role: "user", content: "goal: parse notes.txt into records" },
+    { role: "assistant", content: "Parsed notes.txt; the records live in out.json." },
+  ]);
+  const args = (maxTokens) => [endpoint, baseProfile, null, undefined, groups, maxTokens, 30_000, 16_000, undefined];
+
+  // The retry is sized from what the first answer left: 1500 - 1324 tokens, and the deadline less the 20 s spent.
+  answers.push(reasoningOnly, makeReply("RETRY SUMMARY", { promptTokens: 150, completionTokens: 40 }));
+  const retried = runIo(summarizeWithFallback(args(1024), { tokens: 1500, deadline: 10_000 + 45_000 }));
+  assert.equal(retried.summary, "RETRY SUMMARY");
+  assert.equal(retried.failure, undefined);
+  assert.equal(retried.usage.length, 2, "both answers are accounted");
+  assert.ok(retried.tokens > 1324, `tokens ${retried.tokens} include the unusable answer`);
+  assert.equal(sent[0].body.max_tokens, 1024);
+  assert.equal(sent[1].body.max_tokens, 1500 - 1324);
+  assert.ok(sent[1].timeoutMs <= 25_000, `retry timeout ${sent[1].timeoutMs}`);
+
+  // Nothing left after the first answer: no retry, an extractive summary, and the spent tokens still count.
+  sent.length = 0;
+  answers.push(reasoningOnly);
+  const spent = runIo(summarizeWithFallback(args(1024), { tokens: 1000, deadline: null }));
+  assert.equal(sent.length, 1, "no retry without budget");
+  assert.match(spent.summary, /^Extractive summary of 2 earlier turns/);
+  assert.match(spent.failure, /no tokens left for a retry/);
+  assert.equal(spent.usage.length, 1);
+  assert.ok(spent.tokens >= 1324);
+
+  // Both answers unusable: the extractive summary keeps to the request's output limit.
+  sent.length = 0;
+  answers.push(empty, empty);
+  const extracted = runIo(summarizeWithFallback(args(40), { tokens: null, deadline: null }));
+  assert.equal(sent.length, 2);
+  assert.equal(extracted.usage.length, 2);
+  assert.ok(estimateTextTokens(extracted.summary) <= 40, `${estimateTextTokens(extracted.summary)} tokens`);
+});
+
+test("32. An extractive summary keeps an earlier model summary whole and fits the new facts into its budget", () => {
+  const prior = `Goals: ship the parser.\n${"Decision: keep the streaming reader; it handles 2 GB inputs. ".repeat(90)}\nOpen: wire the CLI.`;
+  assert.ok(prior.length > 4000, "longer than the old 4000-character cap");
+  const turns = [];
+  for (let i = 0; i < 30; i++) {
+    turns.push({ role: "user", content: `request ${i}: ${"detail ".repeat(60)}` });
+    turns.push({
+      role: "assistant",
+      content: "",
+      toolCalls: [{ id: `c${i}`, name: "edit_file", arguments: JSON.stringify({ path: `src/file${i}.ts`, content: "x" }) }],
+    });
+    turns.push({ role: "tool", toolCallId: `c${i}`, content: "ok" });
+    turns.push({ role: "assistant", content: `finding ${i}: ${"because ".repeat(60)}` });
+  }
+  const groups = groupAtomicTurns(turns);
+  const budget = estimateTextTokens(prior) + 300;
+  const summary = extractiveSummary(prior, groups, budget);
+  assert.ok(summary.includes(prior), "the earlier summary is never cut in the middle");
+  assert.ok(estimateTextTokens(summary) <= budget, `${estimateTextTokens(summary)} > ${budget}`);
+  assert.match(summary, /Goals and requests:/);
+  const bare = extractiveSummary(undefined, groups, 120);
+  assert.ok(estimateTextTokens(bare) <= 120, `${estimateTextTokens(bare)} > 120`);
+  assert.match(bare, /^Extractive summary of 120 earlier turns/);
+});
+
+test("33. A save waiting for another save of the session gives up by time, not after a fixed number of steps", () => {
+  const env = installRuntime(storageCfg);
+  withLogPrimitives(env);
+  const id = "wait-by-time";
+  const h = createHistory(id, baseProfile, [{ role: "user", content: "one", rowSeq: 0 }]);
+  h.nextRow = 1;
+  runIo(save(h));
+  const fs = globalThis.host.io.fs;
+  const append = fs.appendFile;
+  const exists = fs.fileExists;
+  // A save of the session runs while another one writes; each host step of its wait takes `stepMs` of host time.
+  // The wait lasts 60 s of host time however many steps that is (the fixture's host recurses per step, so a step
+  // count past the old 4096 is not reachable here: the proof is that the count follows the clock).
+  const waitSteps = (stepMs, seq) => {
+    let waits = 0;
+    let armed = true;
+    let nested = null;
+    fs.fileExists = function* (p) {
+      waits++;
+      env.advance(stepMs);
+      return yield* exists(p);
+    };
+    fs.appendFile = function* (p, text) {
+      if (armed) {
+        armed = false;
+        waits = 0;
+        try {
+          runIo(save({ ...h, turns: [...h.turns, { role: "user", content: "nested", rowSeq: 99 }], nextRow: 100 }));
+        } catch (error) {
+          nested = error;
+        }
+      }
+      return yield* append(p, text);
+    };
+    try {
+      h.turns.push({ role: "user", content: `turn ${seq}`, rowSeq: seq });
+      h.nextRow = seq + 1;
+      runIo(save(h));
+    } finally {
+      fs.appendFile = append;
+      fs.fileExists = exists;
+    }
+    assert.match(String(nested?.message), /history persistence busy/);
+    return waits;
+  };
+  const slow = waitSteps(25, 1);
+  assert.ok(Math.abs(slow - 60_000 / 25) <= 3, `25 ms steps: gave up after ${slow} steps`);
+  const slower = waitSteps(1_000, 2);
+  assert.ok(Math.abs(slower - 60) <= 3, `1 s steps: gave up after ${slower} steps`);
+  forget(id);
+  assert.deepEqual(runIo(loadSession(id)).history.turns.map((t) => t.content), ["one", "turn 1", "turn 2"]);
   forget(id);
 });
