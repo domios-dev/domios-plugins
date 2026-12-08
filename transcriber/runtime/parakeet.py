@@ -26,6 +26,8 @@ MAX_TEST_RATE = 48000
 FRAME_BYTES = RATE
 WINDOW_BYTES = RATE * 2 * 6
 MIN_BYTES = RATE * 2
+FILE_CHUNK_SECONDS = 30
+MAX_FILE_SECONDS = 30 * 60
 SPEECH_RMS = 180
 SPEECH_SLICE_SAMPLES = RATE // 10
 MAX_DICTIONARY_RULES = 200
@@ -36,6 +38,10 @@ DOWNLOAD_HOSTS = {"github.com", "release-assets.githubusercontent.com"}
 
 
 class Cancelled(Exception):
+    pass
+
+
+class NeedsConvert(Exception):
     pass
 
 
@@ -89,7 +95,7 @@ def heard(pcm):
     return False
 
 
-def decode(recognizer, pcm, sample_rate=RATE):
+def decode_raw(recognizer, pcm, sample_rate=RATE):
     waveform = samples(pcm)
     if not waveform:
         return ""
@@ -100,7 +106,11 @@ def decode(recognizer, pcm, sample_rate=RATE):
     stream = recognizer.create_stream()
     stream.accept_waveform(sample_rate, [value * gain for value in waveform])
     recognizer.decode_stream(stream)
-    return stream.result.text.strip()[:768]
+    return stream.result.text.strip()
+
+
+def decode(recognizer, pcm, sample_rate=RATE):
+    return decode_raw(recognizer, pcm, sample_rate=sample_rate)[:768]
 
 
 def result(committed="", provisional=""):
@@ -279,6 +289,43 @@ def test_model(model, sample):
     print("Bundled English test: " + text)
 
 
+def read_pcm16_wav_chunks(wav_path):
+    try:
+        with wave.open(str(wav_path), "rb") as clip:
+            rate = clip.getframerate()
+            if rate != RATE or clip.getnchannels() != 1 or clip.getsampwidth() != 2:
+                raise NeedsConvert("Audio must be 16kHz mono 16-bit PCM WAV.")
+            chunk_frames = RATE * FILE_CHUNK_SECONDS
+            remaining_frames = RATE * MAX_FILE_SECONDS
+            chunks = []
+            while remaining_frames > 0:
+                pcm = clip.readframes(min(chunk_frames, remaining_frames))
+                if not pcm:
+                    break
+                remaining_frames -= len(pcm) // 2
+                if heard(pcm):
+                    chunks.append(pcm)
+            return chunks
+    except wave.Error as err:
+        raise NeedsConvert(f"Audio is not an uncompressed PCM WAV: {err}") from err
+
+
+def transcribe_file(model, wav_path, rules=()):
+    chunks = read_pcm16_wav_chunks(wav_path)
+    if not chunks:
+        print(json.dumps({"text": ""}, ensure_ascii=True), flush=True)
+        return
+    with exclusive_job(model.parent, ".inference-lock"):
+        recognizer = worker(model)
+        parts = []
+        for pcm in chunks:
+            segment = decode_raw(recognizer, pcm, sample_rate=RATE)
+            if segment:
+                parts.append(segment)
+    text = apply_dictionary(" ".join(parts).strip(), rules)
+    print(json.dumps({"text": text}, ensure_ascii=True), flush=True)
+
+
 @contextlib.contextmanager
 def exclusive_job(root, name):
     with (root / name).open("a+b") as lock:
@@ -429,6 +476,38 @@ def main():
                 streaming(model, load_dictionary(dict_path))
             else:
                 test_model(model, args[1])
+    elif mode == "transcribe-file":
+        if len(args) < 2:
+            raise ValueError("Usage: parakeet.py transcribe-file <model> <wav> [dictionary.json]")
+        model = Path(args[0])
+        wav_path = Path(args[1])
+        dict_path = args[2] if len(args) > 2 and args[2] else None
+        transcribe_file(model, wav_path, load_dictionary(dict_path))
+    elif mode == "--transcribe-file":
+        if not args:
+            raise ValueError("Usage: parakeet.py --transcribe-file <wav> <model> [dictionary.json]")
+        wav_path = Path(args[0])
+        model = None
+        dict_path = None
+        i = 1
+        while i < len(args):
+            if args[i] == "--model" and i + 1 < len(args):
+                model = Path(args[i + 1])
+                i += 2
+            elif args[i] == "--dictionary" and i + 1 < len(args):
+                dict_path = args[i + 1]
+                i += 2
+            elif model is None:
+                model = Path(args[i])
+                i += 1
+            elif dict_path is None:
+                dict_path = args[i]
+                i += 1
+            else:
+                i += 1
+        if model is None:
+            raise ValueError("Missing model directory for --transcribe-file.")
+        transcribe_file(model, wav_path, load_dictionary(dict_path))
     elif mode == "install":
         root, runtime, path, archive_name, url, length, digest, sample, nonce = args
         install(Path(root), runtime, Path(path), archive_name, url, int(length), digest, sample, nonce)
@@ -441,10 +520,13 @@ if __name__ == "__main__":
         main()
     except Cancelled:
         sys.exit(3)
+    except NeedsConvert as notice:
+        print(json.dumps({"needs_convert": True, "reason": str(notice)}, ensure_ascii=True), flush=True)
+        sys.exit(4)
     except Exception as error:
         message = (str(error) or type(error).__name__)[:420]
-        if len(sys.argv) > 1 and sys.argv[1] == "stream":
-            print(json.dumps({"error": message}), flush=True)
+        if len(sys.argv) > 1 and sys.argv[1] in {"stream", "transcribe-file", "--transcribe-file"}:
+            print(json.dumps({"error": message}, ensure_ascii=True), flush=True)
         else:
             print(message, file=sys.stderr, flush=True)
         sys.exit(1)

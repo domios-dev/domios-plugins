@@ -1,18 +1,19 @@
 {
-  "license": "PolyForm-Shield-1.0.0",
+  "license": "MIT",
   "id": "transcriber",
   "version": "0.5.1",
-  "minCodeterm": "1.21.1",
+  "minCodeterm": "1.24.0",
   "hostApi": 2,
   "displayName": "Transcriber",
-  "description": "Local live composer dictation with Parakeet, plus voice-note transcription.",
+  "description": "Local speech-to-text with Parakeet (live dictation + voice notes) or Whisper.",
   "readme": "README.md",
   "icon": "icon.svg",
   "entry": "plugin.js",
   "capabilities": {
     "transcriber": true,
     "glanceView": true,
-    "dictation": true
+    "dictation": true,
+    "titlebarTray": true
   },
   "permissions": {
     "agent_commands": true,
@@ -32,7 +33,7 @@
     }
   },
   "settingsSchema": "settings.schema.json",
-  "configHelp": "General can inspect and set up local live composer dictation directly with supported Transcriber plugin commands (shared with the Transcriber glance panel; no need to send the owner to glance). First run `domios plugin transcriber dictation-status` (or `domios plugin transcriber help`). The Russian-capable default is Parakeet TDT 0.6B v3 (`parakeet-tdt-0.6b-v3-int8`, ~487 MB download); Parakeet TDT 0.6B v2 (`parakeet-tdt-0.6b-v2-int8`, English, ~482 MB) is optional. Setup needs ~1.5 GB free disk space, a supported 64-bit Python 3.12 (`python.exe` on Windows x64, `python3.12` on macOS/Linux x64/arm64), network access to GitHub releases and PyPI for SHA-256-verified artifacts, and local Python subprocess execution writing only inside this plugin's instance data directory. Explain these requirements and obtain explicit owner approval before running `domios plugin transcriber dictation-install parakeet-tdt-0.6b-v3-int8 --consent`. `--consent` records owner confirmation for this command only and is not a host permission grant; Domios natively enforces `agent_commands` and `subprocess` permissions (report any host refusal verbatim rather than bypassing it or using manual pip/config workarounds). Poll `dictation-progress` for real stages/MB/failures, use `dictation-cancel` to cancel an incomplete install, `dictation-select <model-id>` to switch installed models, and `dictation-test [model-id]` to run only the bundled WAV sample. Voice-note Whisper settings (`model`, `language`, `endpoint`), inbound `integrations.voice_transcribe`, microphone/OS permissions, and composer draft remain separate and untouched.",
+  "configHelp": "General can inspect and set up local live composer dictation directly with supported Transcriber plugin commands (shared with the Transcriber glance panel; no need to send the owner to glance). First run `domios plugin transcriber dictation-status` (or `domios plugin transcriber help`). The Russian-capable default is Parakeet TDT 0.6B v3 (`parakeet-tdt-0.6b-v3-int8`, ~487 MB download); Parakeet TDT 0.6B v2 (`parakeet-tdt-0.6b-v2-int8`, English, ~482 MB) is optional. Setup needs ~1.5 GB free disk space, a supported 64-bit Python 3.12 (`python.exe` on Windows x64, `python3.12` on macOS/Linux x64/arm64), network access to GitHub releases and PyPI for SHA-256-verified artifacts, and local Python subprocess execution writing only inside this plugin's instance data directory. Explain these requirements and obtain explicit owner approval before running `domios plugin transcriber dictation-install parakeet-tdt-0.6b-v3-int8 --consent`. `--consent` records owner confirmation for this command only and is not a host permission grant; Domios natively enforces `agent_commands` and `subprocess` permissions (report any host refusal verbatim rather than bypassing it or using manual pip/config workarounds). Poll `dictation-progress` for real stages/MB/failures, use `dictation-cancel` to cancel an incomplete install, `dictation-select <model-id>` to switch installed models, and `dictation-test [model-id]` to run only the bundled WAV sample. Voice notes use the local backend chosen by the `engine` setting (`auto` prefers Parakeet once installed, otherwise Whisper via whisper.cpp; a remote `endpoint` always takes precedence), and the titlebar tray shows the active backend/model. Voice-note settings (`engine`, Whisper `model`, `language`, `endpoint`), inbound `integrations.voice_transcribe`, microphone/OS permissions, and composer draft remain separate and untouched.",
   "agentGuide": "agent-guide.md",
   "agentVerbs": [
     "dictation-status",

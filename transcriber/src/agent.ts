@@ -115,7 +115,7 @@ function buildHelpPayload() {
     },
     boundaries: {
       voiceNotes:
-        "Separate from voice-note Whisper settings (model, language, endpoint) and inbound integrations.voice_transcribe, which remain untouched.",
+        "Separate from voice-note settings (engine, Whisper model, language, endpoint) and inbound integrations.voice_transcribe, which remain untouched. With engine=auto, local voice notes use Parakeet once a model is installed; a remote endpoint always takes precedence.",
       microphoneAndDraft:
         "Live dictation setup and bundled sample testing never open the microphone, alter OS permissions, or insert text into the composer draft.",
     },

@@ -507,7 +507,7 @@ export function* collectJob(): HostIoSteps<void> {
   if (current.mode === "install") yield* cleanupInstallMarkers(current.nonce);
 }
 
-function* ensureStagedWorker(): HostIoSteps<
+export function* ensureStagedWorker(): HostIoSteps<
   { ok: true; script: string; source: "staged" } | { ok: false; failure: SetupFailure }
 > {
   const dir = stagedWorkerDir();
