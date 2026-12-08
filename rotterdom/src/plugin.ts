@@ -35,14 +35,16 @@ import {
   resolveMaxOutputTokens,
 } from "./context";
 import { MAX_CONSECUTIVE_TRUNCATIONS } from "./loop";
-import { finishToolCalls, toolCallScope } from "./toolwire";
+import { finishToolCalls, openAiMessage, toolCallScope } from "./toolwire";
+import { dropTurnImageParts } from "./images";
+import { parseEndpointPropsVision, propsUrlForEndpoint } from "./providers";
 import { formatStatusLine, shrinkShellValue, spillText, truncateMiddle } from "./meter";
 import { predefinedProfiles } from "./profiles";
 import { composedPrompt } from "./prompt";
 import { BUILTIN_TOOL_NAMES, BUILTIN_WRITER_NAMES, TOOL_SPECS, openAiTools } from "./toolspec";
 import { domiosCommand, nativeOutcome } from "./domios";
 import { runAgentTask, abortAgentTask } from "./agent";
-import { listCatalog, listPluginModels, clearCatalogCache } from "./catalog";
+import { listCatalog, listPluginModels, clearCatalogCache, resolveModelVision } from "./catalog";
 import { clearBalanceCache, isDeepseekEndpoint, listModelGroupUsage, parseDeepseekBalanceCents } from "./balance";
 import {
   loadProfileRevisions,
@@ -151,6 +153,7 @@ export default defineProviderIo({
   },
 
   sendMessage: harness.send,
+  compactSession: harness.compact,
   pump: harness.pump,
   poll: harness.poll,
   cancelTurn: harness.cancelTurn,
@@ -262,7 +265,12 @@ export default defineProviderIo({
       planCompactionPartition,
       planLimitedWindow,
       finishToolCalls,
+      openAiMessage,
       toolCallScope,
+      dropTurnImageParts,
+      propsUrlForEndpoint,
+      parseEndpointPropsVision,
+      resolveModelVision,
       formatStatusLine,
       truncateMiddle,
       shrinkShellValue,

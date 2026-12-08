@@ -5,7 +5,7 @@ import type {
   DecisionResponse,
   NamedDecisionQuestion,
 } from "@codeterm/plugin-sdk";
-import type { ChatTurn } from "../types";
+import type { ChatTurn, ImageAttachmentRef } from "../types";
 
 export type ProviderKind = "openai_chat" | "decision_only";
 
@@ -13,6 +13,7 @@ export interface ModelCapabilities {
   toolCalls: boolean;
   streaming: boolean;
   reasoning: boolean;
+  vision?: boolean;
   decisionOnly?: boolean;
 }
 
@@ -21,6 +22,7 @@ export interface StructuredModelDeclaration {
   displayName?: string;
   contextWindow?: number | null;
   maxOutputTokens?: number | null;
+  vision?: boolean;
   capabilities?: Partial<ModelCapabilities>;
   group?: string;
   description?: string;
@@ -87,6 +89,8 @@ export interface ChatRequestInput {
   key: string | null;
   /** The chat session this request continues; sent as `prompt_cache_key` only when the endpoint opts in. */
   sessionId?: string;
+  /** Resolves reference-only image attachments to OpenAI `image_url` values for vision-capable models. */
+  resolveImageUrl?: (ref: ImageAttachmentRef) => string | null;
 }
 
 export interface ProviderHttpRequest {
@@ -189,6 +193,25 @@ export function extractMaxOutputTokens(raw: Record<string, unknown>): number | n
   return null;
 }
 
+export function propsUrlForEndpoint(baseUrl: string): string {
+  const base = validateEndpointUrl(baseUrl);
+  const root = base.replace(/\/v1$/i, "");
+  return `${root}/props`;
+}
+
+/** Extracts `modalities.vision` boolean from a llama.cpp-style `/props` response, or null when absent/invalid. */
+export function parseEndpointPropsVision(body: string | undefined): boolean | null {
+  try {
+    const parsed = JSON.parse(body || "{}") as { modalities?: { vision?: unknown } };
+    if (typeof parsed?.modalities?.vision === "boolean") {
+      return parsed.modalities.vision;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function parseDiscoveredModelsPayload(body: string | undefined): DiscoveredModel[] | null {
   try {
     const parsed = JSON.parse(body || "{}") as { data?: unknown };
@@ -207,6 +230,13 @@ export function parseDiscoveredModelsPayload(body: string | undefined): Discover
       if (typeof item.supports_tools === "boolean") capabilities.toolCalls = item.supports_tools;
       if (typeof item.supports_streaming === "boolean") capabilities.streaming = item.supports_streaming;
       if (typeof item.supports_reasoning === "boolean") capabilities.reasoning = item.supports_reasoning;
+      if (typeof item.supports_vision === "boolean") capabilities.vision = item.supports_vision;
+      if (typeof item.vision === "boolean") capabilities.vision = item.vision;
+      const rawModalities = item.modalities;
+      if (rawModalities && typeof rawModalities === "object" && !Array.isArray(rawModalities)) {
+        const m = rawModalities as Record<string, unknown>;
+        if (typeof m.vision === "boolean") capabilities.vision = m.vision;
+      }
       const rawCaps = item.capabilities;
       if (rawCaps && typeof rawCaps === "object" && !Array.isArray(rawCaps)) {
         const c = rawCaps as Record<string, unknown>;
@@ -214,6 +244,7 @@ export function parseDiscoveredModelsPayload(body: string | undefined): Discover
         if (typeof c.tool_calls === "boolean") capabilities.toolCalls = c.tool_calls;
         if (typeof c.streaming === "boolean") capabilities.streaming = c.streaming;
         if (typeof c.reasoning === "boolean") capabilities.reasoning = c.reasoning;
+        if (typeof c.vision === "boolean") capabilities.vision = c.vision;
       }
       out.push({
         id: item.id,

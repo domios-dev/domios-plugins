@@ -1,5 +1,5 @@
 import { ioValue, type HostIoSteps, type UsageTokens } from "@codeterm/plugin-sdk";
-import type { ChatTurn, Endpoint, Profile } from "./types";
+import type { ChatTurn, Endpoint, ImageAttachmentRef, Profile } from "./types";
 import { resolveMaxOutputTokens, type ContextPreparedPrompt } from "./context";
 import { offeredTools } from "./policy";
 import { openAiTools } from "./toolspec";
@@ -29,6 +29,7 @@ export function buildPreparedRequest(
   prepared: ContextPreparedPrompt,
   stream = false,
   sessionId?: string,
+  resolveImageUrl?: (ref: ImageAttachmentRef) => string | null,
 ): {
   method: string;
   body: string;
@@ -58,6 +59,7 @@ export function buildPreparedRequest(
     params: profile.params,
     key,
     ...(sessionId ? { sessionId } : {}),
+    ...(resolveImageUrl ? { resolveImageUrl } : {}),
   });
 }
 

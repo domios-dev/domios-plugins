@@ -16,9 +16,10 @@ import { isValidToolCallId, isValidToolName, toolCallScope } from "./toolwire";
 import type { TruncatedToolCall } from "./stream";
 import { nativeOutcome } from "./domios";
 import { isEffectful } from "./toolspec";
-import { assertModelChatCapable } from "./catalog";
+import { assertModelChatCapable, resolveModelVision } from "./catalog";
 import { assertChatCapableEndpoint } from "./providers";
 import { prepareContextForRequest, resolveContextSettings } from "./context";
+import { hydrateCachedImages, resolveImageUrlForWire, type ImageDataCache } from "./images";
 import { TOOL_RESULT_CHARS, boundShellResult, formatStatusLine, statusLineParts } from "./meter";
 
 export const COMPLETED_USAGE_LIMIT = 1024;
@@ -77,6 +78,7 @@ export function buildSyntheticTruncatedCalls(
 export interface LoopState {
   history: History;
   endpoint: Endpoint;
+  allEndpoints?: Endpoint[];
   contextWindow: number | null;
   deadline: number;
   tokens: number;
@@ -84,6 +86,8 @@ export interface LoopState {
   consecutiveTruncations?: number;
   unlimitedBudgets?: boolean;
   lastSystemPromptTokens?: number;
+  forceCompact?: { instructions?: string };
+  imageCache?: ImageDataCache;
   onHistoryCommit?: (next: History, events: PersistedTimelineEvent[]) => void;
 }
 
@@ -153,6 +157,8 @@ export function* prepareModelRequest(
   assertModelChatCapable(state.endpoint, state.history.profile.model);
   attachStatusLine(state, completedRound);
 
+  const forceCompact = state.forceCompact;
+  state.forceCompact = undefined;
   const key = yield* endpointKey(state.endpoint);
   const prepared = yield* prepareContextForRequest({
     history: state.history,
@@ -164,6 +170,7 @@ export function* prepareModelRequest(
     round: state.rounds,
     completedUsageLimit: COMPLETED_USAGE_LIMIT,
     unlimitedBudgets: state.unlimitedBudgets,
+    ...(forceCompact ? { forceCompact } : {}),
     onHistoryCommit: (next, events) => {
       state.history = next;
       state.onHistoryCommit?.(next, events);
@@ -178,7 +185,26 @@ export function* prepareModelRequest(
     throw new Error("token budget exhausted");
   }
 
-  const opts = buildPreparedRequest(state.endpoint, state.history.profile, key, prepared, stream, state.history.id);
+  const hasImageAttachments = prepared.wireTurns.some((t) => t.role === "user" && Boolean(t.attachments?.length));
+  let resolveImageUrl: ((ref: import("./types").ImageAttachmentRef) => string | null) | undefined;
+  if (hasImageAttachments) {
+    const vision = yield* resolveModelVision(state.endpoint, state.history.profile.model, state.allEndpoints);
+    const cache = state.imageCache ?? (state.imageCache = new Map());
+    if (vision) {
+      yield* hydrateCachedImages(prepared.wireTurns, true, cache);
+    }
+    resolveImageUrl = (ref) => resolveImageUrlForWire(ref, vision, cache);
+  }
+
+  const opts = buildPreparedRequest(
+    state.endpoint,
+    state.history.profile,
+    key,
+    prepared,
+    stream,
+    state.history.id,
+    resolveImageUrl,
+  );
   opts.timeoutMs = Math.max(1, Math.min(opts.timeoutMs, state.deadline - host.unixNowMs()));
   const scope = toolCallScope(state.history.id, state.history.run, state.rounds);
   return { opts, scope, maxOutputTokens: prepared.maxOutputTokens };

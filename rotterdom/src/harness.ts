@@ -1,7 +1,13 @@
-import { ioValue, type ChatBackendCloseReceipt, type ChatSessionInfo, type ChatTimelineMarker, type HostIoResult, type HostIoSteps, type NormalizedChatMessage } from "@codeterm/plugin-sdk";
-import type { ChatTurn, Endpoint, NativeToolCall, Profile } from "./types";
+import { ioValue, type ChatAttachment, type ChatBackendCloseReceipt, type ChatSessionInfo, type ChatTimelineMarker, type HostIoResult, type HostIoSteps, type NormalizedChatMessage } from "@codeterm/plugin-sdk";
+import type { ChatTurn, Endpoint, ImageAttachmentRef, IncomingImageAttachment, NativeToolCall, Profile } from "./types";
 import { CompletionStream } from "./stream";
 import { partialJsonObject } from "./toolwire";
+import {
+  formatImagePlaceholder,
+  isImageAttachment,
+  prepareIncomingImages,
+  type ImageDataCache,
+} from "./images";
 import {
   CallLedgerLimitError,
   appendPersistedEvent,
@@ -13,20 +19,23 @@ import {
   type PersistedTimelineEvent,
 } from "./history";
 import { withPromptSettings, type PromptSettings } from "./prompt";
-import { assertModelChatCapable, isModelDeclaredOnEndpoint } from "./catalog";
+import { assertModelChatCapable, isModelDeclaredOnEndpoint, resolveModelVision } from "./catalog";
 import {
   indexPluginVerbs,
   parseExternalToolRef,
   validateSpecializationContext,
 } from "./specializations";
 import { assertChatCapableEndpoint } from "./providers";
+import { endpointKey } from "./adapters";
 import {
   CompactionError,
   ContextWindowError,
   assertContextConfiguration,
   buildTurnContext,
+  compactContextNow,
   resolveContextSettings,
   resolveEffectiveContextWindow,
+  type ChatBackendCompactReceipt,
 } from "./context";
 import {
   COMPLETED_USAGE_LIMIT,
@@ -49,6 +58,7 @@ import * as inbound from "./inbound";
 
 interface Session extends LoopState, inbound.BoundarySession {
   allEndpoints?: Endpoint[];
+  imageCache: ImageDataCache;
   rows: NormalizedChatMessage[];
   revisions: number[];
   revision: number;
@@ -267,6 +277,7 @@ function addRow(
     toolExitCode?: number;
     toolStatus?: string;
     toolInterrupted?: boolean;
+    attachments?: ChatAttachment[];
   } = {},
 ): { id: string; seq: number } {
   const seq = extra.seq ?? (s.history.nextRow ?? 0);
@@ -323,6 +334,16 @@ function emitWarningEvent(s: Session, content: string): void {
   });
 }
 
+function toRowAttachments(refs?: readonly ImageAttachmentRef[]): ChatAttachment[] | undefined {
+  if (!refs?.length) return undefined;
+  return refs.map((ref) => ({
+    id: ref.id,
+    mimeType: ref.mimeType,
+    ...(ref.path ? { path: ref.path } : {}),
+    ...(ref.url ? { url: ref.url } : {}),
+  }));
+}
+
 function restoredRows(s: Session): void {
   type RestoreItem =
     | { kind: "turn"; seq: number; order: number; turn: ChatTurn }
@@ -364,11 +385,13 @@ function restoredRows(s: Session): void {
     }
     const turn = item.turn;
     if (turn.synthetic) continue;
+    const rowAttachments = turn.role === "user" ? toRowAttachments(turn.attachments) : undefined;
     const replyId = row(s, turn.role === "tool" ? "tool_result" : turn.role, turn.content, {
       id: turn.sourceId ?? `${s.history.id}-${s.rows.length}`,
       seq: item.seq,
       toolId: turn.toolCallId,
       ...(turn.role === "tool" ? { toolResult: turn.content } : {}),
+      ...(rowAttachments ? { attachments: rowAttachments } : {}),
     });
     for (const c of turn.toolCalls || []) {
       const parsedInput = JSON.parse(c.arguments);
@@ -503,6 +526,7 @@ export function* open(
   const s: Session = {
     history,
     allEndpoints,
+    imageCache: new Map(),
     rows: [],
     revisions: [],
     revision: 0,
@@ -625,13 +649,154 @@ function* startRequest(s: Session): HostIoSteps<void> {
   s.request = { job: job.jobId, stream: new CompletionStream(scope), scope, maxOutputTokens, startedAt: host.unixNowMs() };
 }
 
-export function* send(id: string, text: string): HostIoSteps<void> {
+export function* compact(id: string, instructions?: string): HostIoSteps<ChatBackendCompactReceipt> {
+  const s = session(id);
+  if (s.frozen) throw new Error("session has an unresolved inbound boundary");
+  const normalizedInstructions = typeof instructions === "string" && instructions.trim() ? instructions.trim() : undefined;
+  if (!s.done || s.boundary) {
+    s.forceCompact = normalizedInstructions ? { instructions: normalizedInstructions } : {};
+    const currentTokens = s.history.occupancy?.usedTokens;
+    return {
+      sessionId: id,
+      compacted: false,
+      ...(typeof currentTokens === "number" && Number.isFinite(currentTokens)
+        ? { summaryTokens: Math.max(0, Math.round(currentTokens)) }
+        : {}),
+    };
+  }
+  assertChatCapableEndpoint(s.endpoint, s.history.profile.model);
+  assertModelChatCapable(s.endpoint, s.history.profile.model);
+  const key = yield* endpointKey(s.endpoint);
+  const result = yield* compactContextNow({
+    history: s.history,
+    endpoint: s.endpoint,
+    key,
+    contextWindow: s.contextWindow,
+    deadline: host.unixNowMs() + s.history.profile.budgets.deadlineMs,
+    tokensUsed: s.tokens,
+    round: Math.max(1, s.rounds),
+    completedUsageLimit: COMPLETED_USAGE_LIMIT,
+    unlimitedBudgets: true,
+    ...(normalizedInstructions ? { instructions: normalizedInstructions } : {}),
+    onHistoryCommit: (next, events) => {
+      s.history = next;
+      emitCommittedEvents(s, events);
+    },
+    onTokensSpent: (spent) => {
+      s.tokens += spent;
+    },
+  });
+  return {
+    sessionId: id,
+    compacted: result.compacted,
+    ...(Number.isFinite(result.usedTokens) ? { summaryTokens: Math.max(0, Math.round(result.usedTokens)) } : {}),
+  };
+}
+
+function* prepareUserTurnInput(
+  s: Session,
+  text: string,
+  rawAttachments: readonly IncomingImageAttachment[],
+  run: number,
+): HostIoSteps<{ turnText: string; turnAttachments?: ImageAttachmentRef[]; noticeText?: string }> {
+  const validAttachments = rawAttachments.filter((att) => att && typeof att === "object");
+  const nonImagePaths = validAttachments
+    .filter((att) => !isImageAttachment(att) && typeof att.path === "string" && att.path.trim())
+    .map((att) => att.path!.trim())
+    .filter((p) => !text.includes(p));
+  const baseText = nonImagePaths.length
+    ? (text ? `${text}\n${nonImagePaths.map((p) => `[file: ${p}]`).join("\n")}` : nonImagePaths.map((p) => `[file: ${p}]`).join("\n"))
+    : text;
+
+  const imageAttachments = validAttachments.filter((att) => isImageAttachment(att));
+  if (imageAttachments.length === 0) {
+    return { turnText: baseText };
+  }
+  const vision = yield* resolveModelVision(s.endpoint, s.history.profile.model, s.allEndpoints);
+  const prepared = yield* prepareIncomingImages({
+    profile: s.history.profile,
+    sessionId: s.history.id,
+    run,
+    attachments: imageAttachments,
+    vision,
+    imageCache: s.imageCache,
+  });
+  if (vision) {
+    return {
+      turnText: baseText,
+      ...(prepared.refs.length ? { turnAttachments: prepared.refs } : {}),
+    };
+  }
+  if (prepared.refs.length > 0) {
+    const missingPlaceholders = prepared.refs
+      .filter((ref) => !ref.path || !baseText.includes(ref.path))
+      .map(formatImagePlaceholder);
+    const turnText = missingPlaceholders.length
+      ? (baseText ? `${baseText}\n${missingPlaceholders.join("\n")}` : missingPlaceholders.join("\n"))
+      : baseText;
+    const savedList = prepared.savedPaths.length
+      ? prepared.savedPaths.join(", ")
+      : prepared.refs.map((r) => r.path || r.id).join(", ");
+    return {
+      turnText,
+      noticeText: `this model cannot see images; saved as ${savedList}`,
+    };
+  }
+  return { turnText: baseText };
+}
+
+export function* send(
+  id: string,
+  textOrInput: string | { text?: string; attachments?: IncomingImageAttachment[] },
+  attachmentsArg?: IncomingImageAttachment[],
+): HostIoSteps<void> {
   const s = session(id);
   if (!s.done || s.boundary || s.frozen) throw new Error("session is busy");
-  if (!text || text.length > 32768) throw new Error("invalid message size");
+  const text = typeof textOrInput === "string" ? textOrInput : typeof textOrInput?.text === "string" ? textOrInput.text : "";
+  const rawAttachments = Array.isArray(attachmentsArg)
+    ? attachmentsArg
+    : typeof textOrInput === "object" && textOrInput !== null && Array.isArray(textOrInput.attachments)
+      ? textOrInput.attachments
+      : [];
+  const validAttachments = rawAttachments.filter((att) => att && typeof att === "object");
+
+  if ((!text && validAttachments.length === 0) || text.length > 32768) {
+    throw new Error("invalid message size");
+  }
+  const compactMatch = validAttachments.length === 0 ? /^\/compact(?:\s+([\s\S]+))?$/i.exec(text.trim()) : null;
+  if (compactMatch) {
+    try {
+      const res = yield* compact(id, compactMatch[1]?.trim() || undefined);
+      if (!res.compacted) {
+        emitWarningEvent(s, "Nothing older to compact yet.");
+        yield* save(s.history);
+      }
+    } catch (e) {
+      yield* stop(s, e instanceof Error ? e.message : String(e), true);
+    }
+    return;
+  }
+
   s.history.run++;
-  const meta = addRow(s, "user", text);
-  s.history.turns.push({ role: "user", content: text, sourceId: meta.id, rowSeq: meta.seq });
+  const { turnText, turnAttachments, noticeText } = yield* prepareUserTurnInput(
+    s,
+    text,
+    rawAttachments,
+    s.history.run,
+  );
+
+  const rowAttachments = toRowAttachments(turnAttachments);
+  const meta = addRow(s, "user", turnText, rowAttachments ? { attachments: rowAttachments } : {});
+  s.history.turns.push({
+    role: "user",
+    content: turnText,
+    ...(turnAttachments ? { attachments: turnAttachments } : {}),
+    sourceId: meta.id,
+    rowSeq: meta.seq,
+  });
+  if (noticeText) {
+    emitWarningEvent(s, noticeText);
+  }
   s.deadline = host.unixNowMs() + s.history.profile.budgets.deadlineMs;
   s.candidate = undefined;
   s.rounds = 0;
@@ -973,6 +1138,30 @@ export function* pump(id: string): HostIoSteps<void> {
       if (!reuse) abandonProvisional(s, provisional);
       yield* save(s.history);
       if (!s.calls.length) {
+        if (s.forceCompact) {
+          const queued = s.forceCompact;
+          s.forceCompact = undefined;
+          const key = yield* endpointKey(s.endpoint);
+          yield* compactContextNow({
+            history: s.history,
+            endpoint: s.endpoint,
+            key,
+            contextWindow: s.contextWindow,
+            deadline: s.deadline,
+            tokensUsed: s.tokens,
+            round: Math.max(1, s.rounds),
+            completedUsageLimit: COMPLETED_USAGE_LIMIT,
+            unlimitedBudgets: true,
+            ...(queued.instructions ? { instructions: queued.instructions } : {}),
+            onHistoryCommit: (next, events) => {
+              s.history = next;
+              emitCommittedEvents(s, events);
+            },
+            onTokensSpent: (spent) => {
+              s.tokens += spent;
+            },
+          });
+        }
         s.done = true;
         return;
       }
@@ -1167,11 +1356,24 @@ export function inboundBoundary(id: string) {
 
 function publishConsumed(s: Session, receipt: inbound.BoundaryReceipt): void {
   if (receipt.state !== "consumed") return;
+  let minSeq: number | undefined;
   for (const id of receipt.sendIds) {
     if (s.rows.some((entry) => entry.id === id)) continue;
     const turn = s.history.turns.find((t) => t.role === "user" && t.sourceId === id);
     if (!turn) throw new Error("persisted consumed source row unavailable");
-    row(s, "user", turn.content, { id, ...(turn.rowSeq !== undefined ? { seq: turn.rowSeq } : {}) });
+    if (turn.rowSeq !== undefined) {
+      minSeq = minSeq === undefined ? turn.rowSeq : Math.min(minSeq, turn.rowSeq);
+    }
+    const rowAttachments = toRowAttachments(turn.attachments);
+    row(s, "user", turn.content, {
+      id,
+      ...(turn.rowSeq !== undefined ? { seq: turn.rowSeq } : {}),
+      ...(rowAttachments ? { attachments: rowAttachments } : {}),
+    });
+  }
+  if (minSeq !== undefined && s.history.events?.length) {
+    const recentEvents = s.history.events.filter((e) => e.seq >= minSeq!);
+    if (recentEvents.length) emitCommittedEvents(s, recentEvents);
   }
 }
 
@@ -1180,7 +1382,33 @@ export function* consumeInboundBoundary(
   request: inbound.ConsumeRequest,
 ): HostIoSteps<inbound.BoundaryReceipt> {
   const s = session(id);
-  const receipt = yield* inbound.consumeInboundBoundary(s, request);
+  const receipt = yield* inbound.consumeInboundBoundary(s, request, function* (claims, startSeq, run) {
+    let seq = startSeq;
+    const turns: ChatTurn[] = [];
+    const events: PersistedTimelineEvent[] = [];
+    for (const claim of claims) {
+      const prepared = yield* prepareUserTurnInput(s, claim.text, claim.attachments ?? [], run);
+      const turnSeq = seq++;
+      turns.push({
+        role: "user",
+        content: prepared.turnText,
+        ...(prepared.turnAttachments ? { attachments: prepared.turnAttachments } : {}),
+        sourceId: claim.sendId,
+        rowSeq: turnSeq,
+      });
+      if (prepared.noticeText) {
+        const noticeSeq = seq++;
+        events.push({
+          id: `row_${s.history.id}_${noticeSeq}`,
+          type: "system",
+          content: prepared.noticeText,
+          systemSubtype: "warning",
+          seq: noticeSeq,
+        });
+      }
+    }
+    return { turns, events, nextRowSeq: seq };
+  });
   publishConsumed(s, receipt);
   return receipt;
 }

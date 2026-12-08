@@ -40,6 +40,7 @@ import {
   resolveContextWindow,
   resolveMaxOutputTokens,
 } from "./src/context.ts";
+import { parseEndpointPropsVision, propsUrlForEndpoint } from "./src/providers/types.ts";
 import { MAX_CONSECUTIVE_TRUNCATIONS } from "./src/loop.ts";
 import { validateSpecializationContext } from "./src/specializations.ts";
 
@@ -2209,4 +2210,578 @@ test("23. closeSession returns ChatBackendCloseReceipt for idle and active sessi
   plugin.sendMessage("close-busy", "in-flight request");
   const busyReceipt = plugin.closeSession("close-busy");
   assert.deepEqual(busyReceipt, { sessionId: "close-busy", processExited: true });
+});
+
+test("24. Manual compaction (compactSession and /compact) works at any occupancy (low, 100%, over-window) with bounded request and trimming fallback", () => {
+  const config = {
+    endpoints: [
+      {
+        id: "local",
+        baseUrl: "http://127.0.0.1:18084/v1",
+        discoverModels: false,
+        models: [{ id: "m-4k", contextWindow: 4_000 }],
+      },
+    ],
+    profiles: [
+      {
+        ...baseProfile,
+        id: "manual-compact",
+        model: "m-4k",
+        context: { mode: "compact", compactThreshold: 0.8, reserveOutputTokens: 500, keepRecentTurns: 1 },
+      },
+    ],
+    defaultProfile: "manual-compact",
+  };
+
+  // 24a. Manual compact at LOW occupancy (well below 80% threshold) succeeds via compactSession().
+  const lowSummaryReqs = [];
+  const lowEnv = installRuntime(config, {
+    fetchHandler: (req) => {
+      lowSummaryReqs.push(JSON.parse(req.body));
+      return {
+        status: 200,
+        body: JSON.stringify(makeReply("LOW_OCC_MANUAL_SUMMARY", { promptTokens: 200, completionTokens: 25 })),
+      };
+    },
+    streamReplies: [
+      makeReply("reply 1", { promptTokens: 400, completionTokens: 20 }),
+      makeReply("reply 2", { promptTokens: 600, completionTokens: 20 }),
+      makeReply("after manual compact", { promptTokens: 350, completionTokens: 20 }),
+    ],
+  });
+  plugin.openSession({ tabId: "manual-low", config: { profile: "manual-compact" } });
+  plugin.sendMessage("manual-low", "msg 1");
+  drain("manual-low");
+  plugin.sendMessage("manual-low", "msg 2");
+  drain("manual-low");
+  assert.equal(lowSummaryReqs.length, 0);
+  const lowRes = plugin.compactSession("manual-low", "keep decisions");
+  assert.deepEqual(Object.keys(lowRes).sort(), ["compacted", "sessionId", "summaryTokens"]);
+  assert.equal(lowRes.sessionId, "manual-low");
+  assert.equal(lowRes.compacted, true);
+  assert.ok(Number.isInteger(lowRes.summaryTokens) && lowRes.summaryTokens >= 0);
+  assert.equal(lowSummaryReqs.length, 1);
+  assert.ok(lowSummaryReqs[0].messages[0].content.includes("keep decisions"));
+  const lowAfterCompact = plugin.poll("manual-low");
+  assert.ok(lowAfterCompact.messages.some((m) => m.timelineMarker?.kind === "context_compaction"));
+  assert.equal(lowAfterCompact.messages.filter((m) => m.systemSubtype === "warning").length, 0);
+  plugin.sendMessage("manual-low", "msg 3");
+  const lowPolled = drain("manual-low");
+  assert.equal(lowPolled.messages.at(-1).content, "after manual compact");
+  assert.ok(lowEnv.streamRequests.at(-1).messages.some((m) => (m.content || "").includes("LOW_OCC_MANUAL_SUMMARY")));
+  plugin.closeSession("manual-low");
+
+  // 24b. Over-window stuck session at 100%+ (Scribe 2051670a recovery):
+  // both manual compactSession (with bounded summarization) AND /compact (with trimming fallback on 503) succeed!
+  const stuckSummaryReqs = [];
+  const stuckEnv = installRuntime(config, {
+    fetchHandler: (req) => {
+      stuckSummaryReqs.push(JSON.parse(req.body));
+      return {
+        status: 200,
+        body: JSON.stringify(makeReply("RECOVERED_OVER_WINDOW_SUMMARY", { promptTokens: 1_200, completionTokens: 40 })),
+      };
+    },
+    streamReplies: [makeReply("session unstuck and answering", { promptTokens: 800, completionTokens: 25 })],
+  });
+
+  const seedOverWindowHistory = (env, tabId) => {
+    plugin.openSession({ tabId, config: { profile: "manual-compact" } });
+    plugin.closeSession(tabId);
+    const seeded = readHistory(env, tabId);
+    seeded.turns = [{ role: "user", content: "audit everything", sourceId: "u0", rowSeq: 0 }];
+    let seq = 1;
+    for (let i = 0; i < 6; i++) {
+      seeded.turns.push({
+        role: "assistant",
+        content: `tool round ${i}`,
+        toolCalls: [{ id: `stuck-${i}`, name: "read_file", arguments: JSON.stringify({ path: `f${i}.ts` }) }],
+        sourceId: `a-${i}`,
+        rowSeq: seq++,
+      });
+      seeded.turns.push({
+        role: "tool",
+        toolCallId: `stuck-${i}`,
+        content: `FILE_${i}_HEAD_` + "D".repeat(18_000) + `_TAIL_${i}`,
+        sourceId: `t-${i}`,
+        rowSeq: seq++,
+      });
+    }
+    seeded.nextRow = seq;
+    seeded.occupancy = {
+      usedTokens: 4_000, // 100% full!
+      windowTokens: 4_000,
+      compactionThresholdTokens: 2_800,
+      mode: "compact",
+      updatedAt: 9_000,
+      atTurnCount: seeded.turns.length,
+      compactionEpoch: 0,
+      measured: true,
+    };
+    writeHistory(env, seeded);
+  };
+
+  seedOverWindowHistory(stuckEnv, "scribe-stuck");
+  plugin.openSession({ tabId: "scribe-stuck", config: { profile: "manual-compact" } });
+  assert.equal(plugin.sessionInfo("scribe-stuck").context.used_tokens, 4_000);
+
+  const recovered = plugin.compactSession("scribe-stuck");
+  assert.deepEqual(Object.keys(recovered).sort(), ["compacted", "sessionId", "summaryTokens"]);
+  assert.equal(recovered.sessionId, "scribe-stuck");
+  assert.equal(recovered.compacted, true);
+  assert.ok(Number.isInteger(recovered.summaryTokens) && recovered.summaryTokens >= 0 && recovered.summaryTokens <= 3_500);
+  assert.equal(stuckSummaryReqs.length, 1);
+  const stuckPolled = plugin.poll("scribe-stuck");
+  assert.ok(stuckPolled.messages.some((m) => m.timelineMarker?.kind === "context_compaction"));
+  assert.ok(stuckPolled.messages.some((m) => m.systemSubtype === "compact_summary" && m.content.includes("RECOVERED_OVER_WINDOW_SUMMARY")));
+  assert.equal(stuckPolled.messages.filter((m) => m.systemSubtype === "warning" && /compaction failed/i.test(m.content)).length, 0);
+  // Compaction request strictly fit inside the 4,000-token window!
+  const cReq = stuckSummaryReqs[0];
+  assert.ok(estimateTextTokens(cReq.messages[0].content) + estimateTextTokens(cReq.messages[1].content) + cReq.max_tokens < 4_000);
+  // Occupancy dropped below usableWindow (3500)!
+  assert.ok(plugin.sessionInfo("scribe-stuck").context.used_tokens <= 3_500);
+  // Session is now unstuck and accepts the next turn cleanly!
+  plugin.sendMessage("scribe-stuck", "now continue");
+  const afterStuck = drain("scribe-stuck");
+  assert.equal(afterStuck.done, true);
+  assert.equal(afterStuck.messages.at(-1).content, "session unstuck and answering");
+  plugin.closeSession("scribe-stuck");
+
+  // 24c. Over-window stuck session when compaction endpoint fails: `/compact` falls back to deterministic trimming and unstucks the session!
+  const failEnv = installRuntime(config, {
+    fetchHandler: () => ({ status: 0, error: "connection refused", body: "" }),
+    streamReplies: [makeReply("continued after /compact fallback", { promptTokens: 900, completionTokens: 20 })],
+  });
+  seedOverWindowHistory(failEnv, "scribe-stuck-fail");
+  plugin.openSession({ tabId: "scribe-stuck-fail", config: { profile: "manual-compact" } });
+  plugin.sendMessage("scribe-stuck-fail", "/compact");
+  const afterSlashCompact = plugin.poll("scribe-stuck-fail");
+  assert.equal(afterSlashCompact.done, true);
+  assert.equal(failEnv.streamRequests.length, 0, "/compact must not be sent as a normal user prompt");
+  assert.ok(afterSlashCompact.messages.some((m) => m.systemSubtype === "warning" && /compaction failed/i.test(m.content)));
+  assert.ok(plugin.sessionInfo("scribe-stuck-fail").context.used_tokens <= 3_500);
+  plugin.sendMessage("scribe-stuck-fail", "continue now");
+  const continuedAfterFail = drain("scribe-stuck-fail");
+  assert.equal(continuedAfterFail.messages.at(-1).content, "continued after /compact fallback");
+  plugin.closeSession("scribe-stuck-fail");
+
+  // 24d. Busy-session compactSession() returns strict receipt with compacted=false and executes at the next tool boundary!
+  const busySummaryReqs = [];
+  const busyEnv = installRuntime(config, {
+    files: [["/project/note.txt", "hello note"]],
+    fetchHandler: (req) => {
+      busySummaryReqs.push(JSON.parse(req.body));
+      return {
+        status: 200,
+        body: JSON.stringify(makeReply("QUEUED_BUSY_SUMMARY", { promptTokens: 220, completionTokens: 20 })),
+      };
+    },
+    streamReplies: [
+      makeReply("first answer", { promptTokens: 400, completionTokens: 20 }),
+      makeReply("calling tool", {
+        calls: [makeToolCall("bc-1", "read_file", { path: "note.txt" })],
+        promptTokens: 600,
+        completionTokens: 20,
+      }),
+      makeReply("done after queued compact", { promptTokens: 350, completionTokens: 20 }),
+    ],
+  });
+  plugin.openSession({ tabId: "busy-compact", config: { profile: "manual-compact" } });
+  plugin.sendMessage("busy-compact", "turn one");
+  drain("busy-compact");
+  plugin.sendMessage("busy-compact", "turn two with tool");
+  // Session is now mid-turn (stream in flight). Request manual compact while busy:
+  const queuedReceipt = plugin.compactSession("busy-compact", "focus on note.txt");
+  assert.equal(queuedReceipt.sessionId, "busy-compact");
+  assert.equal(queuedReceipt.compacted, false);
+  assert.ok(Object.keys(queuedReceipt).every((k) => ["sessionId", "compacted", "summaryTokens"].includes(k)));
+  assert.equal(busySummaryReqs.length, 0);
+  const busyFinal = drain("busy-compact", 20);
+  assert.equal(busyFinal.done, true);
+  assert.equal(busyFinal.messages.at(-1).content, "done after queued compact");
+  assert.equal(busySummaryReqs.length, 1);
+  assert.ok(busySummaryReqs[0].messages[0].content.includes("focus on note.txt"));
+  assert.ok(busyEnv.streamRequests.at(-1).messages.some((m) => (m.content || "").includes("QUEUED_BUSY_SUMMARY")));
+  plugin.closeSession("busy-compact");
+});
+
+test("25. Vision & image attachments: OpenAI content-part encoding, /props discovery, vision=false file fallback + notice row, history by reference, and compaction dropping old images", () => {
+  const SAMPLE_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK1cAAAAASUVORK5CYII=";
+
+  // 25a. /props URL + modalities.vision parser unit checks.
+  assert.equal(propsUrlForEndpoint("http://127.0.0.1:18084/v1"), "http://127.0.0.1:18084/props");
+  assert.equal(propsUrlForEndpoint("http://127.0.0.1:18084"), "http://127.0.0.1:18084/props");
+  assert.equal(parseEndpointPropsVision(JSON.stringify({ modalities: { vision: true } })), true);
+  assert.equal(parseEndpointPropsVision(JSON.stringify({ modalities: { vision: false } })), false);
+  assert.equal(parseEndpointPropsVision("{}"), null);
+
+  // 25b. Vision discovered live from GET /props { modalities: { vision: true } }:
+  // encodes OpenAI [{type:"text"}, {type:"image_url", image_url:{url:"data:image/png;base64,..."}}],
+  // stores ONLY reference (path/sha256) in persisted history (zero inline base64!),
+  // and compaction reduces old image turns down to "[image: <path>]" text!
+  const visionConfig = {
+    endpoints: [
+      {
+        id: "blackstar",
+        baseUrl: "http://127.0.0.1:18084/v1",
+        discoverModels: false,
+        models: [
+          { id: "qwen4-35b-a3b", contextWindow: 8_000 },
+          { id: "text-only-declared", contextWindow: 8_000, vision: false },
+          { id: "vision-declared", contextWindow: 8_000, vision: true },
+        ],
+      },
+    ],
+    profiles: [
+      {
+        ...baseProfile,
+        id: "vision-prof",
+        endpoint: "blackstar",
+        model: "qwen4-35b-a3b",
+        context: { mode: "compact", compactThreshold: 0.75, reserveOutputTokens: 1_000, keepRecentTurns: 2, pinInitialUserTurn: true },
+      },
+      {
+        ...baseProfile,
+        id: "novision-prof",
+        endpoint: "blackstar",
+        model: "text-only-declared",
+      },
+    ],
+    defaultProfile: "vision-prof",
+  };
+
+  let propsProbes = 0;
+  const compactionReqs = [];
+  const env = installRuntime(visionConfig, {
+    fetchHandler: (req) => {
+      if (req.url === "http://127.0.0.1:18084/props") {
+        propsProbes++;
+        return { status: 200, body: JSON.stringify({ modalities: { vision: true } }) };
+      }
+      if (req.url.endsWith("/chat/completions")) {
+        compactionReqs.push(JSON.parse(req.body));
+        return {
+          status: 200,
+          body: JSON.stringify(makeReply("VISION_COMPACT_SUMMARY: image was red.", { promptTokens: 250, completionTokens: 20 })),
+        };
+      }
+      return { status: 404, body: "{}" };
+    },
+    streamReplies: [
+      makeReply("Red", { promptTokens: 1_400, completionTokens: 10 }),
+      makeReply("Still remember it was red.", { promptTokens: 5_500, completionTokens: 15 }),
+      makeReply("Post-compaction reply.", { promptTokens: 700, completionTokens: 15 }),
+    ],
+  });
+
+  plugin.openSession({
+    tabId: "vis-sess",
+    identity: { tabId: "vis-sess", cwd: "/project", role: "worker" },
+    config: { profile: "vision-prof" },
+  });
+  plugin.sendMessage("vis-sess", "What color is this?", [
+    { id: "att-1", mimeType: "image/png", data: SAMPLE_PNG_B64 },
+  ]);
+  const firstPoll = drain("vis-sess");
+  assert.equal(firstPoll.done, true);
+  assert.equal(firstPoll.messages.at(-1).content, "Red");
+  assert.equal(propsProbes, 1, "expected /props probe once to discover modalities.vision=true");
+
+  // Verify exact OpenAI multimodal content-part encoding!
+  const firstReq = env.streamRequests[0];
+  const userMsg = firstReq.messages[1];
+  assert.equal(userMsg.role, "user");
+  assert.ok(Array.isArray(userMsg.content), "expected OpenAI content parts array");
+  assert.deepEqual(userMsg.content, [
+    { type: "text", text: "What color is this?" },
+    { type: "image_url", image_url: { url: `data:image/png;base64,${SAMPLE_PNG_B64}` } },
+  ]);
+
+  // Verify persisted history stores image BY REFERENCE (path + sha256) and ZERO inline base64!
+  const rawHistoryLog = env.files.get("/instance/rotterdom/session-vis-sess.jsonl");
+  assert.equal(rawHistoryLog.includes(SAMPLE_PNG_B64), false, "persisted JSONL history must never store inline base64");
+  const persisted = readHistory(env, "vis-sess");
+  assert.equal(persisted.turns[0].attachments.length, 1);
+  assert.equal(persisted.turns[0].attachments[0].mimeType, "image/png");
+  assert.ok(persisted.turns[0].attachments[0].path, "expected persisted file path reference");
+  assert.ok(persisted.turns[0].attachments[0].sha256, "expected persisted sha256 reference");
+  assert.equal("data" in persisted.turns[0].attachments[0], false);
+  const savedImagePath = persisted.turns[0].attachments[0].path;
+
+  // Send follow-up turn (pushes occupancy past threshold 5250), then another turn that triggers compaction:
+  // pinnedInitial (turn 0 with image!) MUST have its old image part dropped down to "[image: <path>]" text!
+  plugin.sendMessage("vis-sess", "follow up question");
+  drain("vis-sess");
+  plugin.sendMessage("vis-sess", "after compaction question");
+  drain("vis-sess");
+
+  assert.equal(compactionReqs.length, 1);
+  // Compaction request never contains inline base64!
+  assert.equal(JSON.stringify(compactionReqs[0]).includes(SAMPLE_PNG_B64), false);
+
+  // Post-compaction wire request has NO image_url parts for the old pinned initial turn — reduced to "[image: <path>]" text!
+  const postCompactReq = env.streamRequests.at(-1);
+  const pinnedWire = postCompactReq.messages[1];
+  assert.equal(typeof pinnedWire.content, "string", "compacted old image turn must drop to plain text");
+  assert.ok(pinnedWire.content.includes(`[image: ${savedImagePath}]`), `expected [image: ${savedImagePath}], got ${pinnedWire.content}`);
+  assert.equal(JSON.stringify(postCompactReq).includes("image_url"), false);
+  plugin.closeSession("vis-sess");
+
+  // 25c. vision=false model: never fails the turn, saves image as a file in working area,
+  // puts its path in the turn text, emits ONE notice row ("this model cannot see images; saved as <path>"),
+  // and sends plain text (zero image_url parts) to the endpoint!
+  const noVisEnv = installRuntime(visionConfig, {
+    fetchHandler: () => {
+      throw new Error("explicit vision: false must not probe /props");
+    },
+    streamReplies: [makeReply("I see the saved path in your message.", { promptTokens: 400, completionTokens: 20 })],
+  });
+  plugin.openSession({
+    tabId: "novis-sess",
+    identity: { tabId: "novis-sess", cwd: "/project", role: "worker" },
+    config: { profile: "novision-prof" },
+  });
+  plugin.sendMessage("novis-sess", "describe this", [
+    { id: "att-nv", mimeType: "image/png", data: SAMPLE_PNG_B64 },
+  ]);
+  const nvPoll = drain("novis-sess");
+
+  assert.equal(nvPoll.done, true);
+  assert.equal(nvPoll.messages.at(-1).content, "I see the saved path in your message.");
+  // Exactly ONE notice row stating "this model cannot see images; saved as <path>"!
+  const noticeRows = nvPoll.messages.filter((m) => m.type === "system" && m.systemSubtype === "warning");
+  assert.equal(noticeRows.length, 1);
+  const noticeMatch = /^this model cannot see images; saved as (.+)$/.exec(noticeRows[0].content);
+  assert.ok(noticeMatch, `unexpected notice text: ${noticeRows[0].content}`);
+  const fallbackSavedPath = noticeMatch[1];
+  // File was actually stored in the session's working area!
+  assert.ok(noVisEnv.files.has(fallbackSavedPath), `expected saved image file at ${fallbackSavedPath}`);
+  // Turn text sent to the model contains the saved path and ZERO image_url parts!
+  const nvReq = noVisEnv.streamRequests[0];
+  assert.equal(typeof nvReq.messages[1].content, "string");
+  assert.ok(nvReq.messages[1].content.includes(fallbackSavedPath));
+  assert.equal(JSON.stringify(nvReq).includes("image_url"), false);
+  // Persisted history has zero inline base64!
+  assert.equal(noVisEnv.files.get("/instance/rotterdom/session-novis-sess.jsonl").includes(SAMPLE_PNG_B64), false);
+  plugin.closeSession("novis-sess");
+});
+
+test("26. consumeInboundBoundary attachments contract: vision=true, vision=false pad inbox preservation, replay idempotency, refusal on invalid fields, and path-only oversized image degradation", () => {
+  const SAMPLE_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK1cAAAAASUVORK5CYII=";
+  const config = {
+    endpoints: [
+      {
+        id: "blackstar",
+        baseUrl: "http://127.0.0.1:18084/v1",
+        discoverModels: false,
+        models: [
+          { id: "vis-model", contextWindow: 16_000, vision: true },
+          { id: "novis-model", contextWindow: 16_000, vision: false },
+        ],
+      },
+    ],
+    profiles: [
+      { ...baseProfile, id: "vis", endpoint: "blackstar", model: "vis-model" },
+      { ...baseProfile, id: "novis", endpoint: "blackstar", model: "novis-model" },
+    ],
+    defaultProfile: "vis",
+  };
+
+  // 26a. vision=true via consumeInboundBoundary: emits OpenAI image_url, keeps staged path, supports empty text, enforces replay idempotency & strict key refusal.
+  const stagedVisPath = "/instance/runtime/agent-pads/ib-vis/inbox/image-u1-shot.png";
+  const visEnv = installRuntime(config, {
+    files: [[stagedVisPath, "RAW_BINARY_PNG_BYTES"]],
+    streamReplies: [
+      makeReply("It is a 1x1 transparent PNG.", { promptTokens: 1_200, completionTokens: 20 }),
+      makeReply("Got image-only send.", { promptTokens: 1_300, completionTokens: 15 }),
+    ],
+  });
+  plugin.openSession({
+    tabId: "ib-vis",
+    bindingNonce: "nonce-ib-vis",
+    identity: { tabId: "ib-vis", cwd: "/project", role: "worker" },
+    config: { profile: "vis" },
+  });
+
+  const ready1 = plugin.inboundBoundary("ib-vis");
+  const { state: _s1, sessionId: _sid1, ...id1 } = ready1;
+  const claim1 = {
+    sendId: "send-vis-1",
+    text: "What is in this screenshot?",
+    attachments: [
+      {
+        id: `attachment:${stagedVisPath}`,
+        mimeType: "image/png",
+        path: stagedVisPath,
+        data: SAMPLE_PNG_B64,
+      },
+    ],
+  };
+
+  // Unknown attachment field is refused before acceptance.
+  const badField = plugin.consumeInboundBoundary("ib-vis", {
+    ...id1,
+    claims: [{ sendId: "send-bad", text: "hi", attachments: [{ id: "a", mimeType: "image/png", extra: true }] }],
+  });
+  assert.equal(badField.state, "refused_before_acceptance");
+
+  // >16 attachments is refused before acceptance.
+  const tooMany = plugin.consumeInboundBoundary("ib-vis", {
+    ...id1,
+    claims: [
+      {
+        sendId: "send-many",
+        text: "too many",
+        attachments: Array.from({ length: 17 }, (_, i) => ({ id: `a-${i}`, mimeType: "image/png", path: `/p/${i}.png` })),
+      },
+    ],
+  });
+  assert.equal(tooMany.state, "refused_before_acceptance");
+
+  // Valid claim consumes cleanly.
+  const r1 = plugin.consumeInboundBoundary("ib-vis", { ...id1, claims: [claim1] });
+  assert.equal(r1.state, "consumed");
+  assert.deepEqual(r1.sendIds, ["send-vis-1"]);
+
+  // Exact replay returns the same consumed receipt without duplicating rows or turns.
+  const r1Replay = plugin.consumeInboundBoundary("ib-vis", { ...id1, claims: [claim1] });
+  assert.equal(r1Replay.state, "consumed");
+  assert.deepEqual(r1Replay.sendIds, ["send-vis-1"]);
+
+  // Mutated attachment payload on the same boundaryId is refused!
+  const r1Mutated = plugin.consumeInboundBoundary("ib-vis", {
+    ...id1,
+    claims: [{ ...claim1, attachments: [{ ...claim1.attachments[0], data: "AAAA" }] }],
+  });
+  assert.equal(r1Mutated.state, "refused_before_acceptance");
+
+  const p1 = drain("ib-vis");
+  assert.equal(p1.done, true);
+  assert.equal(p1.messages.at(-1).content, "It is a 1x1 transparent PNG.");
+  assert.equal(p1.messages.filter((m) => m.id === "send-vis-1").length, 1);
+  // Staged file was NOT overwritten!
+  assert.equal(visEnv.files.get(stagedVisPath), "RAW_BINARY_PNG_BYTES");
+  // Wire request carries exact OpenAI multimodal content parts!
+  assert.deepEqual(visEnv.streamRequests[0].messages[1].content, [
+    { type: "text", text: "What is in this screenshot?" },
+    { type: "image_url", image_url: { url: `data:image/png;base64,${SAMPLE_PNG_B64}` } },
+  ]);
+  // Persisted history stores reference only (zero inline base64).
+  assert.equal(visEnv.files.get("/instance/rotterdom/session-ib-vis.jsonl").includes(SAMPLE_PNG_B64), false);
+
+  // Empty text with image attachment is accepted on next idle boundary!
+  const ready2 = plugin.inboundBoundary("ib-vis");
+  const { state: _s2, sessionId: _sid2, ...id2 } = ready2;
+  const r2 = plugin.consumeInboundBoundary("ib-vis", {
+    ...id2,
+    claims: [{ sendId: "send-vis-2", text: "", attachments: [{ id: "att-only", mimeType: "image/png", path: stagedVisPath, data: SAMPLE_PNG_B64 }] }],
+  });
+  assert.equal(r2.state, "consumed");
+  const p2 = drain("ib-vis");
+  assert.equal(p2.done, true);
+  assert.equal(p2.messages.at(-1).content, "Got image-only send.");
+  assert.deepEqual(visEnv.streamRequests[1].messages.at(-1).content, [
+    { type: "image_url", image_url: { url: `data:image/png;base64,${SAMPLE_PNG_B64}` } },
+  ]);
+  plugin.closeSession("ib-vis");
+
+  // 26b. vision=false via consumeInboundBoundary: preserves host-staged pad inbox path losslessly,
+  // does not duplicate path already in <domios type="attachment" ... />, emits ONE notice row, and continues.
+  const stagedNoVisPath = "/instance/runtime/agent-pads/ib-novis/inbox/image-u2-diagram.png";
+  const noVisEnv = installRuntime(config, {
+    files: [[stagedNoVisPath, "ORIGINAL_STAGED_PNG_BYTES"]],
+    streamReplies: [makeReply("I see the staged path in your message.", { promptTokens: 450, completionTokens: 20 })],
+  });
+  plugin.openSession({
+    tabId: "ib-novis",
+    bindingNonce: "nonce-ib-novis",
+    identity: { tabId: "ib-novis", cwd: "/project", role: "worker" },
+    config: { profile: "novis" },
+  });
+  const readyNv = plugin.inboundBoundary("ib-novis");
+  const { state: _snv, sessionId: _sidnv, ...idNv } = readyNv;
+  const hostTagText = `Check this\n<domios type="attachment" kind="image" path="${stagedNoVisPath}" />`;
+  const rNv = plugin.consumeInboundBoundary("ib-novis", {
+    ...idNv,
+    claims: [
+      {
+        sendId: "send-nv-1",
+        text: hostTagText,
+        attachments: [
+          {
+            id: `attachment:${stagedNoVisPath}`,
+            mimeType: "image/png",
+            path: stagedNoVisPath,
+            data: SAMPLE_PNG_B64,
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(rNv.state, "consumed");
+  const pNv = drain("ib-novis");
+  assert.equal(pNv.done, true);
+  assert.equal(pNv.messages.at(-1).content, "I see the staged path in your message.");
+  // Host-staged file preserved untouched!
+  assert.equal(noVisEnv.files.get(stagedNoVisPath), "ORIGINAL_STAGED_PNG_BYTES");
+  // Exactly ONE notice row referencing the staged path!
+  const nvNotices = pNv.messages.filter((m) => m.type === "system" && m.systemSubtype === "warning");
+  assert.equal(nvNotices.length, 1);
+  assert.equal(nvNotices[0].content, `this model cannot see images; saved as ${stagedNoVisPath}`);
+  // Wire message is plain string with the staged path (no duplicate [image: ...] placeholder and zero image_url parts)!
+  assert.equal(noVisEnv.streamRequests[0].messages[1].content, hostTagText);
+  assert.equal(JSON.stringify(noVisEnv.streamRequests[0]).includes("image_url"), false);
+  // Reload preserves the single notice row without duplication.
+  plugin.closeSession("ib-novis");
+  plugin.openSession({
+    tabId: "ib-novis",
+    bindingNonce: "nonce-ib-novis",
+    identity: { tabId: "ib-novis", cwd: "/project", role: "worker" },
+    config: { profile: "novis" },
+  });
+  assert.equal(plugin.poll("ib-novis").messages.filter((m) => m.systemSubtype === "warning").length, 1);
+  plugin.closeSession("ib-novis");
+
+  // 26c. Over-4MiB image on vision=true arriving with path ONLY (no base64 data) + non-image file attachment:
+  // degrades gracefully to plain string wire content with [image: <path>] and [file: <path>], never fails!
+  const hugeImgPath = "/instance/runtime/agent-pads/ib-big/inbox/image-u3-huge.png";
+  const textFilePath = "/instance/runtime/agent-pads/ib-big/inbox/file-u4-notes.txt";
+  const bigEnv = installRuntime(config, {
+    files: [
+      [hugeImgPath, "\x89PNG\r\n\x1a\nbinary"],
+      [textFilePath, "some notes"],
+    ],
+    streamReplies: [makeReply("Handled oversized image path and file path.", { promptTokens: 400, completionTokens: 20 })],
+  });
+  plugin.openSession({
+    tabId: "ib-big",
+    bindingNonce: "nonce-ib-big",
+    identity: { tabId: "ib-big", cwd: "/project", role: "worker" },
+    config: { profile: "vis" },
+  });
+  const readyBig = plugin.inboundBoundary("ib-big");
+  const { state: _sb, sessionId: _sidb, ...idBig } = readyBig;
+  const rBig = plugin.consumeInboundBoundary("ib-big", {
+    ...idBig,
+    claims: [
+      {
+        sendId: "send-big-1",
+        text: "inspect both",
+        attachments: [
+          { id: `attachment:${hugeImgPath}`, mimeType: "image/png", path: hugeImgPath },
+          { id: `attachment:${textFilePath}`, mimeType: "text/plain", path: textFilePath },
+        ],
+      },
+    ],
+  });
+  assert.equal(rBig.state, "consumed");
+  const pBig = drain("ib-big");
+  assert.equal(pBig.done, true);
+  assert.equal(pBig.messages.at(-1).content, "Handled oversized image path and file path.");
+  const bigWire = bigEnv.streamRequests[0].messages[1].content;
+  assert.equal(typeof bigWire, "string", "when no image_url resolves, degrade cleanly to plain string content");
+  assert.ok(bigWire.includes(`[image: ${hugeImgPath}]`));
+  assert.ok(bigWire.includes(`[file: ${textFilePath}]`));
+  assert.equal(JSON.stringify(bigEnv.streamRequests[0]).includes("image_url"), false);
+  plugin.closeSession("ib-big");
 });

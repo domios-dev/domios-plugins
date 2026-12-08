@@ -1,6 +1,6 @@
 {
   "id": "rotterdom",
-  "version": "0.2.9",
+  "version": "0.2.10",
   "minCodeterm": "1.24.0",
   "hostApi": 2,
   "displayName": "Rotterdom",
@@ -9,11 +9,17 @@
   "icon": "icon.svg",
   "entry": "plugin.js",
   "capabilities": {
+    "attachments": {
+      "filePaths": true,
+      "inlineText": true,
+      "imagePaths": true
+    },
     "chatBackend": {
       "spawnable": true,
       "sessionConfig": true,
       "contextOwner": "plugin",
-      "agentTasks": true
+      "agentTasks": true,
+      "compact": true
     },
     "decisionModel": {
       "tokenMode": "none"

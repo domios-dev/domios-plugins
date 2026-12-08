@@ -264,6 +264,8 @@ test('decision capability and independently released metadata agree',()=>{
  const pkg=JSON.parse(fs.readFileSync(__dirname+'/package.json','utf8'));
  const channel=JSON.parse(fs.readFileSync(__dirname+'/../channel.json','utf8')).plugins.find(p=>p.id==='rotterdom');
  assert.equal(manifest.capabilities.decisionModel.tokenMode,'none');
+ assert.deepEqual(manifest.capabilities.attachments,{filePaths:true,inlineText:true,imagePaths:true});
+ assert.equal(manifest.capabilities.chatBackend.compact,true);
  assert.equal(manifest.version,pkg.version);assert.equal(manifest.version,channel.version);
  assert.equal(manifest.minCodeterm,channel.minCodeterm);
  const f=decisionFixture();assert.deepEqual(JSON.parse(JSON.stringify(f.plugin.primitives())),{choice:true,noul:true,score:true});
@@ -1279,4 +1281,70 @@ test('built bundle compacts proactively at tool boundary, bounds compaction inpu
  assert.ok(toolWire(f.requests[2],'p1').content.startsWith(p.__test.ELIDED_TOOL_MARKER_PREFIX));
  assert.ok(toolWire(f.requests[2],'p2').content.includes('HEAD_B_'));
  assert.deepEqual(JSON.parse(JSON.stringify(p.closeSession('bundle-compact-fb'))),{sessionId:'bundle-compact-fb',processExited:true});
+});
+
+test('built bundle supports manual compactSession and vision image attachments + vision=false fallback via sendMessage and consumeInboundBoundary',()=>{
+ const pngB64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK1cAAAAASUVORK5CYII=';
+ const f=fixture([
+  reply('Red'),
+  reply('after manual compact'),
+  reply('saw saved path'),
+  reply('boundary vision ok'),
+  reply('boundary novis ok'),
+ ]);
+ f.config.endpoints[0].models=[
+  {id:'fixture',contextWindow:16384},
+  {id:'no-vis',contextWindow:16384,vision:false},
+ ];
+ f.host.fetch.async=(req,then)=>{
+  if(req.url==='http://localhost:1234/props') return then({status:200,body:JSON.stringify({modalities:{vision:true}})});
+  if(req.url.endsWith('/chat/completions')) return then({status:200,body:JSON.stringify(reply('BUNDLE_MANUAL_SUMMARY'))});
+  return then({status:404,body:'{}'});
+ };
+ const p=f.plugin;
+ openChat(p,'bundle-vis','coding');
+ p.sendMessage('bundle-vis','color?',[{id:'img1',mimeType:'image/png',data:pngB64}]);
+ for(let i=0;i<10&&!p.poll('bundle-vis').done;i++)p.pump('bundle-vis');
+ assert.equal(p.poll('bundle-vis').messages.at(-1).content,'Red');
+ assert.ok(Array.isArray(f.requests[0].messages[1].content));
+ assert.equal(f.requests[0].messages[1].content[1].type,'image_url');
+ assert.equal(f.requests[0].messages[1].content[1].image_url.url,`data:image/png;base64,${pngB64}`);
+ const cRes=JSON.parse(JSON.stringify(p.compactSession('bundle-vis')));
+ assert.deepEqual(Object.keys(cRes).sort(),['compacted','sessionId','summaryTokens']);
+ assert.equal(cRes.sessionId,'bundle-vis');
+ assert.equal(cRes.compacted,true);
+ assert.equal(Number.isInteger(cRes.summaryTokens)&&cRes.summaryTokens>=0,true);
+ p.sendMessage('bundle-vis','next');
+ for(let i=0;i<10&&!p.poll('bundle-vis').done;i++)p.pump('bundle-vis');
+ assert.equal(JSON.stringify(f.requests[1]).includes('image_url'),false);
+ assert.ok(f.requests[1].messages.some(m=>typeof m.content==='string'&&m.content.includes('BUNDLE_MANUAL_SUMMARY')));
+ p.setModel('bundle-vis','no-vis');
+ p.sendMessage('bundle-vis','look',[{id:'img2',mimeType:'image/png',data:pngB64}]);
+ for(let i=0;i<10&&!p.poll('bundle-vis').done;i++)p.pump('bundle-vis');
+ const polled=p.poll('bundle-vis');
+ assert.ok(polled.messages.some(m=>m.systemSubtype==='warning'&&/^this model cannot see images; saved as /.test(m.content)));
+ assert.equal(JSON.stringify(f.requests[2]).includes('image_url'),false);
+ assert.deepEqual(JSON.parse(JSON.stringify(p.closeSession('bundle-vis'))),{sessionId:'bundle-vis',processExited:true});
+
+ // Inbound boundary human composer attachment path (vision=true & vision=false with host-staged pad inbox path).
+ const staged='/instance/runtime/agent-pads/bundle-ib/inbox/image-b1-shot.png';
+ f.files.set(staged,'RAW_PNG_BYTES');
+ openBound(f,'bundle-ib');
+ const r1=p.inboundBoundary('bundle-ib');
+ const rec1=consume(p,'bundle-ib',r1,[{sendId:'ib-1',text:'see?',attachments:[{id:`attachment:${staged}`,mimeType:'image/png',path:staged,data:pngB64}]}]);
+ assert.equal(rec1.state,'consumed');
+ for(let i=0;i<10&&!p.poll('bundle-ib').done;i++)p.pump('bundle-ib');
+ assert.equal(p.poll('bundle-ib').messages.at(-1).content,'boundary vision ok');
+ assert.equal(f.requests[3].messages[1].content[1].type,'image_url');
+ p.setModel('bundle-ib','no-vis');
+ const r2=p.inboundBoundary('bundle-ib');
+ const rec2=consume(p,'bundle-ib',r2,[{sendId:'ib-2',text:'no vis?',attachments:[{id:`attachment:${staged}`,mimeType:'image/png',path:staged,data:pngB64}]}]);
+ assert.equal(rec2.state,'consumed');
+ for(let i=0;i<10&&!p.poll('bundle-ib').done;i++)p.pump('bundle-ib');
+ const ibPolled=p.poll('bundle-ib');
+ assert.equal(ibPolled.messages.at(-1).content,'boundary novis ok');
+ assert.equal(f.files.get(staged),'RAW_PNG_BYTES');
+ assert.ok(ibPolled.messages.some(m=>m.systemSubtype==='warning'&&m.content===`this model cannot see images; saved as ${staged}`));
+ assert.equal(JSON.stringify(f.requests[4]).includes('image_url'),false);
+ assert.deepEqual(JSON.parse(JSON.stringify(p.closeSession('bundle-ib'))),{sessionId:'bundle-ib',processExited:true});
 });

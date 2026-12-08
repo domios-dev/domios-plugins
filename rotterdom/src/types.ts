@@ -14,6 +14,25 @@ export type ContextMode = SpecializationContextMode;
 export type ContextConfig = SpecializationContext;
 export interface NativeToolCall { id: string; name: string; arguments: string; sourceId?: string }
 export interface ToolPart { index: number; id?: string; name?: string; args: string }
+export interface ImageAttachmentRef {
+  id: string;
+  mimeType: string;
+  /** File path in working area / pad / host attachments dir; never inline base64 in persisted history. */
+  path?: string;
+  /** SHA-256 hex digest of the image payload when known. */
+  sha256?: string;
+  /** Optional non-data HTTP(S) URL when no local file path was supplied. */
+  url?: string;
+}
+export interface IncomingImageAttachment {
+  id?: string;
+  mimeType?: string;
+  mime_type?: string;
+  /** Raw base64 or `data:<mime>;base64,...` URI (never stored inline in persisted history). */
+  data?: string;
+  url?: string;
+  path?: string;
+}
 export interface ChatTurn {
   role: "user" | "assistant" | "tool";
   content: string;
@@ -25,6 +44,8 @@ export interface ChatTurn {
   meter?: string;
   /** Internal harness turn (e.g., automatic truncation continuation) sent on the wire but hidden from user transcript rows on reload. */
   synthetic?: boolean;
+  /** Image attachments stored strictly by reference (path/hash/mimeType, never inline base64). */
+  attachments?: ImageAttachmentRef[];
 }
 export type Endpoint = ProviderEndpoint;
 export interface Profile {

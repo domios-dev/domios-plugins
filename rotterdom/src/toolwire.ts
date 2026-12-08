@@ -1,4 +1,5 @@
-import type { ChatTurn, NativeToolCall, ToolPart } from "./types";
+import type { ChatTurn, ImageAttachmentRef, NativeToolCall, ToolPart } from "./types";
+import { formatImagePlaceholder } from "./images";
 
 type Json = Record<string, unknown>;
 const TOOL_NAME_RE = /^(?:[A-Za-z0-9_-]{1,128}|plugin:[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63})$/;
@@ -62,7 +63,9 @@ export function finishToolCalls(parts: ToolPart[], scope?: string): NativeToolCa
   });
 }
 
-export function openAiMessage(t: ChatTurn): Json {
+export type ImageUrlResolver = (ref: ImageAttachmentRef) => string | null;
+
+export function openAiMessage(t: ChatTurn, resolveImageUrl?: ImageUrlResolver): Json {
   if (t.role === "tool") {
     return { role: "tool", tool_call_id: t.toolCallId, content: t.meter ? `${t.content}\n${t.meter}` : t.content };
   }
@@ -72,6 +75,30 @@ export function openAiMessage(t: ChatTurn): Json {
       content: t.content || null,
       tool_calls: t.toolCalls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.arguments } })),
     };
+  }
+  if (t.role === "user" && t.attachments && t.attachments.length > 0) {
+    const parts: Json[] = [];
+    const textPieces: string[] = [];
+    let hasImagePart = false;
+    if (t.content) {
+      parts.push({ type: "text", text: t.content });
+      textPieces.push(t.content);
+    }
+    for (const att of t.attachments) {
+      const url = resolveImageUrl ? resolveImageUrl(att) : null;
+      if (url) {
+        hasImagePart = true;
+        parts.push({ type: "image_url", image_url: { url } });
+      } else {
+        const placeholder = formatImagePlaceholder(att);
+        parts.push({ type: "text", text: placeholder });
+        textPieces.push(placeholder);
+      }
+    }
+    if (!hasImagePart) {
+      return { role: "user", content: textPieces.join("\n") };
+    }
+    return { role: "user", content: parts };
   }
   return { role: t.role, content: t.content };
 }

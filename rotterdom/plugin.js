@@ -1168,6 +1168,22 @@ function extractMaxOutputTokens(raw) {
   }
   return null;
 }
+function propsUrlForEndpoint(baseUrl) {
+  const base = validateEndpointUrl(baseUrl);
+  const root = base.replace(/\/v1$/i, "");
+  return `${root}/props`;
+}
+function parseEndpointPropsVision(body) {
+  try {
+    const parsed = JSON.parse(body || "{}");
+    if (typeof parsed?.modalities?.vision === "boolean") {
+      return parsed.modalities.vision;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 function parseDiscoveredModelsPayload(body) {
   try {
     const parsed = JSON.parse(body || "{}");
@@ -1186,6 +1202,13 @@ function parseDiscoveredModelsPayload(body) {
       if (typeof item.supports_tools === "boolean") capabilities.toolCalls = item.supports_tools;
       if (typeof item.supports_streaming === "boolean") capabilities.streaming = item.supports_streaming;
       if (typeof item.supports_reasoning === "boolean") capabilities.reasoning = item.supports_reasoning;
+      if (typeof item.supports_vision === "boolean") capabilities.vision = item.supports_vision;
+      if (typeof item.vision === "boolean") capabilities.vision = item.vision;
+      const rawModalities = item.modalities;
+      if (rawModalities && typeof rawModalities === "object" && !Array.isArray(rawModalities)) {
+        const m = rawModalities;
+        if (typeof m.vision === "boolean") capabilities.vision = m.vision;
+      }
       const rawCaps = item.capabilities;
       if (rawCaps && typeof rawCaps === "object" && !Array.isArray(rawCaps)) {
         const c = rawCaps;
@@ -1193,6 +1216,7 @@ function parseDiscoveredModelsPayload(body) {
         if (typeof c.tool_calls === "boolean") capabilities.toolCalls = c.tool_calls;
         if (typeof c.streaming === "boolean") capabilities.streaming = c.streaming;
         if (typeof c.reasoning === "boolean") capabilities.reasoning = c.reasoning;
+        if (typeof c.vision === "boolean") capabilities.vision = c.vision;
       }
       out.push({
         id: item.id,
@@ -1322,1319 +1346,6 @@ function parseOpenAiDecisionUsage(raw) {
   if (!isNonNegSafeInt(u.prompt_tokens) || !isNonNegSafeInt(u.completion_tokens)) return null;
   return { input_tokens: u.prompt_tokens, output_tokens: u.completion_tokens };
 }
-
-// rotterdom/src/toolwire.ts
-var TOOL_NAME_RE = /^(?:[A-Za-z0-9_-]{1,128}|plugin:[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63})$/;
-var TOOL_ID_RE = /^[A-Za-z0-9_.:-]+$/;
-function isValidToolName(name) {
-  return Boolean(name) && TOOL_NAME_RE.test(name);
-}
-function isValidToolCallId(id) {
-  return Boolean(id) && id.length <= 256 && TOOL_ID_RE.test(id);
-}
-function pairToolCalls(turns) {
-  const answered = /* @__PURE__ */ new Set();
-  for (const t of turns) if (t.role === "tool" && t.toolCallId) answered.add(t.toolCallId);
-  const out = [];
-  let open2 = /* @__PURE__ */ new Set();
-  for (const t of turns) {
-    if (t.role === "tool") {
-      if (t.toolCallId && open2.has(t.toolCallId)) out.push({ ...t });
-      continue;
-    }
-    if (t.role === "assistant" && t.toolCalls && t.toolCalls.length) {
-      const kept = t.toolCalls.filter((c) => answered.has(c.id));
-      open2 = new Set(kept.map((c) => c.id));
-      const turn = { role: "assistant", content: t.content };
-      if (kept.length) turn.toolCalls = kept;
-      out.push(turn);
-      continue;
-    }
-    if (t.role === "user") open2 = /* @__PURE__ */ new Set();
-    out.push({ ...t });
-  }
-  return out;
-}
-function toolCallScope(session2, run, round) {
-  if (!/^[A-Za-z0-9_-]{1,120}$/.test(session2) || !Number.isSafeInteger(run) || run < 1 || !Number.isSafeInteger(round) || round < 1) {
-    throw new Error("invalid tool call scope");
-  }
-  return `${session2}_run_${run}_round_${round}`;
-}
-function finishToolCalls(parts, scope) {
-  if (parts.length > 16) throw new Error("too many tool calls");
-  const ids = /* @__PURE__ */ new Set(), indexes = /* @__PURE__ */ new Set();
-  return [...parts].sort((a, b) => a.index - b.index).map((part) => {
-    if (!part || !Number.isInteger(part.index) || part.index < 0 || part.index >= 16 || indexes.has(part.index) || !part.name || !TOOL_NAME_RE.test(part.name)) {
-      throw new Error("invalid tool call");
-    }
-    indexes.add(part.index);
-    if (!part.id && (!scope || !/^[A-Za-z0-9_-]{1,220}$/.test(scope))) throw new Error("missing scoped tool identity");
-    const id = part.id || `call_${scope}_${part.index}`;
-    if (!isValidToolCallId(id) || ids.has(id)) throw new Error("invalid or duplicate tool identity");
-    ids.add(id);
-    const args = JSON.parse(part.args);
-    if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("invalid tool arguments");
-    return { id, name: part.name, arguments: part.args };
-  });
-}
-function openAiMessage(t) {
-  if (t.role === "tool") {
-    return { role: "tool", tool_call_id: t.toolCallId, content: t.meter ? `${t.content}
-${t.meter}` : t.content };
-  }
-  if (t.role === "assistant" && t.toolCalls && t.toolCalls.length) {
-    return {
-      role: "assistant",
-      content: t.content || null,
-      tool_calls: t.toolCalls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.arguments } }))
-    };
-  }
-  return { role: t.role, content: t.content };
-}
-function partialJsonObject(text) {
-  const asObject = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
-  try {
-    return asObject(JSON.parse(text));
-  } catch {
-  }
-  let body = "";
-  const closers = [];
-  let inString = false;
-  let escaped = false;
-  for (const ch of text) {
-    body += ch;
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"') inString = true;
-    else if (ch === "{") closers.push("}");
-    else if (ch === "[") closers.push("]");
-    else if (ch === "}" || ch === "]") closers.pop();
-  }
-  if (inString) {
-    if (escaped) body = body.slice(0, -1);
-    body = body.replace(/\\u[0-9a-fA-F]{0,3}$/, "") + '"';
-  }
-  const close2 = closers.slice().reverse().join("");
-  let candidate = body;
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    try {
-      return asObject(JSON.parse(candidate + close2));
-    } catch {
-    }
-    const trimmed = candidate.replace(/\s+$/, "").replace(/,$/, "").replace(/(?:,|\{)\s*"(?:[^"\\]|\\.)*"\s*:?$/, (match) => match.startsWith("{") ? "{" : "").replace(/:\s*$/, ": null");
-    if (trimmed === candidate) break;
-    candidate = trimmed;
-  }
-  return void 0;
-}
-
-// rotterdom/src/stream.ts
-function usageTokens(value) {
-  if (!value || typeof value !== "object") return;
-  const usage = value;
-  const valid = (count2) => typeof count2 === "number" && Number.isSafeInteger(count2) && count2 >= 0;
-  if (!valid(usage.prompt_tokens) || !valid(usage.completion_tokens)) return;
-  const cached = usage.prompt_tokens_details?.cached_tokens;
-  if (cached !== void 0 && (!valid(cached) || cached > usage.prompt_tokens)) return;
-  return { input: usage.prompt_tokens, uncached_input: usage.prompt_tokens - (cached ?? 0), output: usage.completion_tokens };
-}
-var CompletionStream = class {
-  constructor(scope) {
-    this.scope = scope;
-    this.buffer = "";
-    this.data = [];
-    this.size = 0;
-    this.ended = false;
-    this.finish = null;
-    this.tokens = null;
-    this.calls = [];
-    this.content = "";
-    /** Reasoning the model streams before its answer (OpenAI-compatible `reasoning_content` / `reasoning`). */
-    this.reasoning = "";
-  }
-  /** Tool calls as they stream, before the response ends: slot index, id and name so far, raw argument text. */
-  inflightCalls() {
-    return this.calls.flatMap((call, index) => call && call.name ? [{ index, ...call }] : []);
-  }
-  summary() {
-    return { finish: this.finish ?? "pending", calls: this.calls.length };
-  }
-  /** Extracts a structurally complete SSE stream that terminated with `finish_reason === "length"`. */
-  truncated() {
-    if (this.buffer || this.data.length || !this.ended || this.finish !== "length" || this.tokens === null) {
-      return null;
-    }
-    const calls = [];
-    for (let index = 0; index < this.calls.length; index++) {
-      const slot = this.calls[index];
-      if (!slot) continue;
-      calls.push({ index, id: slot.id, name: slot.name, args: slot.args });
-    }
-    return {
-      content: this.content,
-      reasoning: this.reasoning,
-      calls,
-      tokens: this.tokens,
-      ...this.usage ? { usage: this.usage } : {}
-    };
-  }
-  push(chunk) {
-    this.size += chunk.length;
-    if (this.size > 2 * 1024 * 1024) throw new Error("response exceeds limit");
-    this.buffer += chunk;
-    let end;
-    while ((end = this.buffer.indexOf("\n")) >= 0) {
-      let line2 = this.buffer.slice(0, end);
-      this.buffer = this.buffer.slice(end + 1);
-      if (line2.endsWith("\r")) line2 = line2.slice(0, -1);
-      if (!line2) {
-        this.event();
-        continue;
-      }
-      if (line2[0] === ":") continue;
-      const colon = line2.indexOf(":");
-      const field = colon < 0 ? line2 : line2.slice(0, colon);
-      let value = colon < 0 ? "" : line2.slice(colon + 1);
-      if (value.startsWith(" ")) value = value.slice(1);
-      if (field === "data") this.data.push(value);
-    }
-  }
-  event() {
-    var _a, _b;
-    if (!this.data.length) return;
-    const raw = this.data.join("\n");
-    this.data = [];
-    if (this.ended) throw new Error("data after stream end");
-    if (raw === "[DONE]") {
-      this.ended = true;
-      return;
-    }
-    const value = JSON.parse(raw);
-    if (value.error) throw new Error(String(value.error.message || "endpoint error"));
-    if (value.usage != null) {
-      const n = value.usage.total_tokens;
-      if (!Number.isInteger(n) || n < 0) throw new Error("invalid token usage");
-      this.tokens = n;
-      this.usage = usageTokens(value.usage);
-    }
-    if (!Array.isArray(value.choices)) throw new Error("invalid stream choices");
-    for (const choice of value.choices) {
-      if (choice.index !== void 0 && choice.index !== 0) throw new Error("multiple choices unsupported");
-      if (choice.finish_reason != null) {
-        if (this.finish || !["stop", "tool_calls", "length"].includes(choice.finish_reason)) throw new Error("invalid finish reason");
-        this.finish = choice.finish_reason;
-      }
-      const delta = choice.delta;
-      if (!delta || typeof delta !== "object") throw new Error("invalid stream delta");
-      if (delta.content != null) {
-        if (typeof delta.content !== "string") throw new Error("invalid stream content");
-        this.content += delta.content;
-      }
-      const reasoning = delta.reasoning_content ?? delta.reasoning;
-      if (typeof reasoning === "string") this.reasoning += reasoning;
-      if (delta.tool_calls !== void 0) {
-        if (!Array.isArray(delta.tool_calls)) throw new Error("invalid tool calls");
-        for (const part of delta.tool_calls) {
-          if (!Number.isInteger(part.index) || part.index < 0 || part.index >= 16) throw new Error("invalid tool call index");
-          const slot = (_a = this.calls)[_b = part.index] || (_a[_b] = { id: "", name: "", args: "" });
-          if (part.type != null && part.type !== "function") throw new Error("invalid tool type");
-          for (const [key, val] of [["id", part.id], ["name", part.function?.name], ["args", part.function?.arguments]]) {
-            if (val != null) {
-              if (typeof val !== "string") throw new Error("invalid tool fragment");
-              slot[key] += val;
-            }
-          }
-        }
-      }
-    }
-  }
-  result() {
-    if (this.buffer || this.data.length || !this.ended || !this.finish || this.tokens === null) throw new Error("incomplete stream or missing usage");
-    const calls = finishToolCalls(this.calls.map((call, index) => ({ index, id: call.id || void 0, name: call.name, args: call.args })), this.scope);
-    if (this.finish === "tool_calls" !== calls.length > 0) throw new Error("tool call finish mismatch");
-    if (this.finish === "length" && !this.content && !calls.length) throw new Error("response budget exhausted before visible output");
-    return { turn: { role: "assistant", content: this.content, ...calls.length ? { toolCalls: calls } : {} }, tokens: this.tokens, ...this.usage ? { usage: this.usage } : {} };
-  }
-};
-
-// rotterdom/src/providers/openai.ts
-var PROBABILITY_SCHEMA = { type: "number", minimum: 0, maximum: 1 };
-function strictObject(properties) {
-  return {
-    type: "object",
-    properties,
-    required: Object.keys(properties),
-    additionalProperties: false
-  };
-}
-function decisionQuestionSchema(question) {
-  const type = { type: "string", enum: [question.type] };
-  if (question.type === "noul") return strictObject({ type, p: PROBABILITY_SCHEMA });
-  const labels = question.type === "choice" ? Object.keys(question.options) : question.levels.map((_, i) => String(i));
-  if (!labels.length) throw new Error("empty decision options");
-  return strictObject({
-    type,
-    ...question.type === "choice" ? { choice: { type: "string", enum: labels } } : { score: { type: "number", minimum: 0, maximum: labels.length - 1 } },
-    probabilities: strictObject(Object.fromEntries(labels.map((key) => [key, PROBABILITY_SCHEMA]))),
-    confidence: { type: ["number", "null"], minimum: 0, maximum: 1 }
-  });
-}
-function* executeOpenAiDecision(input, batch, decode) {
-  if (input.remainingMs !== void 0 && (!Number.isFinite(input.remainingMs) || input.remainingMs < 1)) {
-    return { error: "timeout" };
-  }
-  if (!input.model) return { error: "unavailable" };
-  let responseSchema;
-  try {
-    validateDecisionQuestions(input.questions);
-    const properties = Object.fromEntries(
-      Object.entries(input.questions).map(([name, spec]) => [name, decisionQuestionSchema(spec.question)])
-    );
-    responseSchema = batch ? strictObject({ answers: strictObject(properties) }) : properties.single;
-  } catch {
-    return { error: "invalid_response" };
-  }
-  const deadline = host.unixNowMs() + Math.min(input.remainingMs ?? 3e4, input.maxDeadlineMs);
-  try {
-    const req = openaiChatAdapter.buildChatRequest({
-      endpoint: input.endpoint,
-      model: input.model,
-      systemPrompt: "Return only JSON matching the supplied schema. Evaluate each question using the shared state. Probabilities must sum to one; confidence is your estimated certainty, or null when unknown.",
-      turns: [{ role: "user", content: JSON.stringify({ state: input.state, questions: input.questions }) }],
-      tools: [],
-      maxTokens: Math.min(4096, input.maxTokens),
-      timeoutMs: input.maxDeadlineMs,
-      stream: false,
-      params: { temperature: 0 },
-      key: input.key
-    });
-    const body = JSON.parse(req.body);
-    body.response_format = {
-      type: "json_schema",
-      json_schema: { name: "domios_decision", strict: true, schema: responseSchema }
-    };
-    req.body = JSON.stringify(body);
-    req.timeoutMs = Math.floor(deadline - host.unixNowMs());
-    if (req.timeoutMs < 1) return { error: "timeout" };
-    return yield* ioThen(host.io.fetch(req), (result) => {
-      if (host.unixNowMs() >= deadline || /timeout|timed out|deadline/i.test(result.error || "")) {
-        return { error: "timeout" };
-      }
-      if (result.error || !result.status || result.status < 200 || result.status >= 300) {
-        return { error: "transport" };
-      }
-      try {
-        const completion = JSON.parse(result.body || "{}");
-        const choices = completion.choices;
-        const message = choices?.[0]?.message;
-        if (completion.error || typeof message?.content !== "string" || message.tool_calls?.length || choices?.[0]?.finish_reason === "length") {
-          throw new Error("invalid decision completion");
-        }
-        return decode(JSON.parse(message.content), completion);
-      } catch {
-        return { error: "invalid_response" };
-      }
-    });
-  } catch {
-    return { error: "transport" };
-  }
-}
-function parseTruncatedChatResponse(raw) {
-  let data;
-  try {
-    data = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (!data || typeof data !== "object" || data.error) return null;
-  const choice = data.choices?.[0];
-  if (choice?.finish_reason !== "length") return null;
-  const message = choice.message;
-  if (!message || message.content != null && typeof message.content !== "string") return null;
-  const tokens = data.usage?.total_tokens;
-  if (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 0) return null;
-  const rawCalls = message.tool_calls;
-  if (rawCalls !== void 0 && (!Array.isArray(rawCalls) || rawCalls.length > 16)) return null;
-  const calls = [];
-  for (let index = 0; index < (rawCalls || []).length; index++) {
-    const item = rawCalls[index];
-    if (!item || typeof item !== "object") return null;
-    const c = item;
-    if (c.type != null && c.type !== "function") return null;
-    calls.push({
-      index,
-      id: typeof c.id === "string" ? c.id : "",
-      name: typeof c.function?.name === "string" ? c.function.name : "",
-      args: typeof c.function?.arguments === "string" ? c.function.arguments : ""
-    });
-  }
-  const reasoningRaw = message.reasoning_content ?? message.reasoning;
-  const usage = usageTokens(data.usage);
-  return {
-    content: typeof message.content === "string" ? message.content : "",
-    reasoning: typeof reasoningRaw === "string" ? reasoningRaw : "",
-    calls,
-    tokens,
-    ...usage ? { usage } : {}
-  };
-}
-var openaiChatAdapter = {
-  kind: "openai_chat",
-  ids: ["openai_chat", "openai"],
-  supportsCalibratedChoiceConfidence: false,
-  supportsQuestionBatch: true,
-  defaultCapabilities() {
-    return { toolCalls: true, streaming: true, reasoning: false, decisionOnly: false };
-  },
-  endpointRequest(endpoint, path, key) {
-    return buildEndpointRequest(endpoint, path, key);
-  },
-  endpointKey(endpoint) {
-    return resolveEndpointKey(endpoint);
-  },
-  *discoverModels(endpoint, key, timeoutMs) {
-    try {
-      const req = buildEndpointRequest(endpoint, "/models", key);
-      return yield* ioThen(
-        host.io.fetch({ ...req, method: "GET", timeoutMs: Math.max(1, Math.min(3e4, timeoutMs)) }),
-        (result) => {
-          if (result.error || !result.status || result.status < 200 || result.status >= 300) return null;
-          return parseDiscoveredModelsPayload(result.body);
-        }
-      );
-    } catch {
-      return null;
-    }
-  },
-  buildChatRequest(input) {
-    const base = buildEndpointRequest(input.endpoint, "/chat/completions", input.key);
-    const body = {
-      temperature: input.params?.temperature,
-      top_p: input.params?.top_p,
-      seed: input.params?.seed,
-      model: input.model,
-      stream: input.stream,
-      ...input.stream ? { stream_options: { include_usage: true } } : {},
-      ...input.params?.enable_thinking === void 0 ? {} : { chat_template_kwargs: { enable_thinking: input.params.enable_thinking } },
-      max_tokens: Math.max(1, Math.min(1e7, Math.floor(input.maxTokens))),
-      messages: [
-        { role: "system", content: input.systemPrompt },
-        ...pairToolCalls(input.turns).map(openAiMessage)
-      ],
-      ...input.tools.length ? { tools: input.tools, tool_choice: "auto" } : {},
-      // Opt-in only: OpenAI routes requests sharing a key to the same prompt-cache worker, while strict
-      // OpenAI-compatible servers (some gateways, older llama-server builds) reject fields they do not know.
-      ...input.endpoint.promptCacheKey === true && input.sessionId ? { prompt_cache_key: input.sessionId } : {}
-    };
-    return {
-      ...base,
-      method: "POST",
-      body: JSON.stringify(body),
-      timeoutMs: input.timeoutMs
-    };
-  },
-  parseChatResponse(raw, scope) {
-    const data = JSON.parse(raw);
-    if (data.error) throw new Error(String(data.error.message || "endpoint error"));
-    const message = data.choices?.[0]?.message;
-    if (!message || message.content != null && typeof message.content !== "string") {
-      throw new Error("invalid assistant response");
-    }
-    const calls = message.tool_calls;
-    if (calls !== void 0 && (!Array.isArray(calls) || calls.length > 16)) {
-      throw new Error("invalid tool calls");
-    }
-    const parts = (calls || []).map((item, index) => {
-      if (!item || typeof item !== "object") throw new Error("invalid tool call");
-      const c = item;
-      if (c.type !== "function" || c.id !== void 0 && typeof c.id !== "string" || typeof c.function?.name !== "string" || typeof c.function.arguments !== "string") {
-        throw new Error("invalid tool call");
-      }
-      return { index, id: c.id, name: c.function.name, args: c.function.arguments };
-    });
-    const toolCalls = finishToolCalls(parts, scope);
-    const tokens = data.usage?.total_tokens;
-    if (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 0) {
-      throw new Error("endpoint must report token usage for the token budget");
-    }
-    const finish2 = data.choices?.[0]?.finish_reason;
-    if (!["stop", "tool_calls", "length"].includes(String(finish2)) || finish2 === "tool_calls" !== toolCalls.length > 0) {
-      throw new Error("incomplete tool response");
-    }
-    return {
-      turn: { role: "assistant", content: message.content || "", ...toolCalls.length ? { toolCalls } : {} },
-      tokens,
-      usage: usageTokens(data.usage)
-    };
-  },
-  *decide(input) {
-    const single = input.questions.single;
-    if (!single) return { error: "invalid_response" };
-    return yield* executeOpenAiDecision(
-      input,
-      false,
-      (value) => validateDecisionAnswer(single.question, value, { noulKey: "p" })
-    );
-  },
-  *decideQuestions(input) {
-    return yield* executeOpenAiDecision(input, true, (value, completion) => {
-      const answers = value?.answers;
-      if (!answers || typeof answers !== "object" || Array.isArray(answers)) {
-        throw new Error("invalid answer set");
-      }
-      const expectedKeys = Object.keys(input.questions);
-      if (Object.keys(answers).length !== expectedKeys.length) throw new Error("invalid answer set");
-      const decoded = {};
-      for (const [name, spec] of Object.entries(input.questions)) {
-        if (!Object.prototype.hasOwnProperty.call(answers, name)) throw new Error("missing answer");
-        decoded[name] = validateDecisionAnswer(spec.question, answers[name], { noulKey: "p" });
-      }
-      return { answers: decoded, usage: parseOpenAiDecisionUsage(completion.usage) };
-    });
-  }
-};
-
-// rotterdom/src/providers/jev.ts
-function encodeSystemOneQuestion(spec) {
-  const { question, instructions } = spec;
-  if (question.type === "choice") {
-    return { type: "choice", instructions, criteria: question.options };
-  }
-  if (question.type === "score") {
-    return { type: "score", instructions, criteria: question.levels };
-  }
-  const encoded = { type: "noul", instructions };
-  if (question.criteria != null) {
-    encoded.criteria = { true: question.criteria.true, false: question.criteria.false };
-  }
-  return encoded;
-}
-function buildSystemOneRequestBody(model, state, questions) {
-  const encodedQuestions = {};
-  for (const [name, spec] of Object.entries(questions)) {
-    encodedQuestions[name] = encodeSystemOneQuestion(spec);
-  }
-  return { model, state, questions: encodedQuestions };
-}
-function parseSystemOneResponse(questions, body) {
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    throw new Error("invalid system one response");
-  }
-  const payload = body;
-  if (payload.error) throw new Error("endpoint returned error");
-  const rawAnswers = payload.answers;
-  if (!rawAnswers || typeof rawAnswers !== "object" || Array.isArray(rawAnswers)) {
-    throw new Error("missing system one answers");
-  }
-  const answersObj = rawAnswers;
-  const expectedNames = Object.keys(questions);
-  if (Object.keys(answersObj).length !== expectedNames.length) {
-    throw new Error("mismatched system one answer count");
-  }
-  const answers = {};
-  for (const [name, spec] of Object.entries(questions)) {
-    if (!Object.prototype.hasOwnProperty.call(answersObj, name)) {
-      throw new Error(`missing answer: ${name}`);
-    }
-    answers[name] = validateDecisionAnswer(spec.question, answersObj[name], { noulKey: "noul" });
-  }
-  const usage = parseSystemOneUsage(payload.usage);
-  return { answers, usage };
-}
-function* executeSystemOne(input, questions) {
-  if (input.remainingMs !== void 0 && (!Number.isFinite(input.remainingMs) || input.remainingMs < 1)) {
-    return { error: "timeout" };
-  }
-  if (!input.model) return { error: "unavailable" };
-  try {
-    validateDecisionQuestions(questions);
-  } catch {
-    return { error: "invalid_response" };
-  }
-  const deadline = host.unixNowMs() + Math.min(input.remainingMs ?? 3e4, input.maxDeadlineMs);
-  const timeoutMs = Math.floor(deadline - host.unixNowMs());
-  if (timeoutMs < 1) return { error: "timeout" };
-  try {
-    const req = buildEndpointRequest(input.endpoint, input.endpoint.decisionPath ?? "", input.key);
-    const body = JSON.stringify(buildSystemOneRequestBody(input.model, input.state, questions));
-    return yield* ioThen(
-      host.io.fetch({ ...req, method: "POST", body, timeoutMs }),
-      (result) => {
-        if (host.unixNowMs() >= deadline || /timeout|timed out|deadline/i.test(result.error || "")) {
-          return { error: "timeout" };
-        }
-        if (result.error || !result.status || result.status < 200 || result.status >= 300) {
-          return { error: "transport" };
-        }
-        try {
-          return parseSystemOneResponse(questions, JSON.parse(result.body || "{}"));
-        } catch {
-          return { error: "invalid_response" };
-        }
-      }
-    );
-  } catch {
-    return { error: "transport" };
-  }
-}
-var jevDecisionAdapter = {
-  kind: "decision_only",
-  ids: ["jev", "typesafe_system_one", "decision_only"],
-  supportsCalibratedChoiceConfidence: true,
-  supportsQuestionBatch: true,
-  defaultCapabilities() {
-    return { toolCalls: false, streaming: false, reasoning: false, decisionOnly: true };
-  },
-  endpointRequest(endpoint, path, key) {
-    return buildEndpointRequest(endpoint, path, key);
-  },
-  endpointKey(endpoint) {
-    return resolveEndpointKey(endpoint);
-  },
-  *discoverModels(endpoint, key, timeoutMs) {
-    if (endpoint.discoverModels !== true) return null;
-    try {
-      const req = buildEndpointRequest(endpoint, "/models", key);
-      return yield* ioThen(
-        host.io.fetch({ ...req, method: "GET", timeoutMs: Math.max(1, Math.min(3e4, timeoutMs)) }),
-        (result) => {
-          if (result.error || !result.status || result.status < 200 || result.status >= 300) return null;
-          return parseDiscoveredModelsPayload(result.body);
-        }
-      );
-    } catch {
-      return null;
-    }
-  },
-  *decide(input) {
-    const single = input.questions.single ?? input.questions.q;
-    if (!single) return { error: "invalid_response" };
-    const result = yield* executeSystemOne(input, { q: single });
-    if ("error" in result) return result;
-    return result.answers.q;
-  },
-  *decideQuestions(input) {
-    return yield* executeSystemOne(input, input.questions);
-  }
-};
-
-// rotterdom/src/providers/registry.ts
-var BUILTIN_ADAPTERS = [openaiChatAdapter, jevDecisionAdapter];
-var VALID_KINDS = /* @__PURE__ */ new Set(["openai_chat", "decision_only"]);
-function resolveEndpointKind(endpoint) {
-  const kind = endpoint.kind ?? "openai_chat";
-  if (!VALID_KINDS.has(kind)) throw new Error(`unsupported provider kind: ${String(endpoint.kind)}`);
-  return kind;
-}
-function resolveProviderAdapter(endpoint) {
-  const kind = resolveEndpointKind(endpoint);
-  const adapterId = endpoint.adapter;
-  if (adapterId !== void 0) {
-    if (typeof adapterId !== "string" || !adapterId) throw new Error("invalid provider adapter id");
-    const match = BUILTIN_ADAPTERS.find((a) => a.ids.includes(adapterId));
-    if (!match) throw new Error(`unknown provider adapter: ${adapterId}`);
-    if (match.kind !== kind) {
-      throw new Error(`provider adapter ${adapterId} does not match kind ${kind}`);
-    }
-    return match;
-  }
-  const byKind = BUILTIN_ADAPTERS.find((a) => a.kind === kind);
-  if (!byKind) throw new Error(`no adapter registered for provider kind: ${kind}`);
-  return byKind;
-}
-function assertChatCapableEndpoint(endpoint, modelId) {
-  const adapter = resolveProviderAdapter(endpoint);
-  if (adapter.kind === "decision_only" || !adapter.buildChatRequest) {
-    const label = modelId ? `${endpoint.id}/${modelId}` : endpoint.id;
-    throw new Error(`decision_only provider/model (${label}) does not support chat or tool execution`);
-  }
-  return adapter;
-}
-
-// rotterdom/src/catalog.ts
-var CACHE_TTL_MS = 6e4;
-var CACHE_MAX_ENTRIES = 16;
-var discoveryCache = /* @__PURE__ */ new Map();
-function clearCatalogCache() {
-  discoveryCache.clear();
-}
-function normalizeModelDeclaration(entry, endpoint) {
-  const kind = resolveEndpointKind(endpoint);
-  if (typeof entry === "string") {
-    if (!entry) throw new Error("empty model id");
-    return { id: entry };
-  }
-  if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.id !== "string" || !entry.id) {
-    throw new Error("invalid model declaration");
-  }
-  if (entry.contextWindow !== void 0 && entry.contextWindow !== null && (typeof entry.contextWindow !== "number" || !Number.isSafeInteger(entry.contextWindow) || entry.contextWindow <= 0)) {
-    throw new Error(`invalid contextWindow for model ${entry.id}`);
-  }
-  if (entry.maxOutputTokens !== void 0 && entry.maxOutputTokens !== null && (typeof entry.maxOutputTokens !== "number" || !Number.isSafeInteger(entry.maxOutputTokens) || entry.maxOutputTokens <= 0)) {
-    throw new Error(`invalid maxOutputTokens for model ${entry.id}`);
-  }
-  if (entry.capabilities !== void 0) {
-    if (!entry.capabilities || typeof entry.capabilities !== "object" || Array.isArray(entry.capabilities)) {
-      throw new Error(`invalid capabilities for model ${entry.id}`);
-    }
-    for (const key of ["toolCalls", "streaming", "reasoning", "decisionOnly"]) {
-      const value = entry.capabilities[key];
-      if (value !== void 0 && typeof value !== "boolean") {
-        throw new Error(`invalid capability ${key} for model ${entry.id}`);
-      }
-    }
-    if (kind === "decision_only" && (entry.capabilities.toolCalls === true || entry.capabilities.streaming === true || entry.capabilities.reasoning === true || entry.capabilities.decisionOnly === false)) {
-      throw new Error(`decision_only model ${entry.id} cannot enable chat or tool capabilities`);
-    }
-  }
-  return entry;
-}
-function isModelDeclaredOnEndpoint(endpoint, modelId) {
-  return (endpoint.models || []).some((entry) => declarationId(entry) === modelId);
-}
-function findDeclaredModel(endpoint, modelId) {
-  for (const entry of endpoint.models || []) {
-    if (declarationId(entry) === modelId) {
-      return normalizeModelDeclaration(entry, endpoint);
-    }
-  }
-  return null;
-}
-function catalogFingerprint(endpoints, extraFingerprint) {
-  const shape = endpoints.map((e) => ({
-    id: e.id,
-    baseUrl: e.baseUrl,
-    kind: e.kind ?? "openai_chat",
-    adapter: e.adapter ?? null,
-    secret: e.secret ?? null,
-    group: e.group ?? null,
-    discoverModels: e.discoverModels ?? null,
-    models: (e.models || []).map(
-      (m) => typeof m === "string" ? m : {
-        id: m.id,
-        displayName: m.displayName ?? null,
-        contextWindow: m.contextWindow ?? null,
-        maxOutputTokens: m.maxOutputTokens ?? null,
-        capabilities: m.capabilities ?? null,
-        group: m.group ?? null,
-        description: m.description ?? null,
-        available: m.available ?? null
-      }
-    )
-  }));
-  return JSON.stringify({ extra: extraFingerprint ?? null, endpoints: shape });
-}
-function getOrCreateCacheBucket(fingerprint) {
-  const existing = discoveryCache.get(fingerprint);
-  if (existing) {
-    discoveryCache.delete(fingerprint);
-    discoveryCache.set(fingerprint, existing);
-    return existing;
-  }
-  if (discoveryCache.size >= CACHE_MAX_ENTRIES) {
-    const oldest = discoveryCache.keys().next().value;
-    if (oldest !== void 0) discoveryCache.delete(oldest);
-  }
-  const created = { fingerprint, byEndpoint: /* @__PURE__ */ new Map() };
-  discoveryCache.set(fingerprint, created);
-  return created;
-}
-function mergeCapabilities(defaults, providerKind, discovered, declared) {
-  if (providerKind === "decision_only") {
-    return { toolCalls: false, streaming: false, reasoning: false, decisionOnly: true };
-  }
-  const merged = {
-    toolCalls: declared?.toolCalls ?? discovered?.toolCalls ?? defaults.toolCalls,
-    streaming: declared?.streaming ?? discovered?.streaming ?? defaults.streaming,
-    reasoning: declared?.reasoning ?? discovered?.reasoning ?? defaults.reasoning
-  };
-  const decisionOnly = declared?.decisionOnly ?? discovered?.decisionOnly ?? defaults.decisionOnly;
-  if (decisionOnly !== void 0) merged.decisionOnly = decisionOnly;
-  return merged;
-}
-function buildEndpointSpecs(endpoint, discovered, secretAvailable) {
-  const adapter = resolveProviderAdapter(endpoint);
-  const providerKind = adapter.kind;
-  const defaults = adapter.defaultCapabilities();
-  const discoveredById = /* @__PURE__ */ new Map();
-  if (discovered) {
-    for (const item of discovered) discoveredById.set(item.id, item);
-  }
-  const specs = [];
-  const seen = /* @__PURE__ */ new Set();
-  for (const rawDecl of endpoint.models || []) {
-    const decl = normalizeModelDeclaration(rawDecl, endpoint);
-    if (seen.has(decl.id)) continue;
-    seen.add(decl.id);
-    const live = discoveredById.get(decl.id);
-    const contextWindow = decl.contextWindow !== void 0 ? decl.contextWindow : live?.contextWindow ?? null;
-    const maxOutputTokens = decl.maxOutputTokens !== void 0 ? decl.maxOutputTokens : live?.maxOutputTokens ?? null;
-    const capabilities = mergeCapabilities(defaults, providerKind, live?.capabilities, decl.capabilities);
-    const group = decl.group ?? live?.group ?? endpoint.group ?? endpoint.id;
-    const description = decl.description ?? live?.description;
-    specs.push({
-      id: decl.id,
-      displayName: decl.displayName ?? live?.displayName ?? decl.id,
-      endpointId: endpoint.id,
-      providerKind,
-      contextWindow,
-      ...maxOutputTokens !== null ? { maxOutputTokens } : {},
-      capabilities,
-      available: secretAvailable && (decl.available ?? true),
-      ...group ? { group } : {},
-      ...description ? { description } : {}
-    });
-  }
-  if (discovered) {
-    for (const live of discovered) {
-      if (seen.has(live.id)) continue;
-      seen.add(live.id);
-      const capabilities = mergeCapabilities(defaults, providerKind, live.capabilities, void 0);
-      const group = live.group ?? endpoint.group ?? endpoint.id;
-      specs.push({
-        id: live.id,
-        displayName: live.displayName ?? live.id,
-        endpointId: endpoint.id,
-        providerKind,
-        contextWindow: live.contextWindow ?? null,
-        ...live.maxOutputTokens !== void 0 && live.maxOutputTokens !== null ? { maxOutputTokens: live.maxOutputTokens } : {},
-        capabilities,
-        available: secretAvailable,
-        ...group ? { group } : {},
-        ...live.description ? { description: live.description } : {}
-      });
-    }
-  }
-  return specs;
-}
-function* listCatalog(endpoints, options = {}) {
-  const targetEndpoints = options.endpointId ? endpoints.filter((e) => e.id === options.endpointId) : endpoints;
-  if (!targetEndpoints.length) return [];
-  const fingerprint = catalogFingerprint(endpoints, options.binaryFingerprint);
-  const bucket = getOrCreateCacheBucket(fingerprint);
-  const now = host.unixNowMs();
-  const timeoutMs = options.timeoutMs ?? 15e3;
-  const specs = [];
-  for (const endpoint of targetEndpoints) {
-    const adapter = resolveProviderAdapter(endpoint);
-    let key = null;
-    let secretAvailable = true;
-    try {
-      key = yield* adapter.endpointKey(endpoint);
-    } catch {
-      secretAvailable = false;
-    }
-    let discovered = null;
-    if (secretAvailable && !options.skipDiscovery) {
-      const cached = bucket.byEndpoint.get(endpoint.id);
-      if (cached && now - cached.discoveredAtMs >= 0 && now - cached.discoveredAtMs < CACHE_TTL_MS) {
-        discovered = cached.models;
-      } else {
-        const fresh = yield* adapter.discoverModels(endpoint, key, timeoutMs);
-        if (fresh !== null) {
-          bucket.byEndpoint.set(endpoint.id, { discoveredAtMs: now, models: fresh });
-          discovered = fresh;
-        }
-      }
-    }
-    specs.push(...buildEndpointSpecs(endpoint, discovered, secretAvailable));
-  }
-  return specs;
-}
-function formatModelDescription(spec) {
-  const facts = [];
-  if (spec.contextWindow !== null) {
-    facts.push(`${spec.contextWindow} ctx`);
-  }
-  if (spec.providerKind === "decision_only" || spec.capabilities.decisionOnly) {
-    facts.push("decision-only, no tools");
-  } else {
-    const caps = [];
-    if (spec.capabilities.toolCalls) caps.push("tools");
-    if (spec.capabilities.streaming) caps.push("streaming");
-    if (spec.capabilities.reasoning) caps.push("reasoning");
-    facts.push(caps.length ? caps.join(", ") : "chat");
-  }
-  const summary = facts.join(" \xB7 ");
-  return spec.description ? `${spec.description} (${summary})` : summary;
-}
-function projectPluginModel(spec) {
-  return {
-    id: spec.id,
-    displayName: spec.displayName,
-    description: formatModelDescription(spec),
-    available: spec.available,
-    group: spec.group ?? null
-  };
-}
-function projectDecisionModel(spec) {
-  return {
-    id: spec.id,
-    display_name: spec.displayName
-  };
-}
-function* listPluginModels(endpoints, options = {}) {
-  const specs = yield* listCatalog(endpoints, options);
-  const declaredCounts = /* @__PURE__ */ new Map();
-  for (const endpoint of endpoints) {
-    for (const raw of endpoint.models || []) {
-      const id = typeof raw === "string" ? raw : raw?.id;
-      if (typeof id === "string" && id) {
-        declaredCounts.set(id, (declaredCounts.get(id) ?? 0) + 1);
-      }
-    }
-  }
-  const seen = /* @__PURE__ */ new Set();
-  const out = [];
-  for (const spec of specs) {
-    const qualifiedId = (declaredCounts.get(spec.id) ?? 0) > 1 ? `${spec.endpointId}/${spec.id}` : spec.id;
-    if (seen.has(qualifiedId)) continue;
-    seen.add(qualifiedId);
-    out.push({
-      ...projectPluginModel(spec),
-      id: qualifiedId
-    });
-  }
-  return out;
-}
-function* listDecisionModels(endpoints, options = {}) {
-  const specs = yield* listCatalog(endpoints, options);
-  const seen = /* @__PURE__ */ new Set();
-  const out = [];
-  for (const spec of specs) {
-    if (!spec.available || seen.has(spec.id)) continue;
-    seen.add(spec.id);
-    out.push(projectDecisionModel(spec));
-  }
-  return out;
-}
-function isDecisionOnlyModel(endpoint, modelId) {
-  if (resolveEndpointKind(endpoint) === "decision_only") return true;
-  if (!modelId) return false;
-  const declared = findDeclaredModel(endpoint, modelId);
-  return declared?.capabilities?.decisionOnly === true;
-}
-function assertModelChatCapable(endpoint, modelId) {
-  if (isDecisionOnlyModel(endpoint, modelId)) {
-    throw new Error(`decision_only model (${endpoint.id}/${modelId}) cannot be used in chat or tool sessions`);
-  }
-}
-function cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints) {
-  const now = host.unixNowMs();
-  const buckets = allEndpoints ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) : [...discoveryCache.values()];
-  for (const bucket of buckets) {
-    const cached = bucket.byEndpoint.get(endpoint.id);
-    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
-    const found = cached.models.find((m) => m.id === modelId);
-    if (found) return found.contextWindow;
-  }
-  return void 0;
-}
-function cachedDiscoveredMaxOutputTokens(endpoint, modelId, allEndpoints) {
-  const now = host.unixNowMs();
-  const buckets = allEndpoints ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) : [...discoveryCache.values()];
-  for (const bucket of buckets) {
-    const cached = bucket.byEndpoint.get(endpoint.id);
-    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
-    const found = cached.models.find((m) => m.id === modelId);
-    if (found && found.maxOutputTokens !== void 0) return found.maxOutputTokens;
-  }
-  return void 0;
-}
-function resolveModelMaxOutputTokens(endpoint, modelId, allEndpoints) {
-  const declared = findDeclaredModel(endpoint, modelId);
-  if (declared && declared.maxOutputTokens !== void 0) {
-    return declared.maxOutputTokens;
-  }
-  const cached = cachedDiscoveredMaxOutputTokens(endpoint, modelId, allEndpoints);
-  return cached ?? null;
-}
-function* resolveCatalogContextWindow(endpoint, modelId, allEndpoints) {
-  const declared = findDeclaredModel(endpoint, modelId);
-  if (declared && declared.contextWindow !== void 0) {
-    return declared.contextWindow;
-  }
-  const cached = cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints);
-  if (cached !== void 0) return cached;
-  if (endpoint.discoverModels === false) return null;
-  const endpoints = allEndpoints && allEndpoints.length ? allEndpoints : [endpoint];
-  const specs = yield* listCatalog(endpoints, { endpointId: endpoint.id, timeoutMs: 3e3 });
-  const spec = specs.find((item) => item.id === modelId);
-  return spec?.contextWindow ?? null;
-}
-
-// rotterdom/src/config.ts
-function settings() {
-  const value = JSON.parse(host.settingsJson() || "{}");
-  if (!Array.isArray(value.endpoints)) throw new Error("configure endpoints first");
-  const defaultEndpoint = value.endpoints[0];
-  const firstModel = defaultEndpoint?.models?.[0];
-  const defaultModelId = value.model || (typeof firstModel === "string" ? firstModel : firstModel?.id || "");
-  if (value.profiles === void 0) {
-    value.profiles = predefinedProfiles(defaultEndpoint?.id || "", defaultModelId, value.root || "");
-    value.defaultProfile || (value.defaultProfile = "coding");
-  } else if (Array.isArray(value.profiles)) {
-    value.profiles = value.profiles.map((item) => ({
-      ...item,
-      source: item?.source ?? "user",
-      revision: item?.revision ?? 1
-    }));
-  }
-  if (!Array.isArray(value.profiles)) throw new Error("invalid profiles");
-  for (const group of [value.endpoints, value.profiles]) {
-    const ids = /* @__PURE__ */ new Set();
-    for (const item of group) {
-      if (!item || typeof item.id !== "string" || !/^[a-z0-9_-]+$/.test(item.id) || ids.has(item.id)) {
-        throw new Error("invalid or duplicate config id");
-      }
-      ids.add(item.id);
-    }
-  }
-  for (const endpoint of value.endpoints) {
-    if (typeof endpoint.baseUrl !== "string" || !Array.isArray(endpoint.models)) {
-      throw new Error("unknown or invalid endpoint");
-    }
-    if (endpoint.promptCacheKey !== void 0 && typeof endpoint.promptCacheKey !== "boolean") {
-      throw new Error("invalid endpoint promptCacheKey");
-    }
-    resolveProviderAdapter(endpoint);
-    for (const entry of endpoint.models) normalizeModelDeclaration(entry, endpoint);
-  }
-  if (value.statusLine !== void 0 && typeof value.statusLine !== "boolean") throw new Error("invalid statusLine");
-  for (const item of value.profiles) {
-    if (item.statusLine !== void 0 && typeof item.statusLine !== "boolean") throw new Error("invalid profile statusLine");
-  }
-  return value;
-}
-function applyRevisionToProfile(profile, stored) {
-  if (!stored || profile.source !== "user") return profile;
-  const p = stored.patch;
-  return {
-    ...profile,
-    revision: stored.revision,
-    ...p.displayName !== void 0 ? { name: p.displayName } : {},
-    ...p.summary !== void 0 ? { summary: p.summary } : {},
-    ...p.basePrompt !== void 0 ? { basePrompt: p.basePrompt } : {},
-    ...p.systemPrompt !== void 0 ? { systemPrompt: p.systemPrompt } : {},
-    ...p.customPrompt !== void 0 ? { customPrompt: p.customPrompt } : {},
-    ...p.promptMode !== void 0 ? { promptMode: p.promptMode } : {},
-    ...p.readOnly !== void 0 ? { readOnly: p.readOnly } : {},
-    ...p.toolPolicy !== void 0 ? { toolPolicy: p.toolPolicy } : {},
-    ...p.allow !== void 0 ? { allow: [...p.allow] } : {},
-    ...p.deny !== void 0 ? { deny: [...p.deny] } : {},
-    ...p.model !== void 0 ? { model: p.model } : {},
-    ...p.context !== void 0 ? { context: { ...p.context } } : {},
-    ...p.params !== void 0 ? { params: { ...profile.params ?? {}, ...p.params } } : {},
-    ...p.budgets !== void 0 ? { budgets: { ...profile.budgets, ...p.budgets } } : {},
-    ...p.targets !== void 0 ? { targets: { ...profile.targets ?? {}, ...p.targets } } : {}
-  };
-}
-function applyHostSpecialization(base, spec, sessionPromptMode) {
-  const validated2 = validateSpecialization(spec);
-  const baseAllowSet = new Set(base.allow);
-  const verifiedVerbs = indexPluginVerbs(validated2.pluginVerbs);
-  let nextAllow;
-  if (!validated2.tools) {
-    nextAllow = [...base.allow];
-  } else if (validated2.tools.policy === "exclusive") {
-    const seen = /* @__PURE__ */ new Set();
-    nextAllow = [];
-    for (const name of validated2.tools.allow) {
-      if (seen.has(name)) continue;
-      const ext = parseExternalToolRef(name);
-      const allowed = ext ? ext.kind === "plugin" && verifiedVerbs.has(name) : baseAllowSet.has(name);
-      if (allowed) {
-        seen.add(name);
-        nextAllow.push(name);
-      }
-    }
-  } else {
-    const seen = new Set(base.allow);
-    nextAllow = [...base.allow];
-    for (const name of validated2.tools.allow) {
-      if (seen.has(name)) continue;
-      const ext = parseExternalToolRef(name);
-      if (ext?.kind === "plugin" && verifiedVerbs.has(name)) {
-        seen.add(name);
-        nextAllow.push(name);
-      }
-    }
-  }
-  const nextDeny = validated2.tools?.deny ? [.../* @__PURE__ */ new Set([...base.deny, ...validated2.tools.deny])] : [...base.deny];
-  const nextPolicy = validated2.tools?.policy ?? base.toolPolicy ?? "default";
-  const nextPromptMode = resolvePromptMode(sessionPromptMode, validated2.promptMode, base.promptMode ?? "normal");
-  return {
-    ...base,
-    name: validated2.displayName ?? base.name,
-    summary: validated2.summary ?? base.summary,
-    source: validated2.source,
-    revision: validated2.revision ?? base.revision ?? 1,
-    specializationId: validated2.id,
-    ...validated2.basePrompt !== void 0 ? { basePrompt: validated2.basePrompt } : {},
-    promptMode: nextPromptMode,
-    toolPolicy: nextPolicy,
-    allow: nextAllow,
-    deny: nextDeny,
-    ...validated2.context !== void 0 ? { context: validated2.context } : {},
-    ...validated2.pluginVerbs !== void 0 ? { pluginVerbs: [...validated2.pluginVerbs] } : {}
-  };
-}
-function resolve(idOrOptions, model, customPrompt, hostContext, promptMode) {
-  const opts = typeof idOrOptions === "object" && idOrOptions !== null ? idOrOptions : { id: idOrOptions, model, customPrompt, hostContext, promptMode };
-  const s = settings();
-  const rawProfile = s.profiles.find((p) => p.id === (opts.id || s.defaultProfile));
-  if (!rawProfile) throw new Error("unknown profile");
-  let working = applyRevisionToProfile(rawProfile, opts.revisions?.[rawProfile.id]);
-  const validatedIdentity = opts.identity !== void 0 ? validateSessionIdentity(opts.identity) : void 0;
-  if (opts.specialization !== void 0) {
-    working = applyHostSpecialization(working, opts.specialization, opts.promptMode);
-  }
-  const effectivePromptMode = resolvePromptMode(
-    opts.promptMode,
-    opts.specialization?.promptMode,
-    working.promptMode ?? "normal"
-  );
-  const rawModel = opts.model || working.model;
-  let normalizedModel = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
-  let explicitEndpointId;
-  if (typeof normalizedModel === "string") {
-    const slash = normalizedModel.indexOf("/");
-    if (slash > 0) {
-      const candidateEndpoint = normalizedModel.slice(0, slash);
-      const restModel = normalizedModel.slice(slash + 1);
-      if (restModel && s.endpoints.some((e) => e.id === candidateEndpoint)) {
-        explicitEndpointId = candidateEndpoint;
-        normalizedModel = restModel;
-      }
-    }
-  }
-  const profile = withPromptSettings(
-    {
-      ...working,
-      ...explicitEndpointId ? { endpoint: explicitEndpointId } : {},
-      model: normalizedModel,
-      root: validatedIdentity?.cwd ?? working.root,
-      ownTab: void 0,
-      hostContext: void 0,
-      identity: validatedIdentity,
-      decisionOnly: void 0,
-      ...(working.statusLine ?? s.statusLine) === false ? { statusLine: false } : {}
-    },
-    {
-      ...opts.customPrompt === void 0 ? {} : { customPrompt: opts.customPrompt },
-      hostContext: opts.hostContext,
-      promptMode: effectivePromptMode
-    }
-  );
-  let endpoint = s.endpoints.find((e) => e.id === (explicitEndpointId ?? working.endpoint));
-  if (rawProfile.source === "bundled" && endpoint && Array.isArray(endpoint.models) && !isModelDeclaredOnEndpoint(endpoint, profile.model)) {
-    const owner = s.endpoints.find(
-      (e) => typeof e.baseUrl === "string" && Array.isArray(e.models) && e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, profile.model)
-    );
-    if (owner) {
-      endpoint = owner;
-      profile.endpoint = owner.id;
-    }
-  }
-  if (!endpoint || typeof endpoint.baseUrl !== "string" || !Array.isArray(endpoint.models)) {
-    throw new Error("unknown or invalid endpoint");
-  }
-  assertChatCapableEndpoint(endpoint, profile.model);
-  assertModelChatCapable(endpoint, profile.model);
-  if (!isModelDeclaredOnEndpoint(endpoint, profile.model)) {
-    throw new Error("model is not configured on the selected profile endpoint");
-  }
-  if (!profile.model || typeof profile.systemPrompt !== "string" || typeof profile.root !== "string" || !/^(\/|[A-Za-z]:[\\/])/.test(profile.root) || !Array.isArray(profile.allow) || !Array.isArray(profile.deny)) {
-    throw new Error("invalid profile");
-  }
-  for (const [key, ceiling] of [
-    ["tokens", 1e7],
-    ["turns", 100],
-    ["deadlineMs", 36e5]
-  ]) {
-    const budget = profile.budgets?.[key];
-    if (!Number.isInteger(budget) || budget <= 0 || budget > ceiling) throw new Error(`invalid ${key} budget`);
-  }
-  if (profile.context !== void 0) {
-    if (typeof profile.context === "string") {
-      if (profile.context.length > 16384) throw new Error("project context exceeds limit");
-    } else {
-      validateSpecializationContext(profile.context);
-    }
-  }
-  if (profile.targets) {
-    for (const values of Object.values(profile.targets)) {
-      if (!Array.isArray(values) || values.length > 128 || values.some(
-        (value) => typeof value !== "string" || !value || value.length > 256 || value.startsWith("-") || /[\x00-\x1f]/.test(value)
-      )) {
-        throw new Error("invalid target scope");
-      }
-    }
-  }
-  if (profile.params) {
-    for (const [key, value] of Object.entries(profile.params)) {
-      if (key === "enable_thinking") {
-        if (typeof value !== "boolean") throw new Error("invalid thinking parameter");
-        continue;
-      }
-      if (!["temperature", "top_p", "seed"].includes(key) || typeof value !== "number" || !Number.isFinite(value) || key === "temperature" && (value < 0 || value > 2) || key === "top_p" && (value < 0 || value > 1) || key === "seed" && !Number.isInteger(value)) {
-        throw new Error("invalid sampling parameter");
-      }
-    }
-  }
-  return { profile, endpoint };
-}
-
-// rotterdom/src/decision.ts
-var selectedModel = "";
-function resolveDecisionSelection() {
-  const s = settings();
-  const endpoints = s.endpoints;
-  const decisionCfg = s.decision ?? {};
-  if (decisionCfg.endpoint) {
-    const endpoint2 = endpoints.find((e) => e.id === decisionCfg.endpoint);
-    if (!endpoint2) throw new Error("decision endpoint unavailable");
-    const adapter2 = resolveProviderAdapter(endpoint2);
-    const deadlineMs = decisionCfg.deadlineMs ?? 3e4;
-    const tokens = decisionCfg.tokens ?? 4096;
-    if (!Number.isInteger(deadlineMs) || deadlineMs <= 0 || deadlineMs > 36e5 || !Number.isInteger(tokens) || tokens <= 0 || tokens > 1e6) {
-      throw new Error("invalid decision budget");
-    }
-    const defaultModel = endpoint2.models?.[0] ? declarationId(endpoint2.models[0]) : "";
-    return {
-      endpoints,
-      endpoint: endpoint2,
-      adapter: adapter2,
-      model: selectedModel || decisionCfg.model || defaultModel,
-      maxDeadlineMs: deadlineMs,
-      maxTokens: tokens
-    };
-  }
-  const profile = s.profiles.find((p) => p.id === (decisionCfg.profile || s.defaultProfile));
-  const endpoint = endpoints.find((e) => e.id === profile?.endpoint);
-  if (!profile || !endpoint) throw new Error("decision profile unavailable");
-  if (!Number.isInteger(profile.budgets?.deadlineMs) || profile.budgets.deadlineMs <= 0 || profile.budgets.deadlineMs > 36e5 || !Number.isInteger(profile.budgets?.tokens) || profile.budgets.tokens <= 0 || profile.budgets.tokens > 1e6) {
-    throw new Error("invalid decision budget");
-  }
-  const adapter = resolveProviderAdapter(endpoint);
-  return {
-    endpoints,
-    endpoint,
-    adapter,
-    model: selectedModel || decisionCfg.model || profile.model,
-    maxDeadlineMs: profile.budgets.deadlineMs,
-    maxTokens: profile.budgets.tokens
-  };
-}
-function* models(binaryFingerprint) {
-  try {
-    const selected = resolveDecisionSelection();
-    return yield* listDecisionModels(selected.endpoints, {
-      endpointId: selected.endpoint.id,
-      timeoutMs: Math.min(3e4, selected.maxDeadlineMs),
-      binaryFingerprint
-    });
-  } catch {
-    return [];
-  }
-}
-var decisionModel = {
-  supportsCalibratedChoiceConfidence() {
-    try {
-      return resolveDecisionSelection().adapter.supportsCalibratedChoiceConfidence;
-    } catch {
-      return false;
-    }
-  },
-  supportsQuestionBatch() {
-    try {
-      return resolveDecisionSelection().adapter.supportsQuestionBatch;
-    } catch {
-      return true;
-    }
-  },
-  primitives() {
-    return { choice: true, noul: true, score: true };
-  },
-  models,
-  modelId() {
-    try {
-      return resolveDecisionSelection().model || null;
-    } catch {
-      return null;
-    }
-  },
-  selectModel(id) {
-    if (typeof id !== "string" || !id) return false;
-    selectedModel = id;
-    return true;
-  },
-  metadata() {
-    try {
-      const selected = resolveDecisionSelection();
-      return {
-        display_name: selected.endpoint.displayName || "Rotterdom",
-        server_address: selected.endpoint.baseUrl
-      };
-    } catch {
-      return { display_name: "Rotterdom" };
-    }
-  },
-  *decide(input, remainingMs) {
-    if (remainingMs !== void 0 && (!Number.isFinite(remainingMs) || remainingMs < 1)) {
-      return { error: "timeout" };
-    }
-    let selected;
-    let key;
-    try {
-      selected = resolveDecisionSelection();
-      key = yield* selected.adapter.endpointKey(selected.endpoint);
-    } catch {
-      return { error: "unavailable" };
-    }
-    if (!selected.model) return { error: "unavailable" };
-    return yield* selected.adapter.decide({
-      endpoint: selected.endpoint,
-      model: selected.model,
-      state: input.state,
-      questions: { single: { instructions: input.instructions, question: input.question } },
-      remainingMs,
-      maxDeadlineMs: selected.maxDeadlineMs,
-      maxTokens: selected.maxTokens,
-      key
-    });
-  },
-  *decideQuestions(input, remainingMs) {
-    if (remainingMs !== void 0 && (!Number.isFinite(remainingMs) || remainingMs < 1)) {
-      return { error: "timeout" };
-    }
-    let selected;
-    let key;
-    try {
-      selected = resolveDecisionSelection();
-      key = yield* selected.adapter.endpointKey(selected.endpoint);
-    } catch {
-      return { error: "unavailable" };
-    }
-    if (!selected.model) return { error: "unavailable" };
-    return yield* selected.adapter.decideQuestions({
-      endpoint: selected.endpoint,
-      model: selected.model,
-      state: input.state,
-      questions: input.questions,
-      remainingMs,
-      maxDeadlineMs: selected.maxDeadlineMs,
-      maxTokens: selected.maxTokens,
-      key
-    });
-  }
-};
-var decision_default = decisionModel;
 
 // rotterdom/src/history.ts
 var HISTORY_VERSION = 3;
@@ -4078,6 +2789,1624 @@ function* execute(profile, name, raw, deadline) {
   throw new Error(`unknown tool: ${name}`);
 }
 
+// rotterdom/src/images.ts
+var MAX_IMAGE_ATTACHMENTS_PER_TURN = 16;
+var MAX_INBOUND_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+var IMAGE_ATTACHMENT_ESTIMATED_TOKENS = 1024;
+var MIME_BY_EXT = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  bmp: "image/bmp",
+  avif: "image/avif",
+  svg: "image/svg+xml"
+};
+var EXT_BY_MIME = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+  "image/bmp": "bmp",
+  "image/avif": "avif",
+  "image/svg+xml": "svg"
+};
+function parseDataUri(raw) {
+  const match = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(raw.trim());
+  if (!match) return null;
+  return {
+    mimeType: match[1].toLowerCase(),
+    base64: match[2].replace(/\s+/g, "")
+  };
+}
+function normalizeImageMimeType(rawMime, path) {
+  const cleaned = typeof rawMime === "string" ? rawMime.split(";")[0].trim().toLowerCase() : "";
+  if (cleaned.startsWith("image/")) {
+    return cleaned === "image/jpg" ? "image/jpeg" : cleaned;
+  }
+  if (cleaned) return null;
+  if (typeof path === "string" && path) {
+    const ext = path.split(/[\\/]/).pop()?.split(".").pop()?.toLowerCase() ?? "";
+    if (ext && MIME_BY_EXT[ext]) return MIME_BY_EXT[ext];
+  }
+  return null;
+}
+function isImageAttachment(raw) {
+  const mime = raw.mimeType ?? raw.mime_type;
+  if (typeof raw.data === "string") {
+    const parsed = parseDataUri(raw.data);
+    if (parsed) return parsed.mimeType.startsWith("image/");
+  }
+  if (typeof raw.url === "string") {
+    const parsed = parseDataUri(raw.url);
+    if (parsed) return parsed.mimeType.startsWith("image/");
+  }
+  return normalizeImageMimeType(mime, raw.path) !== null;
+}
+function imageRefCacheKey(ref) {
+  return ref.path || ref.sha256 || ref.url || ref.id;
+}
+function imageRefLabel(ref) {
+  if (ref.path) return ref.path;
+  if (ref.url && !ref.url.startsWith("data:")) return ref.url;
+  if (ref.sha256) return `sha256:${ref.sha256.slice(0, 12)}`;
+  return ref.id;
+}
+function formatImagePlaceholder(ref) {
+  return `[image: ${imageRefLabel(ref)}]`;
+}
+function dropTurnImageParts(turn) {
+  if (!turn.attachments?.length) return turn;
+  const markers = turn.attachments.map(formatImagePlaceholder).join("\n");
+  const content = turn.content ? `${turn.content}
+${markers}` : markers;
+  const { attachments: _dropped, ...rest } = turn;
+  return { ...rest, content };
+}
+function safeFileSegment(raw) {
+  return raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48) || "image";
+}
+function extensionForMime(mimeType) {
+  return EXT_BY_MIME[mimeType.toLowerCase()] ?? "png";
+}
+function isPathInWorkingArea(profile, candidatePath) {
+  const windows = host.platform() === "windows";
+  const padDir = ownPadDir(profile);
+  if (padDir && inside(padDir, candidatePath, windows)) return true;
+  if (profile.root && inside(profile.root, candidatePath, windows)) return true;
+  return false;
+}
+function extractIncomingImageBytes(raw) {
+  const declaredMime = normalizeImageMimeType(raw.mimeType ?? raw.mime_type, raw.path);
+  if (typeof raw.data === "string" && raw.data.trim()) {
+    const uri = parseDataUri(raw.data);
+    if (uri) {
+      if (!uri.mimeType.startsWith("image/")) return null;
+      return uri;
+    }
+    const base64 = raw.data.replace(/\s+/g, "");
+    if (!base64) return null;
+    return { mimeType: declaredMime ?? "image/png", base64 };
+  }
+  if (typeof raw.url === "string" && raw.url.trim()) {
+    const uri = parseDataUri(raw.url);
+    if (uri && uri.mimeType.startsWith("image/")) return uri;
+  }
+  return null;
+}
+function* writeWorkingAreaImage(profile, sessionId, fileName, mimeType, base64) {
+  const payload = `data:${mimeType};base64,${base64}`;
+  if (ownPadDir(profile)) {
+    try {
+      const target = yield* confinedPath(profile, `pad:attachments/${fileName}`, true);
+      if (yield* host.io.fs.writeFileAtomic(target, payload)) {
+        return target;
+      }
+    } catch {
+    }
+  }
+  try {
+    const writable = yield* ioValue({ op: "projectWriteAllowed", root: profile.root });
+    if (writable) {
+      const target = yield* confinedPath(profile, `.rotterdom-attachments/${fileName}`, true);
+      if (yield* host.io.fs.writeFileAtomic(target, payload)) {
+        return target;
+      }
+    }
+  } catch {
+  }
+  const manifest = typeof host.manifestJson === "function" ? host.manifestJson() : null;
+  const parsedId = manifest ? JSON.parse(manifest).id : null;
+  const pluginId = typeof parsedId === "string" && /^[a-z][a-z0-9-]*$/.test(parsedId) ? parsedId : "rotterdom";
+  const dir = `${stateDir(host.dataDir(), pluginId)}/attachments/${safeFileSegment(sessionId)}`;
+  yield* host.io.fs.makeDirs(dir);
+  const fallbackTarget = `${dir}/${fileName}`;
+  yield* host.io.fs.writeFileAtomic(fallbackTarget, payload);
+  return fallbackTarget;
+}
+function* prepareIncomingImages(params) {
+  const { profile, sessionId, run, attachments, vision, imageCache } = params;
+  const refs = [];
+  const savedPaths = [];
+  const limited = attachments.slice(0, MAX_IMAGE_ATTACHMENTS_PER_TURN);
+  for (let i = 0; i < limited.length; i++) {
+    const raw = limited[i];
+    if (!raw || typeof raw !== "object" || !isImageAttachment(raw)) continue;
+    const extracted = extractIncomingImageBytes(raw);
+    const mimeType = extracted?.mimeType ?? normalizeImageMimeType(raw.mimeType ?? raw.mime_type, raw.path) ?? "image/png";
+    const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim().slice(0, 256) : `img_${run}_${i}`;
+    const sha256 = extracted ? digestCallSignature(extracted.base64) : void 0;
+    const rawPath = typeof raw.path === "string" && raw.path.trim() ? raw.path.trim() : void 0;
+    const rawUrl = typeof raw.url === "string" && raw.url.trim() && !raw.url.trim().toLowerCase().startsWith("data:") ? raw.url.trim() : void 0;
+    let persistedPath = rawPath;
+    const ext = extensionForMime(mimeType);
+    const fileName = `${safeFileSegment(id)}-${(sha256 ?? safeFileSegment(`${run}_${i}`)).slice(0, 12)}.${ext}`;
+    if (!vision) {
+      const hostStaged = Boolean(persistedPath) && (isPathInWorkingArea(profile, persistedPath) || (yield* host.io.fs.fileExists(persistedPath)));
+      if (!hostStaged) {
+        if (extracted) {
+          persistedPath = yield* writeWorkingAreaImage(profile, sessionId, fileName, mimeType, extracted.base64);
+        } else if (!persistedPath && rawUrl) {
+          persistedPath = yield* writeWorkingAreaImage(profile, sessionId, `${safeFileSegment(id)}.txt`, "text/plain", rawUrl);
+        }
+      }
+      if (persistedPath) savedPaths.push(persistedPath);
+    } else if (!persistedPath && extracted) {
+      persistedPath = yield* writeWorkingAreaImage(profile, sessionId, fileName, mimeType, extracted.base64);
+    }
+    const ref = {
+      id,
+      mimeType,
+      ...persistedPath ? { path: persistedPath } : {},
+      ...sha256 ? { sha256 } : {},
+      ...rawUrl ? { url: rawUrl } : {}
+    };
+    if (extracted) {
+      imageCache.set(imageRefCacheKey(ref), { mimeType, base64: extracted.base64 });
+      if (sha256) imageCache.set(sha256, { mimeType, base64: extracted.base64 });
+      if (persistedPath) imageCache.set(persistedPath, { mimeType, base64: extracted.base64 });
+    }
+    refs.push(ref);
+  }
+  return { refs, savedPaths };
+}
+function resolveImageUrlForWire(ref, vision, imageCache) {
+  if (!vision) return null;
+  if (imageCache) {
+    const hit = imageCache.get(imageRefCacheKey(ref)) ?? (ref.path ? imageCache.get(ref.path) : void 0) ?? (ref.sha256 ? imageCache.get(ref.sha256) : void 0) ?? imageCache.get(ref.id);
+    if (hit) {
+      return `data:${hit.mimeType};base64,${hit.base64}`;
+    }
+  }
+  if (ref.url && /^https?:\/\//i.test(ref.url)) {
+    return ref.url;
+  }
+  return null;
+}
+function* hydrateCachedImages(turns, vision, imageCache) {
+  if (!vision) return;
+  for (const turn of turns) {
+    if (turn.role !== "user" || !turn.attachments?.length) continue;
+    for (const ref of turn.attachments) {
+      if (resolveImageUrlForWire(ref, true, imageCache)) continue;
+      if (!ref.path) continue;
+      try {
+        const text = yield* host.io.fs.readFile(ref.path);
+        if (!text) continue;
+        const parsed = parseDataUri(text);
+        if (parsed) {
+          imageCache.set(imageRefCacheKey(ref), parsed);
+          imageCache.set(ref.path, parsed);
+          if (ref.sha256) imageCache.set(ref.sha256, parsed);
+        }
+      } catch {
+      }
+    }
+  }
+}
+
+// rotterdom/src/toolwire.ts
+var TOOL_NAME_RE = /^(?:[A-Za-z0-9_-]{1,128}|plugin:[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63})$/;
+var TOOL_ID_RE = /^[A-Za-z0-9_.:-]+$/;
+function isValidToolName(name) {
+  return Boolean(name) && TOOL_NAME_RE.test(name);
+}
+function isValidToolCallId(id) {
+  return Boolean(id) && id.length <= 256 && TOOL_ID_RE.test(id);
+}
+function pairToolCalls(turns) {
+  const answered = /* @__PURE__ */ new Set();
+  for (const t of turns) if (t.role === "tool" && t.toolCallId) answered.add(t.toolCallId);
+  const out = [];
+  let open2 = /* @__PURE__ */ new Set();
+  for (const t of turns) {
+    if (t.role === "tool") {
+      if (t.toolCallId && open2.has(t.toolCallId)) out.push({ ...t });
+      continue;
+    }
+    if (t.role === "assistant" && t.toolCalls && t.toolCalls.length) {
+      const kept = t.toolCalls.filter((c) => answered.has(c.id));
+      open2 = new Set(kept.map((c) => c.id));
+      const turn = { role: "assistant", content: t.content };
+      if (kept.length) turn.toolCalls = kept;
+      out.push(turn);
+      continue;
+    }
+    if (t.role === "user") open2 = /* @__PURE__ */ new Set();
+    out.push({ ...t });
+  }
+  return out;
+}
+function toolCallScope(session2, run, round) {
+  if (!/^[A-Za-z0-9_-]{1,120}$/.test(session2) || !Number.isSafeInteger(run) || run < 1 || !Number.isSafeInteger(round) || round < 1) {
+    throw new Error("invalid tool call scope");
+  }
+  return `${session2}_run_${run}_round_${round}`;
+}
+function finishToolCalls(parts, scope) {
+  if (parts.length > 16) throw new Error("too many tool calls");
+  const ids = /* @__PURE__ */ new Set(), indexes = /* @__PURE__ */ new Set();
+  return [...parts].sort((a, b) => a.index - b.index).map((part) => {
+    if (!part || !Number.isInteger(part.index) || part.index < 0 || part.index >= 16 || indexes.has(part.index) || !part.name || !TOOL_NAME_RE.test(part.name)) {
+      throw new Error("invalid tool call");
+    }
+    indexes.add(part.index);
+    if (!part.id && (!scope || !/^[A-Za-z0-9_-]{1,220}$/.test(scope))) throw new Error("missing scoped tool identity");
+    const id = part.id || `call_${scope}_${part.index}`;
+    if (!isValidToolCallId(id) || ids.has(id)) throw new Error("invalid or duplicate tool identity");
+    ids.add(id);
+    const args = JSON.parse(part.args);
+    if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("invalid tool arguments");
+    return { id, name: part.name, arguments: part.args };
+  });
+}
+function openAiMessage(t, resolveImageUrl) {
+  if (t.role === "tool") {
+    return { role: "tool", tool_call_id: t.toolCallId, content: t.meter ? `${t.content}
+${t.meter}` : t.content };
+  }
+  if (t.role === "assistant" && t.toolCalls && t.toolCalls.length) {
+    return {
+      role: "assistant",
+      content: t.content || null,
+      tool_calls: t.toolCalls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.arguments } }))
+    };
+  }
+  if (t.role === "user" && t.attachments && t.attachments.length > 0) {
+    const parts = [];
+    const textPieces = [];
+    let hasImagePart = false;
+    if (t.content) {
+      parts.push({ type: "text", text: t.content });
+      textPieces.push(t.content);
+    }
+    for (const att of t.attachments) {
+      const url = resolveImageUrl ? resolveImageUrl(att) : null;
+      if (url) {
+        hasImagePart = true;
+        parts.push({ type: "image_url", image_url: { url } });
+      } else {
+        const placeholder = formatImagePlaceholder(att);
+        parts.push({ type: "text", text: placeholder });
+        textPieces.push(placeholder);
+      }
+    }
+    if (!hasImagePart) {
+      return { role: "user", content: textPieces.join("\n") };
+    }
+    return { role: "user", content: parts };
+  }
+  return { role: t.role, content: t.content };
+}
+function partialJsonObject(text) {
+  const asObject = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+  try {
+    return asObject(JSON.parse(text));
+  } catch {
+  }
+  let body = "";
+  const closers = [];
+  let inString = false;
+  let escaped = false;
+  for (const ch of text) {
+    body += ch;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") closers.push("}");
+    else if (ch === "[") closers.push("]");
+    else if (ch === "}" || ch === "]") closers.pop();
+  }
+  if (inString) {
+    if (escaped) body = body.slice(0, -1);
+    body = body.replace(/\\u[0-9a-fA-F]{0,3}$/, "") + '"';
+  }
+  const close2 = closers.slice().reverse().join("");
+  let candidate = body;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      return asObject(JSON.parse(candidate + close2));
+    } catch {
+    }
+    const trimmed = candidate.replace(/\s+$/, "").replace(/,$/, "").replace(/(?:,|\{)\s*"(?:[^"\\]|\\.)*"\s*:?$/, (match) => match.startsWith("{") ? "{" : "").replace(/:\s*$/, ": null");
+    if (trimmed === candidate) break;
+    candidate = trimmed;
+  }
+  return void 0;
+}
+
+// rotterdom/src/stream.ts
+function usageTokens(value) {
+  if (!value || typeof value !== "object") return;
+  const usage = value;
+  const valid = (count2) => typeof count2 === "number" && Number.isSafeInteger(count2) && count2 >= 0;
+  if (!valid(usage.prompt_tokens) || !valid(usage.completion_tokens)) return;
+  const cached = usage.prompt_tokens_details?.cached_tokens;
+  if (cached !== void 0 && (!valid(cached) || cached > usage.prompt_tokens)) return;
+  return { input: usage.prompt_tokens, uncached_input: usage.prompt_tokens - (cached ?? 0), output: usage.completion_tokens };
+}
+var CompletionStream = class {
+  constructor(scope) {
+    this.scope = scope;
+    this.buffer = "";
+    this.data = [];
+    this.size = 0;
+    this.ended = false;
+    this.finish = null;
+    this.tokens = null;
+    this.calls = [];
+    this.content = "";
+    /** Reasoning the model streams before its answer (OpenAI-compatible `reasoning_content` / `reasoning`). */
+    this.reasoning = "";
+  }
+  /** Tool calls as they stream, before the response ends: slot index, id and name so far, raw argument text. */
+  inflightCalls() {
+    return this.calls.flatMap((call, index) => call && call.name ? [{ index, ...call }] : []);
+  }
+  summary() {
+    return { finish: this.finish ?? "pending", calls: this.calls.length };
+  }
+  /** Extracts a structurally complete SSE stream that terminated with `finish_reason === "length"`. */
+  truncated() {
+    if (this.buffer || this.data.length || !this.ended || this.finish !== "length" || this.tokens === null) {
+      return null;
+    }
+    const calls = [];
+    for (let index = 0; index < this.calls.length; index++) {
+      const slot = this.calls[index];
+      if (!slot) continue;
+      calls.push({ index, id: slot.id, name: slot.name, args: slot.args });
+    }
+    return {
+      content: this.content,
+      reasoning: this.reasoning,
+      calls,
+      tokens: this.tokens,
+      ...this.usage ? { usage: this.usage } : {}
+    };
+  }
+  push(chunk) {
+    this.size += chunk.length;
+    if (this.size > 2 * 1024 * 1024) throw new Error("response exceeds limit");
+    this.buffer += chunk;
+    let end;
+    while ((end = this.buffer.indexOf("\n")) >= 0) {
+      let line2 = this.buffer.slice(0, end);
+      this.buffer = this.buffer.slice(end + 1);
+      if (line2.endsWith("\r")) line2 = line2.slice(0, -1);
+      if (!line2) {
+        this.event();
+        continue;
+      }
+      if (line2[0] === ":") continue;
+      const colon = line2.indexOf(":");
+      const field = colon < 0 ? line2 : line2.slice(0, colon);
+      let value = colon < 0 ? "" : line2.slice(colon + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "data") this.data.push(value);
+    }
+  }
+  event() {
+    var _a, _b;
+    if (!this.data.length) return;
+    const raw = this.data.join("\n");
+    this.data = [];
+    if (this.ended) throw new Error("data after stream end");
+    if (raw === "[DONE]") {
+      this.ended = true;
+      return;
+    }
+    const value = JSON.parse(raw);
+    if (value.error) throw new Error(String(value.error.message || "endpoint error"));
+    if (value.usage != null) {
+      const n = value.usage.total_tokens;
+      if (!Number.isInteger(n) || n < 0) throw new Error("invalid token usage");
+      this.tokens = n;
+      this.usage = usageTokens(value.usage);
+    }
+    if (!Array.isArray(value.choices)) throw new Error("invalid stream choices");
+    for (const choice of value.choices) {
+      if (choice.index !== void 0 && choice.index !== 0) throw new Error("multiple choices unsupported");
+      if (choice.finish_reason != null) {
+        if (this.finish || !["stop", "tool_calls", "length"].includes(choice.finish_reason)) throw new Error("invalid finish reason");
+        this.finish = choice.finish_reason;
+      }
+      const delta = choice.delta;
+      if (!delta || typeof delta !== "object") throw new Error("invalid stream delta");
+      if (delta.content != null) {
+        if (typeof delta.content !== "string") throw new Error("invalid stream content");
+        this.content += delta.content;
+      }
+      const reasoning = delta.reasoning_content ?? delta.reasoning;
+      if (typeof reasoning === "string") this.reasoning += reasoning;
+      if (delta.tool_calls !== void 0) {
+        if (!Array.isArray(delta.tool_calls)) throw new Error("invalid tool calls");
+        for (const part of delta.tool_calls) {
+          if (!Number.isInteger(part.index) || part.index < 0 || part.index >= 16) throw new Error("invalid tool call index");
+          const slot = (_a = this.calls)[_b = part.index] || (_a[_b] = { id: "", name: "", args: "" });
+          if (part.type != null && part.type !== "function") throw new Error("invalid tool type");
+          for (const [key, val] of [["id", part.id], ["name", part.function?.name], ["args", part.function?.arguments]]) {
+            if (val != null) {
+              if (typeof val !== "string") throw new Error("invalid tool fragment");
+              slot[key] += val;
+            }
+          }
+        }
+      }
+    }
+  }
+  result() {
+    if (this.buffer || this.data.length || !this.ended || !this.finish || this.tokens === null) throw new Error("incomplete stream or missing usage");
+    const calls = finishToolCalls(this.calls.map((call, index) => ({ index, id: call.id || void 0, name: call.name, args: call.args })), this.scope);
+    if (this.finish === "tool_calls" !== calls.length > 0) throw new Error("tool call finish mismatch");
+    if (this.finish === "length" && !this.content && !calls.length) throw new Error("response budget exhausted before visible output");
+    return { turn: { role: "assistant", content: this.content, ...calls.length ? { toolCalls: calls } : {} }, tokens: this.tokens, ...this.usage ? { usage: this.usage } : {} };
+  }
+};
+
+// rotterdom/src/providers/openai.ts
+var PROBABILITY_SCHEMA = { type: "number", minimum: 0, maximum: 1 };
+function strictObject(properties) {
+  return {
+    type: "object",
+    properties,
+    required: Object.keys(properties),
+    additionalProperties: false
+  };
+}
+function decisionQuestionSchema(question) {
+  const type = { type: "string", enum: [question.type] };
+  if (question.type === "noul") return strictObject({ type, p: PROBABILITY_SCHEMA });
+  const labels = question.type === "choice" ? Object.keys(question.options) : question.levels.map((_, i) => String(i));
+  if (!labels.length) throw new Error("empty decision options");
+  return strictObject({
+    type,
+    ...question.type === "choice" ? { choice: { type: "string", enum: labels } } : { score: { type: "number", minimum: 0, maximum: labels.length - 1 } },
+    probabilities: strictObject(Object.fromEntries(labels.map((key) => [key, PROBABILITY_SCHEMA]))),
+    confidence: { type: ["number", "null"], minimum: 0, maximum: 1 }
+  });
+}
+function* executeOpenAiDecision(input, batch, decode) {
+  if (input.remainingMs !== void 0 && (!Number.isFinite(input.remainingMs) || input.remainingMs < 1)) {
+    return { error: "timeout" };
+  }
+  if (!input.model) return { error: "unavailable" };
+  let responseSchema;
+  try {
+    validateDecisionQuestions(input.questions);
+    const properties = Object.fromEntries(
+      Object.entries(input.questions).map(([name, spec]) => [name, decisionQuestionSchema(spec.question)])
+    );
+    responseSchema = batch ? strictObject({ answers: strictObject(properties) }) : properties.single;
+  } catch {
+    return { error: "invalid_response" };
+  }
+  const deadline = host.unixNowMs() + Math.min(input.remainingMs ?? 3e4, input.maxDeadlineMs);
+  try {
+    const req = openaiChatAdapter.buildChatRequest({
+      endpoint: input.endpoint,
+      model: input.model,
+      systemPrompt: "Return only JSON matching the supplied schema. Evaluate each question using the shared state. Probabilities must sum to one; confidence is your estimated certainty, or null when unknown.",
+      turns: [{ role: "user", content: JSON.stringify({ state: input.state, questions: input.questions }) }],
+      tools: [],
+      maxTokens: Math.min(4096, input.maxTokens),
+      timeoutMs: input.maxDeadlineMs,
+      stream: false,
+      params: { temperature: 0 },
+      key: input.key
+    });
+    const body = JSON.parse(req.body);
+    body.response_format = {
+      type: "json_schema",
+      json_schema: { name: "domios_decision", strict: true, schema: responseSchema }
+    };
+    req.body = JSON.stringify(body);
+    req.timeoutMs = Math.floor(deadline - host.unixNowMs());
+    if (req.timeoutMs < 1) return { error: "timeout" };
+    return yield* ioThen(host.io.fetch(req), (result) => {
+      if (host.unixNowMs() >= deadline || /timeout|timed out|deadline/i.test(result.error || "")) {
+        return { error: "timeout" };
+      }
+      if (result.error || !result.status || result.status < 200 || result.status >= 300) {
+        return { error: "transport" };
+      }
+      try {
+        const completion = JSON.parse(result.body || "{}");
+        const choices = completion.choices;
+        const message = choices?.[0]?.message;
+        if (completion.error || typeof message?.content !== "string" || message.tool_calls?.length || choices?.[0]?.finish_reason === "length") {
+          throw new Error("invalid decision completion");
+        }
+        return decode(JSON.parse(message.content), completion);
+      } catch {
+        return { error: "invalid_response" };
+      }
+    });
+  } catch {
+    return { error: "transport" };
+  }
+}
+function parseTruncatedChatResponse(raw) {
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== "object" || data.error) return null;
+  const choice = data.choices?.[0];
+  if (choice?.finish_reason !== "length") return null;
+  const message = choice.message;
+  if (!message || message.content != null && typeof message.content !== "string") return null;
+  const tokens = data.usage?.total_tokens;
+  if (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 0) return null;
+  const rawCalls = message.tool_calls;
+  if (rawCalls !== void 0 && (!Array.isArray(rawCalls) || rawCalls.length > 16)) return null;
+  const calls = [];
+  for (let index = 0; index < (rawCalls || []).length; index++) {
+    const item = rawCalls[index];
+    if (!item || typeof item !== "object") return null;
+    const c = item;
+    if (c.type != null && c.type !== "function") return null;
+    calls.push({
+      index,
+      id: typeof c.id === "string" ? c.id : "",
+      name: typeof c.function?.name === "string" ? c.function.name : "",
+      args: typeof c.function?.arguments === "string" ? c.function.arguments : ""
+    });
+  }
+  const reasoningRaw = message.reasoning_content ?? message.reasoning;
+  const usage = usageTokens(data.usage);
+  return {
+    content: typeof message.content === "string" ? message.content : "",
+    reasoning: typeof reasoningRaw === "string" ? reasoningRaw : "",
+    calls,
+    tokens,
+    ...usage ? { usage } : {}
+  };
+}
+var openaiChatAdapter = {
+  kind: "openai_chat",
+  ids: ["openai_chat", "openai"],
+  supportsCalibratedChoiceConfidence: false,
+  supportsQuestionBatch: true,
+  defaultCapabilities() {
+    return { toolCalls: true, streaming: true, reasoning: false, decisionOnly: false };
+  },
+  endpointRequest(endpoint, path, key) {
+    return buildEndpointRequest(endpoint, path, key);
+  },
+  endpointKey(endpoint) {
+    return resolveEndpointKey(endpoint);
+  },
+  *discoverModels(endpoint, key, timeoutMs) {
+    try {
+      const req = buildEndpointRequest(endpoint, "/models", key);
+      return yield* ioThen(
+        host.io.fetch({ ...req, method: "GET", timeoutMs: Math.max(1, Math.min(3e4, timeoutMs)) }),
+        (result) => {
+          if (result.error || !result.status || result.status < 200 || result.status >= 300) return null;
+          return parseDiscoveredModelsPayload(result.body);
+        }
+      );
+    } catch {
+      return null;
+    }
+  },
+  buildChatRequest(input) {
+    const base = buildEndpointRequest(input.endpoint, "/chat/completions", input.key);
+    const body = {
+      temperature: input.params?.temperature,
+      top_p: input.params?.top_p,
+      seed: input.params?.seed,
+      model: input.model,
+      stream: input.stream,
+      ...input.stream ? { stream_options: { include_usage: true } } : {},
+      ...input.params?.enable_thinking === void 0 ? {} : { chat_template_kwargs: { enable_thinking: input.params.enable_thinking } },
+      max_tokens: Math.max(1, Math.min(1e7, Math.floor(input.maxTokens))),
+      messages: [
+        { role: "system", content: input.systemPrompt },
+        ...pairToolCalls(input.turns).map((turn) => openAiMessage(turn, input.resolveImageUrl))
+      ],
+      ...input.tools.length ? { tools: input.tools, tool_choice: "auto" } : {},
+      // Opt-in only: OpenAI routes requests sharing a key to the same prompt-cache worker, while strict
+      // OpenAI-compatible servers (some gateways, older llama-server builds) reject fields they do not know.
+      ...input.endpoint.promptCacheKey === true && input.sessionId ? { prompt_cache_key: input.sessionId } : {}
+    };
+    return {
+      ...base,
+      method: "POST",
+      body: JSON.stringify(body),
+      timeoutMs: input.timeoutMs
+    };
+  },
+  parseChatResponse(raw, scope) {
+    const data = JSON.parse(raw);
+    if (data.error) throw new Error(String(data.error.message || "endpoint error"));
+    const message = data.choices?.[0]?.message;
+    if (!message || message.content != null && typeof message.content !== "string") {
+      throw new Error("invalid assistant response");
+    }
+    const calls = message.tool_calls;
+    if (calls !== void 0 && (!Array.isArray(calls) || calls.length > 16)) {
+      throw new Error("invalid tool calls");
+    }
+    const parts = (calls || []).map((item, index) => {
+      if (!item || typeof item !== "object") throw new Error("invalid tool call");
+      const c = item;
+      if (c.type !== "function" || c.id !== void 0 && typeof c.id !== "string" || typeof c.function?.name !== "string" || typeof c.function.arguments !== "string") {
+        throw new Error("invalid tool call");
+      }
+      return { index, id: c.id, name: c.function.name, args: c.function.arguments };
+    });
+    const toolCalls = finishToolCalls(parts, scope);
+    const tokens = data.usage?.total_tokens;
+    if (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 0) {
+      throw new Error("endpoint must report token usage for the token budget");
+    }
+    const finish2 = data.choices?.[0]?.finish_reason;
+    if (!["stop", "tool_calls", "length"].includes(String(finish2)) || finish2 === "tool_calls" !== toolCalls.length > 0) {
+      throw new Error("incomplete tool response");
+    }
+    return {
+      turn: { role: "assistant", content: message.content || "", ...toolCalls.length ? { toolCalls } : {} },
+      tokens,
+      usage: usageTokens(data.usage)
+    };
+  },
+  *decide(input) {
+    const single = input.questions.single;
+    if (!single) return { error: "invalid_response" };
+    return yield* executeOpenAiDecision(
+      input,
+      false,
+      (value) => validateDecisionAnswer(single.question, value, { noulKey: "p" })
+    );
+  },
+  *decideQuestions(input) {
+    return yield* executeOpenAiDecision(input, true, (value, completion) => {
+      const answers = value?.answers;
+      if (!answers || typeof answers !== "object" || Array.isArray(answers)) {
+        throw new Error("invalid answer set");
+      }
+      const expectedKeys = Object.keys(input.questions);
+      if (Object.keys(answers).length !== expectedKeys.length) throw new Error("invalid answer set");
+      const decoded = {};
+      for (const [name, spec] of Object.entries(input.questions)) {
+        if (!Object.prototype.hasOwnProperty.call(answers, name)) throw new Error("missing answer");
+        decoded[name] = validateDecisionAnswer(spec.question, answers[name], { noulKey: "p" });
+      }
+      return { answers: decoded, usage: parseOpenAiDecisionUsage(completion.usage) };
+    });
+  }
+};
+
+// rotterdom/src/providers/jev.ts
+function encodeSystemOneQuestion(spec) {
+  const { question, instructions } = spec;
+  if (question.type === "choice") {
+    return { type: "choice", instructions, criteria: question.options };
+  }
+  if (question.type === "score") {
+    return { type: "score", instructions, criteria: question.levels };
+  }
+  const encoded = { type: "noul", instructions };
+  if (question.criteria != null) {
+    encoded.criteria = { true: question.criteria.true, false: question.criteria.false };
+  }
+  return encoded;
+}
+function buildSystemOneRequestBody(model, state, questions) {
+  const encodedQuestions = {};
+  for (const [name, spec] of Object.entries(questions)) {
+    encodedQuestions[name] = encodeSystemOneQuestion(spec);
+  }
+  return { model, state, questions: encodedQuestions };
+}
+function parseSystemOneResponse(questions, body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error("invalid system one response");
+  }
+  const payload = body;
+  if (payload.error) throw new Error("endpoint returned error");
+  const rawAnswers = payload.answers;
+  if (!rawAnswers || typeof rawAnswers !== "object" || Array.isArray(rawAnswers)) {
+    throw new Error("missing system one answers");
+  }
+  const answersObj = rawAnswers;
+  const expectedNames = Object.keys(questions);
+  if (Object.keys(answersObj).length !== expectedNames.length) {
+    throw new Error("mismatched system one answer count");
+  }
+  const answers = {};
+  for (const [name, spec] of Object.entries(questions)) {
+    if (!Object.prototype.hasOwnProperty.call(answersObj, name)) {
+      throw new Error(`missing answer: ${name}`);
+    }
+    answers[name] = validateDecisionAnswer(spec.question, answersObj[name], { noulKey: "noul" });
+  }
+  const usage = parseSystemOneUsage(payload.usage);
+  return { answers, usage };
+}
+function* executeSystemOne(input, questions) {
+  if (input.remainingMs !== void 0 && (!Number.isFinite(input.remainingMs) || input.remainingMs < 1)) {
+    return { error: "timeout" };
+  }
+  if (!input.model) return { error: "unavailable" };
+  try {
+    validateDecisionQuestions(questions);
+  } catch {
+    return { error: "invalid_response" };
+  }
+  const deadline = host.unixNowMs() + Math.min(input.remainingMs ?? 3e4, input.maxDeadlineMs);
+  const timeoutMs = Math.floor(deadline - host.unixNowMs());
+  if (timeoutMs < 1) return { error: "timeout" };
+  try {
+    const req = buildEndpointRequest(input.endpoint, input.endpoint.decisionPath ?? "", input.key);
+    const body = JSON.stringify(buildSystemOneRequestBody(input.model, input.state, questions));
+    return yield* ioThen(
+      host.io.fetch({ ...req, method: "POST", body, timeoutMs }),
+      (result) => {
+        if (host.unixNowMs() >= deadline || /timeout|timed out|deadline/i.test(result.error || "")) {
+          return { error: "timeout" };
+        }
+        if (result.error || !result.status || result.status < 200 || result.status >= 300) {
+          return { error: "transport" };
+        }
+        try {
+          return parseSystemOneResponse(questions, JSON.parse(result.body || "{}"));
+        } catch {
+          return { error: "invalid_response" };
+        }
+      }
+    );
+  } catch {
+    return { error: "transport" };
+  }
+}
+var jevDecisionAdapter = {
+  kind: "decision_only",
+  ids: ["jev", "typesafe_system_one", "decision_only"],
+  supportsCalibratedChoiceConfidence: true,
+  supportsQuestionBatch: true,
+  defaultCapabilities() {
+    return { toolCalls: false, streaming: false, reasoning: false, decisionOnly: true };
+  },
+  endpointRequest(endpoint, path, key) {
+    return buildEndpointRequest(endpoint, path, key);
+  },
+  endpointKey(endpoint) {
+    return resolveEndpointKey(endpoint);
+  },
+  *discoverModels(endpoint, key, timeoutMs) {
+    if (endpoint.discoverModels !== true) return null;
+    try {
+      const req = buildEndpointRequest(endpoint, "/models", key);
+      return yield* ioThen(
+        host.io.fetch({ ...req, method: "GET", timeoutMs: Math.max(1, Math.min(3e4, timeoutMs)) }),
+        (result) => {
+          if (result.error || !result.status || result.status < 200 || result.status >= 300) return null;
+          return parseDiscoveredModelsPayload(result.body);
+        }
+      );
+    } catch {
+      return null;
+    }
+  },
+  *decide(input) {
+    const single = input.questions.single ?? input.questions.q;
+    if (!single) return { error: "invalid_response" };
+    const result = yield* executeSystemOne(input, { q: single });
+    if ("error" in result) return result;
+    return result.answers.q;
+  },
+  *decideQuestions(input) {
+    return yield* executeSystemOne(input, input.questions);
+  }
+};
+
+// rotterdom/src/providers/registry.ts
+var BUILTIN_ADAPTERS = [openaiChatAdapter, jevDecisionAdapter];
+var VALID_KINDS = /* @__PURE__ */ new Set(["openai_chat", "decision_only"]);
+function resolveEndpointKind(endpoint) {
+  const kind = endpoint.kind ?? "openai_chat";
+  if (!VALID_KINDS.has(kind)) throw new Error(`unsupported provider kind: ${String(endpoint.kind)}`);
+  return kind;
+}
+function resolveProviderAdapter(endpoint) {
+  const kind = resolveEndpointKind(endpoint);
+  const adapterId = endpoint.adapter;
+  if (adapterId !== void 0) {
+    if (typeof adapterId !== "string" || !adapterId) throw new Error("invalid provider adapter id");
+    const match = BUILTIN_ADAPTERS.find((a) => a.ids.includes(adapterId));
+    if (!match) throw new Error(`unknown provider adapter: ${adapterId}`);
+    if (match.kind !== kind) {
+      throw new Error(`provider adapter ${adapterId} does not match kind ${kind}`);
+    }
+    return match;
+  }
+  const byKind = BUILTIN_ADAPTERS.find((a) => a.kind === kind);
+  if (!byKind) throw new Error(`no adapter registered for provider kind: ${kind}`);
+  return byKind;
+}
+function assertChatCapableEndpoint(endpoint, modelId) {
+  const adapter = resolveProviderAdapter(endpoint);
+  if (adapter.kind === "decision_only" || !adapter.buildChatRequest) {
+    const label = modelId ? `${endpoint.id}/${modelId}` : endpoint.id;
+    throw new Error(`decision_only provider/model (${label}) does not support chat or tool execution`);
+  }
+  return adapter;
+}
+
+// rotterdom/src/catalog.ts
+var CACHE_TTL_MS = 6e4;
+var CACHE_MAX_ENTRIES = 16;
+var discoveryCache = /* @__PURE__ */ new Map();
+var propsVisionCache = /* @__PURE__ */ new Map();
+function clearCatalogCache() {
+  discoveryCache.clear();
+  propsVisionCache.clear();
+}
+function normalizeModelDeclaration(entry, endpoint) {
+  const kind = resolveEndpointKind(endpoint);
+  if (typeof entry === "string") {
+    if (!entry) throw new Error("empty model id");
+    return { id: entry };
+  }
+  if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.id !== "string" || !entry.id) {
+    throw new Error("invalid model declaration");
+  }
+  if (entry.contextWindow !== void 0 && entry.contextWindow !== null && (typeof entry.contextWindow !== "number" || !Number.isSafeInteger(entry.contextWindow) || entry.contextWindow <= 0)) {
+    throw new Error(`invalid contextWindow for model ${entry.id}`);
+  }
+  if (entry.maxOutputTokens !== void 0 && entry.maxOutputTokens !== null && (typeof entry.maxOutputTokens !== "number" || !Number.isSafeInteger(entry.maxOutputTokens) || entry.maxOutputTokens <= 0)) {
+    throw new Error(`invalid maxOutputTokens for model ${entry.id}`);
+  }
+  if (entry.vision !== void 0 && typeof entry.vision !== "boolean") {
+    throw new Error(`invalid vision for model ${entry.id}`);
+  }
+  if (kind === "decision_only" && entry.vision === true) {
+    throw new Error(`decision_only model ${entry.id} cannot enable chat or tool capabilities`);
+  }
+  if (entry.capabilities !== void 0) {
+    if (!entry.capabilities || typeof entry.capabilities !== "object" || Array.isArray(entry.capabilities)) {
+      throw new Error(`invalid capabilities for model ${entry.id}`);
+    }
+    for (const key of ["toolCalls", "streaming", "reasoning", "vision", "decisionOnly"]) {
+      const value = entry.capabilities[key];
+      if (value !== void 0 && typeof value !== "boolean") {
+        throw new Error(`invalid capability ${key} for model ${entry.id}`);
+      }
+    }
+    if (kind === "decision_only" && (entry.capabilities.toolCalls === true || entry.capabilities.streaming === true || entry.capabilities.reasoning === true || entry.capabilities.vision === true || entry.capabilities.decisionOnly === false)) {
+      throw new Error(`decision_only model ${entry.id} cannot enable chat or tool capabilities`);
+    }
+  }
+  return entry;
+}
+function isModelDeclaredOnEndpoint(endpoint, modelId) {
+  return (endpoint.models || []).some((entry) => declarationId(entry) === modelId);
+}
+function findDeclaredModel(endpoint, modelId) {
+  for (const entry of endpoint.models || []) {
+    if (declarationId(entry) === modelId) {
+      return normalizeModelDeclaration(entry, endpoint);
+    }
+  }
+  return null;
+}
+function catalogFingerprint(endpoints, extraFingerprint) {
+  const shape = endpoints.map((e) => ({
+    id: e.id,
+    baseUrl: e.baseUrl,
+    kind: e.kind ?? "openai_chat",
+    adapter: e.adapter ?? null,
+    secret: e.secret ?? null,
+    group: e.group ?? null,
+    discoverModels: e.discoverModels ?? null,
+    models: (e.models || []).map(
+      (m) => typeof m === "string" ? m : {
+        id: m.id,
+        displayName: m.displayName ?? null,
+        contextWindow: m.contextWindow ?? null,
+        maxOutputTokens: m.maxOutputTokens ?? null,
+        vision: m.vision ?? null,
+        capabilities: m.capabilities ?? null,
+        group: m.group ?? null,
+        description: m.description ?? null,
+        available: m.available ?? null
+      }
+    )
+  }));
+  return JSON.stringify({ extra: extraFingerprint ?? null, endpoints: shape });
+}
+function getOrCreateCacheBucket(fingerprint) {
+  const existing = discoveryCache.get(fingerprint);
+  if (existing) {
+    discoveryCache.delete(fingerprint);
+    discoveryCache.set(fingerprint, existing);
+    return existing;
+  }
+  if (discoveryCache.size >= CACHE_MAX_ENTRIES) {
+    const oldest = discoveryCache.keys().next().value;
+    if (oldest !== void 0) discoveryCache.delete(oldest);
+  }
+  const created = { fingerprint, byEndpoint: /* @__PURE__ */ new Map() };
+  discoveryCache.set(fingerprint, created);
+  return created;
+}
+function mergeCapabilities(defaults, providerKind, discovered, declared, declaredVision) {
+  if (providerKind === "decision_only") {
+    return { toolCalls: false, streaming: false, reasoning: false, decisionOnly: true };
+  }
+  const merged = {
+    toolCalls: declared?.toolCalls ?? discovered?.toolCalls ?? defaults.toolCalls,
+    streaming: declared?.streaming ?? discovered?.streaming ?? defaults.streaming,
+    reasoning: declared?.reasoning ?? discovered?.reasoning ?? defaults.reasoning
+  };
+  const vision = declaredVision ?? declared?.vision ?? discovered?.vision ?? defaults.vision;
+  if (vision !== void 0) merged.vision = vision;
+  const decisionOnly = declared?.decisionOnly ?? discovered?.decisionOnly ?? defaults.decisionOnly;
+  if (decisionOnly !== void 0) merged.decisionOnly = decisionOnly;
+  return merged;
+}
+function buildEndpointSpecs(endpoint, discovered, secretAvailable) {
+  const adapter = resolveProviderAdapter(endpoint);
+  const providerKind = adapter.kind;
+  const defaults = adapter.defaultCapabilities();
+  const discoveredById = /* @__PURE__ */ new Map();
+  if (discovered) {
+    for (const item of discovered) discoveredById.set(item.id, item);
+  }
+  const specs = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const rawDecl of endpoint.models || []) {
+    const decl = normalizeModelDeclaration(rawDecl, endpoint);
+    if (seen.has(decl.id)) continue;
+    seen.add(decl.id);
+    const live = discoveredById.get(decl.id);
+    const contextWindow = decl.contextWindow !== void 0 ? decl.contextWindow : live?.contextWindow ?? null;
+    const maxOutputTokens = decl.maxOutputTokens !== void 0 ? decl.maxOutputTokens : live?.maxOutputTokens ?? null;
+    const capabilities = mergeCapabilities(defaults, providerKind, live?.capabilities, decl.capabilities, decl.vision);
+    const group = decl.group ?? live?.group ?? endpoint.group ?? endpoint.id;
+    const description = decl.description ?? live?.description;
+    specs.push({
+      id: decl.id,
+      displayName: decl.displayName ?? live?.displayName ?? decl.id,
+      endpointId: endpoint.id,
+      providerKind,
+      contextWindow,
+      ...maxOutputTokens !== null ? { maxOutputTokens } : {},
+      capabilities,
+      available: secretAvailable && (decl.available ?? true),
+      ...group ? { group } : {},
+      ...description ? { description } : {}
+    });
+  }
+  if (discovered) {
+    for (const live of discovered) {
+      if (seen.has(live.id)) continue;
+      seen.add(live.id);
+      const capabilities = mergeCapabilities(defaults, providerKind, live.capabilities, void 0);
+      const group = live.group ?? endpoint.group ?? endpoint.id;
+      specs.push({
+        id: live.id,
+        displayName: live.displayName ?? live.id,
+        endpointId: endpoint.id,
+        providerKind,
+        contextWindow: live.contextWindow ?? null,
+        ...live.maxOutputTokens !== void 0 && live.maxOutputTokens !== null ? { maxOutputTokens: live.maxOutputTokens } : {},
+        capabilities,
+        available: secretAvailable,
+        ...group ? { group } : {},
+        ...live.description ? { description: live.description } : {}
+      });
+    }
+  }
+  return specs;
+}
+function* listCatalog(endpoints, options = {}) {
+  const targetEndpoints = options.endpointId ? endpoints.filter((e) => e.id === options.endpointId) : endpoints;
+  if (!targetEndpoints.length) return [];
+  const fingerprint = catalogFingerprint(endpoints, options.binaryFingerprint);
+  const bucket = getOrCreateCacheBucket(fingerprint);
+  const now = host.unixNowMs();
+  const timeoutMs = options.timeoutMs ?? 15e3;
+  const specs = [];
+  for (const endpoint of targetEndpoints) {
+    const adapter = resolveProviderAdapter(endpoint);
+    let key = null;
+    let secretAvailable = true;
+    try {
+      key = yield* adapter.endpointKey(endpoint);
+    } catch {
+      secretAvailable = false;
+    }
+    let discovered = null;
+    if (secretAvailable && !options.skipDiscovery) {
+      const cached = bucket.byEndpoint.get(endpoint.id);
+      if (cached && now - cached.discoveredAtMs >= 0 && now - cached.discoveredAtMs < CACHE_TTL_MS) {
+        discovered = cached.models;
+      } else {
+        const fresh = yield* adapter.discoverModels(endpoint, key, timeoutMs);
+        if (fresh !== null) {
+          bucket.byEndpoint.set(endpoint.id, { discoveredAtMs: now, models: fresh });
+          discovered = fresh;
+        }
+      }
+    }
+    specs.push(...buildEndpointSpecs(endpoint, discovered, secretAvailable));
+  }
+  return specs;
+}
+function formatModelDescription(spec) {
+  const facts = [];
+  if (spec.contextWindow !== null) {
+    facts.push(`${spec.contextWindow} ctx`);
+  }
+  if (spec.providerKind === "decision_only" || spec.capabilities.decisionOnly) {
+    facts.push("decision-only, no tools");
+  } else {
+    const caps = [];
+    if (spec.capabilities.toolCalls) caps.push("tools");
+    if (spec.capabilities.streaming) caps.push("streaming");
+    if (spec.capabilities.reasoning) caps.push("reasoning");
+    if (spec.capabilities.vision) caps.push("vision");
+    facts.push(caps.length ? caps.join(", ") : "chat");
+  }
+  const summary = facts.join(" \xB7 ");
+  return spec.description ? `${spec.description} (${summary})` : summary;
+}
+function projectPluginModel(spec) {
+  return {
+    id: spec.id,
+    displayName: spec.displayName,
+    description: formatModelDescription(spec),
+    available: spec.available,
+    group: spec.group ?? null
+  };
+}
+function projectDecisionModel(spec) {
+  return {
+    id: spec.id,
+    display_name: spec.displayName
+  };
+}
+function* listPluginModels(endpoints, options = {}) {
+  const specs = yield* listCatalog(endpoints, options);
+  const declaredCounts = /* @__PURE__ */ new Map();
+  for (const endpoint of endpoints) {
+    for (const raw of endpoint.models || []) {
+      const id = typeof raw === "string" ? raw : raw?.id;
+      if (typeof id === "string" && id) {
+        declaredCounts.set(id, (declaredCounts.get(id) ?? 0) + 1);
+      }
+    }
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const spec of specs) {
+    const qualifiedId = (declaredCounts.get(spec.id) ?? 0) > 1 ? `${spec.endpointId}/${spec.id}` : spec.id;
+    if (seen.has(qualifiedId)) continue;
+    seen.add(qualifiedId);
+    out.push({
+      ...projectPluginModel(spec),
+      id: qualifiedId
+    });
+  }
+  return out;
+}
+function* listDecisionModels(endpoints, options = {}) {
+  const specs = yield* listCatalog(endpoints, options);
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const spec of specs) {
+    if (!spec.available || seen.has(spec.id)) continue;
+    seen.add(spec.id);
+    out.push(projectDecisionModel(spec));
+  }
+  return out;
+}
+function isDecisionOnlyModel(endpoint, modelId) {
+  if (resolveEndpointKind(endpoint) === "decision_only") return true;
+  if (!modelId) return false;
+  const declared = findDeclaredModel(endpoint, modelId);
+  return declared?.capabilities?.decisionOnly === true;
+}
+function assertModelChatCapable(endpoint, modelId) {
+  if (isDecisionOnlyModel(endpoint, modelId)) {
+    throw new Error(`decision_only model (${endpoint.id}/${modelId}) cannot be used in chat or tool sessions`);
+  }
+}
+function cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints) {
+  const now = host.unixNowMs();
+  const buckets = allEndpoints ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) : [...discoveryCache.values()];
+  for (const bucket of buckets) {
+    const cached = bucket.byEndpoint.get(endpoint.id);
+    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
+    const found = cached.models.find((m) => m.id === modelId);
+    if (found) return found.contextWindow;
+  }
+  return void 0;
+}
+function cachedDiscoveredMaxOutputTokens(endpoint, modelId, allEndpoints) {
+  const now = host.unixNowMs();
+  const buckets = allEndpoints ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) : [...discoveryCache.values()];
+  for (const bucket of buckets) {
+    const cached = bucket.byEndpoint.get(endpoint.id);
+    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
+    const found = cached.models.find((m) => m.id === modelId);
+    if (found && found.maxOutputTokens !== void 0) return found.maxOutputTokens;
+  }
+  return void 0;
+}
+function resolveModelMaxOutputTokens(endpoint, modelId, allEndpoints) {
+  const declared = findDeclaredModel(endpoint, modelId);
+  if (declared && declared.maxOutputTokens !== void 0) {
+    return declared.maxOutputTokens;
+  }
+  const cached = cachedDiscoveredMaxOutputTokens(endpoint, modelId, allEndpoints);
+  return cached ?? null;
+}
+function cachedDiscoveredVision(endpoint, modelId, allEndpoints) {
+  const now = host.unixNowMs();
+  const buckets = allEndpoints ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) : [...discoveryCache.values()];
+  for (const bucket of buckets) {
+    const cached = bucket.byEndpoint.get(endpoint.id);
+    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
+    const found = cached.models.find((m) => m.id === modelId);
+    if (found && typeof found.capabilities?.vision === "boolean") return found.capabilities.vision;
+  }
+  return void 0;
+}
+function* resolveModelVision(endpoint, modelId, allEndpoints) {
+  if (resolveEndpointKind(endpoint) === "decision_only") return false;
+  const declared = findDeclaredModel(endpoint, modelId);
+  if (declared?.vision !== void 0) return declared.vision;
+  if (declared?.capabilities?.vision !== void 0) return declared.capabilities.vision;
+  const cachedModelVision = cachedDiscoveredVision(endpoint, modelId, allEndpoints);
+  if (cachedModelVision !== void 0) return cachedModelVision;
+  const cacheKey = `${endpoint.id}|${endpoint.baseUrl}`;
+  const now = host.unixNowMs();
+  const cachedProps = propsVisionCache.get(cacheKey);
+  if (cachedProps && now - cachedProps.discoveredAtMs >= 0 && now - cachedProps.discoveredAtMs < CACHE_TTL_MS) {
+    return cachedProps.vision;
+  }
+  try {
+    const adapter = resolveProviderAdapter(endpoint);
+    const key = yield* adapter.endpointKey(endpoint);
+    const url = propsUrlForEndpoint(endpoint.baseUrl);
+    const headers = {
+      accept: "application/json",
+      ...key ? { authorization: `Bearer ${key}` } : {}
+    };
+    const discovered = yield* ioThen(
+      host.io.fetch({ url, method: "GET", headers, timeoutMs: 3e3 }),
+      (result) => {
+        if (result.error || !result.status || result.status < 200 || result.status >= 300) return null;
+        return parseEndpointPropsVision(result.body);
+      }
+    );
+    if (discovered !== null) {
+      if (propsVisionCache.size >= CACHE_MAX_ENTRIES) {
+        const oldest = propsVisionCache.keys().next().value;
+        if (oldest !== void 0) propsVisionCache.delete(oldest);
+      }
+      propsVisionCache.set(cacheKey, { discoveredAtMs: now, vision: discovered });
+      return discovered;
+    }
+  } catch {
+  }
+  return false;
+}
+function* resolveCatalogContextWindow(endpoint, modelId, allEndpoints) {
+  const declared = findDeclaredModel(endpoint, modelId);
+  if (declared && declared.contextWindow !== void 0) {
+    return declared.contextWindow;
+  }
+  const cached = cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints);
+  if (cached !== void 0) return cached;
+  if (endpoint.discoverModels === false) return null;
+  const endpoints = allEndpoints && allEndpoints.length ? allEndpoints : [endpoint];
+  const specs = yield* listCatalog(endpoints, { endpointId: endpoint.id, timeoutMs: 3e3 });
+  const spec = specs.find((item) => item.id === modelId);
+  return spec?.contextWindow ?? null;
+}
+
+// rotterdom/src/config.ts
+function settings() {
+  const value = JSON.parse(host.settingsJson() || "{}");
+  if (!Array.isArray(value.endpoints)) throw new Error("configure endpoints first");
+  const defaultEndpoint = value.endpoints[0];
+  const firstModel = defaultEndpoint?.models?.[0];
+  const defaultModelId = value.model || (typeof firstModel === "string" ? firstModel : firstModel?.id || "");
+  if (value.profiles === void 0) {
+    value.profiles = predefinedProfiles(defaultEndpoint?.id || "", defaultModelId, value.root || "");
+    value.defaultProfile || (value.defaultProfile = "coding");
+  } else if (Array.isArray(value.profiles)) {
+    value.profiles = value.profiles.map((item) => ({
+      ...item,
+      source: item?.source ?? "user",
+      revision: item?.revision ?? 1
+    }));
+  }
+  if (!Array.isArray(value.profiles)) throw new Error("invalid profiles");
+  for (const group of [value.endpoints, value.profiles]) {
+    const ids = /* @__PURE__ */ new Set();
+    for (const item of group) {
+      if (!item || typeof item.id !== "string" || !/^[a-z0-9_-]+$/.test(item.id) || ids.has(item.id)) {
+        throw new Error("invalid or duplicate config id");
+      }
+      ids.add(item.id);
+    }
+  }
+  for (const endpoint of value.endpoints) {
+    if (typeof endpoint.baseUrl !== "string" || !Array.isArray(endpoint.models)) {
+      throw new Error("unknown or invalid endpoint");
+    }
+    if (endpoint.promptCacheKey !== void 0 && typeof endpoint.promptCacheKey !== "boolean") {
+      throw new Error("invalid endpoint promptCacheKey");
+    }
+    resolveProviderAdapter(endpoint);
+    for (const entry of endpoint.models) normalizeModelDeclaration(entry, endpoint);
+  }
+  if (value.statusLine !== void 0 && typeof value.statusLine !== "boolean") throw new Error("invalid statusLine");
+  for (const item of value.profiles) {
+    if (item.statusLine !== void 0 && typeof item.statusLine !== "boolean") throw new Error("invalid profile statusLine");
+  }
+  return value;
+}
+function applyRevisionToProfile(profile, stored) {
+  if (!stored || profile.source !== "user") return profile;
+  const p = stored.patch;
+  return {
+    ...profile,
+    revision: stored.revision,
+    ...p.displayName !== void 0 ? { name: p.displayName } : {},
+    ...p.summary !== void 0 ? { summary: p.summary } : {},
+    ...p.basePrompt !== void 0 ? { basePrompt: p.basePrompt } : {},
+    ...p.systemPrompt !== void 0 ? { systemPrompt: p.systemPrompt } : {},
+    ...p.customPrompt !== void 0 ? { customPrompt: p.customPrompt } : {},
+    ...p.promptMode !== void 0 ? { promptMode: p.promptMode } : {},
+    ...p.readOnly !== void 0 ? { readOnly: p.readOnly } : {},
+    ...p.toolPolicy !== void 0 ? { toolPolicy: p.toolPolicy } : {},
+    ...p.allow !== void 0 ? { allow: [...p.allow] } : {},
+    ...p.deny !== void 0 ? { deny: [...p.deny] } : {},
+    ...p.model !== void 0 ? { model: p.model } : {},
+    ...p.context !== void 0 ? { context: { ...p.context } } : {},
+    ...p.params !== void 0 ? { params: { ...profile.params ?? {}, ...p.params } } : {},
+    ...p.budgets !== void 0 ? { budgets: { ...profile.budgets, ...p.budgets } } : {},
+    ...p.targets !== void 0 ? { targets: { ...profile.targets ?? {}, ...p.targets } } : {}
+  };
+}
+function applyHostSpecialization(base, spec, sessionPromptMode) {
+  const validated2 = validateSpecialization(spec);
+  const baseAllowSet = new Set(base.allow);
+  const verifiedVerbs = indexPluginVerbs(validated2.pluginVerbs);
+  let nextAllow;
+  if (!validated2.tools) {
+    nextAllow = [...base.allow];
+  } else if (validated2.tools.policy === "exclusive") {
+    const seen = /* @__PURE__ */ new Set();
+    nextAllow = [];
+    for (const name of validated2.tools.allow) {
+      if (seen.has(name)) continue;
+      const ext = parseExternalToolRef(name);
+      const allowed = ext ? ext.kind === "plugin" && verifiedVerbs.has(name) : baseAllowSet.has(name);
+      if (allowed) {
+        seen.add(name);
+        nextAllow.push(name);
+      }
+    }
+  } else {
+    const seen = new Set(base.allow);
+    nextAllow = [...base.allow];
+    for (const name of validated2.tools.allow) {
+      if (seen.has(name)) continue;
+      const ext = parseExternalToolRef(name);
+      if (ext?.kind === "plugin" && verifiedVerbs.has(name)) {
+        seen.add(name);
+        nextAllow.push(name);
+      }
+    }
+  }
+  const nextDeny = validated2.tools?.deny ? [.../* @__PURE__ */ new Set([...base.deny, ...validated2.tools.deny])] : [...base.deny];
+  const nextPolicy = validated2.tools?.policy ?? base.toolPolicy ?? "default";
+  const nextPromptMode = resolvePromptMode(sessionPromptMode, validated2.promptMode, base.promptMode ?? "normal");
+  return {
+    ...base,
+    name: validated2.displayName ?? base.name,
+    summary: validated2.summary ?? base.summary,
+    source: validated2.source,
+    revision: validated2.revision ?? base.revision ?? 1,
+    specializationId: validated2.id,
+    ...validated2.basePrompt !== void 0 ? { basePrompt: validated2.basePrompt } : {},
+    promptMode: nextPromptMode,
+    toolPolicy: nextPolicy,
+    allow: nextAllow,
+    deny: nextDeny,
+    ...validated2.context !== void 0 ? { context: validated2.context } : {},
+    ...validated2.pluginVerbs !== void 0 ? { pluginVerbs: [...validated2.pluginVerbs] } : {}
+  };
+}
+function resolve(idOrOptions, model, customPrompt, hostContext, promptMode) {
+  const opts = typeof idOrOptions === "object" && idOrOptions !== null ? idOrOptions : { id: idOrOptions, model, customPrompt, hostContext, promptMode };
+  const s = settings();
+  const rawProfile = s.profiles.find((p) => p.id === (opts.id || s.defaultProfile));
+  if (!rawProfile) throw new Error("unknown profile");
+  let working = applyRevisionToProfile(rawProfile, opts.revisions?.[rawProfile.id]);
+  const validatedIdentity = opts.identity !== void 0 ? validateSessionIdentity(opts.identity) : void 0;
+  if (opts.specialization !== void 0) {
+    working = applyHostSpecialization(working, opts.specialization, opts.promptMode);
+  }
+  const effectivePromptMode = resolvePromptMode(
+    opts.promptMode,
+    opts.specialization?.promptMode,
+    working.promptMode ?? "normal"
+  );
+  const rawModel = opts.model || working.model;
+  let normalizedModel = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
+  let explicitEndpointId;
+  if (typeof normalizedModel === "string") {
+    const slash = normalizedModel.indexOf("/");
+    if (slash > 0) {
+      const candidateEndpoint = normalizedModel.slice(0, slash);
+      const restModel = normalizedModel.slice(slash + 1);
+      if (restModel && s.endpoints.some((e) => e.id === candidateEndpoint)) {
+        explicitEndpointId = candidateEndpoint;
+        normalizedModel = restModel;
+      }
+    }
+  }
+  const profile = withPromptSettings(
+    {
+      ...working,
+      ...explicitEndpointId ? { endpoint: explicitEndpointId } : {},
+      model: normalizedModel,
+      root: validatedIdentity?.cwd ?? working.root,
+      ownTab: void 0,
+      hostContext: void 0,
+      identity: validatedIdentity,
+      decisionOnly: void 0,
+      ...(working.statusLine ?? s.statusLine) === false ? { statusLine: false } : {}
+    },
+    {
+      ...opts.customPrompt === void 0 ? {} : { customPrompt: opts.customPrompt },
+      hostContext: opts.hostContext,
+      promptMode: effectivePromptMode
+    }
+  );
+  let endpoint = s.endpoints.find((e) => e.id === (explicitEndpointId ?? working.endpoint));
+  if (rawProfile.source === "bundled" && endpoint && Array.isArray(endpoint.models) && !isModelDeclaredOnEndpoint(endpoint, profile.model)) {
+    const owner = s.endpoints.find(
+      (e) => typeof e.baseUrl === "string" && Array.isArray(e.models) && e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, profile.model)
+    );
+    if (owner) {
+      endpoint = owner;
+      profile.endpoint = owner.id;
+    }
+  }
+  if (!endpoint || typeof endpoint.baseUrl !== "string" || !Array.isArray(endpoint.models)) {
+    throw new Error("unknown or invalid endpoint");
+  }
+  assertChatCapableEndpoint(endpoint, profile.model);
+  assertModelChatCapable(endpoint, profile.model);
+  if (!isModelDeclaredOnEndpoint(endpoint, profile.model)) {
+    throw new Error("model is not configured on the selected profile endpoint");
+  }
+  if (!profile.model || typeof profile.systemPrompt !== "string" || typeof profile.root !== "string" || !/^(\/|[A-Za-z]:[\\/])/.test(profile.root) || !Array.isArray(profile.allow) || !Array.isArray(profile.deny)) {
+    throw new Error("invalid profile");
+  }
+  for (const [key, ceiling] of [
+    ["tokens", 1e7],
+    ["turns", 100],
+    ["deadlineMs", 36e5]
+  ]) {
+    const budget = profile.budgets?.[key];
+    if (!Number.isInteger(budget) || budget <= 0 || budget > ceiling) throw new Error(`invalid ${key} budget`);
+  }
+  if (profile.context !== void 0) {
+    if (typeof profile.context === "string") {
+      if (profile.context.length > 16384) throw new Error("project context exceeds limit");
+    } else {
+      validateSpecializationContext(profile.context);
+    }
+  }
+  if (profile.targets) {
+    for (const values of Object.values(profile.targets)) {
+      if (!Array.isArray(values) || values.length > 128 || values.some(
+        (value) => typeof value !== "string" || !value || value.length > 256 || value.startsWith("-") || /[\x00-\x1f]/.test(value)
+      )) {
+        throw new Error("invalid target scope");
+      }
+    }
+  }
+  if (profile.params) {
+    for (const [key, value] of Object.entries(profile.params)) {
+      if (key === "enable_thinking") {
+        if (typeof value !== "boolean") throw new Error("invalid thinking parameter");
+        continue;
+      }
+      if (!["temperature", "top_p", "seed"].includes(key) || typeof value !== "number" || !Number.isFinite(value) || key === "temperature" && (value < 0 || value > 2) || key === "top_p" && (value < 0 || value > 1) || key === "seed" && !Number.isInteger(value)) {
+        throw new Error("invalid sampling parameter");
+      }
+    }
+  }
+  return { profile, endpoint };
+}
+
+// rotterdom/src/decision.ts
+var selectedModel = "";
+function resolveDecisionSelection() {
+  const s = settings();
+  const endpoints = s.endpoints;
+  const decisionCfg = s.decision ?? {};
+  if (decisionCfg.endpoint) {
+    const endpoint2 = endpoints.find((e) => e.id === decisionCfg.endpoint);
+    if (!endpoint2) throw new Error("decision endpoint unavailable");
+    const adapter2 = resolveProviderAdapter(endpoint2);
+    const deadlineMs = decisionCfg.deadlineMs ?? 3e4;
+    const tokens = decisionCfg.tokens ?? 4096;
+    if (!Number.isInteger(deadlineMs) || deadlineMs <= 0 || deadlineMs > 36e5 || !Number.isInteger(tokens) || tokens <= 0 || tokens > 1e6) {
+      throw new Error("invalid decision budget");
+    }
+    const defaultModel = endpoint2.models?.[0] ? declarationId(endpoint2.models[0]) : "";
+    return {
+      endpoints,
+      endpoint: endpoint2,
+      adapter: adapter2,
+      model: selectedModel || decisionCfg.model || defaultModel,
+      maxDeadlineMs: deadlineMs,
+      maxTokens: tokens
+    };
+  }
+  const profile = s.profiles.find((p) => p.id === (decisionCfg.profile || s.defaultProfile));
+  const endpoint = endpoints.find((e) => e.id === profile?.endpoint);
+  if (!profile || !endpoint) throw new Error("decision profile unavailable");
+  if (!Number.isInteger(profile.budgets?.deadlineMs) || profile.budgets.deadlineMs <= 0 || profile.budgets.deadlineMs > 36e5 || !Number.isInteger(profile.budgets?.tokens) || profile.budgets.tokens <= 0 || profile.budgets.tokens > 1e6) {
+    throw new Error("invalid decision budget");
+  }
+  const adapter = resolveProviderAdapter(endpoint);
+  return {
+    endpoints,
+    endpoint,
+    adapter,
+    model: selectedModel || decisionCfg.model || profile.model,
+    maxDeadlineMs: profile.budgets.deadlineMs,
+    maxTokens: profile.budgets.tokens
+  };
+}
+function* models(binaryFingerprint) {
+  try {
+    const selected = resolveDecisionSelection();
+    return yield* listDecisionModels(selected.endpoints, {
+      endpointId: selected.endpoint.id,
+      timeoutMs: Math.min(3e4, selected.maxDeadlineMs),
+      binaryFingerprint
+    });
+  } catch {
+    return [];
+  }
+}
+var decisionModel = {
+  supportsCalibratedChoiceConfidence() {
+    try {
+      return resolveDecisionSelection().adapter.supportsCalibratedChoiceConfidence;
+    } catch {
+      return false;
+    }
+  },
+  supportsQuestionBatch() {
+    try {
+      return resolveDecisionSelection().adapter.supportsQuestionBatch;
+    } catch {
+      return true;
+    }
+  },
+  primitives() {
+    return { choice: true, noul: true, score: true };
+  },
+  models,
+  modelId() {
+    try {
+      return resolveDecisionSelection().model || null;
+    } catch {
+      return null;
+    }
+  },
+  selectModel(id) {
+    if (typeof id !== "string" || !id) return false;
+    selectedModel = id;
+    return true;
+  },
+  metadata() {
+    try {
+      const selected = resolveDecisionSelection();
+      return {
+        display_name: selected.endpoint.displayName || "Rotterdom",
+        server_address: selected.endpoint.baseUrl
+      };
+    } catch {
+      return { display_name: "Rotterdom" };
+    }
+  },
+  *decide(input, remainingMs) {
+    if (remainingMs !== void 0 && (!Number.isFinite(remainingMs) || remainingMs < 1)) {
+      return { error: "timeout" };
+    }
+    let selected;
+    let key;
+    try {
+      selected = resolveDecisionSelection();
+      key = yield* selected.adapter.endpointKey(selected.endpoint);
+    } catch {
+      return { error: "unavailable" };
+    }
+    if (!selected.model) return { error: "unavailable" };
+    return yield* selected.adapter.decide({
+      endpoint: selected.endpoint,
+      model: selected.model,
+      state: input.state,
+      questions: { single: { instructions: input.instructions, question: input.question } },
+      remainingMs,
+      maxDeadlineMs: selected.maxDeadlineMs,
+      maxTokens: selected.maxTokens,
+      key
+    });
+  },
+  *decideQuestions(input, remainingMs) {
+    if (remainingMs !== void 0 && (!Number.isFinite(remainingMs) || remainingMs < 1)) {
+      return { error: "timeout" };
+    }
+    let selected;
+    let key;
+    try {
+      selected = resolveDecisionSelection();
+      key = yield* selected.adapter.endpointKey(selected.endpoint);
+    } catch {
+      return { error: "unavailable" };
+    }
+    if (!selected.model) return { error: "unavailable" };
+    return yield* selected.adapter.decideQuestions({
+      endpoint: selected.endpoint,
+      model: selected.model,
+      state: input.state,
+      questions: input.questions,
+      remainingMs,
+      maxDeadlineMs: selected.maxDeadlineMs,
+      maxTokens: selected.maxTokens,
+      key
+    });
+  }
+};
+var decision_default = decisionModel;
+
 // rotterdom/src/meter.ts
 var TOOL_RESULT_CHARS = 32768;
 var count = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
@@ -4343,6 +4672,7 @@ function estimateTurnTokens(turn) {
   let tokens = 6 + estimateTextTokens(turn.content);
   if (turn.meter) tokens += estimateTextTokens(turn.meter) + 1;
   if (turn.toolCallId) tokens += estimateTextTokens(turn.toolCallId);
+  if (turn.attachments?.length) tokens += turn.attachments.length * IMAGE_ATTACHMENT_ESTIMATED_TOKENS;
   for (const call of turn.toolCalls ?? []) {
     tokens += 8 + estimateTextTokens(call.id) + estimateTextTokens(call.name) + estimateTextTokens(call.arguments);
   }
@@ -4569,7 +4899,9 @@ function formatTurnEntryForSummary(turn, caps) {
     return `TOOL(${turn.toolCallId ?? ""}): ${content2}`;
   }
   const content = caps ? truncateMiddle(turn.content, caps.textChars) : turn.content;
-  return `${turn.role.toUpperCase()}: ${content}`;
+  const images = turn.attachments?.length ? turn.attachments.map(formatImagePlaceholder).join(" ") : "";
+  const combined = content && images ? `${content} ${images}` : content || images;
+  return `${turn.role.toUpperCase()}: ${combined}`;
 }
 function formatTurnsForSummary(priorSummary, groups) {
   const parts = [];
@@ -4802,6 +5134,35 @@ function truncateOversizedTailTools(turns, resolved, compaction, promptText, too
   truncatedCount = touched.size;
   return { turns: candidate, postFull, truncatedCount };
 }
+function planManualUnknownWindowPartition(groups, resolved) {
+  const hasPinnedInitial = resolved.pinInitialUserTurn && groups.length > 0 && groups[0].turns.length === 1 && groups[0].turns[0].role === "user";
+  const pinnedInitial = hasPinnedInitial ? groups[0] : null;
+  const rest = hasPinnedInitial ? groups.slice(1) : [...groups];
+  if (!rest.length) {
+    return { pinnedInitial, droppedGroups: [], keptTail: [] };
+  }
+  const mandatoryStart = findMandatoryTailStart(rest);
+  const keepTarget = Math.max(resolved.keepRecentTurns ?? DEFAULT_KEEP_RECENT_TURNS, rest.length - mandatoryStart);
+  let keptStart = Math.max(0, rest.length - keepTarget);
+  if (keptStart > mandatoryStart) keptStart = mandatoryStart;
+  if (keptStart === 0 && mandatoryStart > 0) {
+    keptStart = Math.max(1, Math.ceil(mandatoryStart / 2));
+  }
+  return {
+    pinnedInitial,
+    droppedGroups: rest.slice(0, keptStart),
+    keptTail: rest.slice(keptStart)
+  };
+}
+function mergeCompactInstructions(base, extra) {
+  const a = base?.trim();
+  const b = extra?.trim();
+  if (!a && !b) return void 0;
+  if (!b) return a;
+  if (!a) return b.slice(0, 4096);
+  return `${a}
+${b}`.slice(0, 4096);
+}
 function* applyDeterministicFallbackTrimming(params) {
   const { history, groups, plan, resolved, promptText, tools, densityScale, reason, onHistoryCommit } = params;
   const usableWindow = resolved.usableWindow;
@@ -4821,10 +5182,22 @@ function* applyDeterministicFallbackTrimming(params) {
     ...history.compaction?.evictedTurnCount !== void 0 ? { evictedTurnCount: history.compaction.evictedTurnCount, evictedAt: history.compaction.evictedAt } : {}
   };
   let elidedCount = 0;
+  let droppedImagesCount = 0;
   const newlyElidedPerGroup = [];
+  const pinnedInitialTurns = plan.pinnedInitial ? plan.pinnedInitial.turns.map((turn) => {
+    if (turn.attachments?.length) {
+      droppedImagesCount += turn.attachments.length;
+      return dropTurnImageParts(turn);
+    }
+    return turn;
+  }) : [];
   const elidedOlderGroups = olderBeforeMandatory.map((group) => {
     let groupElided = 0;
     const turns = group.turns.map((turn) => {
+      if (turn.attachments?.length) {
+        droppedImagesCount += turn.attachments.length;
+        return dropTurnImageParts(turn);
+      }
       const res = elideToolOutput(turn);
       if (res.elided) {
         elidedCount++;
@@ -4836,7 +5209,7 @@ function* applyDeterministicFallbackTrimming(params) {
     return { ...group, turns };
   });
   const buildCandidateTurns = (dropBefore) => [
-    ...plan.pinnedInitial ? plan.pinnedInitial.turns : [],
+    ...pinnedInitialTurns,
     ...elidedOlderGroups.slice(dropBefore).flatMap((g) => g.turns),
     ...mandatoryTail.flatMap((g) => g.turns)
   ];
@@ -4846,7 +5219,8 @@ function* applyDeterministicFallbackTrimming(params) {
   let postFull = estimateFullPromptTokens(promptText, buildWireTurns(candidateTurns, resolved, baseCompaction), tools);
   const targetTokens = resolved.compactionThresholdTokens !== null ? Math.max(1, Math.floor(resolved.compactionThresholdTokens * 0.85)) : usableWindow;
   const scale = Number.isFinite(densityScale) && densityScale > 1 ? densityScale : 1;
-  if (olderBeforeMandatory.length > 0 && (elidedCount === 0 || Math.ceil(postFull.total * scale) > targetTokens || postFull.total > usableWindow)) {
+  const exceedsTarget = () => targetTokens !== null && Math.ceil(postFull.total * scale) > targetTokens || usableWindow !== null && postFull.total > usableWindow;
+  if (olderBeforeMandatory.length > 0 && (elidedCount + droppedImagesCount === 0 || exceedsTarget())) {
     const initialDrop = Math.min(mandatoryStart, plan.droppedGroups.length);
     if (initialDrop > 0) {
       dropEnd = initialDrop;
@@ -4854,21 +5228,24 @@ function* applyDeterministicFallbackTrimming(params) {
       candidateTurns = buildCandidateTurns(dropEnd);
       postFull = estimateFullPromptTokens(promptText, buildWireTurns(candidateTurns, resolved, baseCompaction), tools);
     }
-    while (dropEnd < mandatoryStart && (Math.ceil(postFull.total * scale) > targetTokens || postFull.total > usableWindow)) {
+    while (dropEnd < mandatoryStart && exceedsTarget()) {
       droppedCount += olderBeforeMandatory[dropEnd].turns.length;
       dropEnd++;
       candidateTurns = buildCandidateTurns(dropEnd);
       postFull = estimateFullPromptTokens(promptText, buildWireTurns(candidateTurns, resolved, baseCompaction), tools);
     }
   }
-  const tailTrim = truncateOversizedTailTools(candidateTurns, resolved, baseCompaction, promptText, tools, usableWindow);
-  candidateTurns = tailTrim.turns;
-  postFull = tailTrim.postFull;
-  const truncatedTailTools = tailTrim.truncatedCount;
-  if (postFull.total > usableWindow) {
-    throw new ContextWindowError(
-      `context window exceeded after fallback trimming (~${postFull.total} > ${usableWindow})`
-    );
+  let truncatedTailTools = 0;
+  if (usableWindow !== null) {
+    const tailTrim = truncateOversizedTailTools(candidateTurns, resolved, baseCompaction, promptText, tools, usableWindow);
+    candidateTurns = tailTrim.turns;
+    postFull = tailTrim.postFull;
+    truncatedTailTools = tailTrim.truncatedCount;
+    if (postFull.total > usableWindow) {
+      throw new ContextWindowError(
+        `context window exceeded after fallback trimming (~${postFull.total} > ${usableWindow})`
+      );
+    }
   }
   const nextCompaction = {
     ...baseCompaction,
@@ -4920,7 +5297,429 @@ function* applyDeterministicFallbackTrimming(params) {
     history: nextHistory,
     wireTurns: nextWireTurns,
     estimatedPromptTokens: finalFull.total,
-    systemPromptTokens: finalFull.systemPromptTokens
+    systemPromptTokens: finalFull.systemPromptTokens,
+    droppedCount,
+    elidedCount: keptElidedCount
+  };
+}
+function* runCompactModeStep(params) {
+  const {
+    endpoint,
+    key,
+    deadline,
+    round,
+    completedUsageLimit,
+    unlimitedBudgets,
+    resolved,
+    groups,
+    baseOverheadTokens,
+    promptText,
+    tools,
+    manual,
+    extraInstructions,
+    onHistoryCommit,
+    onTokensSpent
+  } = params;
+  let history = params.history;
+  let wireTurns = params.wireTurns;
+  let estimate = params.estimate;
+  let tokensUsed = params.tokensUsed;
+  const plan = resolved.usableWindow !== null ? planCompactionPartition(groups, resolved, baseOverheadTokens, estimate.densityScale) : planManualUnknownWindowPartition(groups, resolved);
+  if (plan.droppedGroups.length > 0) {
+    const remainingTokens = unlimitedBudgets ? resolved.reserveOutputTokens : history.profile.budgets.tokens - tokensUsed;
+    if (!unlimitedBudgets && remainingTokens <= 0) {
+      throw new CompactionError("token budget exhausted before compaction");
+    }
+    const remainingMs = unlimitedBudgets ? history.profile.budgets.deadlineMs : deadline - host.unixNowMs();
+    if (!unlimitedBudgets && remainingMs <= 0) {
+      throw new CompactionError("deadline budget exhausted before compaction");
+    }
+    let summarized = null;
+    let compactionFailureReason = null;
+    try {
+      summarized = yield* runSummarizationRequest(
+        endpoint,
+        history.profile,
+        key,
+        history.compaction?.summary,
+        plan.droppedGroups,
+        Math.min(remainingTokens, resolved.reserveOutputTokens),
+        remainingMs,
+        resolved.contextWindow,
+        mergeCompactInstructions(resolved.compactInstructions, extraInstructions)
+      );
+    } catch (error) {
+      if (error instanceof CompactionError) {
+        compactionFailureReason = error.message;
+      } else {
+        throw error;
+      }
+    }
+    if (compactionFailureReason !== null || summarized === null) {
+      const trimmed = yield* applyDeterministicFallbackTrimming({
+        history,
+        groups,
+        plan,
+        resolved,
+        promptText,
+        tools,
+        densityScale: estimate.densityScale,
+        reason: compactionFailureReason ?? "compaction failed",
+        onHistoryCommit
+      });
+      return {
+        history: trimmed.history,
+        wireTurns: trimmed.wireTurns,
+        estimate: {
+          estimatedPromptTokens: trimmed.estimatedPromptTokens,
+          systemPromptTokens: trimmed.systemPromptTokens,
+          deltaTokens: 0,
+          densityScale: 1
+        },
+        tokensUsed,
+        compacted: true,
+        fallbackTrimmed: true,
+        compactedTurnCount: 0,
+        droppedTurnCount: trimmed.droppedCount
+      };
+    }
+    tokensUsed += summarized.tokens;
+    onTokensSpent?.(summarized.tokens);
+    const updatedUsage = [...history.usage ?? []];
+    if (summarized.usage) {
+      updatedUsage.push({
+        response_id: `${history.run}:${round}:compact`,
+        timestamp: Math.floor(host.unixNowMs() / 1e3),
+        model: history.profile.model,
+        tokens: summarized.usage
+      });
+    }
+    const boundedUsage = updatedUsage.slice(-completedUsageLimit);
+    if (!unlimitedBudgets && tokensUsed > history.profile.budgets.tokens) {
+      if (summarized.usage) {
+        const withUsage = { ...history, usage: boundedUsage };
+        yield* save(withUsage);
+        onHistoryCommit?.(withUsage, []);
+      }
+      throw new CompactionError("token budget exhausted during compaction");
+    }
+    const compactedCount = plan.droppedGroups.reduce((acc, g) => acc + g.turns.length, 0);
+    const restAll = plan.pinnedInitial ? groups.slice(1) : [...groups];
+    const mandatoryStartInRest = findMandatoryTailStart(restAll);
+    const mandatoryCount = restAll.length - mandatoryStartInRest;
+    const keptOlderCount = Math.max(0, plan.keptTail.length - mandatoryCount);
+    let nextTurns = [
+      ...plan.pinnedInitial ? plan.pinnedInitial.turns.map(dropTurnImageParts) : [],
+      ...plan.keptTail.slice(0, keptOlderCount).flatMap((g) => g.turns.map(dropTurnImageParts)),
+      ...plan.keptTail.slice(keptOlderCount).flatMap((g) => g.turns)
+    ];
+    const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
+    const now = host.unixNowMs();
+    const nextCompaction = {
+      mode: "compact",
+      epoch: nextEpoch,
+      summary: summarized.summary,
+      compactedTurnCount: (history.compaction?.compactedTurnCount ?? 0) + compactedCount,
+      compactedAt: now,
+      ...history.compaction?.evictedTurnCount !== void 0 ? { evictedTurnCount: history.compaction.evictedTurnCount, evictedAt: history.compaction.evictedAt } : {}
+    };
+    let nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
+    let postFull = estimateFullPromptTokens(promptText, nextWireTurns, tools);
+    let shortenedTailTools = 0;
+    if (resolved.usableWindow !== null && postFull.total > resolved.usableWindow) {
+      const tailTrim = truncateOversizedTailTools(
+        nextTurns,
+        resolved,
+        nextCompaction,
+        promptText,
+        tools,
+        resolved.usableWindow
+      );
+      if (tailTrim.truncatedCount > 0 && tailTrim.postFull.total <= resolved.usableWindow) {
+        nextTurns = tailTrim.turns;
+        nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
+        postFull = estimateFullPromptTokens(promptText, nextWireTurns, tools);
+        shortenedTailTools = tailTrim.truncatedCount;
+      }
+    }
+    if (resolved.usableWindow !== null && postFull.total > resolved.usableWindow) {
+      if (summarized.usage) {
+        const withUsage = { ...history, usage: boundedUsage };
+        yield* save(withUsage);
+        onHistoryCommit?.(withUsage, []);
+      }
+      throw new ContextWindowError(
+        `context window exceeded after compaction (~${postFull.total} > ${resolved.usableWindow})`
+      );
+    }
+    const nextHistory = {
+      ...history,
+      turns: nextTurns,
+      compaction: nextCompaction,
+      occupancy: {
+        usedTokens: postFull.total,
+        windowTokens: resolved.contextWindow,
+        compactionThresholdTokens: resolved.compactionThresholdTokens,
+        mode: "compact",
+        updatedAt: now,
+        atTurnCount: nextTurns.length,
+        compactionEpoch: nextEpoch,
+        measured: false,
+        systemPromptTokens: postFull.systemPromptTokens
+      },
+      ...boundedUsage.length ? { usage: boundedUsage } : {},
+      events: [...history.events ?? []]
+    };
+    const dividerEvent = allocateEvent(nextHistory, {
+      content: `Context compacted (${compactedCount} turns summarized)`,
+      systemSubtype: "contextCompaction",
+      timelineMarker: { kind: "context_compaction" }
+    });
+    const summaryEvent = allocateEvent(nextHistory, {
+      content: summarized.summary,
+      systemSubtype: "compact_summary"
+    });
+    const committedEvents = [dividerEvent, summaryEvent];
+    if (shortenedTailTools > 0) {
+      committedEvents.push(
+        allocateEvent(nextHistory, {
+          content: `Shortened ${shortenedTailTools} oversized recent tool ${shortenedTailTools === 1 ? "output" : "outputs"} after compaction to fit within the context window.`,
+          systemSubtype: "warning"
+        })
+      );
+    }
+    yield* save(nextHistory);
+    onHistoryCommit?.(nextHistory, committedEvents);
+    return {
+      history: nextHistory,
+      wireTurns: nextWireTurns,
+      estimate: {
+        estimatedPromptTokens: postFull.total,
+        systemPromptTokens: postFull.systemPromptTokens,
+        deltaTokens: 0,
+        densityScale: 1
+      },
+      tokensUsed,
+      compacted: true,
+      fallbackTrimmed: false,
+      compactedTurnCount: compactedCount,
+      droppedTurnCount: 0
+    };
+  }
+  if (resolved.usableWindow !== null && estimate.estimatedPromptTokens > resolved.usableWindow) {
+    const full = estimateFullPromptTokens(promptText, wireTurns, tools);
+    if (full.total > resolved.usableWindow) {
+      const tailTrim = truncateOversizedTailTools(
+        history.turns,
+        resolved,
+        history.compaction,
+        promptText,
+        tools,
+        resolved.usableWindow
+      );
+      if (tailTrim.truncatedCount > 0 && tailTrim.postFull.total <= resolved.usableWindow) {
+        const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
+        const now = host.unixNowMs();
+        const nextCompaction = {
+          mode: "compact",
+          epoch: nextEpoch,
+          ...history.compaction?.summary !== void 0 ? { summary: history.compaction.summary } : {},
+          compactedTurnCount: history.compaction?.compactedTurnCount ?? 0,
+          ...history.compaction?.compactedAt !== void 0 ? { compactedAt: history.compaction.compactedAt } : {},
+          ...history.compaction?.evictedTurnCount !== void 0 ? { evictedTurnCount: history.compaction.evictedTurnCount, evictedAt: history.compaction.evictedAt } : {}
+        };
+        const nextWireTurns = buildWireTurns(tailTrim.turns, resolved, nextCompaction);
+        const nextFull = estimateFullPromptTokens(promptText, nextWireTurns, tools);
+        const nextHistory = {
+          ...history,
+          turns: tailTrim.turns,
+          compaction: nextCompaction,
+          occupancy: {
+            usedTokens: nextFull.total,
+            windowTokens: resolved.contextWindow,
+            compactionThresholdTokens: resolved.compactionThresholdTokens,
+            mode: "compact",
+            updatedAt: now,
+            atTurnCount: tailTrim.turns.length,
+            compactionEpoch: nextEpoch,
+            measured: false,
+            systemPromptTokens: nextFull.systemPromptTokens
+          },
+          events: [...history.events ?? []]
+        };
+        const warningEvent = allocateEvent(nextHistory, {
+          content: `Recent tool outputs exceeded the context window; shortened ${tailTrim.truncatedCount} oversized tool ${tailTrim.truncatedCount === 1 ? "output" : "outputs"} to stay within the window and continue.`,
+          systemSubtype: "warning"
+        });
+        yield* save(nextHistory);
+        onHistoryCommit?.(nextHistory, [warningEvent]);
+        return {
+          history: nextHistory,
+          wireTurns: nextWireTurns,
+          estimate: {
+            estimatedPromptTokens: nextFull.total,
+            systemPromptTokens: nextFull.systemPromptTokens,
+            deltaTokens: 0,
+            densityScale: 1
+          },
+          tokensUsed,
+          compacted: true,
+          fallbackTrimmed: true,
+          compactedTurnCount: 0,
+          droppedTurnCount: 0
+        };
+      }
+      throw new ContextWindowError(
+        `context window exceeded with no older completed turns to compact (~${full.total} > ${resolved.usableWindow})`
+      );
+    }
+    estimate = {
+      estimatedPromptTokens: full.total,
+      systemPromptTokens: full.systemPromptTokens,
+      deltaTokens: 0,
+      densityScale: 1
+    };
+  }
+  return {
+    history,
+    wireTurns,
+    estimate,
+    tokensUsed,
+    compacted: false,
+    fallbackTrimmed: false,
+    compactedTurnCount: 0,
+    droppedTurnCount: 0,
+    ...manual ? { reason: "nothing older to compact" } : {}
+  };
+}
+function* compactContextNow(input) {
+  const { endpoint, key, deadline, round, completedUsageLimit, unlimitedBudgets, instructions } = input;
+  const history = input.history;
+  const resolved = resolveContextSettings(history.profile, endpoint, input.contextWindow);
+  assertContextConfiguration(resolved);
+  const rootWritable = yield* ioValue({ op: "projectWriteAllowed", root: history.profile.root });
+  const offeredNames = offeredTools(history.profile, rootWritable);
+  const tools = openAiTools(offeredNames, history.profile);
+  const prompt = composedPrompt(history.profile, offeredNames);
+  const baseOverheadTokens = 8 + estimateTextTokens(prompt.text) + estimateToolsTokens(tools) + (resolved.pinnedState ? estimateTurnTokens({ role: "user", content: `[Pinned session state]
+${resolved.pinnedState}` }) : 0);
+  const wireTurns = buildWireTurns(history.turns, resolved, history.compaction);
+  const estimate = estimateRequestPromptTokens(prompt.text, wireTurns, tools, history);
+  const groups = groupAtomicTurns(history.turns);
+  if (groups.some((g) => g.hasUnresolvedToolCalls)) {
+    throw new CompactionError("cannot compact while tool calls are unresolved");
+  }
+  if (!history.turns.length) {
+    return {
+      compacted: false,
+      fallbackTrimmed: false,
+      usedTokens: estimate.estimatedPromptTokens,
+      windowTokens: resolved.contextWindow,
+      compactedTurnCount: 0,
+      droppedTurnCount: 0,
+      reason: "nothing older to compact"
+    };
+  }
+  if (resolved.mode === "limited") {
+    const plan = planLimitedWindow(groups, resolved, baseOverheadTokens);
+    const hasPinnedInitial = plan.pinnedInitial !== null;
+    const rest = hasPinnedInitial ? groups.slice(1) : [...groups];
+    const mandatoryStart = findMandatoryTailStart(rest);
+    const droppedGroups = plan.droppedGroups.length > 0 ? plan.droppedGroups : mandatoryStart > 0 ? rest.slice(0, Math.max(1, Math.ceil(mandatoryStart / 2))) : [];
+    if (!droppedGroups.length) {
+      return {
+        compacted: false,
+        fallbackTrimmed: false,
+        usedTokens: estimate.estimatedPromptTokens,
+        windowTokens: resolved.contextWindow,
+        compactedTurnCount: 0,
+        droppedTurnCount: 0,
+        reason: "nothing older to compact"
+      };
+    }
+    const keptTail = rest.slice(droppedGroups.length);
+    const evictedCount = droppedGroups.reduce((acc, g) => acc + g.turns.length, 0);
+    const nextTurns = [
+      ...plan.pinnedInitial ? plan.pinnedInitial.turns.map(dropTurnImageParts) : [],
+      ...keptTail.flatMap((g) => g.turns)
+    ];
+    const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
+    const now = host.unixNowMs();
+    const nextCompaction = {
+      mode: "limited",
+      epoch: nextEpoch,
+      compactedTurnCount: history.compaction?.compactedTurnCount ?? 0,
+      evictedTurnCount: (history.compaction?.evictedTurnCount ?? 0) + evictedCount,
+      evictedAt: now
+    };
+    const nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
+    const postFull = estimateFullPromptTokens(prompt.text, nextWireTurns, tools);
+    if (resolved.usableWindow !== null && postFull.total > resolved.usableWindow) {
+      throw new ContextWindowError(
+        `context window exceeded after eviction (~${postFull.total} > ${resolved.usableWindow})`
+      );
+    }
+    const nextHistory = {
+      ...history,
+      turns: nextTurns,
+      compaction: nextCompaction,
+      occupancy: {
+        usedTokens: postFull.total,
+        windowTokens: resolved.contextWindow,
+        compactionThresholdTokens: null,
+        mode: "limited",
+        updatedAt: now,
+        atTurnCount: nextTurns.length,
+        compactionEpoch: nextEpoch,
+        measured: false,
+        systemPromptTokens: postFull.systemPromptTokens
+      },
+      events: [...history.events ?? []]
+    };
+    const event = allocateEvent(nextHistory, {
+      content: `Context trimmed (${evictedCount} older turns evicted without summarization)`,
+      systemSubtype: "context_epoch_boundary"
+    });
+    yield* save(nextHistory);
+    input.onHistoryCommit?.(nextHistory, [event]);
+    return {
+      compacted: true,
+      fallbackTrimmed: true,
+      usedTokens: postFull.total,
+      windowTokens: resolved.contextWindow,
+      compactedTurnCount: 0,
+      droppedTurnCount: evictedCount
+    };
+  }
+  const out = yield* runCompactModeStep({
+    history,
+    endpoint,
+    key,
+    deadline,
+    tokensUsed: input.tokensUsed,
+    round,
+    completedUsageLimit,
+    unlimitedBudgets,
+    resolved,
+    groups,
+    baseOverheadTokens,
+    promptText: prompt.text,
+    tools,
+    wireTurns,
+    estimate,
+    manual: true,
+    extraInstructions: instructions,
+    onHistoryCommit: input.onHistoryCommit,
+    onTokensSpent: input.onTokensSpent
+  });
+  return {
+    compacted: out.compacted,
+    fallbackTrimmed: out.fallbackTrimmed,
+    usedTokens: out.estimate.estimatedPromptTokens,
+    windowTokens: resolved.contextWindow,
+    compactedTurnCount: out.compactedTurnCount,
+    droppedTurnCount: out.droppedTurnCount,
+    ...out.reason ? { reason: out.reason } : {}
   };
 }
 function* prepareContextForRequest(input) {
@@ -4944,7 +5743,7 @@ ${resolved.pinnedState}` }) : 0);
     if (plan.droppedGroups.length > 0) {
       const evictedCount = plan.droppedGroups.reduce((acc, g) => acc + g.turns.length, 0);
       const nextTurns = [
-        ...plan.pinnedInitial ? plan.pinnedInitial.turns : [],
+        ...plan.pinnedInitial ? plan.pinnedInitial.turns.map(dropTurnImageParts) : [],
         ...plan.keptTail.flatMap((g) => g.turns)
       ];
       const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
@@ -5008,239 +5807,32 @@ ${resolved.pinnedState}` }) : 0);
         densityScale: 1
       };
     }
-  } else if (resolved.contextWindow !== null && resolved.compactionThresholdTokens !== null && !groups.some((g) => g.hasUnresolvedToolCalls) && (estimate.estimatedPromptTokens >= resolved.compactionThresholdTokens || estimate.estimatedPromptTokens + resolved.reserveOutputTokens > resolved.contextWindow)) {
-    const plan = planCompactionPartition(groups, resolved, baseOverheadTokens, estimate.densityScale);
-    if (plan.droppedGroups.length > 0) {
-      const remainingTokens = input.unlimitedBudgets ? resolved.reserveOutputTokens : history.profile.budgets.tokens - tokensUsed;
-      if (!input.unlimitedBudgets && remainingTokens <= 0) {
-        throw new CompactionError("token budget exhausted before compaction");
-      }
-      const remainingMs = input.unlimitedBudgets ? history.profile.budgets.deadlineMs : deadline - host.unixNowMs();
-      if (!input.unlimitedBudgets && remainingMs <= 0) {
-        throw new CompactionError("deadline budget exhausted before compaction");
-      }
-      let summarized = null;
-      let compactionFailureReason = null;
-      try {
-        summarized = yield* runSummarizationRequest(
-          endpoint,
-          history.profile,
-          key,
-          history.compaction?.summary,
-          plan.droppedGroups,
-          Math.min(remainingTokens, resolved.reserveOutputTokens),
-          remainingMs,
-          resolved.contextWindow,
-          resolved.compactInstructions
-        );
-      } catch (error) {
-        if (error instanceof CompactionError) {
-          compactionFailureReason = error.message;
-        } else {
-          throw error;
-        }
-      }
-      if (compactionFailureReason !== null || summarized === null) {
-        const trimmed = yield* applyDeterministicFallbackTrimming({
-          history,
-          groups,
-          plan,
-          resolved,
-          promptText: prompt.text,
-          tools,
-          densityScale: estimate.densityScale,
-          reason: compactionFailureReason ?? "compaction failed",
-          onHistoryCommit: input.onHistoryCommit
-        });
-        history = trimmed.history;
-        wireTurns = trimmed.wireTurns;
-        estimate = {
-          estimatedPromptTokens: trimmed.estimatedPromptTokens,
-          systemPromptTokens: trimmed.systemPromptTokens,
-          deltaTokens: 0,
-          densityScale: 1
-        };
-      } else {
-        tokensUsed += summarized.tokens;
-        input.onTokensSpent?.(summarized.tokens);
-        const updatedUsage = [...history.usage ?? []];
-        if (summarized.usage) {
-          updatedUsage.push({
-            response_id: `${history.run}:${round}:compact`,
-            timestamp: Math.floor(host.unixNowMs() / 1e3),
-            model: history.profile.model,
-            tokens: summarized.usage
-          });
-        }
-        const boundedUsage = updatedUsage.slice(-completedUsageLimit);
-        if (!input.unlimitedBudgets && tokensUsed > history.profile.budgets.tokens) {
-          if (summarized.usage) {
-            const withUsage = { ...history, usage: boundedUsage };
-            yield* save(withUsage);
-            input.onHistoryCommit?.(withUsage, []);
-          }
-          throw new CompactionError("token budget exhausted during compaction");
-        }
-        const compactedCount = plan.droppedGroups.reduce((acc, g) => acc + g.turns.length, 0);
-        let nextTurns = [
-          ...plan.pinnedInitial ? plan.pinnedInitial.turns : [],
-          ...plan.keptTail.flatMap((g) => g.turns)
-        ];
-        const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
-        const now = host.unixNowMs();
-        const nextCompaction = {
-          mode: "compact",
-          epoch: nextEpoch,
-          summary: summarized.summary,
-          compactedTurnCount: (history.compaction?.compactedTurnCount ?? 0) + compactedCount,
-          compactedAt: now,
-          ...history.compaction?.evictedTurnCount !== void 0 ? { evictedTurnCount: history.compaction.evictedTurnCount, evictedAt: history.compaction.evictedAt } : {}
-        };
-        let nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
-        let postFull = estimateFullPromptTokens(prompt.text, nextWireTurns, tools);
-        let shortenedTailTools = 0;
-        if (postFull.total > resolved.usableWindow) {
-          const tailTrim = truncateOversizedTailTools(
-            nextTurns,
-            resolved,
-            nextCompaction,
-            prompt.text,
-            tools,
-            resolved.usableWindow
-          );
-          if (tailTrim.truncatedCount > 0 && tailTrim.postFull.total <= resolved.usableWindow) {
-            nextTurns = tailTrim.turns;
-            nextWireTurns = buildWireTurns(nextTurns, resolved, nextCompaction);
-            postFull = estimateFullPromptTokens(prompt.text, nextWireTurns, tools);
-            shortenedTailTools = tailTrim.truncatedCount;
-          }
-        }
-        if (postFull.total > resolved.usableWindow) {
-          if (summarized.usage) {
-            const withUsage = { ...history, usage: boundedUsage };
-            yield* save(withUsage);
-            input.onHistoryCommit?.(withUsage, []);
-          }
-          throw new ContextWindowError(
-            `context window exceeded after compaction (~${postFull.total} > ${resolved.usableWindow})`
-          );
-        }
-        const nextHistory = {
-          ...history,
-          turns: nextTurns,
-          compaction: nextCompaction,
-          occupancy: {
-            usedTokens: postFull.total,
-            windowTokens: resolved.contextWindow,
-            compactionThresholdTokens: resolved.compactionThresholdTokens,
-            mode: "compact",
-            updatedAt: now,
-            atTurnCount: nextTurns.length,
-            compactionEpoch: nextEpoch,
-            measured: false,
-            systemPromptTokens: postFull.systemPromptTokens
-          },
-          ...boundedUsage.length ? { usage: boundedUsage } : {},
-          events: [...history.events ?? []]
-        };
-        const dividerEvent = allocateEvent(nextHistory, {
-          content: `Context compacted (${compactedCount} turns summarized)`,
-          systemSubtype: "contextCompaction",
-          timelineMarker: { kind: "context_compaction" }
-        });
-        const summaryEvent = allocateEvent(nextHistory, {
-          content: summarized.summary,
-          systemSubtype: "compact_summary"
-        });
-        const committedEvents = [dividerEvent, summaryEvent];
-        if (shortenedTailTools > 0) {
-          committedEvents.push(
-            allocateEvent(nextHistory, {
-              content: `Shortened ${shortenedTailTools} oversized recent tool ${shortenedTailTools === 1 ? "output" : "outputs"} after compaction to fit within the context window.`,
-              systemSubtype: "warning"
-            })
-          );
-        }
-        yield* save(nextHistory);
-        history = nextHistory;
-        input.onHistoryCommit?.(nextHistory, committedEvents);
-        wireTurns = nextWireTurns;
-        estimate = {
-          estimatedPromptTokens: postFull.total,
-          systemPromptTokens: postFull.systemPromptTokens,
-          deltaTokens: 0,
-          densityScale: 1
-        };
-      }
-    } else if (estimate.estimatedPromptTokens > resolved.usableWindow) {
-      const full = estimateFullPromptTokens(prompt.text, wireTurns, tools);
-      if (full.total > resolved.usableWindow) {
-        const tailTrim = truncateOversizedTailTools(
-          history.turns,
-          resolved,
-          history.compaction,
-          prompt.text,
-          tools,
-          resolved.usableWindow
-        );
-        if (tailTrim.truncatedCount > 0 && tailTrim.postFull.total <= resolved.usableWindow) {
-          const nextEpoch = (history.compaction?.epoch ?? 0) + 1;
-          const now = host.unixNowMs();
-          const nextCompaction = {
-            mode: "compact",
-            epoch: nextEpoch,
-            ...history.compaction?.summary !== void 0 ? { summary: history.compaction.summary } : {},
-            compactedTurnCount: history.compaction?.compactedTurnCount ?? 0,
-            ...history.compaction?.compactedAt !== void 0 ? { compactedAt: history.compaction.compactedAt } : {},
-            ...history.compaction?.evictedTurnCount !== void 0 ? { evictedTurnCount: history.compaction.evictedTurnCount, evictedAt: history.compaction.evictedAt } : {}
-          };
-          const nextWireTurns = buildWireTurns(tailTrim.turns, resolved, nextCompaction);
-          const nextFull = estimateFullPromptTokens(prompt.text, nextWireTurns, tools);
-          const nextHistory = {
-            ...history,
-            turns: tailTrim.turns,
-            compaction: nextCompaction,
-            occupancy: {
-              usedTokens: nextFull.total,
-              windowTokens: resolved.contextWindow,
-              compactionThresholdTokens: resolved.compactionThresholdTokens,
-              mode: "compact",
-              updatedAt: now,
-              atTurnCount: tailTrim.turns.length,
-              compactionEpoch: nextEpoch,
-              measured: false,
-              systemPromptTokens: nextFull.systemPromptTokens
-            },
-            events: [...history.events ?? []]
-          };
-          const warningEvent = allocateEvent(nextHistory, {
-            content: `Recent tool outputs exceeded the context window; shortened ${tailTrim.truncatedCount} oversized tool ${tailTrim.truncatedCount === 1 ? "output" : "outputs"} to stay within the window and continue.`,
-            systemSubtype: "warning"
-          });
-          yield* save(nextHistory);
-          history = nextHistory;
-          input.onHistoryCommit?.(nextHistory, [warningEvent]);
-          wireTurns = nextWireTurns;
-          estimate = {
-            estimatedPromptTokens: nextFull.total,
-            systemPromptTokens: nextFull.systemPromptTokens,
-            deltaTokens: 0,
-            densityScale: 1
-          };
-        } else {
-          throw new ContextWindowError(
-            `context window exceeded with no older completed turns to compact (~${full.total} > ${resolved.usableWindow})`
-          );
-        }
-      } else {
-        estimate = {
-          estimatedPromptTokens: full.total,
-          systemPromptTokens: full.systemPromptTokens,
-          deltaTokens: 0,
-          densityScale: 1
-        };
-      }
-    }
+  } else if (!groups.some((g) => g.hasUnresolvedToolCalls) && (Boolean(input.forceCompact) || resolved.contextWindow !== null && resolved.compactionThresholdTokens !== null && (estimate.estimatedPromptTokens >= resolved.compactionThresholdTokens || estimate.estimatedPromptTokens + resolved.reserveOutputTokens > resolved.contextWindow))) {
+    const out = yield* runCompactModeStep({
+      history,
+      endpoint,
+      key,
+      deadline,
+      tokensUsed,
+      round,
+      completedUsageLimit,
+      unlimitedBudgets: input.unlimitedBudgets,
+      resolved,
+      groups,
+      baseOverheadTokens,
+      promptText: prompt.text,
+      tools,
+      wireTurns,
+      estimate,
+      manual: Boolean(input.forceCompact),
+      extraInstructions: input.forceCompact?.instructions,
+      onHistoryCommit: input.onHistoryCommit,
+      onTokensSpent: input.onTokensSpent
+    });
+    history = out.history;
+    wireTurns = out.wireTurns;
+    estimate = out.estimate;
+    tokensUsed = out.tokensUsed;
   }
   const remainingRunBudget = input.unlimitedBudgets ? Number.MAX_SAFE_INTEGER : history.profile.budgets.tokens - tokensUsed;
   if (!input.unlimitedBudgets && remainingRunBudget <= 0) {
@@ -5266,7 +5858,7 @@ ${resolved.pinnedState}` }) : 0);
 function* endpointKey(endpoint) {
   return yield* resolveEndpointKey(endpoint);
 }
-function buildPreparedRequest(endpoint, profile, key, prepared, stream = false, sessionId) {
+function buildPreparedRequest(endpoint, profile, key, prepared, stream = false, sessionId, resolveImageUrl) {
   const adapter = assertChatCapableEndpoint(endpoint, profile.model);
   assertModelChatCapable(endpoint, profile.model);
   host.log(
@@ -5285,7 +5877,8 @@ function buildPreparedRequest(endpoint, profile, key, prepared, stream = false, 
     stream,
     params: profile.params,
     key,
-    ...sessionId ? { sessionId } : {}
+    ...sessionId ? { sessionId } : {},
+    ...resolveImageUrl ? { resolveImageUrl } : {}
   });
 }
 function* request(endpoint, profile, turns, key, remainingTokens, enableTools = true, stream = false) {
@@ -5391,6 +5984,8 @@ function* prepareModelRequest(state, stream) {
   assertChatCapableEndpoint(state.endpoint, state.history.profile.model);
   assertModelChatCapable(state.endpoint, state.history.profile.model);
   attachStatusLine(state, completedRound);
+  const forceCompact = state.forceCompact;
+  state.forceCompact = void 0;
   const key = yield* endpointKey(state.endpoint);
   const prepared = yield* prepareContextForRequest({
     history: state.history,
@@ -5402,6 +5997,7 @@ function* prepareModelRequest(state, stream) {
     round: state.rounds,
     completedUsageLimit: COMPLETED_USAGE_LIMIT,
     unlimitedBudgets: state.unlimitedBudgets,
+    ...forceCompact ? { forceCompact } : {},
     onHistoryCommit: (next, events) => {
       state.history = next;
       state.onHistoryCommit?.(next, events);
@@ -5414,7 +6010,25 @@ function* prepareModelRequest(state, stream) {
   if (!state.unlimitedBudgets && state.history.profile.budgets.tokens - state.tokens <= 0) {
     throw new Error("token budget exhausted");
   }
-  const opts = buildPreparedRequest(state.endpoint, state.history.profile, key, prepared, stream, state.history.id);
+  const hasImageAttachments = prepared.wireTurns.some((t) => t.role === "user" && Boolean(t.attachments?.length));
+  let resolveImageUrl;
+  if (hasImageAttachments) {
+    const vision = yield* resolveModelVision(state.endpoint, state.history.profile.model, state.allEndpoints);
+    const cache = state.imageCache ?? (state.imageCache = /* @__PURE__ */ new Map());
+    if (vision) {
+      yield* hydrateCachedImages(prepared.wireTurns, true, cache);
+    }
+    resolveImageUrl = (ref) => resolveImageUrlForWire(ref, vision, cache);
+  }
+  const opts = buildPreparedRequest(
+    state.endpoint,
+    state.history.profile,
+    key,
+    prepared,
+    stream,
+    state.history.id,
+    resolveImageUrl
+  );
   opts.timeoutMs = Math.max(1, Math.min(opts.timeoutMs, state.deadline - host.unixNowMs()));
   const scope = toolCallScope(state.history.id, state.history.run, state.rounds);
   return { opts, scope, maxOutputTokens: prepared.maxOutputTokens };
@@ -5530,21 +6144,63 @@ function* pauseForResult(s, callId, resultId) {
   s.history = next;
   s.boundary = ready;
 }
+var ATTACHMENT_KEYS = /* @__PURE__ */ new Set(["id", "mimeType", "data", "url", "path"]);
+function validateAttachments(raw, budget) {
+  if (raw === void 0) return [];
+  if (!Array.isArray(raw) || raw.length > MAX_IMAGE_ATTACHMENTS_PER_TURN) {
+    throw new Error("invalid inbound attachments");
+  }
+  const tokens = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("invalid inbound attachment");
+    }
+    const rec = item;
+    if (Object.keys(rec).some((k) => !ATTACHMENT_KEYS.has(k))) {
+      throw new Error("invalid inbound attachment field");
+    }
+    if (typeof rec.id !== "string" || !rec.id || rec.id.length > 2048) {
+      throw new Error("invalid inbound attachment id");
+    }
+    if (typeof rec.mimeType !== "string" || !rec.mimeType || rec.mimeType.length > 128) {
+      throw new Error("invalid inbound attachment mimeType");
+    }
+    for (const opt of ["data", "url", "path"]) {
+      if (rec[opt] !== void 0 && typeof rec[opt] !== "string") {
+        throw new Error(`invalid inbound attachment ${opt}`);
+      }
+    }
+    let dataHash = "";
+    if (typeof rec.data === "string" && rec.data.length > 0) {
+      budget.attachmentBytes += rec.data.length;
+      if (budget.attachmentBytes > MAX_INBOUND_ATTACHMENT_BYTES) {
+        throw new Error("inbound attachment budget exceeded");
+      }
+      dataHash = host.sha256(rec.data);
+    }
+    tokens.push(`${rec.id}|${rec.mimeType}|${typeof rec.path === "string" ? rec.path : ""}|${typeof rec.url === "string" ? rec.url : ""}|${dataHash}`);
+  }
+  return tokens;
+}
 function hashes(claims) {
   if (!Array.isArray(claims) || claims.length > 32 || claims.length > 0 && !host.sha256) throw new Error("invalid inbound batch");
   const values = /* @__PURE__ */ new Map();
   let bytes = 0;
+  const budget = { attachmentBytes: 0 };
   for (const claim2 of claims) {
-    if (!claim2 || Object.keys(claim2).some((key) => key !== "sendId" && key !== "text") || typeof claim2.sendId !== "string" || !claim2.sendId || claim2.sendId.length > 256 || typeof claim2.text !== "string" || !claim2.text || claim2.text.length > 32768 || values.has(claim2.sendId)) throw new Error("invalid inbound claim");
+    if (!claim2 || Object.keys(claim2).some((key) => key !== "sendId" && key !== "text" && key !== "attachments") || typeof claim2.sendId !== "string" || !claim2.sendId || claim2.sendId.length > 256 || typeof claim2.text !== "string" || claim2.text.length > 32768 || values.has(claim2.sendId)) throw new Error("invalid inbound claim");
+    const attTokens = validateAttachments(claim2.attachments, budget);
+    if (!claim2.text && attTokens.length === 0) throw new Error("invalid inbound claim");
     bytes += unescape(encodeURIComponent(claim2.text)).length;
     if (bytes > 32 * 1024) throw new Error("inbound batch exceeds limit");
-    const hash = host.sha256(claim2.text);
+    const hashInput = attTokens.length ? `${claim2.text}\0att:${attTokens.join("\0")}` : claim2.text;
+    const hash = host.sha256(hashInput);
     if (!/^[a-f0-9]{64}$/i.test(hash)) throw new Error("claim identity unavailable");
     values.set(claim2.sendId, hash);
   }
   return values;
 }
-function* consumeInboundBoundary(s, request2) {
+function* consumeInboundBoundary(s, request2, prepareTurns) {
   const sendIds = Array.isArray(request2?.claims) ? request2.claims.map((claim2) => claim2?.sendId).filter((id) => typeof id === "string") : [];
   const ready = inboundBoundary(s);
   const identity = { ...request2, sessionId: s.history.id };
@@ -5569,9 +6225,27 @@ function* consumeInboundBoundary(s, request2) {
   const accepted = receipt(ready, sendIds, sendIds.length ? "consumed" : "released");
   const nextInbound = { ...inbound, ready: void 0, claims: { ...inbound.claims }, receipts: { ...inbound.receipts, [ready.boundaryId]: accepted } };
   for (const [id, hash] of digests) Object.defineProperty(nextInbound.claims, id, { value: { hash, boundaryId: ready.boundaryId }, enumerable: true, writable: true, configurable: true });
+  const nextRun = ready.kind === "idle" ? ready.run : s.history.run;
   let nextRowSeq = s.history.nextRow ?? 0;
-  const appendedTurns = request2.claims.map((claim2) => ({ role: "user", content: claim2.text, sourceId: claim2.sendId, rowSeq: nextRowSeq++ }));
-  const next = { ...s.history, run: ready.kind === "idle" ? ready.run : s.history.run, nextRow: nextRowSeq, turns: [...s.history.turns, ...appendedTurns], inbound: nextInbound };
+  let appendedTurns;
+  let appendedEvents = [];
+  if (prepareTurns) {
+    const built = yield* prepareTurns(request2.claims, nextRowSeq, nextRun);
+    appendedTurns = built.turns;
+    appendedEvents = built.events;
+    nextRowSeq = built.nextRowSeq;
+  } else {
+    appendedTurns = request2.claims.map((claim2) => ({ role: "user", content: claim2.text, sourceId: claim2.sendId, rowSeq: nextRowSeq++ }));
+  }
+  const next = {
+    ...s.history,
+    run: nextRun,
+    nextRow: nextRowSeq,
+    turns: [...s.history.turns, ...appendedTurns],
+    inbound: nextInbound,
+    ...s.history.events ? { events: [...s.history.events] } : {}
+  };
+  for (const event of appendedEvents) appendPersistedEvent(next, event);
   try {
     yield* save(next);
   } catch {
@@ -5794,6 +6468,15 @@ function emitWarningEvent(s, content) {
     systemSubtype: event.systemSubtype
   });
 }
+function toRowAttachments(refs) {
+  if (!refs?.length) return void 0;
+  return refs.map((ref) => ({
+    id: ref.id,
+    mimeType: ref.mimeType,
+    ...ref.path ? { path: ref.path } : {},
+    ...ref.url ? { url: ref.url } : {}
+  }));
+}
 function restoredRows(s) {
   const items = [];
   let maxSeq = (s.history.nextRow ?? 0) - 1;
@@ -5827,11 +6510,13 @@ function restoredRows(s) {
     }
     const turn = item.turn;
     if (turn.synthetic) continue;
+    const rowAttachments = turn.role === "user" ? toRowAttachments(turn.attachments) : void 0;
     const replyId = row(s, turn.role === "tool" ? "tool_result" : turn.role, turn.content, {
       id: turn.sourceId ?? `${s.history.id}-${s.rows.length}`,
       seq: item.seq,
       toolId: turn.toolCallId,
-      ...turn.role === "tool" ? { toolResult: turn.content } : {}
+      ...turn.role === "tool" ? { toolResult: turn.content } : {},
+      ...rowAttachments ? { attachments: rowAttachments } : {}
     });
     for (const c of turn.toolCalls || []) {
       const parsedInput = JSON.parse(c.arguments);
@@ -5935,6 +6620,7 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
   const s = {
     history,
     allEndpoints,
+    imageCache: /* @__PURE__ */ new Map(),
     rows: [],
     revisions: [],
     revision: 0,
@@ -6044,13 +6730,124 @@ function* startRequest(s) {
   if (!job.jobId) throw new Error(job.error || "request start failed");
   s.request = { job: job.jobId, stream: new CompletionStream(scope), scope, maxOutputTokens, startedAt: host.unixNowMs() };
 }
-function* send(id, text) {
+function* compact(id, instructions) {
+  const s = session(id);
+  if (s.frozen) throw new Error("session has an unresolved inbound boundary");
+  const normalizedInstructions = typeof instructions === "string" && instructions.trim() ? instructions.trim() : void 0;
+  if (!s.done || s.boundary) {
+    s.forceCompact = normalizedInstructions ? { instructions: normalizedInstructions } : {};
+    const currentTokens = s.history.occupancy?.usedTokens;
+    return {
+      sessionId: id,
+      compacted: false,
+      ...typeof currentTokens === "number" && Number.isFinite(currentTokens) ? { summaryTokens: Math.max(0, Math.round(currentTokens)) } : {}
+    };
+  }
+  assertChatCapableEndpoint(s.endpoint, s.history.profile.model);
+  assertModelChatCapable(s.endpoint, s.history.profile.model);
+  const key = yield* endpointKey(s.endpoint);
+  const result = yield* compactContextNow({
+    history: s.history,
+    endpoint: s.endpoint,
+    key,
+    contextWindow: s.contextWindow,
+    deadline: host.unixNowMs() + s.history.profile.budgets.deadlineMs,
+    tokensUsed: s.tokens,
+    round: Math.max(1, s.rounds),
+    completedUsageLimit: COMPLETED_USAGE_LIMIT,
+    unlimitedBudgets: true,
+    ...normalizedInstructions ? { instructions: normalizedInstructions } : {},
+    onHistoryCommit: (next, events) => {
+      s.history = next;
+      emitCommittedEvents(s, events);
+    },
+    onTokensSpent: (spent) => {
+      s.tokens += spent;
+    }
+  });
+  return {
+    sessionId: id,
+    compacted: result.compacted,
+    ...Number.isFinite(result.usedTokens) ? { summaryTokens: Math.max(0, Math.round(result.usedTokens)) } : {}
+  };
+}
+function* prepareUserTurnInput(s, text, rawAttachments, run) {
+  const validAttachments = rawAttachments.filter((att) => att && typeof att === "object");
+  const nonImagePaths = validAttachments.filter((att) => !isImageAttachment(att) && typeof att.path === "string" && att.path.trim()).map((att) => att.path.trim()).filter((p) => !text.includes(p));
+  const baseText = nonImagePaths.length ? text ? `${text}
+${nonImagePaths.map((p) => `[file: ${p}]`).join("\n")}` : nonImagePaths.map((p) => `[file: ${p}]`).join("\n") : text;
+  const imageAttachments = validAttachments.filter((att) => isImageAttachment(att));
+  if (imageAttachments.length === 0) {
+    return { turnText: baseText };
+  }
+  const vision = yield* resolveModelVision(s.endpoint, s.history.profile.model, s.allEndpoints);
+  const prepared = yield* prepareIncomingImages({
+    profile: s.history.profile,
+    sessionId: s.history.id,
+    run,
+    attachments: imageAttachments,
+    vision,
+    imageCache: s.imageCache
+  });
+  if (vision) {
+    return {
+      turnText: baseText,
+      ...prepared.refs.length ? { turnAttachments: prepared.refs } : {}
+    };
+  }
+  if (prepared.refs.length > 0) {
+    const missingPlaceholders = prepared.refs.filter((ref) => !ref.path || !baseText.includes(ref.path)).map(formatImagePlaceholder);
+    const turnText = missingPlaceholders.length ? baseText ? `${baseText}
+${missingPlaceholders.join("\n")}` : missingPlaceholders.join("\n") : baseText;
+    const savedList = prepared.savedPaths.length ? prepared.savedPaths.join(", ") : prepared.refs.map((r) => r.path || r.id).join(", ");
+    return {
+      turnText,
+      noticeText: `this model cannot see images; saved as ${savedList}`
+    };
+  }
+  return { turnText: baseText };
+}
+function* send(id, textOrInput, attachmentsArg) {
   const s = session(id);
   if (!s.done || s.boundary || s.frozen) throw new Error("session is busy");
-  if (!text || text.length > 32768) throw new Error("invalid message size");
+  const text = typeof textOrInput === "string" ? textOrInput : typeof textOrInput?.text === "string" ? textOrInput.text : "";
+  const rawAttachments = Array.isArray(attachmentsArg) ? attachmentsArg : typeof textOrInput === "object" && textOrInput !== null && Array.isArray(textOrInput.attachments) ? textOrInput.attachments : [];
+  const validAttachments = rawAttachments.filter((att) => att && typeof att === "object");
+  if (!text && validAttachments.length === 0 || text.length > 32768) {
+    throw new Error("invalid message size");
+  }
+  const compactMatch = validAttachments.length === 0 ? /^\/compact(?:\s+([\s\S]+))?$/i.exec(text.trim()) : null;
+  if (compactMatch) {
+    try {
+      const res = yield* compact(id, compactMatch[1]?.trim() || void 0);
+      if (!res.compacted) {
+        emitWarningEvent(s, "Nothing older to compact yet.");
+        yield* save(s.history);
+      }
+    } catch (e) {
+      yield* stop(s, e instanceof Error ? e.message : String(e), true);
+    }
+    return;
+  }
   s.history.run++;
-  const meta = addRow(s, "user", text);
-  s.history.turns.push({ role: "user", content: text, sourceId: meta.id, rowSeq: meta.seq });
+  const { turnText, turnAttachments, noticeText } = yield* prepareUserTurnInput(
+    s,
+    text,
+    rawAttachments,
+    s.history.run
+  );
+  const rowAttachments = toRowAttachments(turnAttachments);
+  const meta = addRow(s, "user", turnText, rowAttachments ? { attachments: rowAttachments } : {});
+  s.history.turns.push({
+    role: "user",
+    content: turnText,
+    ...turnAttachments ? { attachments: turnAttachments } : {},
+    sourceId: meta.id,
+    rowSeq: meta.seq
+  });
+  if (noticeText) {
+    emitWarningEvent(s, noticeText);
+  }
   s.deadline = host.unixNowMs() + s.history.profile.budgets.deadlineMs;
   s.candidate = void 0;
   s.rounds = 0;
@@ -6373,6 +7170,30 @@ function* pump(id) {
       if (!reuse) abandonProvisional(s, provisional);
       yield* save(s.history);
       if (!s.calls.length) {
+        if (s.forceCompact) {
+          const queued = s.forceCompact;
+          s.forceCompact = void 0;
+          const key = yield* endpointKey(s.endpoint);
+          yield* compactContextNow({
+            history: s.history,
+            endpoint: s.endpoint,
+            key,
+            contextWindow: s.contextWindow,
+            deadline: s.deadline,
+            tokensUsed: s.tokens,
+            round: Math.max(1, s.rounds),
+            completedUsageLimit: COMPLETED_USAGE_LIMIT,
+            unlimitedBudgets: true,
+            ...queued.instructions ? { instructions: queued.instructions } : {},
+            onHistoryCommit: (next, events) => {
+              s.history = next;
+              emitCommittedEvents(s, events);
+            },
+            onTokensSpent: (spent) => {
+              s.tokens += spent;
+            }
+          });
+        }
         s.done = true;
         return;
       }
@@ -6541,16 +7362,55 @@ function inboundBoundary2(id) {
 }
 function publishConsumed(s, receipt2) {
   if (receipt2.state !== "consumed") return;
+  let minSeq;
   for (const id of receipt2.sendIds) {
     if (s.rows.some((entry) => entry.id === id)) continue;
     const turn = s.history.turns.find((t) => t.role === "user" && t.sourceId === id);
     if (!turn) throw new Error("persisted consumed source row unavailable");
-    row(s, "user", turn.content, { id, ...turn.rowSeq !== void 0 ? { seq: turn.rowSeq } : {} });
+    if (turn.rowSeq !== void 0) {
+      minSeq = minSeq === void 0 ? turn.rowSeq : Math.min(minSeq, turn.rowSeq);
+    }
+    const rowAttachments = toRowAttachments(turn.attachments);
+    row(s, "user", turn.content, {
+      id,
+      ...turn.rowSeq !== void 0 ? { seq: turn.rowSeq } : {},
+      ...rowAttachments ? { attachments: rowAttachments } : {}
+    });
+  }
+  if (minSeq !== void 0 && s.history.events?.length) {
+    const recentEvents = s.history.events.filter((e) => e.seq >= minSeq);
+    if (recentEvents.length) emitCommittedEvents(s, recentEvents);
   }
 }
 function* consumeInboundBoundary2(id, request2) {
   const s = session(id);
-  const receipt2 = yield* consumeInboundBoundary(s, request2);
+  const receipt2 = yield* consumeInboundBoundary(s, request2, function* (claims, startSeq, run) {
+    let seq = startSeq;
+    const turns = [];
+    const events = [];
+    for (const claim2 of claims) {
+      const prepared = yield* prepareUserTurnInput(s, claim2.text, claim2.attachments ?? [], run);
+      const turnSeq = seq++;
+      turns.push({
+        role: "user",
+        content: prepared.turnText,
+        ...prepared.turnAttachments ? { attachments: prepared.turnAttachments } : {},
+        sourceId: claim2.sendId,
+        rowSeq: turnSeq
+      });
+      if (prepared.noticeText) {
+        const noticeSeq = seq++;
+        events.push({
+          id: `row_${s.history.id}_${noticeSeq}`,
+          type: "system",
+          content: prepared.noticeText,
+          systemSubtype: "warning",
+          seq: noticeSeq
+        });
+      }
+    }
+    return { turns, events, nextRowSeq: seq };
+  });
   publishConsumed(s, receipt2);
   return receipt2;
 }
@@ -7212,6 +8072,7 @@ var plugin_default = defineProviderIo({
     };
   },
   sendMessage: send,
+  compactSession: compact,
   pump,
   poll,
   cancelTurn,
@@ -7317,7 +8178,12 @@ var plugin_default = defineProviderIo({
       planCompactionPartition,
       planLimitedWindow,
       finishToolCalls,
+      openAiMessage,
       toolCallScope,
+      dropTurnImageParts,
+      propsUrlForEndpoint,
+      parseEndpointPropsVision,
+      resolveModelVision,
       formatStatusLine,
       truncateMiddle,
       shrinkShellValue,

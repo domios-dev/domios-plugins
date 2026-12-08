@@ -229,7 +229,7 @@ export const openaiChatAdapter: ProviderAdapter = {
       max_tokens: Math.max(1, Math.min(10_000_000, Math.floor(input.maxTokens))),
       messages: [
         { role: "system", content: input.systemPrompt },
-        ...pairToolCalls(input.turns).map(openAiMessage),
+        ...pairToolCalls(input.turns).map((turn) => openAiMessage(turn, input.resolveImageUrl)),
       ],
       ...(input.tools.length ? { tools: input.tools, tool_choice: "auto" } : {}),
       // Opt-in only: OpenAI routes requests sharing a key to the same prompt-cache worker, while strict
