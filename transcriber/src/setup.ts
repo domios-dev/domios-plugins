@@ -160,7 +160,7 @@ interface ActiveJob {
 const MAX_PROGRESS_CHARS = 180;
 const MAX_OUTPUT_CHARS = 360;
 const MAX_ERROR_CHARS = 400;
-const WORKER_VERSION = "0.5.1";
+const WORKER_VERSION = "0.5.2";
 
 function fnv1aHex(input: string): string {
   let hash = 0x811c9dc5;

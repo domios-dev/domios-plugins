@@ -21,7 +21,7 @@ import {
 
 type AgentCommandResult = { result: string } | { error: string };
 
-const PLUGIN_VERSION = "0.5.1";
+const PLUGIN_VERSION = "0.5.2";
 const VALID_MODEL_IDS = MODELS.map((m) => m.id).join(", ");
 
 function hasUnexpectedBody(ctx: AgentCommandCtx): boolean {

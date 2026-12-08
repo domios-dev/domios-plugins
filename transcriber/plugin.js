@@ -722,7 +722,7 @@ var requirements_default = "sherpa-onnx==2.0.2 \\\r\n    --hash=sha256:afc9f22ff
 var MAX_PROGRESS_CHARS = 180;
 var MAX_OUTPUT_CHARS = 360;
 var MAX_ERROR_CHARS = 400;
-var WORKER_VERSION = "0.5.1";
+var WORKER_VERSION = "0.5.2";
 function fnv1aHex(input) {
   let hash = 2166136261;
   for (let i = 0; i < input.length; i += 1) {
@@ -1362,7 +1362,7 @@ function* startModelTest(model, origin, bundle) {
 }
 
 // transcriber/src/agent.ts
-var PLUGIN_VERSION = "0.5.1";
+var PLUGIN_VERSION = "0.5.2";
 var VALID_MODEL_IDS = MODELS.map((m) => m.id).join(", ");
 function hasUnexpectedBody(ctx) {
   return typeof ctx.body === "string" && ctx.body.trim().length > 0;
