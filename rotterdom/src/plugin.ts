@@ -7,6 +7,8 @@ import { permitted, offeredTools, relativePath, inside, edited, globPattern } fr
 import { request, response } from "./adapters";
 import {
   CALL_FINGERPRINT_LIMIT,
+  HISTORY_CHECKPOINT_TARGET_BYTES,
+  HISTORY_STORAGE_LIMIT,
   HISTORY_VERSION,
   LEDGER_RECENT_LIMIT,
   callSignature,
@@ -17,6 +19,7 @@ import {
   digestCallSignature,
   encodeHistoryLog,
   recover,
+  trimHistoryForStorage,
 } from "./history";
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
@@ -246,7 +249,10 @@ export default defineProviderIo({
       recover,
       decodeHistoryLog,
       encodeHistoryLog: (history: Parameters<typeof encodeHistoryLog>[0]) => encodeHistoryLog(history).text,
+      trimHistoryForStorage,
       HISTORY_VERSION,
+      HISTORY_STORAGE_LIMIT,
+      HISTORY_CHECKPOINT_TARGET_BYTES,
       LEDGER_RECENT_LIMIT,
       CALL_FINGERPRINT_LIMIT,
       DEFAULT_MAX_OUTPUT_TOKENS,

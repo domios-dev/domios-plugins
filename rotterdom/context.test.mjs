@@ -12,6 +12,9 @@ import { clearCatalogCache } from "./src/catalog.ts";
 import {
   CALL_FINGERPRINT_LIMIT,
   CallLedgerLimitError,
+  HISTORY_CHECKPOINT_TARGET_BYTES,
+  HISTORY_SEGMENT_BYTES,
+  HISTORY_STORAGE_LIMIT,
   HISTORY_VERSION,
   LEDGER_RECENT_LIMIT,
   callSignature,
@@ -22,6 +25,8 @@ import {
   digestCallSignature,
   encodeHistoryLog,
   recover,
+  save,
+  trimHistoryForStorage,
 } from "./src/history.ts";
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
@@ -2784,4 +2789,291 @@ test("26. consumeInboundBoundary attachments contract: vision=true, vision=false
   assert.ok(bigWire.includes(`[file: ${textFilePath}]`));
   assert.equal(JSON.stringify(bigEnv.streamRequests[0]).includes("image_url"), false);
   plugin.closeSession("ib-big");
+});
+
+test("27. Oversized session history (>1 MiB, 880+ turns) trims cleanly at checkpoint and degrades gracefully on resume (BuilderEight regression)", () => {
+  const config = {
+    endpoints: [
+      {
+        id: "eight",
+        baseUrl: "http://127.0.0.1:18084/v1",
+        discoverModels: false,
+        models: [{ id: "qwen4-35b-a3b", contextWindow: 262_144 }],
+      },
+    ],
+    profiles: [
+      {
+        ...baseProfile,
+        id: "builder",
+        endpoint: "eight",
+        model: "qwen4-35b-a3b",
+      },
+    ],
+    defaultProfile: "builder",
+  };
+
+  const buildLargeHistory = (id, profileObj, summaryText) => {
+    const h = createHistory(id, profileObj, [], 120);
+    h.compaction = {
+      mode: "compact",
+      epoch: 4,
+      summary: summaryText,
+      compactedTurnCount: 150,
+      compactedAt: 5_000,
+    };
+    let seq = 0;
+    h.turns.push({ role: "user", content: "Initial Stroika build brief", sourceId: "u-init", rowSeq: seq++ });
+    // Build 880+ turns (~1.4 MiB JSONL) with paired tool calls + bulky outputs + recent turns.
+    for (let i = 0; i < 440; i++) {
+      const callId = `b8-call-${i}`;
+      h.turns.push({
+        role: "assistant",
+        content: `Step ${i}: updating chunk LOD renderer and verifying memory budget.`,
+        toolCalls: [{ id: callId, name: "read_file", arguments: JSON.stringify({ path: `src/chunk_${i}.mjs` }) }],
+        sourceId: `a-${i}`,
+        rowSeq: seq++,
+      });
+      h.turns.push({
+        role: "tool",
+        toolCallId: callId,
+        content: `FILE_${i}_PAYLOAD_` + "x".repeat(2_800),
+        sourceId: `t-${i}`,
+        rowSeq: seq++,
+      });
+    }
+    h.turns.push({ role: "user", content: "Now build the 20x world map minimap module", sourceId: "u-recent", rowSeq: seq++ });
+    h.turns.push({ role: "assistant", content: "RECENT_MINIMAP_TASK: implementing minimap renderer next.", sourceId: "a-recent", rowSeq: seq++ });
+    h.nextRow = seq;
+    // Include both completed ledger entries (foldable) and one unconfirmed claimed effect (MUST be preserved!).
+    for (let i = 0; i < 40; i++) {
+      h.ledger[`done-${i}`] = {
+        signature: `read_file:{"path":"f${i}.mjs"}`,
+        state: "completed",
+        result: "R".repeat(4_000),
+      };
+    }
+    h.ledger["unconfirmed-write"] = {
+      signature: 'write_file:{"path":"minimap.mjs"}',
+      state: "claimed",
+    };
+    h.occupancy = {
+      usedTokens: 170_000,
+      windowTokens: 262_144,
+      compactionThresholdTokens: 183_500,
+      mode: "compact",
+      updatedAt: 9_000,
+      atTurnCount: h.turns.length,
+      compactionEpoch: 4,
+      measured: true,
+    };
+    return h;
+  };
+
+  // Helper to split a single full encoded log into multi-segment files (< HISTORY_SEGMENT_BYTES each)
+  // matching a real 2h session on disk where each segment is < 128 KiB but the live replayed state exceeds 1 MiB.
+  const writeMultiSegmentLog = (filesMap, id, fullText) => {
+    const base = `/instance/rotterdom/session-${id}`;
+    const lines = fullText.split("\n").filter(Boolean);
+    const header = JSON.parse(lines[0]);
+    const records = lines.slice(1);
+    let seg = 0;
+    let buf = `${JSON.stringify({ ...header, seg })}\n`;
+    for (const rec of records) {
+      const nextLine = `${rec}\n`;
+      if (seg > 0 || Buffer.byteLength(buf) + Buffer.byteLength(nextLine) > HISTORY_SEGMENT_BYTES) {
+        if (Buffer.byteLength(buf) + Buffer.byteLength(nextLine) > HISTORY_SEGMENT_BYTES && buf.indexOf("\n") < buf.length - 1) {
+          filesMap.set(seg === 0 ? `${base}.jsonl` : `${base}.${seg}.jsonl`, buf);
+          seg++;
+          buf = `${JSON.stringify({ ...header, seg })}\n`;
+        }
+      }
+      buf += nextLine;
+    }
+    filesMap.set(seg === 0 ? `${base}.jsonl` : `${base}.${seg}.jsonl`, buf);
+    return seg + 1;
+  };
+
+  // 27a. Direct save() -> checkpoint() proof on >1.4 MiB history: trims <= HISTORY_CHECKPOINT_TARGET_BYTES,
+  // writes < 1 MiB to disk, preserves summary, recent turns, valid tool pairing, and unconfirmed claimed ledger entry.
+  const ckptEnv = installRuntime(config);
+  const unitHist = buildLargeHistory("unit-trim", { ...baseProfile, id: "builder", endpoint: "eight", model: "qwen4-35b-a3b" }, "UNIT_SUMMARY_KEEP");
+  const rawUnitBytes = Buffer.byteLength(encodeHistoryLog(unitHist).text);
+  assert.ok(rawUnitBytes > HISTORY_STORAGE_LIMIT, `expected >1 MiB fixture, got ${rawUnitBytes}`);
+  globalThis.host.io.run(save(unitHist));
+  const writtenCkpt = ckptEnv.files.get("/instance/rotterdom/session-unit-trim.jsonl");
+  assert.ok(writtenCkpt, "expected checkpoint written to segment 0");
+  assert.ok(Buffer.byteLength(writtenCkpt) <= HISTORY_CHECKPOINT_TARGET_BYTES, `expected <= ${HISTORY_CHECKPOINT_TARGET_BYTES}, got ${Buffer.byteLength(writtenCkpt)}`);
+  assert.ok(Buffer.byteLength(writtenCkpt) < HISTORY_STORAGE_LIMIT);
+  assert.equal(unitHist.compaction.summary, "UNIT_SUMMARY_KEEP");
+  assert.ok(unitHist.turns.some((t) => t.content.includes("RECENT_MINIMAP_TASK")));
+  assert.equal(unitHist.ledger["unconfirmed-write"]?.state, "claimed", "unconfirmed claimed ledger entry must NEVER be dropped");
+  assert.equal(unitHist.occupancy.measured, false);
+  // Second trim call on already-bounded history is a clean no-op.
+  assert.equal(trimHistoryForStorage(unitHist).trimmed, false);
+
+  // 27b. Exact BuilderEight resume defect: multi-segment >1 MiB log (880+ turns, each segment <128 KiB)
+  // resumed via openSession({ resume: true }) -> MUST NOT throw "history exceeds storage limit"!
+  const b8Env = installRuntime(config, {
+    streamReplies: [makeReply("Resumed BuilderEight cleanly and continuing minimap.", { promptTokens: 4_500, completionTokens: 25 })],
+  });
+  plugin.openSession({ tabId: "builder-eight", config: { profile: "builder" } });
+  const baseProfileSnapshot = readHistory(b8Env, "builder-eight").profile;
+  plugin.closeSession("builder-eight");
+
+  const b8Big = buildLargeHistory("builder-eight", baseProfileSnapshot, "STROIKA_2H_SUMMARY");
+  const b8FullLog = encodeHistoryLog(b8Big).text;
+  assert.ok(Buffer.byteLength(b8FullLog) > HISTORY_STORAGE_LIMIT, "BuilderEight fixture must exceed 1 MiB");
+  const segCount = writeMultiSegmentLog(b8Env.files, "builder-eight", b8FullLog);
+  assert.ok(segCount >= 8, `expected multi-segment log, got ${segCount} segments`);
+  for (let s = 0; s < segCount; s++) {
+    const p = s === 0 ? "/instance/rotterdom/session-builder-eight.jsonl" : `/instance/rotterdom/session-builder-eight.${s}.jsonl`;
+    assert.ok(Buffer.byteLength(b8Env.files.get(p)) < HISTORY_STORAGE_LIMIT, `segment ${s} should be < 1 MiB`);
+  }
+
+  // Resume (POST /api/tabs/3cabf53a/agent/restart {"fresh":false} -> openSession -> open -> load -> save -> checkpoint)!
+  plugin.openSession({ tabId: "builder-eight", resume: true, config: { profile: "builder" } });
+  const seg0AfterResume = b8Env.files.get("/instance/rotterdom/session-builder-eight.jsonl");
+  assert.ok(Buffer.byteLength(seg0AfterResume) < HISTORY_STORAGE_LIMIT, "rewritten checkpoint must stay strictly below 1 MiB");
+
+  const resumedPoll = plugin.poll("builder-eight");
+  assert.ok(resumedPoll.messages.some((m) => m.systemSubtype === "warning" && /storage limit/i.test(m.content)));
+  assert.ok(resumedPoll.messages.some((m) => m.content.includes("RECENT_MINIMAP_TASK")));
+
+  // Resumed session accepts next message and sends preserved summary + recent turns!
+  plugin.sendMessage("builder-eight", "continue minimap now");
+  const afterB8 = drain("builder-eight");
+  assert.equal(afterB8.done, true);
+  assert.equal(afterB8.messages.at(-1).content, "Resumed BuilderEight cleanly and continuing minimap.");
+  const b8Wire = b8Env.streamRequests[0].messages.map((m) => m.content || "");
+  assert.ok(b8Wire.some((c) => c.includes("STROIKA_2H_SUMMARY")));
+  assert.ok(b8Wire.some((c) => c.includes("RECENT_MINIMAP_TASK")));
+
+  // Second restart reloads cleanly without errors.
+  plugin.closeSession("builder-eight");
+  plugin.openSession({ tabId: "builder-eight", resume: true, config: { profile: "builder" } });
+  plugin.closeSession("builder-eight");
+
+  // 27c. Oversized legacy single-file checkpoint (>1.4 MiB in segment 0):
+  // Test BOTH with host.readFileTail (real Domios host) AND without readFileTail (head-only degradation).
+  for (const withTail of [true, false]) {
+    const tabId = withTail ? "legacy-single-tail" : "legacy-single-head";
+    const legEnv = installRuntime(config, {
+      streamReplies: [makeReply(`Recovered ${tabId} ok`, { promptTokens: 2_500, completionTokens: 20 })],
+    });
+    if (withTail) {
+      const filesRef = legEnv.files;
+      globalThis.host.readFileTail = (p, n) => {
+        assert.ok(n <= HISTORY_STORAGE_LIMIT);
+        if (!filesRef.has(p)) return null;
+        const body = filesRef.get(p);
+        return body.length > n ? body.slice(body.length - n) : body;
+      };
+    }
+    const legHist = buildLargeHistory(tabId, baseProfileSnapshot, "LEGACY_SINGLE_SUMMARY");
+    const legText = encodeHistoryLog(legHist).text;
+    assert.ok(Buffer.byteLength(legText) > HISTORY_STORAGE_LIMIT);
+    legEnv.files.set(`/instance/rotterdom/session-${tabId}.jsonl`, legText);
+
+    // Must NOT throw "history exceeds storage limit"!
+    plugin.openSession({ tabId, resume: true, config: { profile: "builder" } });
+    const rewritten = legEnv.files.get(`/instance/rotterdom/session-${tabId}.jsonl`);
+    assert.ok(Buffer.byteLength(rewritten) < HISTORY_STORAGE_LIMIT, `${tabId}: rewritten segment 0 must be < 1 MiB`);
+    const polledLeg = plugin.poll(tabId);
+    assert.ok(polledLeg.messages.some((m) => m.systemSubtype === "warning" && /oversized legacy checkpoint/i.test(m.content)));
+    if (withTail) {
+      // With readFileTail, the very latest turn and unconfirmed ledger entry from the end of the 1.4 MiB file survived!
+      assert.ok(polledLeg.messages.some((m) => m.content.includes("RECENT_MINIMAP_TASK")));
+      assert.equal(readHistory(legEnv, tabId).ledger["unconfirmed-write"]?.state, "claimed");
+    }
+    plugin.sendMessage(tabId, "keep going");
+    const afterLeg = drain(tabId);
+    assert.equal(afterLeg.done, true);
+    assert.equal(afterLeg.messages.at(-1).content, `Recovered ${tabId} ok`);
+    assert.ok(legEnv.streamRequests[0].messages.some((m) => (m.content || "").includes("LEGACY_SINGLE_SUMMARY")));
+    plugin.closeSession(tabId);
+  }
+
+  // 27d. Oversized legacy checkpoint whose very first turn line alone exceeds 1 MiB:
+  // degrades cleanly and starts from the preserved compaction summary!
+  const sumOnlyEnv = installRuntime(config, {
+    streamReplies: [makeReply("Resumed from summary only.", { promptTokens: 800, completionTokens: 15 })],
+  });
+  const sumOnlyHist = createHistory("legacy-summary-only", baseProfileSnapshot, [
+    { role: "user", content: "HUGE_SINGLE_TURN_" + "Z".repeat(1_200_000), sourceId: "u-huge", rowSeq: 0 },
+  ], 50);
+  sumOnlyHist.compaction = {
+    mode: "compact",
+    epoch: 2,
+    summary: "RESUMED_FROM_SUMMARY_ONLY",
+    compactedTurnCount: 40,
+    compactedAt: 4_000,
+  };
+  sumOnlyEnv.files.set("/instance/rotterdom/session-legacy-summary-only.jsonl", encodeHistoryLog(sumOnlyHist).text);
+  plugin.openSession({ tabId: "legacy-summary-only", resume: true, config: { profile: "builder" } });
+  assert.ok(Buffer.byteLength(sumOnlyEnv.files.get("/instance/rotterdom/session-legacy-summary-only.jsonl")) < HISTORY_STORAGE_LIMIT);
+  plugin.sendMessage("legacy-summary-only", "what were we doing?");
+  const afterSumOnly = drain("legacy-summary-only");
+  assert.equal(afterSumOnly.done, true);
+  assert.equal(afterSumOnly.messages.at(-1).content, "Resumed from summary only.");
+  assert.ok(sumOnlyEnv.streamRequests[0].messages.some((m) => (m.content || "").includes("RESUMED_FROM_SUMMARY_ONLY")));
+  plugin.closeSession("legacy-summary-only");
+
+  // 27e. Live session crossing >1 MiB at checkpoint time inside save() trims automatically instead of throwing!
+  const liveEnv = installRuntime(config, {
+    files: [["/project/big.log", "BIG_LOG_DATA_" + "L".repeat(28_000)]],
+    streamReplies: [
+      makeReply("", { calls: [makeToolCall("live-big-1", "read_file", { path: "big.log" })], promptTokens: 50_000, completionTokens: 20 }),
+      makeReply("Live checkpoint stayed bounded!", { promptTokens: 60_000, completionTokens: 20 }),
+    ],
+  });
+  // Seed a session just under 1 MiB (~995 KiB) so the very next live tool result crosses 1 MiB and triggers checkpoint() inside save()!
+  const liveSeed = createHistory("live-ckpt", baseProfileSnapshot, [], 20);
+  liveSeed.compaction = { mode: "compact", epoch: 1, summary: "LIVE_SUMMARY_PRESERVED", compactedTurnCount: 10, compactedAt: 2_000 };
+  let liveSeq = 0;
+  for (let i = 0; i < 330; i++) {
+    liveSeed.turns.push({
+      role: "assistant",
+      content: `live step ${i}`,
+      toolCalls: [{ id: `ls-${i}`, name: "read_file", arguments: JSON.stringify({ path: `p${i}.txt` }) }],
+      sourceId: `la-${i}`,
+      rowSeq: liveSeq++,
+    });
+    liveSeed.turns.push({
+      role: "tool",
+      toolCallId: `ls-${i}`,
+      content: `LIVE_${i}_` + "Q".repeat(2_750),
+      sourceId: `lt-${i}`,
+      rowSeq: liveSeq++,
+    });
+  }
+  liveSeed.nextRow = liveSeq;
+  const liveSeedText = encodeHistoryLog(liveSeed).text;
+  assert.ok(
+    Buffer.byteLength(liveSeedText) > 950_000 && Buffer.byteLength(liveSeedText) < HISTORY_STORAGE_LIMIT,
+    `expected seed between 950 KiB and 1 MiB, got ${Buffer.byteLength(liveSeedText)}`,
+  );
+  liveEnv.files.set("/instance/rotterdom/session-live-ckpt.jsonl", liveSeedText);
+  plugin.openSession({ tabId: "live-ckpt", resume: true, config: { profile: "builder" } });
+  // Trigger a live tool call that appends >28 KiB (pushing live history >1 MiB) and force a fresh checkpoint via close+reopen or save!
+  plugin.sendMessage("live-ckpt", "read big.log now " + "M".repeat(30_000));
+  const livePolled = drain("live-ckpt", 15);
+  assert.equal(livePolled.done, true);
+  assert.equal(livePolled.messages.at(-1).content, "Live checkpoint stayed bounded!");
+  assert.ok(Buffer.byteLength(liveEnv.files.get("/instance/rotterdom/session-live-ckpt.jsonl")) < HISTORY_STORAGE_LIMIT);
+  // Closing drops the cursor; reopening calls save() -> checkpoint() directly on the >1 MiB live state!
+  plugin.closeSession("live-ckpt");
+  plugin.openSession({ tabId: "live-ckpt", resume: true, config: { profile: "builder" } });
+  assert.ok(Buffer.byteLength(liveEnv.files.get("/instance/rotterdom/session-live-ckpt.jsonl")) < HISTORY_STORAGE_LIMIT);
+  assert.equal(readHistory(liveEnv, "live-ckpt").compaction.summary, "LIVE_SUMMARY_PRESERVED");
+  plugin.closeSession("live-ckpt");
+
+  // 27f. Non-JSONL garbage >= 1 MiB still fails closed with "history exceeds storage limit" without overwriting disk.
+  const garbageEnv = installRuntime(config);
+  const garbage = "X".repeat(HISTORY_STORAGE_LIMIT);
+  garbageEnv.files.set("/instance/rotterdom/session-garbage-big.jsonl", garbage);
+  assert.throws(
+    () => plugin.openSession({ tabId: "garbage-big", resume: true, config: { profile: "builder" } }),
+    /history exceeds storage limit/,
+  );
+  assert.equal(garbageEnv.files.get("/instance/rotterdom/session-garbage-big.jsonl"), garbage);
 });

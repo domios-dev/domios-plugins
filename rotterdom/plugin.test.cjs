@@ -1348,3 +1348,68 @@ test('built bundle supports manual compactSession and vision image attachments +
  assert.equal(JSON.stringify(f.requests[4]).includes('image_url'),false);
  assert.deepEqual(JSON.parse(JSON.stringify(p.closeSession('bundle-ib'))),{sessionId:'bundle-ib',processExited:true});
 });
+
+test('built bundle trims >1 MiB multi-segment and legacy single-file checkpoints cleanly on resume without throwing storage limit',()=>{
+ const f=fixture([reply('resumed multi-seg'),reply('resumed legacy-single')]);
+ f.host.readFileTail=(p,n)=>{
+  assert.ok(n<=1024*1024);
+  if(!f.files.has(p)) return null;
+  const body=f.files.get(p);
+  return body.length>n ? body.slice(body.length-n) : body;
+ };
+ const p=f.plugin,t=p.__test;
+ const limit=t.HISTORY_STORAGE_LIMIT;
+ const makeHuge=id=>{
+  openChat(p,id,'coding');
+  const h=storedHistory(f,id);
+  p.closeSession(id);
+  h.compaction={mode:'compact',epoch:3,summary:`SUMMARY_${id}`,compactedTurnCount:100,compactedAt:100};
+  let seq=0;
+  for(let i=0;i<440;i++){
+   h.turns.push({role:'assistant',content:`step ${i}`,toolCalls:[{id:`c${i}`,name:'read_file',arguments:`{"path":"f${i}.txt"}`}],sourceId:`a${i}`,rowSeq:seq++});
+   h.turns.push({role:'tool',toolCallId:`c${i}`,content:`OUT_${i}_`+'d'.repeat(2800),sourceId:`t${i}`,rowSeq:seq++});
+  }
+  h.turns.push({role:'user',content:`RECENT_TAIL_${id}`,sourceId:`u-tail`,rowSeq:seq++});
+  h.nextRow=seq;
+  return h;
+ };
+
+ // 1. Multi-segment >1 MiB history (each segment <128 KiB, total >1 MiB) resumes via openSession without throwing!
+ const hMulti=makeHuge('b8-multi');
+ const fullMulti=t.encodeHistoryLog(hMulti);
+ assert.ok(Buffer.byteLength(fullMulti)>limit);
+ const lines=fullMulti.split('\n').filter(Boolean);
+ const hdr=JSON.parse(lines[0]);
+ let seg=0,buf=`${JSON.stringify({...hdr,seg})}\n`;
+ const base='/instance/rotterdom/session-b8-multi';
+ for(const rec of lines.slice(1)){
+  const next=`${rec}\n`;
+  if(Buffer.byteLength(buf)+Buffer.byteLength(next)>128*1024&&buf.indexOf('\n')<buf.length-1){
+   f.files.set(seg?`${base}.${seg}.jsonl`:`${base}.jsonl`,buf);
+   seg++;
+   buf=`${JSON.stringify({...hdr,seg})}\n`;
+  }
+  buf+=next;
+ }
+ f.files.set(seg?`${base}.${seg}.jsonl`:`${base}.jsonl`,buf);
+ p.openSession({tabId:'b8-multi',resume:true,config:{profile:'coding'}});
+ assert.ok(Buffer.byteLength(f.files.get(`${base}.jsonl`))<limit);
+ p.sendMessage('b8-multi','go');for(let i=0;i<5&&!p.poll('b8-multi').done;i++)p.pump('b8-multi');
+ assert.equal(p.poll('b8-multi').messages.at(-1).content,'resumed multi-seg');
+ assert.ok(f.requests[0].messages.some(m=>(m.content||'').includes('SUMMARY_b8-multi')));
+ assert.ok(f.requests[0].messages.some(m=>(m.content||'').includes('RECENT_TAIL_b8-multi')));
+ p.closeSession('b8-multi');
+
+ // 2. Oversized legacy single-file checkpoint (>1 MiB in segment 0) degrades cleanly on resume!
+ const hLeg=makeHuge('b8-legacy');
+ const fullLeg=t.encodeHistoryLog(hLeg);
+ assert.ok(Buffer.byteLength(fullLeg)>limit);
+ f.files.set('/instance/rotterdom/session-b8-legacy.jsonl',fullLeg);
+ p.openSession({tabId:'b8-legacy',resume:true,config:{profile:'coding'}});
+ assert.ok(Buffer.byteLength(f.files.get('/instance/rotterdom/session-b8-legacy.jsonl'))<limit);
+ p.sendMessage('b8-legacy','go');for(let i=0;i<5&&!p.poll('b8-legacy').done;i++)p.pump('b8-legacy');
+ assert.equal(p.poll('b8-legacy').messages.at(-1).content,'resumed legacy-single');
+ assert.ok(f.requests[1].messages.some(m=>(m.content||'').includes('SUMMARY_b8-legacy')));
+ assert.ok(f.requests[1].messages.some(m=>(m.content||'').includes('RECENT_TAIL_b8-legacy')));
+ p.closeSession('b8-legacy');
+});
