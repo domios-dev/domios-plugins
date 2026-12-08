@@ -2,7 +2,7 @@
 
 A lightweight, open, modular harness for OpenAI-compatible `/chat/completions` endpoints (LM Studio, Ollama, OpenRouter, hosted services) and built-in decision-only endpoints (TypeSafe Jev / System One). Watcher mode remains unsupported.
 
-Version 0.2.5 requires Domios 1.24.0. Build with `node scripts/build-plugin.mjs rotterdom`; test the built QuickJS-compatible bundle with `node rotterdom/plugin.test.cjs` and source fixtures with `npx tsx --test rotterdom/stream.test.mjs rotterdom/architecture.test.mjs rotterdom/context.test.mjs`.
+Version 0.2.8 requires Domios 1.24.0. Build with `node scripts/build-plugin.mjs rotterdom`; test the built QuickJS-compatible bundle with `node rotterdom/plugin.test.cjs` and source fixtures with `npx tsx --test rotterdom/stream.test.mjs rotterdom/architecture.test.mjs rotterdom/context.test.mjs`.
 
 ## Architecture
 
@@ -20,7 +20,7 @@ Version 0.2.5 requires Domios 1.24.0. Build with `node scripts/build-plugin.mjs 
 
 Configure `endpoints: [{id, kind?, adapter?, baseUrl, models, secret?, group?, displayName?}]`, optional `profiles`, `defaultProfile`, and optional `decision: { profile? | endpoint?, model?, deadlineMs?, tokens? }`.
 
-- `kind` defaults to `openai_chat`. `models` accepts shorthand model ids or structured declarations `{ id, displayName?, contextWindow?, capabilities?, group?, description?, available? }`.
+- `kind` defaults to `openai_chat`. `models` accepts shorthand model ids or structured declarations `{ id, displayName?, contextWindow?, maxOutputTokens?, capabilities?, group?, description?, available? }`. Main agent requests derive `max_tokens` from `maxOutputTokens` or a `32768` default (bounded by remaining context and run budget), while compaction (`1024`) and decision (`4096`) keep their small caps. Completions ending with `finish_reason: "length"` recover automatically up to 3 consecutive times with a recoverable `warning` transcript row (never executing truncated tool calls).
 - Optional `secret` names a plugin-scoped stored secret; secrets never enter config, history, logs, or `profile show` output. Remote endpoints require `codeterm plugin settings rotterdom --allow-host host:port`.
 - Sampling accepts `temperature`, `top_p`, `seed`, and `enable_thinking` (`chat_template_kwargs.enable_thinking`). Budgets require positive integers: `tokens` (<= 1,000,000), `turns` (<= 100), `deadlineMs` (<= 3,600,000). Endpoints must report token usage; unreported usage fails closed.
 

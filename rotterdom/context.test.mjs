@@ -24,13 +24,16 @@ import {
   recover,
 } from "./src/history.ts";
 import {
+  DEFAULT_MAX_OUTPUT_TOKENS,
   buildCompactionSystemPrompt,
   buildTurnContext,
   groupAtomicTurns,
   planLimitedWindow,
   resolveContextSettings,
   resolveContextWindow,
+  resolveMaxOutputTokens,
 } from "./src/context.ts";
+import { MAX_CONSECUTIVE_TRUNCATIONS } from "./src/loop.ts";
 import { validateSpecializationContext } from "./src/specializations.ts";
 
 function readHistory(env, id) {
@@ -50,13 +53,15 @@ function writeHistory(env, history) {
 
 function sseReply(value) {
   const m = value.choices[0].message;
+  const finishReason = value.choices[0].finish_reason ?? (m.tool_calls?.length ? "tool_calls" : "stop");
   const delta = {
     content: m.content,
+    ...(m.reasoning_content !== undefined ? { reasoning_content: m.reasoning_content } : {}),
     ...(m.tool_calls ? { tool_calls: m.tool_calls.map((c, index) => ({ ...c, index })) } : {}),
   };
   return (
     `data: ${JSON.stringify({
-      choices: [{ index: 0, delta, finish_reason: m.tool_calls?.length ? "tool_calls" : "stop" }],
+      choices: [{ index: 0, delta, finish_reason: finishReason }],
     })}\n\n` +
     `data: ${JSON.stringify({ choices: [], usage: value.usage })}\n\n` +
     `data: [DONE]\n\n`
@@ -79,8 +84,12 @@ function makeReply(content, opts = {}) {
   return {
     choices: [
       {
-        message: { content, ...(calls?.length ? { tool_calls: calls } : {}) },
-        finish_reason: calls?.length ? "tool_calls" : "stop",
+        message: {
+          content,
+          ...(opts.reasoning !== undefined ? { reasoning_content: opts.reasoning } : {}),
+          ...(calls?.length ? { tool_calls: calls } : {}),
+        },
+        finish_reason: opts.finishReason ?? (calls?.length ? "tool_calls" : "stop"),
       },
     ],
     usage,
@@ -1393,4 +1402,385 @@ test("13. Bundled profiles scale reserveOutputTokens on 2K/4K models, recover() 
   assert.match(ovPolled.messages.at(-1).content, /context window exceeded after compaction/i);
   assert.equal(ovEnv.streamRequests.length, 1); // Did NOT send oversized post-compaction request!
   plugin.closeSession("post-compact-overflow");
+});
+
+test("14. Output budget derives max_tokens from model maxOutputTokens or 32768 default (never 4096), bounded by remaining context and run budget", () => {
+  const config = {
+    endpoints: [
+      {
+        id: "local",
+        baseUrl: "http://127.0.0.1:1234/v1",
+        discoverModels: false,
+        models: [
+          { id: "m-512k", contextWindow: 524_288 },
+          { id: "m-configured", contextWindow: 524_288, maxOutputTokens: 65_536 },
+          { id: "m-custom-small", contextWindow: 65_536, maxOutputTokens: 16_384 },
+          { id: "m-tight-8k", contextWindow: 8_192 },
+          "m-unknown-window",
+        ],
+      },
+    ],
+    profiles: [
+      { ...baseProfile, id: "p-512k", model: "m-512k" },
+      { ...baseProfile, id: "p-configured", model: "m-configured" },
+      { ...baseProfile, id: "p-custom-small", model: "m-custom-small" },
+      { ...baseProfile, id: "p-tight-8k", model: "m-tight-8k" },
+      { ...baseProfile, id: "p-unknown", model: "m-unknown-window" },
+    ],
+    defaultProfile: "p-512k",
+  };
+
+  assert.equal(DEFAULT_MAX_OUTPUT_TOKENS, 32_768);
+  assert.equal(resolveMaxOutputTokens({ ...baseProfile, model: "m-512k" }, config.endpoints[0]), 32_768);
+  assert.equal(resolveMaxOutputTokens({ ...baseProfile, model: "m-configured" }, config.endpoints[0]), 65_536);
+  assert.equal(resolveMaxOutputTokens({ ...baseProfile, model: "m-custom-small" }, config.endpoints[0]), 16_384);
+
+  // Invalid maxOutputTokens fails closed in config validation.
+  for (const badVal of [0, -100, 12.5, "32768"]) {
+    installRuntime({
+      endpoints: [{ id: "local", baseUrl: "http://127.0.0.1:1234/v1", models: [{ id: "bad", maxOutputTokens: badVal }] }],
+      profiles: [{ ...baseProfile, id: "p", model: "bad" }],
+    });
+    assert.throws(() => plugin.openSession({ tabId: "bad-max", config: { profile: "p" } }), /invalid maxOutputTokens/);
+  }
+
+  // 14a. Default 512K model gets 32768 (not 4096).
+  const env512 = installRuntime(config, { streamReplies: [makeReply("ok")] });
+  plugin.openSession({ tabId: "out-512k", config: { profile: "p-512k" } });
+  plugin.sendMessage("out-512k", "write a big file");
+  drain("out-512k");
+  assert.equal(env512.streamRequests[0].max_tokens, 32_768);
+  plugin.closeSession("out-512k");
+
+  // 14b. Model-declared maxOutputTokens=65536 is sent verbatim.
+  const envCfg = installRuntime(config, { streamReplies: [makeReply("ok")] });
+  plugin.openSession({ tabId: "out-cfg", config: { profile: "p-configured" } });
+  plugin.sendMessage("out-cfg", "hello");
+  drain("out-cfg");
+  assert.equal(envCfg.streamRequests[0].max_tokens, 65_536);
+  plugin.closeSession("out-cfg");
+
+  // 14c. Model-declared maxOutputTokens=16384 overrides the 32768 default.
+  const envSmall = installRuntime(config, { streamReplies: [makeReply("ok")] });
+  plugin.openSession({ tabId: "out-small", config: { profile: "p-custom-small" } });
+  plugin.sendMessage("out-small", "hello");
+  drain("out-small");
+  assert.equal(envSmall.streamRequests[0].max_tokens, 16_384);
+  plugin.closeSession("out-small");
+
+  // 14d. Small 8K context window bounds max_tokens by remaining context (still > 4096 when prompt is small, never > 8192).
+  const env8k = installRuntime(config, { streamReplies: [makeReply("ok")] });
+  plugin.openSession({ tabId: "out-8k", config: { profile: "p-tight-8k" } });
+  plugin.sendMessage("out-8k", "hi");
+  drain("out-8k");
+  assert.ok(env8k.streamRequests[0].max_tokens > 4096 && env8k.streamRequests[0].max_tokens < 8_192, `got ${env8k.streamRequests[0].max_tokens}`);
+  plugin.closeSession("out-8k");
+
+  // 14e. Unknown contextWindow uses 32768 default (not 4096).
+  const envUnknown = installRuntime(config, { streamReplies: [makeReply("ok")] });
+  plugin.openSession({ tabId: "out-unk", config: { profile: "p-unknown" } });
+  plugin.sendMessage("out-unk", "hi");
+  drain("out-unk");
+  assert.equal(envUnknown.streamRequests[0].max_tokens, 32_768);
+  plugin.closeSession("out-unk");
+});
+
+test("15. Truncated tool call (finish=length) never executes partial call, records synthetic tool error + warning row, continues loop, never replays prior executed calls, and reloads cleanly", () => {
+  const config = {
+    endpoints: [
+      {
+        id: "local",
+        baseUrl: "http://127.0.0.1:1234/v1",
+        discoverModels: false,
+        models: [{ id: "m-big", contextWindow: 524_288, maxOutputTokens: 32_768 }],
+      },
+    ],
+    profiles: [{ ...baseProfile, id: "coding", model: "m-big" }],
+    defaultProfile: "coding",
+  };
+
+  let priorWrites = 0;
+  let bigFileWrites = 0;
+  const env = installRuntime(config, {
+    streamReplies: [
+      // Round 1: normal executed tool call (must NEVER be replayed after round 2 truncates).
+      makeReply("", {
+        calls: [makeToolCall("call-prior", "write_file", { path: "prior.txt", content: "first", expected: "" })],
+        promptTokens: 500,
+        completionTokens: 40,
+      }),
+      // Round 2: truncated write_file tool call (broken JSON, finish_reason="length").
+      makeReply("", {
+        calls: [{ id: "call-cut-1", type: "function", function: { name: "write_file", arguments: '{"path":"big.txt","expected":"","content":"line1\\nline2' } }],
+        finishReason: "length",
+        promptTokens: 600,
+        completionTokens: 32_768,
+      }),
+      // Round 3: model splits work into a smaller valid write_file call.
+      makeReply("", {
+        calls: [makeToolCall("call-split-1", "write_file", { path: "big.txt", content: "skeleton", expected: "" })],
+        promptTokens: 800,
+        completionTokens: 60,
+      }),
+      // Round 4: final answer.
+      makeReply("Created both files safely.", { promptTokens: 900, completionTokens: 25 }),
+    ],
+  });
+  const origWrite = globalThis.host.writeFileAtomic;
+  globalThis.host.writeFileAtomic = (p, s) => {
+    if (p === "/project/prior.txt") priorWrites++;
+    if (p === "/project/big.txt") bigFileWrites++;
+    return origWrite(p, s);
+  };
+
+  plugin.openSession({ tabId: "trunc-tool", config: { profile: "coding" } });
+  plugin.sendMessage("trunc-tool", "create prior.txt and big.txt");
+
+  // Pump 1 completes round 1 stream and executes call-prior; pump 2 starts round 2 request.
+  plugin.pump("trunc-tool");
+  assert.equal(priorWrites, 1);
+  assert.equal(bigFileWrites, 0);
+  plugin.pump("trunc-tool");
+  assert.equal(env.streamRequests.length, 2);
+
+  // Pump 3 receives truncated round 2 stream -> recovers, emits warning + synthetic error, and starts round 3!
+  plugin.pump("trunc-tool");
+  const midPoll = plugin.poll("trunc-tool");
+  assert.equal(midPoll.done, false, "turn must NOT end on truncated tool call");
+  assert.equal(bigFileWrites, 0, "truncated partial write_file must NOT execute");
+  assert.equal(priorWrites, 1, "prior executed call must NOT replay");
+
+  // Transcript shows recoverable warning row (not turn_stop_reason) + failed tool_result.
+  const warnings = midPoll.messages.filter((m) => m.type === "system" && m.systemSubtype === "warning");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0].content, /output token limit \(32768 tokens\)/);
+  assert.equal(midPoll.messages.filter((m) => m.systemSubtype === "turn_stop_reason").length, 0);
+
+  // Round 3 request carries valid paired assistant tool_calls + synthetic tool error telling the model to split.
+  assert.equal(env.streamRequests.length, 3);
+  const retryMsgs = env.streamRequests[2].messages;
+  const syntheticAssistant = retryMsgs.find((m) => m.role === "assistant" && m.tool_calls?.some((c) => c.id === "call-cut-1"));
+  assert.ok(syntheticAssistant, "expected paired assistant turn for truncated tool call");
+  assert.equal(syntheticAssistant.tool_calls[0].function.arguments, "{}");
+  const syntheticTool = retryMsgs.find((m) => m.role === "tool" && m.tool_call_id === "call-cut-1");
+  assert.ok(syntheticTool, "expected synthetic tool error turn for truncated call");
+  assert.match(
+    syntheticTool.content,
+    /your tool call was cut off at the output limit \(32768 tokens\); nothing was executed; split the content into smaller calls/,
+  );
+
+  // Finish the turn cleanly.
+  const finalPoll = drain("trunc-tool");
+  assert.equal(finalPoll.done, true);
+  assert.equal(priorWrites, 1);
+  assert.equal(bigFileWrites, 1);
+  assert.equal(env.files.get("/project/big.txt"), "skeleton");
+  assert.equal(finalPoll.messages.at(-1).content, "Created both files safely.");
+  assert.equal(finalPoll.messages.filter((m) => m.systemSubtype === "turn_stop_reason").length, 0);
+
+  // Close & reopen reloads transcript cleanly (no JSON.parse crash on truncated call, warning preserved once).
+  plugin.closeSession("trunc-tool");
+  plugin.openSession({ tabId: "trunc-tool", config: { profile: "coding" } });
+  const reloaded = plugin.poll("trunc-tool");
+  assert.equal(reloaded.messages.filter((m) => m.systemSubtype === "warning").length, 1);
+  assert.equal(reloaded.messages.at(-1).content, "Created both files safely.");
+  plugin.closeSession("trunc-tool");
+});
+
+test("16. Truncated plain text continues automatically with 'continue exactly where you stopped' without fake user bubble on reload", () => {
+  const config = {
+    endpoints: [
+      { id: "local", baseUrl: "http://127.0.0.1:1234/v1", discoverModels: false, models: [{ id: "m-text", contextWindow: 131_072, maxOutputTokens: 16_384 }] },
+    ],
+    profiles: [{ ...baseProfile, id: "coding", model: "m-text" }],
+    defaultProfile: "coding",
+  };
+  const env = installRuntime(config, {
+    streamReplies: [
+      makeReply("Part one of long answer...", { finishReason: "length", promptTokens: 200, completionTokens: 16_384 }),
+      makeReply(" and part two finished.", { finishReason: "stop", promptTokens: 16_600, completionTokens: 120 }),
+    ],
+  });
+
+  plugin.openSession({ tabId: "trunc-text", config: { profile: "coding" } });
+  plugin.sendMessage("trunc-text", "write a long explanation");
+  plugin.pump("trunc-text"); // receives truncated plain text -> continues automatically
+  const mid = plugin.poll("trunc-text");
+  assert.equal(mid.done, false, "turn must NOT end on truncated plain text");
+  assert.equal(mid.messages.filter((m) => m.systemSubtype === "warning").length, 1);
+  assert.equal(env.streamRequests.length, 2);
+  assert.equal(env.streamRequests[1].messages.at(-1).role, "user");
+  assert.equal(env.streamRequests[1].messages.at(-1).content, "continue exactly where you stopped");
+
+  const donePoll = drain("trunc-text");
+  assert.equal(donePoll.done, true);
+  assert.equal(donePoll.messages.filter((m) => m.type === "user").length, 1, "synthetic continuation must not appear as user row");
+  assert.equal(donePoll.messages.filter((m) => m.systemSubtype === "turn_stop_reason").length, 0);
+
+  // Reload also hides synthetic continuation user turn while preserving warning and both assistant parts.
+  plugin.closeSession("trunc-text");
+  plugin.openSession({ tabId: "trunc-text", config: { profile: "coding" } });
+  const reloaded = plugin.poll("trunc-text");
+  assert.equal(reloaded.messages.filter((m) => m.type === "user").length, 1);
+  assert.equal(reloaded.messages.filter((m) => m.systemSubtype === "warning").length, 1);
+  assert.equal(reloaded.messages.filter((m) => m.type === "assistant").length, 2);
+  plugin.closeSession("trunc-text");
+});
+
+test("17. Bounded truncation retry cap stops cleanly after 3 consecutive recoveries and resets after a normal round", () => {
+  assert.equal(MAX_CONSECUTIVE_TRUNCATIONS, 3);
+  const config = {
+    endpoints: [
+      { id: "local", baseUrl: "http://127.0.0.1:1234/v1", discoverModels: false, models: [{ id: "m-cap", contextWindow: 131_072, maxOutputTokens: 16_384 }] },
+    ],
+    profiles: [{ ...baseProfile, id: "coding", model: "m-cap" }],
+    defaultProfile: "coding",
+  };
+
+  // 17a. 4 consecutive truncated tool calls -> 3 recoveries + terminal error on 4th; zero files written.
+  const truncatedReply = (idx) =>
+    makeReply("", {
+      calls: [{ id: `cut-${idx}`, type: "function", function: { name: "write_file", arguments: '{"path":"never.txt","content":"cut' } }],
+      finishReason: "length",
+      promptTokens: 300 + idx * 50,
+      completionTokens: 16_384,
+    });
+  const envCap = installRuntime(config, {
+    streamReplies: [truncatedReply(1), truncatedReply(2), truncatedReply(3), truncatedReply(4)],
+  });
+  plugin.openSession({ tabId: "trunc-cap", config: { profile: "coding" } });
+  plugin.sendMessage("trunc-cap", "write huge file");
+  const polled = drain("trunc-cap", 20);
+  assert.equal(polled.done, true);
+  assert.equal(envCap.streamRequests.length, 4, "1 initial + 3 bounded retries");
+  assert.equal(envCap.files.has("/project/never.txt"), false, "no partial call may ever execute");
+  assert.equal(polled.messages.filter((m) => m.systemSubtype === "warning").length, 3);
+  const stopRow = polled.messages.at(-1);
+  assert.equal(stopRow.type, "system");
+  assert.equal(stopRow.systemSubtype, "turn_stop_reason");
+  assert.match(stopRow.content, /output token limit \(16384 tokens\) 4 consecutive times/);
+  assert.equal(polled.messages.some((m) => m.type === "tool_call" && m.toolStatus === "running"), false);
+  plugin.closeSession("trunc-cap");
+
+  // 17b. Consecutive counter resets after a successful non-length completion.
+  const envReset = installRuntime(config, {
+    streamReplies: [
+      truncatedReply(1),
+      truncatedReply(2),
+      makeReply("", { calls: [makeToolCall("ok-1", "write_file", { path: "step1.txt", content: "a", expected: "" })], promptTokens: 400, completionTokens: 50 }),
+      truncatedReply(3),
+      truncatedReply(4),
+      makeReply("all done after reset", { promptTokens: 500, completionTokens: 20 }),
+    ],
+  });
+  plugin.openSession({ tabId: "trunc-reset", config: { profile: "coding" } });
+  plugin.sendMessage("trunc-reset", "do two steps");
+  const resetPolled = drain("trunc-reset", 30);
+  assert.equal(resetPolled.done, true);
+  assert.equal(envReset.files.get("/project/step1.txt"), "a");
+  assert.equal(resetPolled.messages.filter((m) => m.systemSubtype === "warning").length, 4);
+  assert.equal(resetPolled.messages.filter((m) => m.systemSubtype === "turn_stop_reason").length, 0);
+  assert.equal(resetPolled.messages.at(-1).content, "all done after reset");
+  plugin.closeSession("trunc-reset");
+});
+
+test("18. Non-streaming runAgentTask recovers from truncated tool call and keeps turn/decision/compaction limits authoritative", () => {
+  const config = {
+    endpoints: [
+      {
+        id: "local",
+        baseUrl: "http://127.0.0.1:1234/v1",
+        discoverModels: false,
+        models: [{ id: "m-agent", contextWindow: 524_288, maxOutputTokens: 32_768 }],
+      },
+    ],
+    profiles: [{ ...baseProfile, id: "coding", model: "m-agent", budgets: { tokens: 100_000, turns: 10, deadlineMs: 60_000 } }],
+    defaultProfile: "coding",
+  };
+  const taskRequests = [];
+  const taskReplies = [
+    makeReply("", {
+      calls: [{ id: "ag-cut-1", type: "function", function: { name: "write_file", arguments: '{"path":"a.txt","content":"cut' } }],
+      finishReason: "length",
+      promptTokens: 100,
+      completionTokens: 32_768,
+    }),
+    makeReply("", {
+      calls: [makeToolCall("ag-ok-1", "write_file", { path: "a.txt", content: "ok", expected: "" })],
+      promptTokens: 200,
+      completionTokens: 40,
+    }),
+    makeReply('{"done":true}', { promptTokens: 250, completionTokens: 15 }),
+  ];
+  const env = installRuntime(config);
+  globalThis.host.fetchStart = (opts) => {
+    taskRequests.push(JSON.parse(JSON.parse(opts).body));
+    return JSON.stringify({ jobId: `job-${taskRequests.length}` });
+  };
+  globalThis.host.awaitJob = (_job, then) => {
+    const next = taskReplies.shift();
+    return then({ status: 200, body: JSON.stringify(next) });
+  };
+  const res = plugin.runAgentTask({
+    runId: "agent-trunc-recover",
+    tabId: "owner",
+    workspaceId: "ws",
+    profile: "coding",
+    task: "write a.txt",
+    input: "",
+    timeoutMs: 30_000,
+    maxTokens: 100_000,
+    maxTurns: 10,
+  });
+  assert.equal(res.status, "done");
+  assert.deepEqual(res.output, { done: true });
+  assert.equal(env.files.get("/project/a.txt"), "ok");
+  assert.equal(taskRequests.length, 3);
+  assert.equal(taskRequests[0].max_tokens, 32_768);
+  const retryTool = taskRequests[1].messages.find((m) => m.role === "tool" && m.tool_call_id === "ag-cut-1");
+  assert.ok(retryTool);
+  assert.match(retryTool.content, /your tool call was cut off at the output limit \(32768 tokens\); nothing was executed/);
+
+  // Turn budget stays authoritative even before MAX_CONSECUTIVE_TRUNCATIONS.
+  const budgetReplies = [
+    makeReply("", {
+      calls: [{ id: "ag-cap-1", type: "function", function: { name: "write_file", arguments: '{"path":"b.txt","content":"cut' } }],
+      finishReason: "length",
+      promptTokens: 100,
+      completionTokens: 32_768,
+    }),
+  ];
+  globalThis.host.awaitJob = (_job, then) => then({ status: 200, body: JSON.stringify(budgetReplies.shift()) });
+  const capped = plugin.runAgentTask({
+    runId: "agent-trunc-turn-budget",
+    tabId: "owner",
+    workspaceId: "ws",
+    profile: "coding",
+    task: "write b.txt",
+    input: "",
+    timeoutMs: 30_000,
+    maxTokens: 100_000,
+    maxTurns: 1,
+  });
+  assert.equal(capped.status, "failed");
+  assert.match(capped.error, /turn budget exhausted/);
+  assert.equal(env.files.has("/project/b.txt"), false);
+
+  // Decision path keeps its 4096 cap even when profile/model has a huge output budget.
+  const decisionBodies = [];
+  installRuntime(config, {
+    fetchHandler: (req) => {
+      decisionBodies.push(JSON.parse(req.body));
+      return {
+        status: 200,
+        body: JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ type: "noul", p: 0.75 }) }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 10, completion_tokens: 5 },
+        }),
+      };
+    },
+  });
+  const dec = plugin.decide({ state: { ok: true }, instructions: "check", question: { type: "noul", criteria: null } }, 1000);
+  assert.deepEqual(dec, { type: "noul", p: 0.75 });
+  assert.equal(decisionBodies[0].max_tokens, 4096);
 });

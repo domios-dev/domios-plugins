@@ -12,7 +12,8 @@ import {
   type PersistedTimelineEvent,
 } from "./history";
 import { execute } from "./runtime";
-import { toolCallScope } from "./toolwire";
+import { isValidToolCallId, isValidToolName, toolCallScope } from "./toolwire";
+import type { TruncatedToolCall } from "./stream";
 import { nativeOutcome } from "./domios";
 import { isEffectful } from "./toolspec";
 import { assertModelChatCapable } from "./catalog";
@@ -21,6 +22,57 @@ import { prepareContextForRequest, resolveContextSettings } from "./context";
 import { TOOL_RESULT_CHARS, boundShellResult, formatStatusLine, statusLineParts } from "./meter";
 
 export const COMPLETED_USAGE_LIMIT = 1024;
+export const MAX_CONSECUTIVE_TRUNCATIONS = 3;
+export const TRUNCATED_TEXT_CONTINUE_PROMPT = "continue exactly where you stopped";
+
+export function truncatedToolErrorText(limitTokens: number): string {
+  return `your tool call was cut off at the output limit (${limitTokens} tokens); nothing was executed; split the content into smaller calls (for example write a skeleton, then edit_file section by section)`;
+}
+
+export function truncatedReasoningRetryPrompt(limitTokens: number): string {
+  return `Your previous response hit the output token limit (${limitTokens} tokens) before producing visible output or a tool call. Keep reasoning brief and emit your answer or next small tool call directly.`;
+}
+
+export function effectiveOutputLimit(requestedMaxTokens: number, usage?: UsageTokens): number {
+  return usage?.output && usage.output > 0
+    ? Math.min(requestedMaxTokens, usage.output)
+    : requestedMaxTokens;
+}
+
+export function collectKnownCallIds(history: History): Set<string> {
+  const known = new Set<string>(Object.keys(history.ledger));
+  for (const fp of history.callFingerprints ?? []) known.add(fp.id);
+  for (const turn of history.turns) {
+    for (const call of turn.toolCalls ?? []) known.add(call.id);
+    if (turn.toolCallId) known.add(turn.toolCallId);
+  }
+  return known;
+}
+
+export function buildSyntheticTruncatedCalls(
+  calls: readonly TruncatedToolCall[],
+  scope: string,
+  existingIds: ReadonlySet<string>,
+): { slotIndex: number; call: NativeToolCall }[] {
+  const used = new Set<string>(existingIds);
+  const out: { slotIndex: number; call: NativeToolCall }[] = [];
+  for (const slot of calls) {
+    if (!isValidToolName(slot.name)) continue;
+    let id = slot.id && isValidToolCallId(slot.id) && !used.has(slot.id)
+      ? slot.id
+      : `call_${scope}_${slot.index}`;
+    let suffix = 1;
+    while (used.has(id)) {
+      id = `call_${scope}_${slot.index}_${suffix++}`;
+    }
+    used.add(id);
+    out.push({
+      slotIndex: slot.index,
+      call: { id, name: slot.name, arguments: "{}" },
+    });
+  }
+  return out;
+}
 
 export interface LoopState {
   history: History;
@@ -29,6 +81,7 @@ export interface LoopState {
   deadline: number;
   tokens: number;
   rounds: number;
+  consecutiveTruncations?: number;
   unlimitedBudgets?: boolean;
   lastSystemPromptTokens?: number;
   onHistoryCommit?: (next: History, events: PersistedTimelineEvent[]) => void;
@@ -43,6 +96,7 @@ export interface PreparedRequest {
     headers: Record<string, string>;
   };
   scope: string;
+  maxOutputTokens: number;
 }
 
 export type ToolStepOutcome =
@@ -127,7 +181,7 @@ export function* prepareModelRequest(
   const opts = buildPreparedRequest(state.endpoint, state.history.profile, key, prepared, stream, state.history.id);
   opts.timeoutMs = Math.max(1, Math.min(opts.timeoutMs, state.deadline - host.unixNowMs()));
   const scope = toolCallScope(state.history.id, state.history.run, state.rounds);
-  return { opts, scope };
+  return { opts, scope, maxOutputTokens: prepared.maxOutputTokens };
 }
 
 export function* recordAssistantCompletion(

@@ -51,6 +51,15 @@ export function normalizeModelDeclaration(
   ) {
     throw new Error(`invalid contextWindow for model ${entry.id}`);
   }
+  if (
+    entry.maxOutputTokens !== undefined &&
+    entry.maxOutputTokens !== null &&
+    (typeof entry.maxOutputTokens !== "number" ||
+      !Number.isSafeInteger(entry.maxOutputTokens) ||
+      entry.maxOutputTokens <= 0)
+  ) {
+    throw new Error(`invalid maxOutputTokens for model ${entry.id}`);
+  }
   if (entry.capabilities !== undefined) {
     if (!entry.capabilities || typeof entry.capabilities !== "object" || Array.isArray(entry.capabilities)) {
       throw new Error(`invalid capabilities for model ${entry.id}`);
@@ -110,6 +119,7 @@ export function catalogFingerprint(
             id: m.id,
             displayName: m.displayName ?? null,
             contextWindow: m.contextWindow ?? null,
+            maxOutputTokens: m.maxOutputTokens ?? null,
             capabilities: m.capabilities ?? null,
             group: m.group ?? null,
             description: m.description ?? null,
@@ -180,6 +190,8 @@ function buildEndpointSpecs(
     const live = discoveredById.get(decl.id);
     const contextWindow =
       decl.contextWindow !== undefined ? decl.contextWindow : (live?.contextWindow ?? null);
+    const maxOutputTokens =
+      decl.maxOutputTokens !== undefined ? decl.maxOutputTokens : (live?.maxOutputTokens ?? null);
     const capabilities = mergeCapabilities(defaults, providerKind, live?.capabilities, decl.capabilities);
     const group = decl.group ?? live?.group ?? endpoint.group ?? endpoint.id;
     const description = decl.description ?? live?.description;
@@ -189,6 +201,7 @@ function buildEndpointSpecs(
       endpointId: endpoint.id,
       providerKind,
       contextWindow,
+      ...(maxOutputTokens !== null ? { maxOutputTokens } : {}),
       capabilities,
       available: secretAvailable && (decl.available ?? true),
       ...(group ? { group } : {}),
@@ -208,6 +221,7 @@ function buildEndpointSpecs(
         endpointId: endpoint.id,
         providerKind,
         contextWindow: live.contextWindow ?? null,
+        ...(live.maxOutputTokens !== undefined && live.maxOutputTokens !== null ? { maxOutputTokens: live.maxOutputTokens } : {}),
         capabilities,
         available: secretAvailable,
         ...(group ? { group } : {}),
@@ -380,6 +394,37 @@ export function cachedDiscoveredContextWindow(
     if (found) return found.contextWindow;
   }
   return undefined;
+}
+
+export function cachedDiscoveredMaxOutputTokens(
+  endpoint: ProviderEndpoint,
+  modelId: string,
+  allEndpoints?: readonly ProviderEndpoint[],
+): number | null | undefined {
+  const now = host.unixNowMs();
+  const buckets = allEndpoints
+    ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) as CatalogCacheBucket[]
+    : [...discoveryCache.values()];
+  for (const bucket of buckets) {
+    const cached = bucket.byEndpoint.get(endpoint.id);
+    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
+    const found = cached.models.find((m) => m.id === modelId);
+    if (found && found.maxOutputTokens !== undefined) return found.maxOutputTokens;
+  }
+  return undefined;
+}
+
+export function resolveModelMaxOutputTokens(
+  endpoint: ProviderEndpoint,
+  modelId: string,
+  allEndpoints?: readonly ProviderEndpoint[],
+): number | null {
+  const declared = findDeclaredModel(endpoint, modelId);
+  if (declared && declared.maxOutputTokens !== undefined) {
+    return declared.maxOutputTokens;
+  }
+  const cached = cachedDiscoveredMaxOutputTokens(endpoint, modelId, allEndpoints);
+  return cached ?? null;
 }
 
 export function* resolveCatalogContextWindow(

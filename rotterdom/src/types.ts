@@ -23,6 +23,8 @@ export interface ChatTurn {
   rowSeq?: number;
   /** Harness status line sent after this tool result on the wire; persisted so the cached prompt prefix stays stable. */
   meter?: string;
+  /** Internal harness turn (e.g., automatic truncation continuation) sent on the wire but hidden from user transcript rows on reload. */
+  synthetic?: boolean;
 }
 export type Endpoint = ProviderEndpoint;
 export interface Profile {

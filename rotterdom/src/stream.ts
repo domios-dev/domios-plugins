@@ -12,6 +12,21 @@ export function usageTokens(value: unknown): UsageTokens | undefined {
   return { input: usage.prompt_tokens, uncached_input: usage.prompt_tokens - (cached ?? 0), output: usage.completion_tokens };
 }
 
+export interface TruncatedToolCall {
+  index: number;
+  id: string;
+  name: string;
+  args: string;
+}
+
+export interface TruncatedStreamResult {
+  content: string;
+  reasoning: string;
+  calls: TruncatedToolCall[];
+  tokens: number;
+  usage?: UsageTokens;
+}
+
 // Host fetch streaming supplies UTF-8 decoded strings and carries partial codepoints.
 export class CompletionStream {
   private buffer = "";
@@ -31,6 +46,26 @@ export class CompletionStream {
     return this.calls.flatMap((call, index) => (call && call.name ? [{ index, ...call }] : []));
   }
   summary(): { finish: string; calls: number } { return { finish: this.finish ?? "pending", calls: this.calls.length }; }
+
+  /** Extracts a structurally complete SSE stream that terminated with `finish_reason === "length"`. */
+  truncated(): TruncatedStreamResult | null {
+    if (this.buffer || this.data.length || !this.ended || this.finish !== "length" || this.tokens === null) {
+      return null;
+    }
+    const calls: TruncatedToolCall[] = [];
+    for (let index = 0; index < this.calls.length; index++) {
+      const slot = this.calls[index];
+      if (!slot) continue;
+      calls.push({ index, id: slot.id, name: slot.name, args: slot.args });
+    }
+    return {
+      content: this.content,
+      reasoning: this.reasoning,
+      calls,
+      tokens: this.tokens,
+      ...(this.usage ? { usage: this.usage } : {}),
+    };
+  }
 
   push(chunk: string): void {
     this.size += chunk.length;

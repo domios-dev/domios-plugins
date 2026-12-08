@@ -19,6 +19,7 @@ import {
   recover,
 } from "./history";
 import {
+  DEFAULT_MAX_OUTPUT_TOKENS,
   buildTurnContext,
   buildWireTurns,
   estimateRequestPromptTokens,
@@ -27,7 +28,9 @@ import {
   planLimitedWindow,
   resolveContextSettings,
   resolveContextWindow,
+  resolveMaxOutputTokens,
 } from "./context";
+import { MAX_CONSECUTIVE_TRUNCATIONS } from "./loop";
 import { finishToolCalls, toolCallScope } from "./toolwire";
 import { formatStatusLine, shrinkShellValue, spillText, truncateMiddle } from "./meter";
 import { predefinedProfiles } from "./profiles";
@@ -239,8 +242,11 @@ export default defineProviderIo({
       HISTORY_VERSION,
       LEDGER_RECENT_LIMIT,
       CALL_FINGERPRINT_LIMIT,
+      DEFAULT_MAX_OUTPUT_TOKENS,
+      MAX_CONSECUTIVE_TRUNCATIONS,
       resolveContextWindow,
       resolveContextSettings,
+      resolveMaxOutputTokens,
       buildTurnContext,
       buildWireTurns,
       estimateRequestPromptTokens,

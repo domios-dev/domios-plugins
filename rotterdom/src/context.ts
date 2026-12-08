@@ -10,7 +10,7 @@ import {
   type History,
   type PersistedTimelineEvent,
 } from "./history";
-import { findDeclaredModel, resolveCatalogContextWindow } from "./catalog";
+import { findDeclaredModel, resolveCatalogContextWindow, resolveModelMaxOutputTokens } from "./catalog";
 import { assertChatCapableEndpoint } from "./providers";
 import { composedPrompt } from "./prompt";
 import { offeredTools } from "./policy";
@@ -19,6 +19,7 @@ import { openAiTools } from "./toolspec";
 export const DEFAULT_CONTEXT_MODE: ContextMode = "compact";
 export const DEFAULT_COMPACT_THRESHOLD = 0.8;
 export const DEFAULT_RESERVE_OUTPUT_TOKENS = 4096;
+export const DEFAULT_MAX_OUTPUT_TOKENS = 32_768;
 export const DEFAULT_KEEP_RECENT_TURNS = 4;
 export const MAX_SUMMARY_CHARS = 16384;
 export const MAX_COMPACTION_OUTPUT_TOKENS = 1024;
@@ -99,6 +100,25 @@ export function extractContextConfig(profile: Profile): ContextConfig | null {
     return profile.context;
   }
   return null;
+}
+
+export function resolveMaxOutputTokens(
+  profile: Profile,
+  endpoint: Endpoint,
+): number {
+  const declared = resolveModelMaxOutputTokens(endpoint, profile.model);
+  if (declared !== null && Number.isSafeInteger(declared) && declared > 0) {
+    return clampReportedTokens(declared);
+  }
+  const cfg = extractContextConfig(profile);
+  if (
+    cfg?.reserveOutputTokens !== undefined &&
+    Number.isSafeInteger(cfg.reserveOutputTokens) &&
+    cfg.reserveOutputTokens > DEFAULT_MAX_OUTPUT_TOKENS
+  ) {
+    return clampReportedTokens(cfg.reserveOutputTokens);
+  }
+  return DEFAULT_MAX_OUTPUT_TOKENS;
 }
 
 export function resolveContextWindow(
@@ -697,6 +717,7 @@ export function* prepareContextForRequest(
           `context window exceeded: active prompt requires ~${full.total} tokens, exceeding usable window ${resolved.usableWindow}`,
         );
       }
+      estimate = { estimatedPromptTokens: full.total, systemPromptTokens: full.systemPromptTokens };
     }
   } else if (
     resolved.contextWindow !== null &&
@@ -823,6 +844,7 @@ export function* prepareContextForRequest(
           `context window exceeded with no older completed turns to compact (~${full.total} > ${resolved.usableWindow})`,
         );
       }
+      estimate = { estimatedPromptTokens: full.total, systemPromptTokens: full.systemPromptTokens };
     }
   }
 
@@ -832,10 +854,12 @@ export function* prepareContextForRequest(
   if (!input.unlimitedBudgets && remainingRunBudget <= 0) {
     throw new Error("token budget exhausted");
   }
-  const maxOutputTokens =
+  const desiredOutputTokens = resolveMaxOutputTokens(history.profile, endpoint);
+  const remainingContext =
     resolved.contextWindow !== null
-      ? Math.max(1, Math.min(remainingRunBudget, resolved.reserveOutputTokens))
-      : Math.max(1, Math.min(remainingRunBudget, DEFAULT_RESERVE_OUTPUT_TOKENS));
+      ? Math.max(1, resolved.contextWindow - estimate.estimatedPromptTokens)
+      : Number.MAX_SAFE_INTEGER;
+  const maxOutputTokens = Math.max(1, Math.min(remainingRunBudget, remainingContext, desiredOutputTokens));
 
   return {
     resolved,

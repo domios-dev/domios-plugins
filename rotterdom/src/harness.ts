@@ -4,6 +4,7 @@ import { CompletionStream } from "./stream";
 import { partialJsonObject } from "./toolwire";
 import {
   CallLedgerLimitError,
+  appendPersistedEvent,
   createHistory,
   forget,
   load,
@@ -29,11 +30,18 @@ import {
 } from "./context";
 import {
   COMPLETED_USAGE_LIMIT,
+  MAX_CONSECUTIVE_TRUNCATIONS,
+  TRUNCATED_TEXT_CONTINUE_PROMPT,
+  buildSyntheticTruncatedCalls,
   claimAndExecuteTool,
+  collectKnownCallIds,
+  effectiveOutputLimit,
   finalizeToolOutcome,
   prepareModelRequest,
   recordAssistantCompletion,
   recoverLoopHistory,
+  truncatedReasoningRetryPrompt,
+  truncatedToolErrorText,
   type LoopState,
   type ToolStepOutcome,
 } from "./loop";
@@ -45,7 +53,7 @@ interface Session extends LoopState, inbound.BoundarySession {
   revisions: number[];
   revision: number;
   done: boolean;
-  request?: { job: string; stream: CompletionStream; startedAt: number; firstTokenAt?: number; row?: number; rowSeq?: number; thinkingRow?: number; provisional?: Record<number, string> };
+  request?: { job: string; stream: CompletionStream; scope: string; maxOutputTokens: number; startedAt: number; firstTokenAt?: number; row?: number; rowSeq?: number; thinkingRow?: number; provisional?: Record<number, string> };
   genTokens?: number;
   genMs?: number;
   calls: NativeToolCall[];
@@ -297,6 +305,24 @@ function emitCommittedEvents(s: Session, events: PersistedTimelineEvent[]): void
   }
 }
 
+function emitWarningEvent(s: Session, content: string): void {
+  const seq = s.history.nextRow ?? 0;
+  s.history.nextRow = seq + 1;
+  const event: PersistedTimelineEvent = {
+    id: `row_${s.history.id}_${seq}`,
+    type: "system",
+    content,
+    systemSubtype: "warning",
+    seq,
+  };
+  appendPersistedEvent(s.history, event);
+  addRow(s, event.type, event.content, {
+    id: event.id,
+    seq: event.seq,
+    systemSubtype: event.systemSubtype,
+  });
+}
+
 function restoredRows(s: Session): void {
   type RestoreItem =
     | { kind: "turn"; seq: number; order: number; turn: ChatTurn }
@@ -337,6 +363,7 @@ function restoredRows(s: Session): void {
       continue;
     }
     const turn = item.turn;
+    if (turn.synthetic) continue;
     const replyId = row(s, turn.role === "tool" ? "tool_result" : turn.role, turn.content, {
       id: turn.sourceId ?? `${s.history.id}-${s.rows.length}`,
       seq: item.seq,
@@ -484,6 +511,7 @@ export function* open(
     deadline: 0,
     tokens: 0,
     rounds: 0,
+    consecutiveTruncations: 0,
     unlimitedBudgets: true,
     done: true,
     calls: [],
@@ -534,6 +562,7 @@ function* stop(s: Session, reason: string, systemRow = false): HostIoSteps<void>
   recoverLoopHistory(s.history);
   s.boundary = undefined;
   s.candidate = undefined;
+  s.consecutiveTruncations = 0;
   if (s.history.inbound) s.history.inbound = { ...s.history.inbound, ready: undefined, continuation: undefined };
   row(s, systemRow ? "system" : "assistant", reason, systemRow ? { systemSubtype: "turn_stop_reason" } : {});
   s.done = true;
@@ -590,10 +619,10 @@ function partial(s: Session, current: NonNullable<Session["request"]>): void {
 }
 
 function* startRequest(s: Session): HostIoSteps<void> {
-  const { opts, scope } = yield* prepareModelRequest(s, true);
+  const { opts, scope, maxOutputTokens } = yield* prepareModelRequest(s, true);
   const job = yield* ioValue<HostIoResult<"fetchStreamStart">>({ op: "fetchStreamStart", options: opts });
   if (!job.jobId) throw new Error(job.error || "request start failed");
-  s.request = { job: job.jobId, stream: new CompletionStream(scope), startedAt: host.unixNowMs() };
+  s.request = { job: job.jobId, stream: new CompletionStream(scope), scope, maxOutputTokens, startedAt: host.unixNowMs() };
 }
 
 export function* send(id: string, text: string): HostIoSteps<void> {
@@ -607,6 +636,7 @@ export function* send(id: string, text: string): HostIoSteps<void> {
   s.candidate = undefined;
   s.rounds = 0;
   s.tokens = 0;
+  s.consecutiveTruncations = 0;
   s.done = false;
   yield* save(s.history);
   try {
@@ -701,24 +731,203 @@ export function* pump(id: string): HostIoSteps<void> {
       if (!pollResult.done) return;
       if (!pollResult.status) throw new StreamInterrupted("http_status_unavailable");
 
+      const summary = current.stream.summary();
+      if (summary.finish === "length") {
+        const truncated = current.stream.truncated();
+        if (!truncated) {
+          host.log("debug", `[rotterdom.response] parser=refused finish=${summary.finish} calls=${summary.calls}`);
+          throw new StreamInterrupted("incomplete_response");
+        }
+        host.log("debug", `[rotterdom.response] parser=truncated finish=length calls=${truncated.calls.length}`);
+        yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
+        s.request = undefined;
+
+        try {
+          yield* recordAssistantCompletion(s, {
+            turn: { role: "assistant", content: truncated.content },
+            tokens: truncated.tokens,
+            usage: truncated.usage,
+          });
+        } catch (err) {
+          abandonProvisional(s, current.provisional);
+          throw err;
+        }
+        const outTokens = truncated.usage?.output ?? 0;
+        const elapsedMs = host.unixNowMs() - (current.firstTokenAt ?? current.startedAt);
+        if (outTokens > 0 && elapsedMs >= 20) {
+          s.genTokens = (s.genTokens ?? 0) + outTokens;
+          s.genMs = (s.genMs ?? 0) + elapsedMs;
+        }
+
+        const effectiveLimit = effectiveOutputLimit(current.maxOutputTokens, truncated.usage);
+        const attempt = (s.consecutiveTruncations ?? 0) + 1;
+        s.consecutiveTruncations = attempt;
+        if (attempt > MAX_CONSECUTIVE_TRUNCATIONS) {
+          abandonProvisional(s, current.provisional);
+          yield* stop(
+            s,
+            `Response hit the output token limit (${effectiveLimit} tokens) ${attempt} consecutive times (recovery limit: ${MAX_CONSECUTIVE_TRUNCATIONS}); split large edits or outputs into smaller steps.`,
+            true,
+          );
+          return;
+        }
+
+        if (truncated.calls.length > 0) {
+          const syntheticWithSlot = buildSyntheticTruncatedCalls(
+            truncated.calls,
+            current.scope,
+            collectKnownCallIds(s.history),
+          );
+          const toolErrorText = truncatedToolErrorText(effectiveLimit);
+          const rawToolError = JSON.stringify({ error: toolErrorText });
+          if (syntheticWithSlot.length > 0) {
+            if (current.row === undefined) {
+              const meta = addRow(s, "assistant", truncated.content);
+              current.row = s.rows.length - 1;
+              current.rowSeq = meta.seq;
+            }
+            const replyId = s.rows[current.row].id;
+            const syntheticCalls = syntheticWithSlot.map((item) => item.call);
+            s.history.turns.push({
+              role: "assistant",
+              content: truncated.content,
+              toolCalls: syntheticCalls,
+              sourceId: replyId,
+              rowSeq: current.rowSeq,
+            });
+            const provisional = current.provisional ?? {};
+            const usedProvisional = new Set<string>();
+            for (const item of syntheticWithSlot) {
+              const provId = provisional[item.slotIndex];
+              const at = provId ? s.rows.findIndex((entry) => entry.id === provId) : -1;
+              const fields = {
+                toolId: item.call.id,
+                toolName: item.call.name,
+                toolArgs: item.call.arguments,
+                toolInput: {},
+                toolStatus: "failed",
+                replyId,
+              };
+              if (at >= 0) {
+                Object.assign(s.rows[at], { content: item.call.arguments, ...fields });
+                s.revisions[at] = ++s.revision;
+                item.call.sourceId = s.rows[at].id;
+                usedProvisional.add(provId);
+              } else {
+                item.call.sourceId = row(s, "tool_call", item.call.arguments, fields);
+              }
+            }
+            for (const rowId of Object.values(provisional)) {
+              if (usedProvisional.has(rowId)) continue;
+              const at = s.rows.findIndex((entry) => entry.id === rowId);
+              if (at >= 0 && s.rows[at].toolStatus === "running") {
+                s.rows[at].toolStatus = "abandoned";
+                s.revisions[at] = ++s.revision;
+              }
+            }
+            for (const call of syntheticCalls) {
+              const meta = addRow(s, "tool_result", rawToolError, {
+                toolId: call.id,
+                toolResult: rawToolError,
+                toolError: true,
+                toolStatus: "failed",
+              });
+              s.history.turns.push({
+                role: "tool",
+                toolCallId: call.id,
+                content: rawToolError,
+                sourceId: meta.id,
+                rowSeq: meta.seq,
+              });
+            }
+            const callLabel = syntheticCalls.map((c) => c.name).join(", ");
+            emitWarningEvent(
+              s,
+              `Tool call (${callLabel}) hit the output token limit (${effectiveLimit} tokens) and was not executed; continuing automatically (${attempt}/${MAX_CONSECUTIVE_TRUNCATIONS}).`,
+            );
+          } else {
+            abandonProvisional(s, current.provisional);
+            if (truncated.content) {
+              if (current.row === undefined) {
+                const meta = addRow(s, "assistant", truncated.content);
+                current.row = s.rows.length - 1;
+                current.rowSeq = meta.seq;
+              }
+              s.history.turns.push({
+                role: "assistant",
+                content: truncated.content,
+                sourceId: s.rows[current.row].id,
+                rowSeq: current.rowSeq,
+              });
+            }
+            const seq = s.history.nextRow ?? 0;
+            s.history.nextRow = seq + 1;
+            s.history.turns.push({
+              role: "user",
+              content: toolErrorText,
+              synthetic: true,
+              rowSeq: seq,
+            });
+            emitWarningEvent(
+              s,
+              `Tool call hit the output token limit (${effectiveLimit} tokens) and was not executed; continuing automatically (${attempt}/${MAX_CONSECUTIVE_TRUNCATIONS}).`,
+            );
+          }
+        } else if (truncated.content) {
+          if (current.row === undefined) {
+            const meta = addRow(s, "assistant", truncated.content);
+            current.row = s.rows.length - 1;
+            current.rowSeq = meta.seq;
+          }
+          s.history.turns.push({
+            role: "assistant",
+            content: truncated.content,
+            sourceId: s.rows[current.row].id,
+            rowSeq: current.rowSeq,
+          });
+          emitWarningEvent(
+            s,
+            `Response reached the output token limit (${effectiveLimit} tokens); continuing automatically (${attempt}/${MAX_CONSECUTIVE_TRUNCATIONS}).`,
+          );
+          const seq = s.history.nextRow ?? 0;
+          s.history.nextRow = seq + 1;
+          s.history.turns.push({
+            role: "user",
+            content: TRUNCATED_TEXT_CONTINUE_PROMPT,
+            synthetic: true,
+            rowSeq: seq,
+          });
+        } else {
+          abandonProvisional(s, current.provisional);
+          emitWarningEvent(
+            s,
+            `Response hit the output token limit (${effectiveLimit} tokens) before visible output; retrying automatically (${attempt}/${MAX_CONSECUTIVE_TRUNCATIONS}).`,
+          );
+          const seq = s.history.nextRow ?? 0;
+          s.history.nextRow = seq + 1;
+          s.history.turns.push({
+            role: "user",
+            content: truncatedReasoningRetryPrompt(effectiveLimit),
+            synthetic: true,
+            rowSeq: seq,
+          });
+        }
+        yield* save(s.history);
+        yield* startRequest(s);
+        return;
+      }
+
       let completed: ReturnType<CompletionStream["result"]>;
       try {
         completed = current.stream.result();
       } catch {
-        const summary = current.stream.summary();
         host.log("debug", `[rotterdom.response] parser=refused finish=${summary.finish} calls=${summary.calls}`);
-        if (summary.finish === "length") {
-          throw new StreamInterrupted(
-            "output_token_limit",
-            "Response hit output token limit while generating a tool call; split large edits into smaller steps",
-          );
-        }
         throw new StreamInterrupted("incomplete_response");
       }
-      const summary = current.stream.summary();
       host.log("debug", `[rotterdom.response] parser=accepted finish=${summary.finish} calls=${summary.calls}`);
       yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
       s.request = undefined;
+      s.consecutiveTruncations = 0;
 
       yield* recordAssistantCompletion(s, completed);
       const outTokens = completed.usage?.output ?? 0;

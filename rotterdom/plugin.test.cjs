@@ -23,8 +23,9 @@ function fixture(replies = []) {
 }
 function sseReply(value) {
  const m=value.choices[0].message;
+ const finish=value.choices[0].finish_reason ?? (m.tool_calls?.length?'tool_calls':'stop');
  const delta={content:m.content, ...(m.tool_calls ? {tool_calls:m.tool_calls.map((c,index)=>({...c,index}))} : {})};
- return `data: ${JSON.stringify({choices:[{index:0,delta,finish_reason:m.tool_calls?.length?'tool_calls':'stop'}]})}\n\ndata: ${JSON.stringify({choices:[],usage:value.usage})}\n\ndata: [DONE]\n\n`;
+ return `data: ${JSON.stringify({choices:[{index:0,delta,finish_reason:finish}]})}\n\ndata: ${JSON.stringify({choices:[],usage:value.usage})}\n\ndata: [DONE]\n\n`;
 }
 function reply(content, calls) {return {choices:[{message:{content,tool_calls:calls},finish_reason:calls?.length?'tool_calls':'stop'}],usage:{total_tokens:10}}}
 function call(id,name,args) {return {id,type:'function',function:{name,arguments:JSON.stringify(args)}}}
@@ -1191,4 +1192,51 @@ test('prompt_cache_key is sent only for endpoints that opt in',()=>{
  assert.equal('prompt_cache_key' in JSON.parse(legacy.body),false,'no session, no key');
  const bad=fixture();bad.config.endpoints[0].promptCacheKey='yes';
  assert.throws(()=>bad.plugin.openSession({config:{profile:'coding'}}),/promptCacheKey/);
+});
+
+test('built bundle derives max_tokens from model maxOutputTokens or 32768 default and recovers from finish=length truncation within retry cap',()=>{
+ const f=fixture([
+  {choices:[{message:{content:'',tool_calls:[{id:'cut-1',type:'function',function:{name:'write_file',arguments:'{"path":"big.txt","content":"partial'}}]},finish_reason:'length'}],usage:{total_tokens:16500,prompt_tokens:116,completion_tokens:16384}},
+  reply('',[call('small-1','write_file',{path:'big.txt',expected:'',content:'skeleton'})]),
+  {choices:[{message:{content:'Part one'},finish_reason:'length'}],usage:{total_tokens:16600,prompt_tokens:216,completion_tokens:16384}},
+  reply(' and part two.'),
+ ]);
+ f.config.endpoints[0].models=[{id:'fixture',contextWindow:524288,maxOutputTokens:16384},{id:'default-out',contextWindow:524288}];
+ const p=f.plugin;
+ openChat(p,'bundle-trunc','coding');
+ p.sendMessage('bundle-trunc','write big.txt');
+ assert.equal(f.requests[0].max_tokens,16384);
+ p.pump('bundle-trunc');
+ const afterCut=p.poll('bundle-trunc');
+ assert.equal(afterCut.done,false);
+ assert.equal(f.files.has('/project/big.txt'),false);
+ assert.equal(afterCut.messages.filter(m=>m.systemSubtype==='warning').length,1);
+ assert.match(toolWire(f.requests[1],'cut-1').content,/your tool call was cut off at the output limit \(16384 tokens\); nothing was executed/);
+ for(let i=0;i<10&&!p.poll('bundle-trunc').done;i++)p.pump('bundle-trunc');
+ const final=p.poll('bundle-trunc');
+ assert.equal(final.done,true);
+ assert.equal(f.files.get('/project/big.txt'),'skeleton');
+ assert.equal(final.messages.filter(m=>m.systemSubtype==='warning').length,2);
+ assert.equal(final.messages.filter(m=>m.systemSubtype==='turn_stop_reason').length,0);
+ assert.equal(f.requests[3].messages.at(-1).content,'continue exactly where you stopped');
+ p.setModel('bundle-trunc','default-out');
+ p.sendMessage('bundle-trunc','next');
+ assert.equal(f.requests[4].max_tokens,32768);
+});
+
+test('built bundle enforces bounded truncation retry cap and stops cleanly on 4th consecutive truncation',()=>{
+ const cut=i=>({choices:[{message:{content:'',tool_calls:[{id:`c${i}`,type:'function',function:{name:'write_file',arguments:'{"path":"x.txt","content":"cut'}}]},finish_reason:'length'}],usage:{total_tokens:32868,prompt_tokens:100,completion_tokens:32768}});
+ const f=fixture([cut(1),cut(2),cut(3),cut(4)]);
+ f.config.endpoints[0].models=[{id:'fixture',contextWindow:524288}];
+ const p=f.plugin;
+ openChat(p,'bundle-cap','coding');
+ p.sendMessage('bundle-cap','write huge');
+ for(let i=0;i<15&&!p.poll('bundle-cap').done;i++)p.pump('bundle-cap');
+ const polled=p.poll('bundle-cap');
+ assert.equal(polled.done,true);
+ assert.equal(f.requests.length,4);
+ assert.equal(f.files.has('/project/x.txt'),false);
+ assert.equal(polled.messages.filter(m=>m.systemSubtype==='warning').length,3);
+ assert.equal(polled.messages.at(-1).systemSubtype,'turn_stop_reason');
+ assert.match(polled.messages.at(-1).content,/output token limit \(32768 tokens\) 4 consecutive times/);
 });
