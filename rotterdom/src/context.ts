@@ -16,7 +16,7 @@ import { composedPrompt } from "./prompt";
 import { offeredTools } from "./policy";
 import { openAiTools } from "./toolspec";
 import { truncateMiddle } from "./meter";
-import { headUnits, utf8Length } from "./textCut";
+import { headUnits, malformedBodyRejection, repairJsonBody, utf8Length } from "./textCut";
 import {
   IMAGE_ATTACHMENT_ESTIMATED_TOKENS,
   dropTurnImageParts,
@@ -870,6 +870,9 @@ function* runSummarizationRequest(
     params: { temperature: 0, ...(noThinking ? { enable_thinking: false } : {}) },
     key,
   });
+  // The retry after a failure sends its text in the repaired, ASCII-escaped form: a server that could not parse
+  // the first body gets one it can.
+  if (strict) req.body = repairJsonBody(req.body);
 
   let result: FetchResult;
   try {
@@ -879,8 +882,15 @@ function* runSummarizationRequest(
   }
 
   if (result.error || !result.status || result.status < 200 || result.status >= 300) {
-    // A request the server refused as too large or malformed is retried shorter; an unreachable server is not.
-    const retryable = !result.error && (result.status === 400 || result.status === 413 || result.status === 422);
+    // A request the server refused as too large or malformed is retried shorter (and repaired); an unreachable
+    // server is not. A host job that was lost before it answered ("job not found": a plugin reload drops the
+    // jobs of the VM it replaces) is tried once more as well.
+    const retryable = result.error
+      ? /^job not found$/i.test(result.error.trim())
+      : result.status === 400 ||
+        result.status === 413 ||
+        result.status === 422 ||
+        malformedBodyRejection(result.status, result.body);
     throw new SummaryFailure(
       result.error
         ? `compaction failed: ${result.error}`
@@ -1448,11 +1458,12 @@ function* runCompactModeStep(params: {
         unlimitedBudgets ? { tokens: null, deadline: null } : { tokens: remainingTokens, deadline },
       );
     } catch (error) {
-      if (error instanceof CompactionError) {
-        compactionFailureReason = error.message;
-      } else {
-        throw error;
-      }
+      // Building, sending or reading the summary request never ends the turn: whatever fails (a URIError on a
+      // malformed text, a host error) falls back to deterministic trimming, which shows a warning row.
+      compactionFailureReason =
+        error instanceof CompactionError
+          ? error.message
+          : `compaction failed: ${error instanceof Error ? error.message : String(error)}`;
     }
 
     if (compactionFailureReason !== null || summarized === null) {

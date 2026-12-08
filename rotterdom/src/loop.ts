@@ -21,6 +21,7 @@ import { assertChatCapableEndpoint } from "./providers";
 import { prepareContextForRequest, resolveContextSettings } from "./context";
 import { hydrateCachedImages, resolveImageUrlForWire, type ImageDataCache } from "./images";
 import { TOOL_RESULT_CHARS, boundShellResult, formatStatusLine, statusLineParts } from "./meter";
+import { headUnits } from "./textCut";
 
 export const COMPLETED_USAGE_LIMIT = 1024;
 export const MAX_CONSECUTIVE_TRUNCATIONS = 3;
@@ -300,7 +301,7 @@ export function* finalizeToolOutcome(
     call.name === "shell" && opts.process && !opts.domios
       ? yield* boundShellResult(state.history.profile, state.rounds, call.id, value)
       : value;
-  const raw = JSON.stringify(bounded).slice(0, TOOL_RESULT_CHARS);
+  const raw = headUnits(JSON.stringify(bounded), TOOL_RESULT_CHARS);
   const confirmedNative = opts.domios && nativeOutcome(call.name, value) === "confirmed";
   const unconfirmed =
     isEffectful(call.name, state.history.profile) &&

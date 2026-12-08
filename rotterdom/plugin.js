@@ -310,6 +310,40 @@ function utf8Length(text) {
     return unescape(encodeURIComponent(wellFormed(text))).length;
   }
 }
+function mapStrings(value, fix) {
+  if (typeof value === "string") return fix(value);
+  if (Array.isArray(value)) return value.map((item) => mapStrings(item, fix));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) out[fix(key)] = mapStrings(item, fix);
+    return out;
+  }
+  return value;
+}
+function wellFormedJson(body) {
+  if (!/\\u[dD][89a-fA-F]/.test(body) && wellFormed(body) === body) return body;
+  try {
+    return JSON.stringify(mapStrings(JSON.parse(body), wellFormed));
+  } catch {
+    return wellFormed(body);
+  }
+}
+function malformedBodyRejection(status, body) {
+  if (status !== 400 && status !== 422 && status !== 500) return false;
+  return /parse[_ ]error|json\.exception|surrogate|malformed|utf-?8|invalid (?:json|string|unicode|character|escape)|unexpected (?:token|character|end of)|(?:failed to|cannot|could not|unable to) parse/i.test(
+    body ?? ""
+  );
+}
+var UNSAFE_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
+function repairJsonBody(body) {
+  let json;
+  try {
+    json = JSON.stringify(mapStrings(JSON.parse(body), (text) => wellFormed(text).replace(UNSAFE_CHARS, "")));
+  } catch {
+    return wellFormed(body).replace(UNSAFE_CHARS, "");
+  }
+  return json.replace(/[\u007F-\uFFFF]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
 
 // rotterdom/src/specializations.ts
 var ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -3332,7 +3366,7 @@ function* searchWith(backend, q) {
   if (backend === "git" && res.code !== 0 && res.code !== 1) return null;
   if (backend === "rg" && res.code !== 0 && res.code !== 1 && !stdout.trim()) {
     const detail = (res.stderr || "").trim().split(/\r?\n/)[0] || `exit ${res.code}`;
-    throw new Error(`search failed: ${detail.slice(0, 300)}`);
+    throw new Error(`search failed: ${headUnits(detail, 300)}`);
   }
   const windows = host.platform() === "windows";
   const prefix = `${q.normRoot}/`;
@@ -3374,7 +3408,7 @@ function* searchWith(backend, q) {
     if (!q.pattern.test(path) || segments.slice(0, -1).some((seg) => q.skipped.includes(seg))) continue;
     let file = files.get(path);
     if (!file) files.set(path, file = /* @__PURE__ */ new Map());
-    file.set(no, { text: text.slice(0, 500), hit });
+    file.set(no, { text: headUnits(text, 500), hit });
   }
   const matches = [];
   let truncated = clipped;
@@ -3459,7 +3493,7 @@ function* confinedPath(profile, name, writing = false) {
 function* read(path) {
   const content = yield* host.io.fs.readFileHead(path, MAX_FILE + 1);
   if (content === null) throw new Error("read unavailable or denied by host");
-  if (content.length > MAX_FILE || unescape(encodeURIComponent(content)).length > MAX_FILE) {
+  if (content.length > MAX_FILE || utf8Length(content) > MAX_FILE) {
     throw new Error("file exceeds read limit");
   }
   return content;
@@ -3527,7 +3561,7 @@ function* execute(profile, name, raw, deadline) {
     } else {
       next = a.content;
     }
-    if (unescape(encodeURIComponent(next)).length > MAX_FILE) throw new Error("write exceeds limit");
+    if (utf8Length(next) > MAX_FILE) throw new Error("write exceeds limit");
     const windows = host.platform() === "windows";
     const lockPath = windows ? `${path}.rotterdom.lock` : path;
     const lock = yield* host.io.fs.lockFile(lockPath);
@@ -3645,11 +3679,11 @@ function* execute(profile, name, raw, deadline) {
           const hit = {
             path: file,
             line: i + 1,
-            text: lines[i].slice(0, 500)
+            text: headUnits(lines[i], 500)
           };
           if (ctxLines > 0) {
-            hit.before = lines.slice(Math.max(0, i - ctxLines), i).map((l) => l.slice(0, 500));
-            hit.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + ctxLines)).map((l) => l.slice(0, 500));
+            hit.before = lines.slice(Math.max(0, i - ctxLines), i).map((l) => headUnits(l, 500));
+            hit.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + ctxLines)).map((l) => headUnits(l, 500));
           }
           matches.push(hit);
           if (matches.length >= 200) return { matches, truncated: true };
@@ -3808,7 +3842,7 @@ function* prepareIncomingImages(params) {
     if (!raw || typeof raw !== "object" || !isImageAttachment(raw)) continue;
     const extracted = extractIncomingImageBytes(raw);
     const mimeType = extracted?.mimeType ?? normalizeImageMimeType(raw.mimeType ?? raw.mime_type, raw.path) ?? "image/png";
-    const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim().slice(0, 256) : `img_${run}_${i}`;
+    const id = typeof raw.id === "string" && raw.id.trim() ? headUnits(raw.id.trim(), 256) : `img_${run}_${i}`;
     const sha256 = extracted ? digestCallSignature(extracted.base64) : void 0;
     const rawPath = typeof raw.path === "string" && raw.path.trim() ? raw.path.trim() : void 0;
     const rawUrl = typeof raw.url === "string" && raw.url.trim() && !raw.url.trim().toLowerCase().startsWith("data:") ? raw.url.trim() : void 0;
@@ -4219,7 +4253,7 @@ function* executeOpenAiDecision(input, batch, decode) {
       type: "json_schema",
       json_schema: { name: "domios_decision", strict: true, schema: responseSchema }
     };
-    req.body = JSON.stringify(body);
+    req.body = wellFormedJson(JSON.stringify(body));
     req.timeoutMs = Math.floor(deadline - host.unixNowMs());
     if (req.timeoutMs < 1) return { error: "timeout" };
     return yield* ioThen(host.io.fetch(req), (result) => {
@@ -4335,7 +4369,8 @@ var openaiChatAdapter = {
     return {
       ...base,
       method: "POST",
-      body: JSON.stringify(body),
+      // Every chat request is well-formed: a lone surrogate anywhere in the history becomes U+FFFD here.
+      body: wellFormedJson(JSON.stringify(body)),
       timeoutMs: input.timeoutMs
     };
   },
@@ -4462,7 +4497,7 @@ function* executeSystemOne(input, questions) {
   if (timeoutMs < 1) return { error: "timeout" };
   try {
     const req = buildEndpointRequest(input.endpoint, input.endpoint.decisionPath ?? "", input.key);
-    const body = JSON.stringify(buildSystemOneRequestBody(input.model, input.state, questions));
+    const body = wellFormedJson(JSON.stringify(buildSystemOneRequestBody(input.model, input.state, questions)));
     return yield* ioThen(
       host.io.fetch({ ...req, method: "POST", body, timeoutMs }),
       (result) => {
@@ -5978,6 +6013,7 @@ function* runSummarizationRequest(endpoint, profile, key, priorSummary, groups, 
     params: { temperature: 0, ...noThinking ? { enable_thinking: false } : {} },
     key
   });
+  if (strict) req.body = repairJsonBody(req.body);
   let result;
   try {
     result = yield* ioThen(host.io.fetch(req), (reply) => reply);
@@ -5985,7 +6021,7 @@ function* runSummarizationRequest(endpoint, profile, key, priorSummary, groups, 
     throw new SummaryFailure(`compaction request failed: ${String(error)}`, false);
   }
   if (result.error || !result.status || result.status < 200 || result.status >= 300) {
-    const retryable = !result.error && (result.status === 400 || result.status === 413 || result.status === 422);
+    const retryable = result.error ? /^job not found$/i.test(result.error.trim()) : result.status === 400 || result.status === 413 || result.status === 422 || malformedBodyRejection(result.status, result.body);
     throw new SummaryFailure(
       result.error ? `compaction failed: ${result.error}` : `compaction failed with HTTP ${result.status ?? "unknown"}`,
       retryable
@@ -6408,11 +6444,7 @@ function* runCompactModeStep(params) {
         unlimitedBudgets ? { tokens: null, deadline: null } : { tokens: remainingTokens, deadline }
       );
     } catch (error) {
-      if (error instanceof CompactionError) {
-        compactionFailureReason = error.message;
-      } else {
-        throw error;
-      }
+      compactionFailureReason = error instanceof CompactionError ? error.message : `compaction failed: ${error instanceof Error ? error.message : String(error)}`;
     }
     if (compactionFailureReason !== null || summarized === null) {
       const trimmed = yield* applyDeterministicFallbackTrimming({
@@ -7164,7 +7196,7 @@ function* finalizeToolOutcome(state, call, value, opts) {
     `[rotterdom.executor] result=${outcome.error || typeof outcome.code === "number" && outcome.code !== 0 ? "failed" : "returned"}`
   );
   const bounded = call.name === "shell" && opts.process && !opts.domios ? yield* boundShellResult(state.history.profile, state.rounds, call.id, value) : value;
-  const raw = JSON.stringify(bounded).slice(0, TOOL_RESULT_CHARS);
+  const raw = headUnits(JSON.stringify(bounded), TOOL_RESULT_CHARS);
   const confirmedNative = opts.domios && nativeOutcome(call.name, value) === "confirmed";
   const unconfirmed2 = isEffectful(call.name, state.history.profile) && (opts.effectUnconfirmed || opts.process && (opts.domios ? !confirmedNative : outcome.code !== 0 || Boolean(outcome.error)));
   complete(state.history, call.id, raw, unconfirmed2);
@@ -7357,6 +7389,7 @@ function* inboundBoundaryStatus(s, boundaryId) {
 }
 
 // rotterdom/src/harness.ts
+var REJECTION_BODY_CHARS = 4096;
 var PREVIEW_EVERY_POLL_CHARS = 4096;
 var PREVIEW_GROWTH = 1.125;
 var PREVIEW_MS_PER_CHAR = 1 / 32;
@@ -7391,7 +7424,7 @@ function makeEditFileDiff(path, pairs, isAdd = false) {
 function toolPresentation(name, input) {
   const obj = input && typeof input === "object" && !Array.isArray(input) ? input : null;
   if (name === "shell") {
-    const desc = typeof obj?.description === "string" && obj.description.trim() ? obj.description.trim() : typeof obj?.command === "string" && obj.command.trim() ? obj.command.trim().slice(0, 120) : void 0;
+    const desc = typeof obj?.description === "string" && obj.description.trim() ? obj.description.trim() : typeof obj?.command === "string" && obj.command.trim() ? headUnits(obj.command.trim(), 120) : void 0;
     return { toolKind: "command", ...desc ? { toolDescription: desc, toolTitle: desc } : {} };
   }
   const path = typeof obj?.path === "string" && obj.path.trim() ? obj.path.trim() : void 0;
@@ -7474,7 +7507,7 @@ function liveOutput(s, pending, polled, clear = false) {
   if (!chunk && !clear) return;
   const before = pending.live ?? "";
   const grown = chunk.startsWith(before) ? chunk : before + chunk;
-  pending.live = grown.length > LIVE_OUTPUT_CHARS ? grown.slice(-LIVE_OUTPUT_CHARS) : grown;
+  pending.live = grown.length > LIVE_OUTPUT_CHARS ? tailUnits(grown, LIVE_OUTPUT_CHARS) : grown;
   if (pending.live === before && !clear) return;
   for (let i = s.rows.length - 1; i >= 0; i--) {
     const entry = s.rows[i];
@@ -7932,11 +7965,20 @@ function partial(s, current, final = false) {
     }
   }
 }
-function* startRequest(s) {
-  const { opts, scope, maxOutputTokens } = yield* prepareModelRequest(s, true);
+function* startRequest(s, repair = false) {
+  const prepared = yield* prepareModelRequest(s, true);
+  const { scope, maxOutputTokens } = prepared;
+  const opts = repair ? { ...prepared.opts, body: repairJsonBody(prepared.opts.body) } : prepared.opts;
   const job = yield* ioValue({ op: "fetchStreamStart", options: opts });
   if (!job.jobId) throw new Error(job.error || "request start failed");
-  s.request = { job: job.jobId, stream: new CompletionStream(scope), scope, maxOutputTokens, startedAt: host.unixNowMs() };
+  s.request = {
+    job: job.jobId,
+    stream: new CompletionStream(scope),
+    scope,
+    maxOutputTokens,
+    startedAt: host.unixNowMs(),
+    ...repair ? { repaired: true } : {}
+  };
 }
 function* compact(id, instructions) {
   const s = session(id);
@@ -8125,7 +8167,26 @@ function* pump(id) {
       const current = s.request;
       const pollResult = yield* ioValue({ op: "fetchStreamPoll", job: current.job });
       if (pollResult.status && (pollResult.status < 200 || pollResult.status >= 300)) {
-        throw new StreamInterrupted(`http_${pollResult.status}`);
+        const rejected = current.rejected ?? (current.rejected = { status: pollResult.status, body: "" });
+        rejected.body = headUnits(rejected.body + (pollResult.chunks ?? []).join(""), REJECTION_BODY_CHARS);
+        if (!pollResult.done && !pollResult.error && rejected.body.length < REJECTION_BODY_CHARS) return;
+        const malformed = malformedBodyRejection(rejected.status, rejected.body);
+        host.log("debug", `[rotterdom.stream] http_${rejected.status}${malformed ? " malformed_request" : ""}`);
+        if (malformed && !current.repaired) {
+          yield* ioValue({ op: "fetchStreamClose", job: current.job });
+          s.request = void 0;
+          abandonProvisional(s, current.provisional);
+          emitWarningEvent(
+            s,
+            `The model server could not parse the request (HTTP ${rejected.status}); retrying once with its text repaired.`
+          );
+          yield* startRequest(s, true);
+          return;
+        }
+        throw new StreamInterrupted(
+          `http_${rejected.status}`,
+          malformed ? `The model server could not parse the request (HTTP ${rejected.status}), even after one retry with its text repaired.` : void 0
+        );
       }
       try {
         for (const chunk of pollResult.chunks || []) current.stream.push(chunk);

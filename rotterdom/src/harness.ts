@@ -1,6 +1,10 @@
 import { ioValue, type ChatAttachment, type ChatBackendCloseReceipt, type ChatSessionInfo, type ChatTimelineMarker, type HostIoResult, type HostIoSteps, type NormalizedChatMessage } from "@codeterm/plugin-sdk";
 import type { ChatTurn, Endpoint, ImageAttachmentRef, IncomingImageAttachment, NativeToolCall, Profile } from "./types";
 import { CompletionStream } from "./stream";
+import { headUnits, malformedBodyRejection, repairJsonBody, tailUnits } from "./textCut";
+
+/** How much of an error answer's body is read to classify it. */
+const REJECTION_BODY_CHARS = 4096;
 import { newPartialJsonScan, partialJsonObject, scanPartialJson, type PartialJsonScan } from "./toolwire";
 import {
   formatImagePlaceholder,
@@ -66,7 +70,11 @@ interface Session extends LoopState, inbound.BoundarySession {
   revisions: number[];
   revision: number;
   done: boolean;
-  request?: { job: string; stream: CompletionStream; scope: string; maxOutputTokens: number; startedAt: number; firstTokenAt?: number; row?: number; rowSeq?: number; thinkingRow?: number; provisional?: Record<number, string>; presented?: Record<number, CallPreview>; shown?: StreamShown };
+  request?: { job: string; stream: CompletionStream; scope: string; maxOutputTokens: number; startedAt: number; firstTokenAt?: number; row?: number; rowSeq?: number; thinkingRow?: number; provisional?: Record<number, string>; presented?: Record<number, CallPreview>; shown?: StreamShown;
+    /** The error answer read so far (status, bounded body) when the server refused the request. */
+    rejected?: { status: number; body: string };
+    /** Whether this request is the repaired retry of one the server could not parse. */
+    repaired?: boolean };
   /** Rows older than this transcript ordinal are not in `rows` (restored or trimmed); `historyPage` serves them. */
   pageFloor?: number;
   /** Transcript ordinal of the record behind each persisted row in `rows`, by row id (set as records commit). */
@@ -164,7 +172,7 @@ function toolPresentation(
     const desc = typeof obj?.description === "string" && obj.description.trim()
       ? obj.description.trim()
       : typeof obj?.command === "string" && obj.command.trim()
-        ? obj.command.trim().slice(0, 120)
+        ? headUnits(obj.command.trim(), 120)
         : undefined;
     return { toolKind: "command", ...(desc ? { toolDescription: desc, toolTitle: desc } : {}) };
   }
@@ -258,7 +266,7 @@ function liveOutput(s: Session, pending: NonNullable<Session["execution"]>, poll
   if (!chunk && !clear) return;
   const before = pending.live ?? "";
   const grown = chunk.startsWith(before) ? chunk : before + chunk;
-  pending.live = grown.length > LIVE_OUTPUT_CHARS ? grown.slice(-LIVE_OUTPUT_CHARS) : grown;
+  pending.live = grown.length > LIVE_OUTPUT_CHARS ? tailUnits(grown, LIVE_OUTPUT_CHARS) : grown;
   if (pending.live === before && !clear) return;
   for (let i = s.rows.length - 1; i >= 0; i--) {
     const entry = s.rows[i];
@@ -855,11 +863,24 @@ function partial(s: Session, current: NonNullable<Session["request"]>, final = f
   }
 }
 
-function* startRequest(s: Session): HostIoSteps<void> {
-  const { opts, scope, maxOutputTokens } = yield* prepareModelRequest(s, true);
+/**
+ * Starts the next model request. `repair` (the one retry after the server could not parse a request) sends the
+ * body with its strings stripped of anything malformed and written in ASCII.
+ */
+function* startRequest(s: Session, repair = false): HostIoSteps<void> {
+  const prepared = yield* prepareModelRequest(s, true);
+  const { scope, maxOutputTokens } = prepared;
+  const opts = repair ? { ...prepared.opts, body: repairJsonBody(prepared.opts.body) } : prepared.opts;
   const job = yield* ioValue<HostIoResult<"fetchStreamStart">>({ op: "fetchStreamStart", options: opts });
   if (!job.jobId) throw new Error(job.error || "request start failed");
-  s.request = { job: job.jobId, stream: new CompletionStream(scope), scope, maxOutputTokens, startedAt: host.unixNowMs() };
+  s.request = {
+    job: job.jobId,
+    stream: new CompletionStream(scope),
+    scope,
+    maxOutputTokens,
+    startedAt: host.unixNowMs(),
+    ...(repair ? { repaired: true } : {}),
+  };
 }
 
 export function* compact(id: string, instructions?: string): HostIoSteps<ChatBackendCompactReceipt> {
@@ -1092,7 +1113,30 @@ export function* pump(id: string): HostIoSteps<void> {
       const current = s.request;
       const pollResult = yield* ioValue<HostIoResult<"fetchStreamPoll">>({ op: "fetchStreamPoll", job: current.job });
       if (pollResult.status && (pollResult.status < 200 || pollResult.status >= 300)) {
-        throw new StreamInterrupted(`http_${pollResult.status}`);
+        // An error answer: its body (bounded, read to its end) only decides whether the server could not parse
+        // the request; it is never shown or logged (it may quote the prompt).
+        const rejected = (current.rejected ??= { status: pollResult.status, body: "" });
+        rejected.body = headUnits(rejected.body + (pollResult.chunks ?? []).join(""), REJECTION_BODY_CHARS);
+        if (!pollResult.done && !pollResult.error && rejected.body.length < REJECTION_BODY_CHARS) return;
+        const malformed = malformedBodyRejection(rejected.status, rejected.body);
+        host.log("debug", `[rotterdom.stream] http_${rejected.status}${malformed ? " malformed_request" : ""}`);
+        if (malformed && !current.repaired) {
+          yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
+          s.request = undefined;
+          abandonProvisional(s, current.provisional);
+          emitWarningEvent(
+            s,
+            `The model server could not parse the request (HTTP ${rejected.status}); retrying once with its text repaired.`,
+          );
+          yield* startRequest(s, true);
+          return;
+        }
+        throw new StreamInterrupted(
+          `http_${rejected.status}`,
+          malformed
+            ? `The model server could not parse the request (HTTP ${rejected.status}), even after one retry with its text repaired.`
+            : undefined,
+        );
       }
       try {
         for (const chunk of pollResult.chunks || []) current.stream.push(chunk);

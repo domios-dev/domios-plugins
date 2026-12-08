@@ -1786,3 +1786,107 @@ for (const end of ['done','cancelTurn','http500-next','transport-error','deadlin
  assert.equal(shown.content,received);
  p.closeSession(id);
 });
+
+// ---- Lone surrogates and malformed requests (Columbus, "invalid character") ----
+const LONE=/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const LONE_ESCAPE=/\\u[dD][89a-fA-F][0-9a-fA-F]{2}/;
+/** Records every raw streamed request body; `polls` answers them in order (default: a plain reply). */
+function rawStreams(f,polls=[]) {
+ const bodies=[];let job=0;
+ f.host.fetch.stream=opts=>{bodies.push(opts.body);f.requests.push(JSON.parse(opts.body));return {jobId:String(job++)}};
+ f.host.fetch.streamPoll=()=>polls.length?polls.shift():{done:true,status:200,chunks:[sseReply(reply('fine'))]};
+ return bodies;
+}
+const PARSE_ERROR=JSON.stringify({error:{code:500,message:"[json.exception.parse_error.101] parse error at line 1, column 2187: syntax error while parsing value - invalid string: surrogate U+DC00..U+DFFF must follow U+D800..U+DBFF; last read: '\"\\udfc6'",type:'server_error'}});
+
+test('a history holding a lone surrogate still sends a well-formed request; the history itself is not rewritten',()=>{
+ const f=fixture(),p=f.plugin,id='lone';const bodies=rawStreams(f);
+ openChat(p,id,'coding');
+ p.sendMessage(id,'before \uDFC6 after 🏆 and a cut \uD83C');p.pump(id);
+ assert.equal(bodies.length,1);
+ assert.equal(LONE_ESCAPE.test(bodies[0]),false,'no lone surrogate escape in the body');
+ const user=JSON.parse(bodies[0]).messages.find(m=>m.role==='user');
+ assert.equal(user.content,'before � after 🏆 and a cut �');
+ assert.equal(p.poll(id).messages.at(-1).content,'fine');
+ const stored=f.plugin.__test.decodeTranscript(id,historySegments(f,id)).find(t=>t.role==='user');
+ assert.equal(stored.content,'before \uDFC6 after 🏆 and a cut \uD83C','the persisted turn keeps its text');
+ p.closeSession(id);
+});
+
+for (const prefix of ['','x']) test(`a tool result cut to its cap never splits a surrogate pair (prefix ${JSON.stringify(prefix)})`,()=>{
+ const f=fixture([reply('',[call('r1','read_file',{path:'big.md'})]),reply('read')]),p=f.plugin,id='cut'+prefix.length;
+ const bodies=rawStreams(f,[{done:true,status:200,chunks:[sseReply(reply('',[call('r1','read_file',{path:'big.md'})]))]}]);
+ // ~45000 UTF-16 units (85 KB, under the read limit): its JSON result is cut at TOOL_RESULT_CHARS.
+ f.files.set('/project/big.md',prefix+'🏆⚔📋🗺\n'.repeat(5000));
+ openChat(p,id,'coding');p.sendMessage(id,'read it');for(let i=0;i<4;i++)p.pump(id);
+ const tool=f.plugin.__test.decodeTranscript(id,historySegments(f,id)).find(t=>t.role==='tool');
+ assert.ok(tool&&tool.content.length>1000,JSON.stringify(tool?.content.slice(0,200)));
+ assert.equal(LONE.test(tool.content),false,'the persisted tool result is well-formed');
+ assert.ok(bodies.length>=2&&bodies.every(b=>!LONE_ESCAPE.test(b)));
+ p.closeSession(id);
+});
+
+test('a request the server could not parse is retried once with repaired ASCII text, and the turn goes on',()=>{
+ const f=fixture(),p=f.plugin,id='repair';const diagnostics=[];f.host.log=(level,message)=>diagnostics.push(message);
+ const bodies=rawStreams(f,[{done:false,status:500,chunks:[PARSE_ERROR.slice(0,40)]},{done:true,status:500,chunks:[PARSE_ERROR.slice(40)]}]);
+ openChat(p,id,'coding');p.sendMessage(id,'привет 🏆 \u0001 bell');for(let i=0;i<4;i++)p.pump(id);
+ assert.equal(bodies.length,2,'one retry');
+ assert.match(bodies[1],/^[\x00-\x7F]*$/,'the retry is ASCII');
+ assert.equal(JSON.parse(bodies[1]).messages.find(m=>m.role==='user').content,'привет 🏆  bell');
+ const rows=p.poll(id).messages;
+ assert.ok(rows.some(m=>m.systemSubtype==='warning'&&/could not parse the request \(HTTP 500\); retrying once/.test(m.content)));
+ assert.equal(rows.some(m=>m.systemSubtype==='turn_stop_reason'),false);
+ assert.equal(rows.at(-1).content,'fine');
+ assert.ok(!diagnostics.some(m=>m.includes('surrogate')||m.includes('json.exception')),'the error body is never logged');
+ p.closeSession(id);
+});
+
+test('a server that still cannot parse the repaired request ends the turn with a clear reason, and the next turn works',()=>{
+ const f=fixture(),p=f.plugin,id='repair2';
+ const bodies=rawStreams(f,[{done:true,status:500,chunks:[PARSE_ERROR]},{done:true,status:500,chunks:[PARSE_ERROR]}]);
+ openChat(p,id,'coding');p.sendMessage(id,'one');for(let i=0;i<4;i++)p.pump(id);
+ assert.equal(bodies.length,2,'exactly one retry');
+ const stop=p.poll(id).messages.filter(m=>m.systemSubtype==='turn_stop_reason').at(-1);
+ assert.match(stop.content,/could not parse the request \(HTTP 500\), even after one retry with its text repaired/);
+ assert.ok(!stop.content.includes('json.exception'),'the server text is not shown');
+ p.sendMessage(id,'two');for(let i=0;i<3;i++)p.pump(id);
+ assert.equal(bodies.length,3);assert.equal(p.poll(id).messages.at(-1).content,'fine');
+ p.closeSession(id);
+});
+
+test('an ordinary server error is not retried and keeps its plain stop reason',()=>{
+ const f=fixture(),p=f.plugin,id='plain500';
+ const bodies=rawStreams(f,[{done:true,status:500,chunks:['{"error":{"message":"model overloaded"}}']}]);
+ openChat(p,id,'coding');p.sendMessage(id,'one');for(let i=0;i<3;i++)p.pump(id);
+ assert.equal(bodies.length,1);
+ assert.equal(p.poll(id).messages.filter(m=>m.systemSubtype==='turn_stop_reason').at(-1).content,'Response interrupted');
+ p.closeSession(id);
+});
+
+test('a compaction whose summary path fails unexpectedly falls back to trimming; the session goes on',()=>{
+ const n=30,f=fixture(Array.from({length:n+10},(_,i)=>reply(`answer ${i}`))),p=f.plugin,id='compact-crash';
+ openChat(p,id,'coding');for(let i=0;i<n;i++){p.sendMessage(id,largeTurn(i));p.pump(id)}
+ // The host hands the summary request back nothing: reading it throws a TypeError, not a compaction error.
+ f.host.fetch.async=(req,then)=>then(null);
+ let result;
+ assert.doesNotThrow(()=>{result=p.compactSession(id)});
+ assert.equal(result.compacted,true);
+ const rows=p.poll(id).messages;
+ assert.ok(rows.some(m=>m.systemSubtype==='warning'&&/compaction failed/i.test(m.content)),JSON.stringify(rows.slice(-3)));
+ p.sendMessage(id,'after');p.pump(id);
+ assert.equal(p.poll(id).messages.at(-1).content,`answer ${n}`);
+ p.closeSession(id);
+});
+
+test('a summary request whose host job was lost ("job not found") is tried once more before any fallback',()=>{
+ const n=30,f=fixture(Array.from({length:n+10},(_,i)=>reply(`answer ${i}`))),p=f.plugin,id='job-lost';
+ openChat(p,id,'coding');for(let i=0;i<n;i++){p.sendMessage(id,largeTurn(i));p.pump(id)}
+ const fetches=[];
+ f.host.fetch.async=(req,then)=>{fetches.push(req.body);return then(fetches.length===1?{error:'job not found'}:{status:200,body:JSON.stringify(reply('MODEL SUMMARY'))})};
+ assert.equal(p.compactSession(id).compacted,true);
+ assert.equal(fetches.length,2);
+ const rows=p.poll(id).messages;
+ assert.ok(rows.some(m=>m.systemSubtype==='compact_summary'&&m.content.includes('MODEL SUMMARY')),JSON.stringify(rows.slice(-3)));
+ assert.equal(rows.some(m=>m.systemSubtype==='warning'&&/compaction failed/i.test(m.content)),false);
+ p.closeSession(id);
+});

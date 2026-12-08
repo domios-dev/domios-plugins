@@ -10,6 +10,7 @@ import type {
 import type { ChatTurn } from "../types";
 import { finishToolCalls, openAiMessage, pairToolCalls } from "../toolwire";
 import { usageTokens, type TruncatedStreamResult, type TruncatedToolCall } from "../stream";
+import { wellFormedJson } from "../textCut";
 import {
   buildEndpointRequest,
   parseDiscoveredModelsPayload,
@@ -98,7 +99,7 @@ function* executeOpenAiDecision<T>(
       type: "json_schema",
       json_schema: { name: "domios_decision", strict: true, schema: responseSchema },
     };
-    req.body = JSON.stringify(body);
+    req.body = wellFormedJson(JSON.stringify(body));
     req.timeoutMs = Math.floor(deadline - host.unixNowMs());
     if (req.timeoutMs < 1) return { error: "timeout" };
 
@@ -239,7 +240,8 @@ export const openaiChatAdapter: ProviderAdapter = {
     return {
       ...base,
       method: "POST",
-      body: JSON.stringify(body),
+      // Every chat request is well-formed: a lone surrogate anywhere in the history becomes U+FFFD here.
+      body: wellFormedJson(JSON.stringify(body)),
       timeoutMs: input.timeoutMs,
     };
   },

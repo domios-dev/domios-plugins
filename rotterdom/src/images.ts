@@ -4,6 +4,7 @@ import type { ChatTurn, ImageAttachmentRef, IncomingImageAttachment, Profile } f
 import { digestCallSignature } from "./history";
 import { confinedPath, ownPadDir } from "./runtime";
 import { inside } from "./policy";
+import { headUnits } from "./textCut";
 
 export const MAX_IMAGE_ATTACHMENTS_PER_TURN = 16;
 export const MAX_INBOUND_ATTACHMENT_BYTES = 8 * 1024 * 1024;
@@ -202,7 +203,7 @@ export function* prepareIncomingImages(params: {
     const extracted = extractIncomingImageBytes(raw);
     const mimeType =
       extracted?.mimeType ?? normalizeImageMimeType(raw.mimeType ?? raw.mime_type, raw.path) ?? "image/png";
-    const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim().slice(0, 256) : `img_${run}_${i}`;
+    const id = typeof raw.id === "string" && raw.id.trim() ? headUnits(raw.id.trim(), 256) : `img_${run}_${i}`;
     const sha256 = extracted ? digestCallSignature(extracted.base64) : undefined;
     const rawPath = typeof raw.path === "string" && raw.path.trim() ? raw.path.trim() : undefined;
     const rawUrl =
