@@ -3,6 +3,7 @@ import type { AgentTaskResult, ChatTimelineMarker, HostIoFs, HostIoSteps, UsageT
 import type { ChatTurn, ContextMode, Profile } from "./types";
 import type { InboundState } from "./inbound";
 import { canonicalToolArgs, isEffectful } from "./toolspec";
+import { wellFormed } from "./textCut";
 import {
   buildExternalPluginArgs,
   parseExternalToolRef,
@@ -115,7 +116,7 @@ const SHA256_K = [
 ];
 
 function utf8Bytes(text: string): number[] {
-  const encoded = unescape(encodeURIComponent(text));
+  const encoded = unescape(encodeURIComponent(wellFormed(text)));
   const out = new Array<number>(encoded.length);
   for (let i = 0; i < encoded.length; i++) out[i] = encoded.charCodeAt(i);
   return out;
@@ -213,9 +214,7 @@ function ownRecord<T>(obj: Record<string, T>, key: string): T | undefined {
   return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
 }
 
-function byteLength(text: string): number {
-  return unescape(encodeURIComponent(text)).length;
-}
+const byteLength = utf8Length;
 
 function resolveBounds(bounds?: LedgerBounds): {
   recentLimit: number;

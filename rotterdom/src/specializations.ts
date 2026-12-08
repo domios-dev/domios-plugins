@@ -1,6 +1,7 @@
 import { stateDir } from "../../shared/src/host-paths";
 import type { HostIoSteps } from "@codeterm/plugin-sdk";
 import bundledData from "./profiles.data.json";
+import { utf8Length } from "./textCut";
 
 export type SpecializationPromptMode = "normal" | "full_custom";
 export type PromptMode = SpecializationPromptMode;
@@ -193,7 +194,7 @@ const EDITABLE_PATCH_KEYS = new Set([
   "targets",
 ]);
 
-const byteLength = (text: string): number => unescape(encodeURIComponent(text)).length;
+const byteLength = utf8Length;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);

@@ -2,6 +2,7 @@ import type { HostIoSteps } from "@codeterm/plugin-sdk";
 import type { ChatTurn, IncomingImageAttachment } from "./types";
 import { appendPersistedEvent, peek, save, type History, type PersistedTimelineEvent } from "./history";
 import { MAX_IMAGE_ATTACHMENTS_PER_TURN, MAX_INBOUND_ATTACHMENT_BYTES } from "./images";
+import { utf8Length } from "./textCut";
 export interface BoundaryIdentity {
   sessionId: string; bindingNonce: string; boundaryId: string; run: number; round: number;
   kind: "domios_result" | "idle"; callId?: string; resultId?: string;
@@ -99,7 +100,7 @@ function hashes(claims: InboundClaim[]): Map<string,string> {
     if (!claim || Object.keys(claim).some(key=>key !== "sendId" && key !== "text" && key !== "attachments") || typeof claim.sendId !== "string" || !claim.sendId || claim.sendId.length > 256 || typeof claim.text !== "string" || claim.text.length > 32768 || values.has(claim.sendId)) throw new Error("invalid inbound claim");
     const attTokens = validateAttachments(claim.attachments, budget);
     if (!claim.text && attTokens.length === 0) throw new Error("invalid inbound claim");
-    bytes+=unescape(encodeURIComponent(claim.text)).length;
+    bytes+=utf8Length(claim.text);
     if (bytes > 32*1024) throw new Error("inbound batch exceeds limit");
     const hashInput = attTokens.length ? `${claim.text}\0att:${attTokens.join("\0")}` : claim.text;
     const hash=host.sha256!(hashInput);

@@ -1,8 +1,9 @@
 import type { Profile, PromptMode } from "./types";
 import { TOOL_SPECS } from "./toolspec";
 import { bundledHarnessBase, indexPluginVerbs, parseExternalToolRef } from "./specializations";
+import { utf8Length } from "./textCut";
 
-const byteLength = (text: string): number => unescape(encodeURIComponent(text)).length;
+const byteLength = utf8Length;
 
 export interface PromptSettings {
   customPrompt?: string;

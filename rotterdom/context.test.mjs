@@ -49,6 +49,7 @@ import {
   resolveMaxOutputTokens,
   summarizeWithFallback,
 } from "./src/context.ts";
+import { truncateMiddle } from "./src/meter.ts";
 import { parseEndpointPropsVision, propsUrlForEndpoint } from "./src/providers/types.ts";
 import { MAX_CONSECUTIVE_TRUNCATIONS } from "./src/loop.ts";
 import { validateSpecializationContext } from "./src/specializations.ts";
@@ -3263,4 +3264,48 @@ test("33. A save waiting for another save of the session gives up by time, not a
   forget(id);
   assert.deepEqual(runIo(loadSession(id)).history.turns.map((t) => t.content), ["one", "turn 1", "turn 2"]);
   forget(id);
+});
+
+test("34. A compaction excerpt never splits a surrogate pair (Columbus: its tail began on the low half of 🏆), and no byte count throws", () => {
+  const lone = (text) => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text);
+  // Columbus's cut: the excerpt left out 700 chars and its kept tail began on U+DFC6, the second half of U+1F3C6;
+  // its byte count (encodeURIComponent) threw "invalid character" and every turn stopped before its request.
+  const head = "stroika town verb (level bar, xp legend, next tiers, recent events), server-side level-up\n".padEnd(300, ".");
+  const tail = "\uDFC6 log lines, and GET /api/town serves the event feed — its event region can cons".padEnd(300, ".");
+  const text = head + "o".repeat(699) + "\uD83C" + tail;
+  assert.equal(text.length - tail.length - head.length, 700);
+  assert.throws(() => encodeURIComponent(text.slice(-tail.length)), URIError, "the old tail cut");
+  const excerpt = truncateMiddle(text, head.length + tail.length);
+  assert.equal(lone(excerpt), false, JSON.stringify(excerpt.slice(300, 340)));
+  assert.doesNotThrow(() => encodeURIComponent(excerpt));
+  assert.ok(excerpt.startsWith(head) && excerpt.endsWith(tail.slice(1)), "the tail starts after the split pair");
+  assert.match(excerpt, /…\[701 chars, 0 lines omitted\]…/);
+  // A head cut between the halves of a pair keeps neither half.
+  const headCut = truncateMiddle("a".repeat(299) + "🏆" + "b".repeat(700), 600);
+  assert.equal(lone(headCut), false);
+  assert.ok(headCut.startsWith("a".repeat(299) + "\n…["));
+
+  // Byte counts never throw, not even on a lone surrogate (it counts as the 3 bytes of U+FFFD).
+  assert.doesNotThrow(() => estimateTextTokens("a\uDFC6b\uD83C"));
+  assert.equal(estimateTextTokens("a\uDFC6b"), estimateTextTokens("a�b"));
+  assert.equal(estimateTextTokens("🏆".repeat(3)), Math.ceil(12 / 3));
+
+  // The compaction input itself, at both parities of an emoji-dense tool output and over a range of budgets: no
+  // excerpt splits a pair, and building it never throws.
+  for (const prefix of ["", "x"]) {
+    const groups = groupAtomicTurns([
+      { role: "user", content: "ideas?" },
+      { role: "assistant", content: "⚔ reading", toolCalls: [{ id: "c1", name: "read_file", arguments: JSON.stringify({ path: "📋.md" }) }] },
+      { role: "tool", toolCallId: "c1", content: prefix + "🏆⚔📋🗺".repeat(6000) },
+      { role: "assistant", content: prefix + "🗺 done ".repeat(900) },
+    ]);
+    for (const budget of [400, 1_001, 2_048, 7_777]) {
+      let input;
+      assert.doesNotThrow(() => {
+        input = formatTurnsForSummaryBounded(prefix + "⚔ prior summary 🏆".repeat(300), groups, budget);
+      }, `prefix ${JSON.stringify(prefix)} budget ${budget}`);
+      assert.equal(lone(input), false, `prefix ${JSON.stringify(prefix)} budget ${budget}`);
+      assert.ok(estimateTextTokens(input) <= budget);
+    }
+  }
 });

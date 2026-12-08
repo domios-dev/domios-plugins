@@ -285,6 +285,32 @@ var profiles_data_default = {
   ]
 };
 
+// rotterdom/src/textCut.ts
+var isHigh = (unit) => unit >= 55296 && unit <= 56319;
+var isLow = (unit) => unit >= 56320 && unit <= 57343;
+function headUnits(text, units) {
+  if (units >= text.length) return text;
+  const end = Math.max(0, Math.floor(units));
+  return end > 0 && isHigh(text.charCodeAt(end - 1)) && isLow(text.charCodeAt(end)) ? text.slice(0, end - 1) : text.slice(0, end);
+}
+function tailUnits(text, units) {
+  if (units >= text.length) return text;
+  if (units <= 0) return "";
+  const start = text.length - Math.floor(units);
+  return isLow(text.charCodeAt(start)) && isHigh(text.charCodeAt(start - 1)) ? text.slice(start + 1) : text.slice(start);
+}
+var LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+function wellFormed(text) {
+  return text.replace(LONE_SURROGATE, "\uFFFD");
+}
+function utf8Length(text) {
+  try {
+    return unescape(encodeURIComponent(text)).length;
+  } catch {
+    return unescape(encodeURIComponent(wellFormed(text))).length;
+  }
+}
+
 // rotterdom/src/specializations.ts
 var ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 var BUILTIN_TOOL_RE = /^[a-z][a-z0-9_]{0,63}$/;
@@ -354,7 +380,7 @@ var EDITABLE_PATCH_KEYS = /* @__PURE__ */ new Set([
   "budgets",
   "targets"
 ]);
-var byteLength = (text) => unescape(encodeURIComponent(text)).length;
+var byteLength = utf8Length;
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -999,7 +1025,7 @@ function canonicalToolArgs(name, raw, ownTabId) {
 }
 
 // rotterdom/src/prompt.ts
-var byteLength2 = (text) => unescape(encodeURIComponent(text)).length;
+var byteLength2 = utf8Length;
 function withPromptSettings(profile, settings2) {
   const next = { ...profile, ...settings2 };
   if (next.promptMode !== void 0 && next.promptMode !== "normal" && next.promptMode !== "full_custom") {
@@ -1430,7 +1456,7 @@ var SHA256_K = [
   3329325298
 ];
 function utf8Bytes(text) {
-  const encoded = unescape(encodeURIComponent(text));
+  const encoded = unescape(encodeURIComponent(wellFormed(text)));
   const out = new Array(encoded.length);
   for (let i = 0; i < encoded.length; i++) out[i] = encoded.charCodeAt(i);
   return out;
@@ -1531,9 +1557,7 @@ function createHistory(id, profile, turns = [], run = 0) {
 function ownRecord(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : void 0;
 }
-function byteLength3(text) {
-  return unescape(encodeURIComponent(text)).length;
-}
+var byteLength3 = utf8Length2;
 function resolveBounds(bounds) {
   return {
     recentLimit: bounds?.recentLimit ?? LEDGER_RECENT_LIMIT,
@@ -1778,7 +1802,7 @@ function logFs() {
 function canAppend() {
   return typeof logFs().appendFile === "function";
 }
-function utf8Length(text) {
+function utf8Length2(text) {
   let n = 0;
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i);
@@ -2053,10 +2077,10 @@ function* startLog(history, base) {
   const gen = newGeneration();
   const delta = diff(emptyState(), history);
   const first = delta.head.join("") + delta.tail.join("");
-  const segments = [{ tx: 0, lines: [first], bytes: utf8Length(first) }];
+  const segments = [{ tx: 0, lines: [first], bytes: utf8Length2(first) }];
   const cap = segmentCap();
   delta.body.forEach((text, tx) => {
-    const bytes = utf8Length(text);
+    const bytes = utf8Length2(text);
     let seg = segments[segments.length - 1];
     if (seg.bytes + bytes > cap && seg.bytes > 0 && (segments.length > 1 || seg.lines.length > 1)) {
       seg = { tx, lines: [], bytes: 0 };
@@ -2088,7 +2112,7 @@ function* startLog(history, base) {
     base,
     gen,
     seg: segments.length - 1,
-    segBytes: utf8Length(lastText),
+    segBytes: utf8Length2(lastText),
     ...canAppend() ? {} : { tail: lastText },
     headers,
     state
@@ -2164,7 +2188,7 @@ function* saveLocked(history, base) {
   const delta = diff(cursor.state, history);
   const text = delta.body.join("") + delta.head.join("") + delta.tail.join("");
   if (!text) return;
-  const bytes = utf8Length(text);
+  const bytes = utf8Length2(text);
   const fs = logFs();
   const append = canAppend();
   bumpWrites(id);
@@ -2181,7 +2205,7 @@ function* saveLocked(history, base) {
       yield* durable(cursor, fs.writeFileAtomic(segmentPath(base, seg), head + text));
       cursor.headers.set(seg, { v: HISTORY_VERSION, id, gen: cursor.gen, seg, tx: cursor.state.nextTx, ckpt: true });
       cursor.seg = seg;
-      cursor.segBytes = utf8Length(head) + bytes;
+      cursor.segBytes = utf8Length2(head) + bytes;
       cursor.tail = append ? void 0 : head + text;
       cursor.rotate = false;
       cursor.page = void 0;
@@ -2245,7 +2269,7 @@ function* readWhole(path) {
   }
   const tail = yield* fs.readFileTail(path, TAIL_READ_LIMIT);
   if (tail === null) return null;
-  if (utf8Length(tail) < TAIL_READ_LIMIT - 4) return { text: tail, complete: true };
+  if (utf8Length2(tail) < TAIL_READ_LIMIT - 4) return { text: tail, complete: true };
   const head = yield* fs.readFileHead(path, HEAD_READ_LIMIT);
   logWarning(`${path} exceeds the ${TAIL_READ_LIMIT}-byte read window; its middle is unread (host readFileRange unavailable)`);
   return { text: `${head ?? ""}
@@ -2295,7 +2319,7 @@ function* readSegment(base, id, gen, seg, mustRead = false) {
     header,
     records: parsed.records,
     sizes: parsed.sizes,
-    bytes: utf8Length(parsed.complete),
+    bytes: utf8Length2(parsed.complete),
     text: parsed.complete,
     torn: parsed.torn || !raw.complete
   };
@@ -5306,16 +5330,15 @@ function statusLineParts(turn, usage, windowTokens, elapsedMs) {
 function truncateMiddle(text, budget) {
   if (text.length <= budget) return text;
   const keep = Math.max(0, Math.floor(budget));
-  const head = Math.floor(keep / 2);
-  const tail = keep - head;
-  const omitted = text.slice(head, text.length - tail);
+  const head = headUnits(text, Math.floor(keep / 2));
+  const tail = tailUnits(text, keep - Math.floor(keep / 2));
+  const omittedChars = text.length - head.length - tail.length;
   let lines = 0;
-  for (let i = 0; i < omitted.length; i++) if (omitted.charCodeAt(i) === 10) lines++;
-  return `${text.slice(0, head)}
-\u2026[${omitted.length} chars, ${lines} lines omitted]\u2026
-${tail ? text.slice(-tail) : ""}`;
+  for (let i = head.length; i < text.length - tail.length; i++) if (text.charCodeAt(i) === 10) lines++;
+  return `${head}
+\u2026[${omittedChars} chars, ${lines} lines omitted]\u2026
+${tail}`;
 }
-var utf8Length2 = (text) => unescape(encodeURIComponent(text)).length;
 function isShellValue(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const v = value;
@@ -5354,7 +5377,7 @@ function spillText(value, maxBytes = MAX_FILE) {
 ${stderr}` : stdout;
   let text = full;
   for (let attempt = 0; attempt < 8; attempt++) {
-    const bytes = utf8Length2(text);
+    const bytes = utf8Length(text);
     if (bytes <= maxBytes) break;
     text = truncateMiddle(text, Math.max(0, Math.floor(text.length * maxBytes * 0.95 / bytes) - 64));
   }
@@ -5410,7 +5433,7 @@ var CompactionError = class extends Error {
     this.name = "CompactionError";
   }
 };
-var byteLength4 = (text) => unescape(encodeURIComponent(text)).length;
+var byteLength4 = utf8Length;
 function clampReportedTokens(value) {
   if (!Number.isFinite(value) || value <= 0) return 0;
   return Math.min(MAX_REPORTED_TOKENS, Math.round(value));
@@ -5803,7 +5826,7 @@ function clampToTokenBudget(text, tokenBudget) {
     const ratio = tokenBudget * 0.9 / Math.max(1, est);
     const nextChars = Math.max(32, Math.floor(result.length * ratio) - 48);
     if (nextChars >= result.length) {
-      result = result.slice(0, Math.max(1, Math.floor(result.length * 0.8)));
+      result = headUnits(result, Math.max(1, Math.floor(result.length * 0.8)));
     } else {
       result = truncateMiddle(result, nextChars);
     }
@@ -5813,10 +5836,10 @@ function clampToTokenBudget(text, tokenBudget) {
     let hi = result.length;
     while (lo < hi) {
       const mid = lo + hi + 1 >> 1;
-      if (estimateTextTokens(result.slice(0, mid)) <= tokenBudget) lo = mid;
+      if (estimateTextTokens(headUnits(result, mid)) <= tokenBudget) lo = mid;
       else hi = mid - 1;
     }
-    result = result.slice(0, lo);
+    result = headUnits(result, lo);
   }
   return result;
 }
@@ -5980,7 +6003,7 @@ function* runSummarizationRequest(endpoint, profile, key, priorSummary, groups, 
   }
   const raw = parsed.turn.content ?? "";
   const reasoned = shape.reasoning || raw.includes("<think>");
-  const summary = stripThinking(raw).slice(0, MAX_SUMMARY_CHARS);
+  const summary = headUnits(stripThinking(raw), MAX_SUMMARY_CHARS);
   if (!summary) {
     const why = reasoned ? `only reasoning${shape.finish === "length" ? " before the output limit" : ""}` : shape.finish === "length" ? "nothing before the output limit" : "an empty summary";
     throw new SummaryFailure(`compaction response returned ${why}`, true, reasoned, parsed.tokens, parsed.usage);
@@ -6182,9 +6205,9 @@ function mergeCompactInstructions(base, extra) {
   const b = extra?.trim();
   if (!a && !b) return void 0;
   if (!b) return a;
-  if (!a) return b.slice(0, 4096);
-  return `${a}
-${b}`.slice(0, 4096);
+  if (!a) return headUnits(b, 4096);
+  return headUnits(`${a}
+${b}`, 4096);
 }
 function* applyDeterministicFallbackTrimming(params) {
   const { history, groups, plan, resolved, promptText, tools, densityScale, reason, onHistoryCommit } = params;
@@ -7236,7 +7259,7 @@ function hashes(claims) {
     if (!claim2 || Object.keys(claim2).some((key) => key !== "sendId" && key !== "text" && key !== "attachments") || typeof claim2.sendId !== "string" || !claim2.sendId || claim2.sendId.length > 256 || typeof claim2.text !== "string" || claim2.text.length > 32768 || values.has(claim2.sendId)) throw new Error("invalid inbound claim");
     const attTokens = validateAttachments(claim2.attachments, budget);
     if (!claim2.text && attTokens.length === 0) throw new Error("invalid inbound claim");
-    bytes += unescape(encodeURIComponent(claim2.text)).length;
+    bytes += utf8Length(claim2.text);
     if (bytes > 32 * 1024) throw new Error("inbound batch exceeds limit");
     const hashInput = attTokens.length ? `${claim2.text}\0att:${attTokens.join("\0")}` : claim2.text;
     const hash = host.sha256(hashInput);
@@ -8959,7 +8982,7 @@ function* listModelGroupUsage(endpoints) {
 }
 
 // rotterdom/src/profileCommands.ts
-var byteLength5 = (text) => unescape(encodeURIComponent(text)).length;
+var byteLength5 = utf8Length;
 function applyRevisionPatch(base, stored) {
   const p = stored.patch;
   return {

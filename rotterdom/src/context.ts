@@ -16,6 +16,7 @@ import { composedPrompt } from "./prompt";
 import { offeredTools } from "./policy";
 import { openAiTools } from "./toolspec";
 import { truncateMiddle } from "./meter";
+import { headUnits, utf8Length } from "./textCut";
 import {
   IMAGE_ATTACHMENT_ESTIMATED_TOKENS,
   dropTurnImageParts,
@@ -134,7 +135,7 @@ export interface ManualCompactionResult {
   reason?: string;
 }
 
-const byteLength = (text: string): number => unescape(encodeURIComponent(text)).length;
+const byteLength = utf8Length;
 
 function clampReportedTokens(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
@@ -666,7 +667,7 @@ function clampToTokenBudget(text: string, tokenBudget: number): string {
     const ratio = (tokenBudget * 0.9) / Math.max(1, est);
     const nextChars = Math.max(32, Math.floor(result.length * ratio) - 48);
     if (nextChars >= result.length) {
-      result = result.slice(0, Math.max(1, Math.floor(result.length * 0.8)));
+      result = headUnits(result, Math.max(1, Math.floor(result.length * 0.8)));
     } else {
       result = truncateMiddle(result, nextChars);
     }
@@ -677,10 +678,10 @@ function clampToTokenBudget(text: string, tokenBudget: number): string {
     let hi = result.length;
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1;
-      if (estimateTextTokens(result.slice(0, mid)) <= tokenBudget) lo = mid;
+      if (estimateTextTokens(headUnits(result, mid)) <= tokenBudget) lo = mid;
       else hi = mid - 1;
     }
-    result = result.slice(0, lo);
+    result = headUnits(result, lo);
   }
   return result;
 }
@@ -901,7 +902,7 @@ function* runSummarizationRequest(
   }
   const raw = parsed.turn.content ?? "";
   const reasoned = shape.reasoning || raw.includes("<think>");
-  const summary = stripThinking(raw).slice(0, MAX_SUMMARY_CHARS);
+  const summary = headUnits(stripThinking(raw), MAX_SUMMARY_CHARS);
   if (!summary) {
     const why = reasoned
       ? `only reasoning${shape.finish === "length" ? " before the output limit" : ""}`
@@ -1148,8 +1149,8 @@ function mergeCompactInstructions(base?: string, extra?: string): string | undef
   const b = extra?.trim();
   if (!a && !b) return undefined;
   if (!b) return a;
-  if (!a) return b.slice(0, 4096);
-  return `${a}\n${b}`.slice(0, 4096);
+  if (!a) return headUnits(b, 4096);
+  return headUnits(`${a}\n${b}`, 4096);
 }
 
 function* applyDeterministicFallbackTrimming(params: {
