@@ -1070,3 +1070,125 @@ test('modelGroupUsage reads DeepSeek USD balance, caches within TTL, and skips n
  assert.equal(f.plugin.__test.isDeepseekEndpoint({id:'x',baseUrl:'https://api.deepseek.com/v1',models:[]}),true);
  assert.equal(f.plugin.__test.isDeepseekEndpoint({id:'y',baseUrl:'http://127.0.0.1:8080/v1',models:[]}),false);
 });
+
+const METER_RE=/\n(\[rotterdom\] [^\n]*)$/;
+function toolWire(request,id){return request.messages.find(m=>m.role==='tool'&&m.tool_call_id===id)}
+function splitMeter(content){const m=METER_RE.exec(content);return m?{raw:content.slice(0,m.index),meter:m[1]}:{raw:content,meter:undefined}}
+
+test('status line formats one compact line and omits unknown parts',()=>{
+ const t=fixture().plugin.__test;
+ assert.equal(t.formatStatusLine({turn:3,contextTokens:12345,windowTokens:131072,cachedTokens:9000,promptTokens:12000,elapsedMs:42100}),
+  '[rotterdom] turn 3 | context 12345 / 131072 tokens (9%) | cached 75% | elapsed 42.1s');
+ assert.equal(t.formatStatusLine({turn:1,contextTokens:500,windowTokens:null,cachedTokens:0,promptTokens:400,elapsedMs:0}),
+  '[rotterdom] turn 1 | context 500 tokens | elapsed 0.0s');
+ assert.equal(t.formatStatusLine({turn:2,windowTokens:4096}),'[rotterdom] turn 2');
+ assert.doesNotMatch(t.formatStatusLine({turn:9,contextTokens:1,windowTokens:2,cachedTokens:1,promptTokens:1,elapsedMs:1}),/\n/);
+});
+
+test('status line follows each tool round on the wire, stays byte-stable for the cache, and never reaches rows',()=>{
+ const first=reply('',[call('m1','shell',{command:'ls'})]);
+ first.usage={total_tokens:32000,prompt_tokens:30000,completion_tokens:2000,prompt_tokens_details:{cached_tokens:24000}};
+ const f=fixture([first,reply('done'),reply('again')]);
+ f.config.endpoints[0].models=[{id:'fixture',contextWindow:64000}];
+ const p=f.plugin;const {sessionId:sid}=p.openSession({config:{profile:'coding'}});
+ p.sendMessage(sid,'list');for(let i=0;i<8;i++)advance(p,sid);
+ const wire=toolWire(f.requests[1],'m1');
+ const {raw,meter}=splitMeter(wire.content);
+ assert.equal(meter,'[rotterdom] turn 1 | context 32000 / 64000 tokens (50%) | cached 80% | elapsed 0.0s');
+ assert.equal(JSON.parse(raw).stdout,'ok');
+ assert.equal(f.requests[0].messages.some(m=>m.role==='tool'),false,'no meter before any tool round');
+ const stored=storedHistory(f,sid).turns.find(t=>t.role==='tool');
+ assert.equal(stored.meter,meter);assert.equal(stored.content,raw);
+ assert.equal(JSON.stringify(p.poll(sid).messages).includes('[rotterdom]'),false,'the meter is model-facing only');
+ f.advance();p.sendMessage(sid,'more');for(let i=0;i<8;i++)advance(p,sid);
+ assert.equal(toolWire(f.requests[2],'m1').content,wire.content,'a later request repeats the same bytes');
+ assert.equal(f.requests[2].messages.at(-1).role,'user','a user turn gets no meter');
+});
+
+test('status line can be turned off globally or per profile',()=>{
+ for(const where of ['settings','profile']){
+  const f=fixture([reply('',[call('off','shell',{command:'ls'})]),reply('done')]);
+  if(where==='settings')f.config.statusLine=false;else f.config.profiles=[{...profile,statusLine:false}];
+  const p=f.plugin;const {sessionId:sid}=p.openSession({config:{profile:'coding'}});
+  p.sendMessage(sid,'list');for(let i=0;i<8;i++)advance(p,sid);
+  const wire=toolWire(f.requests[1],'off');
+  assert.equal(splitMeter(wire.content).meter,undefined,where);
+  assert.equal(JSON.parse(wire.content).stdout,'ok');
+ }
+ const bad=fixture();bad.config.statusLine='yes';
+ assert.throws(()=>bad.plugin.openSession({config:{profile:'coding'}}),/statusLine/);
+});
+
+test('middle truncation keeps head and tail with an omitted-count marker and fits the result cap',()=>{
+ const t=fixture().plugin.__test;
+ const text='HEAD\n'+'x\n'.repeat(1000)+'ERROR: build failed';
+ const cut=t.truncateMiddle(text,100);
+ assert.ok(cut.startsWith('HEAD\n'));assert.ok(cut.endsWith('ERROR: build failed'));
+ assert.match(cut,/…\[1924 chars, 962 lines omitted\]…/);
+ assert.equal(t.truncateMiddle('short',100),'short');
+ const big={code:1,stdout:'start\n'+'"quoted"\n'.repeat(20000)+'stdout tail',stderr:'w\n'.repeat(30000)+'stderr tail'};
+ const shown=t.shrinkShellValue(big,'[note]');
+ const json=JSON.stringify(shown);
+ assert.ok(json.length<=32768,`${json.length}`);
+ assert.deepEqual(Object.keys(shown),['code','stdout','stderr','note']);
+ assert.ok(shown.stdout.startsWith('start\n')&&shown.stdout.endsWith('stdout tail'));
+ assert.ok(shown.stderr.endsWith('stderr tail'));
+ const spill=t.spillText({stdout:'a'.repeat(300000)+'END'});
+ assert.equal(spill.truncated,true);assert.ok(Buffer.byteLength(spill.text)<=128*1024);assert.ok(spill.text.endsWith('END'));
+ assert.deepEqual(JSON.parse(JSON.stringify(t.spillText({stdout:'out',stderr:'err'}))),{text:'out\n--- stderr ---\nerr',truncated:false});
+});
+
+test('an oversized shell result keeps its error tail and spills the full output to the own pad for read_file',()=>{
+ const stdout='start\n'+'line\n'.repeat(20000)+'FAILED: test_x';
+ const f=fixture([
+  reply('',[call('big','shell',{command:'npm test'})]),
+  reply('',[call('look','read_file',{path:'pad:outputs/turn-1-big.txt',offset:20001,limit:5})]),
+  reply('done'),
+ ]);
+ f.files.set('/instance/runtime/agent-pads/spill-tab','');
+ f.files.set('/instance/runtime/agent-pads/spill-tab/outputs','');
+ f.host.exec.poll=()=>({done:true,code:1,stdout,stderr:'warn'});
+ const p=f.plugin;openBound(f,'spill-tab');
+ p.sendMessage('spill-tab','run tests');for(let i=0;i<16;i++)advance(p,'spill-tab');
+ assert.equal(p.poll('spill-tab').done,true);
+ assert.equal(f.files.get('/instance/runtime/agent-pads/spill-tab/outputs/turn-1-big.txt'),`${stdout}\n--- stderr ---\nwarn`);
+ const shown=JSON.parse(splitMeter(toolWire(f.requests[1],'big').content).raw);
+ assert.equal(shown.code,1);
+ assert.ok(shown.stdout.startsWith('start\n'));assert.ok(shown.stdout.endsWith('FAILED: test_x'),'the error tail survives');
+ assert.match(shown.stdout,/chars, \d+ lines omitted\]…/);
+ assert.equal(shown.stderr,'warn');
+ assert.equal(shown.note,'[full output saved to pad:outputs/turn-1-big.txt; use read_file with offset/limit to inspect]');
+ const looked=JSON.parse(splitMeter(toolWire(f.requests[2],'look').content).raw);
+ assert.match(looked.content,/FAILED: test_x/);
+});
+
+test('without an own pad an oversized shell result is still middle-truncated and nothing is written',()=>{
+ const stdout='begin\n'+'z\n'.repeat(40000)+'exit tail';
+ const f=fixture([reply('',[call('nopad','shell',{command:'make'})]),reply('done')]);
+ f.host.exec.poll=()=>({done:true,code:2,stdout});
+ const p=f.plugin;const {sessionId:sid}=p.openSession({config:{profile:'coding'}});
+ p.sendMessage(sid,'build');for(let i=0;i<8;i++)advance(p,sid);
+ const {raw}=splitMeter(toolWire(f.requests[1],'nopad').content);
+ assert.ok(raw.length<=32768);
+ const shown=JSON.parse(raw);
+ assert.ok(shown.stdout.endsWith('exit tail'));
+ assert.equal(shown.note,'[full output not saved: agent pad unavailable]');
+ assert.equal([...f.files.keys()].some(k=>k.includes('agent-pads')||k.includes('/outputs/')),false);
+ const small=fixture([reply('',[call('tiny','shell',{command:'ls'})]),reply('done')]);
+ const sp=small.plugin;const {sessionId:ss}=sp.openSession({config:{profile:'coding'}});
+ sp.sendMessage(ss,'ls');for(let i=0;i<8;i++)advance(sp,ss);
+ assert.equal(JSON.parse(splitMeter(toolWire(small.requests[1],'tiny').content).raw).note,undefined,'small results are unchanged');
+});
+
+test('prompt_cache_key is sent only for endpoints that opt in',()=>{
+ const off=fixture([reply('hi')]);
+ const {sessionId:a}=off.plugin.openSession({tabId:'pck-off',config:{profile:'coding'}});off.plugin.sendMessage(a,'x');
+ assert.equal('prompt_cache_key' in off.requests[0],false);
+ const on=fixture([reply('hi')]);on.config.endpoints[0].promptCacheKey=true;
+ const {sessionId:b}=on.plugin.openSession({tabId:'pck-on',config:{profile:'coding'}});on.plugin.sendMessage(b,'x');
+ assert.equal(on.requests[0].prompt_cache_key,b);
+ const legacy=on.plugin.__test.request({baseUrl:'http://localhost:1234/v1',promptCacheKey:true},profile,[],null,10);
+ assert.equal('prompt_cache_key' in JSON.parse(legacy.body),false,'no session, no key');
+ const bad=fixture();bad.config.endpoints[0].promptCacheKey='yes';
+ assert.throws(()=>bad.plugin.openSession({config:{profile:'coding'}}),/promptCacheKey/);
+});

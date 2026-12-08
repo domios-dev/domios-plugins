@@ -21,6 +21,8 @@ export interface ChatTurn {
   toolCallId?: string;
   sourceId?: string;
   rowSeq?: number;
+  /** Harness status line sent after this tool result on the wire; persisted so the cached prompt prefix stays stable. */
+  meter?: string;
 }
 export type Endpoint = ProviderEndpoint;
 export interface Profile {
@@ -47,6 +49,8 @@ export interface Profile {
   specializationId?: string;
   decisionOnly?: boolean;
   ownTab?: { id: string; bindingNonce: string };
+  /** Append a one-line harness status (turn, context, cache, elapsed) after each tool round; default on. */
+  statusLine?: boolean;
   params?: { temperature?: number; top_p?: number; seed?: number; enable_thinking?: boolean };
   budgets: { tokens: number; turns: number; deadlineMs: number };
   targets?: { tabs?: string[]; plans?: string[]; blueprints?: string[]; providers?: string[]; memoryAreas?: string[] };

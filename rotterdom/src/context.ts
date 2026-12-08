@@ -243,6 +243,7 @@ export function estimateTextTokens(text: string): number {
 
 export function estimateTurnTokens(turn: ChatTurn): number {
   let tokens = 6 + estimateTextTokens(turn.content);
+  if (turn.meter) tokens += estimateTextTokens(turn.meter) + 1;
   if (turn.toolCallId) tokens += estimateTextTokens(turn.toolCallId);
   for (const call of turn.toolCalls ?? []) {
     tokens += 8 + estimateTextTokens(call.id) + estimateTextTokens(call.name) + estimateTextTokens(call.arguments);

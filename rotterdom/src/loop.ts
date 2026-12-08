@@ -18,6 +18,7 @@ import { isEffectful } from "./toolspec";
 import { assertModelChatCapable } from "./catalog";
 import { assertChatCapableEndpoint } from "./providers";
 import { prepareContextForRequest, resolveContextSettings } from "./context";
+import { TOOL_RESULT_CHARS, boundShellResult, formatStatusLine, statusLineParts } from "./meter";
 
 export const COMPLETED_USAGE_LIMIT = 1024;
 
@@ -55,11 +56,38 @@ export interface FinalizedToolOutcome {
   unconfirmed: boolean;
 }
 
+/**
+ * Gives the last tool result of a just-completed tool round the harness status line, once. It is stored on the turn
+ * (not recomputed per request) so every later request repeats the same bytes and the cached prompt prefix holds.
+ */
+export function attachStatusLine(state: LoopState, completedRound: number): void {
+  const history = state.history;
+  if (history.profile.statusLine === false) return;
+  const last = history.turns[history.turns.length - 1];
+  if (!last || last.role !== "tool" || last.meter !== undefined) return;
+  const lastUsage = history.usage?.[history.usage.length - 1];
+  const usage = lastUsage && lastUsage.response_id === `${history.run}:${completedRound}` ? lastUsage.tokens : undefined;
+  let windowTokens: number | null = null;
+  try {
+    windowTokens = resolveContextSettings(history.profile, state.endpoint, state.contextWindow).contextWindow;
+  } catch {
+    windowTokens = null;
+  }
+  const startedAt = state.deadline - history.profile.budgets.deadlineMs;
+  const elapsed = host.unixNowMs() - startedAt;
+  const meter = formatStatusLine(
+    statusLineParts(completedRound, usage, windowTokens, Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : undefined),
+  );
+  // A new object, so history persistence (which diffs turns by identity) records the change.
+  history.turns[history.turns.length - 1] = { ...last, meter };
+}
+
 export function* prepareModelRequest(
   state: LoopState,
   stream: boolean,
 ): HostIoSteps<PreparedRequest> {
   if (host.unixNowMs() >= state.deadline) throw new Error("deadline budget exhausted");
+  const completedRound = state.rounds;
   if (!state.unlimitedBudgets) {
     if (++state.rounds > state.history.profile.budgets.turns) throw new Error("turn budget exhausted");
     if (state.history.profile.budgets.tokens - state.tokens <= 0) throw new Error("token budget exhausted");
@@ -69,6 +97,7 @@ export function* prepareModelRequest(
 
   assertChatCapableEndpoint(state.endpoint, state.history.profile.model);
   assertModelChatCapable(state.endpoint, state.history.profile.model);
+  attachStatusLine(state, completedRound);
 
   const key = yield* endpointKey(state.endpoint);
   const prepared = yield* prepareContextForRequest({
@@ -95,7 +124,7 @@ export function* prepareModelRequest(
     throw new Error("token budget exhausted");
   }
 
-  const opts = buildPreparedRequest(state.endpoint, state.history.profile, key, prepared, stream);
+  const opts = buildPreparedRequest(state.endpoint, state.history.profile, key, prepared, stream, state.history.id);
   opts.timeoutMs = Math.max(1, Math.min(opts.timeoutMs, state.deadline - host.unixNowMs()));
   const scope = toolCallScope(state.history.id, state.history.run, state.rounds);
   return { opts, scope };
@@ -185,7 +214,13 @@ export function* finalizeToolOutcome(
     "debug",
     `[rotterdom.executor] result=${outcome.error || (typeof outcome.code === "number" && outcome.code !== 0) ? "failed" : "returned"}`,
   );
-  const raw = JSON.stringify(value).slice(0, 32768);
+  // An oversized process result keeps the head and tail of its output (errors come last) with the full text in the
+  // pad; other results keep the plain cap.
+  const bounded =
+    call.name === "shell" && opts.process && !opts.domios
+      ? yield* boundShellResult(state.history.profile, state.rounds, call.id, value)
+      : value;
+  const raw = JSON.stringify(bounded).slice(0, TOOL_RESULT_CHARS);
   const confirmedNative = opts.domios && nativeOutcome(call.name, value) === "confirmed";
   const unconfirmed =
     isEffectful(call.name, state.history.profile) &&

@@ -7,7 +7,7 @@ import { startDomios } from "./domios";
 import { parseExternalToolRef } from "./specializations";
 
 export type Pending = { jobId: string; domios?: true };
-const MAX_FILE = 128 * 1024;
+export const MAX_FILE = 128 * 1024;
 /** The host refuses a pump past 256 continuations; a file tool keeps well clear of it. */
 const IO_BUDGET = 160;
 const SEARCH_WALK_BUDGET = 64;
@@ -162,7 +162,7 @@ function* searchWith(backend: "rg" | "git", q: SearchQuery): HostIoSteps<{ match
   return { matches, truncated };
 }
 
-function ownPadDir(profile: Profile): string | null {
+export function ownPadDir(profile: Profile): string | null {
   const tabId = profile.ownTab?.id || profile.identity?.tabId;
   if (!tabId || !/^[A-Za-z0-9_-]{4,64}$/.test(tabId)) return null;
   const dataDir = typeof host.dataDir === "function" ? host.dataDir() : "";

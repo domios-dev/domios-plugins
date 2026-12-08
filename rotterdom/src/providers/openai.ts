@@ -188,6 +188,9 @@ export const openaiChatAdapter: ProviderAdapter = {
         ...pairToolCalls(input.turns).map(openAiMessage),
       ],
       ...(input.tools.length ? { tools: input.tools, tool_choice: "auto" } : {}),
+      // Opt-in only: OpenAI routes requests sharing a key to the same prompt-cache worker, while strict
+      // OpenAI-compatible servers (some gateways, older llama-server builds) reject fields they do not know.
+      ...(input.endpoint.promptCacheKey === true && input.sessionId ? { prompt_cache_key: input.sessionId } : {}),
     };
     return {
       ...base,
