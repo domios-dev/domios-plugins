@@ -4,15 +4,36 @@ import type {
   HostIoSteps,
   GlanceView,
   PluginModule,
+  Tone,
   TranscribeResult,
   ViewNode,
 } from "@codeterm/plugin-sdk";
 import { applyDictionary, configuredDictionaryRules } from "./dictionary";
 import { onAgentCommand } from "./agent";
 import { dictationLaunch } from "./dictation";
+import {
+  findModel,
+  hasModel,
+  hasRuntime,
+  modelPath as parakeetModelPath,
+  runtimePython,
+  selectedModel,
+  type Model,
+} from "./models";
 import { modelGlance, modelGlanceAction } from "./modelView";
+import {
+  cancelInstall,
+  ensureStagedWorker,
+  getDictationStatus,
+  selectInstalledModel,
+  type DictationModelStatus,
+} from "./setup";
+
+type EngineSetting = "auto" | "parakeet" | "whisper";
+type LocalEngine = "parakeet" | "whisper";
 
 interface TranscriberSettings {
+  engine?: EngineSetting;
   language?: string;
   model?: string;
   endpoint?: string;
@@ -45,6 +66,53 @@ function settings(): TranscriberSettings {
   } catch (e) {
     return {};
   }
+}
+
+function configuredEngine(): EngineSetting {
+  const raw = String(settings().engine || "").trim().toLowerCase();
+  if (raw === "parakeet" || raw === "whisper") return raw;
+  return "auto";
+}
+
+function engineChoicePath(): string {
+  return baseDir() + "/engine";
+}
+
+function* savedEngineChoice(): HostIoSteps<LocalEngine | null> {
+  const raw = (yield* host.io.fs.readFile(engineChoicePath()))?.trim().toLowerCase();
+  if (raw === "parakeet" || raw === "whisper") return raw;
+  return null;
+}
+
+function* saveEngineChoice(engine: LocalEngine): HostIoSteps<boolean> {
+  if (!(yield* host.io.fs.makeDirs(baseDir()))) return false;
+  return yield* host.io.fs.writeFileAtomic(engineChoicePath(), engine);
+}
+
+function* isParakeetReady(model?: Model): HostIoSteps<boolean> {
+  if (!(yield* hasRuntime())) return false;
+  const target = model ?? (yield* selectedModel());
+  return yield* hasModel(target);
+}
+
+function* whisperModelInstalled(): HostIoSteps<boolean> {
+  return (yield* host.io.fs.fileExists(modelPath())) && (yield* host.io.fs.fileExists(modelDonePath()));
+}
+
+function* resolveLocalEngine(
+  parakeetReady: boolean,
+  whisperReady: boolean,
+): HostIoSteps<{ engine: LocalEngine | "none"; explicit: boolean; lockedBySetting: boolean }> {
+  const cfg = configuredEngine();
+  if (cfg === "parakeet") return { engine: "parakeet", explicit: true, lockedBySetting: true };
+  if (cfg === "whisper") return { engine: "whisper", explicit: true, lockedBySetting: true };
+  const saved = yield* savedEngineChoice();
+  if (saved === "parakeet" || saved === "whisper") {
+    return { engine: saved, explicit: true, lockedBySetting: false };
+  }
+  if (parakeetReady) return { engine: "parakeet", explicit: false, lockedBySetting: false };
+  if (whisperReady) return { engine: "whisper", explicit: false, lockedBySetting: false };
+  return { engine: "none", explicit: false, lockedBySetting: false };
 }
 
 function modelId(): string {
@@ -577,17 +645,100 @@ function* transcribeRemote(ep: string, path: string, lang?: string): HostIoSteps
   return { text: applyDictionary(parsed.text, configuredDictionaryRules()) };
 }
 
-// path: absolute audio file. lang: BCP-47 hint ("" / undefined → settings / auto).
-function* transcribe(path: string, lang?: string): HostIoSteps<TranscribeResult> {
-  const ep = endpoint();
-  // Remote mode skips the local ffmpeg silence gate by design (no local deps);
-  // the GPU daemon owns its own no-speech handling.
-  if (ep.length) return yield* transcribeRemote(ep, path, lang);
-  const ffmpeg = (yield* ensureFfmpeg());
+function parseParakeetOutput(raw: string): { text?: string; error?: string; needs_convert?: boolean } | null {
+  const lines = String(raw || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    try {
+      const parsed = JSON.parse(lines[i]) as { text?: unknown; error?: unknown; needs_convert?: unknown };
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return {
+          text: typeof parsed.text === "string" ? parsed.text : undefined,
+          error: typeof parsed.error === "string" ? parsed.error : undefined,
+          needs_convert: parsed.needs_convert === true,
+        };
+      }
+    } catch {
+      // ignore non-JSON log lines
+    }
+  }
+  return null;
+}
+
+function* finishParakeetRun(tr: ExecResult): HostIoSteps<TranscribeResult> {
+  const parsed = parseParakeetOutput(tr.stdout || "");
+  if (!exitedOk(tr)) {
+    const reason = parsed?.error || tr.stderr || tr.error || "exit " + tr.code;
+    return yield* errorResult("parakeet transcription failed: " + String(reason).trim());
+  }
+  if (parsed?.error) {
+    return yield* errorResult("parakeet transcription failed: " + parsed.error);
+  }
+  if (!parsed || typeof parsed.text !== "string") {
+    return yield* errorResult("parakeet produced no transcript output");
+  }
+  yield* progress({ label: "Done", done: true });
+  return { text: applyDictionary(parsed.text.trim(), configuredDictionaryRules()) };
+}
+
+function* transcribeParakeet(path: string): HostIoSteps<TranscribeResult> {
+  const model = yield* selectedModel();
+  if (!(yield* hasRuntime()) || !(yield* hasModel(model))) {
+    return yield* errorResult(
+      model.label +
+        " and its local CPU runtime need to be installed. Open the Transcriber glance panel to install Parakeet, or switch the local backend to Whisper in Settings.",
+    );
+  }
+
+  // Same SHA-tagged bundled worker that live dictation stages (runtime/parakeet.py `transcribe-file`).
+  const worker = yield* ensureStagedWorker();
+  if (!worker.ok) return yield* errorResult(worker.failure.message);
+  const script = worker.script;
+  const pyBin = runtimePython();
+  const mPath = parakeetModelPath(model);
+  let reportedProgress = false;
+
+  if (/\.wav$/i.test(path)) {
+    yield* progress({ label: "Transcribing with " + model.label + "…" });
+    reportedProgress = true;
+    const direct = yield* runBin(pyBin, ["-I", script, "transcribe-file", mPath, path], 600000);
+    const directParsed = parseParakeetOutput(direct.stdout || "");
+    if (direct.code !== 4 && !directParsed?.needs_convert) {
+      return yield* finishParakeetRun(direct);
+    }
+  }
+
+  const ffmpeg = yield* ensureFfmpeg();
   if ("error" in ffmpeg) return yield* errorResult(ffmpeg.error);
-  const engine = (yield* ensureEngine());
+
+  yield* host.io.fs.makeDirs(tmpDir());
+  const wav = tmpDir() + "/parakeet-" + host.unixNowMs() + ".wav";
+  const conv = yield* runBin(
+    ffmpeg.bin,
+    ["-y", "-i", path, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", "-f", "wav", wav],
+    120000,
+  );
+  if (!exitedOk(conv)) {
+    yield* host.io.fs.removeFile(wav);
+    return yield* errorResult("ffmpeg could not decode the audio: " + (conv.stderr || conv.error || "exit " + conv.code));
+  }
+
+  if (!reportedProgress) {
+    yield* progress({ label: "Transcribing with " + model.label + "…" });
+  }
+  const tr = yield* runBin(pyBin, ["-I", script, "transcribe-file", mPath, wav], 600000);
+  yield* host.io.fs.removeFile(wav);
+  return yield* finishParakeetRun(tr);
+}
+
+function* transcribeWhisper(path: string, lang?: string): HostIoSteps<TranscribeResult> {
+  const ffmpeg = yield* ensureFfmpeg();
+  if ("error" in ffmpeg) return yield* errorResult(ffmpeg.error);
+  const engine = yield* ensureEngine();
   if ("error" in engine) return yield* errorResult(engine.error);
-  const model = (yield* ensureModel());
+  const model = yield* ensureModel();
   if ("error" in model) return yield* errorResult(model.error);
 
   yield* host.io.fs.makeDirs(tmpDir());
@@ -595,7 +746,7 @@ function* transcribe(path: string, lang?: string): HostIoSteps<TranscribeResult>
   const wav = base + ".wav";
   const json = base + ".json";
 
-  const conv = (yield* runBin(ffmpeg.bin, ["-y", "-i", path, "-ar", "16000", "-ac", "1", "-f", "wav", wav], 120000));
+  const conv = yield* runBin(ffmpeg.bin, ["-y", "-i", path, "-ar", "16000", "-ac", "1", "-f", "wav", wav], 120000);
   if (!exitedOk(conv)) {
     yield* host.io.fs.removeFile(wav);
     return yield* errorResult("ffmpeg could not decode the audio: " + (conv.stderr || conv.error || "exit " + conv.code));
@@ -610,14 +761,14 @@ function* transcribe(path: string, lang?: string): HostIoSteps<TranscribeResult>
 
   const l = lang && lang.length ? lang : language();
   yield* progress({ label: "Transcribing…" });
-  const tr = (yield* runBin(engine.bin, ["-m", modelPath(), "-f", wav, "-l", l, "-nt", "-oj", "-of", base], 600000));
+  const tr = yield* runBin(engine.bin, ["-m", modelPath(), "-f", wav, "-l", l, "-nt", "-oj", "-of", base], 600000);
   if (!exitedOk(tr)) {
     yield* host.io.fs.removeFile(wav);
     yield* host.io.fs.removeFile(json);
     return yield* errorResult("whisper-cli failed: " + (tr.stderr || tr.error || "exit " + tr.code));
   }
 
-  const raw = (yield* host.io.fs.readFile(json));
+  const raw = yield* host.io.fs.readFile(json);
   yield* host.io.fs.removeFile(wav);
   yield* host.io.fs.removeFile(json);
   if (!raw) return yield* errorResult("whisper-cli produced no transcript output");
@@ -625,17 +776,34 @@ function* transcribe(path: string, lang?: string): HostIoSteps<TranscribeResult>
   return { text: applyDictionary(joinSegments(raw), configuredDictionaryRules()) };
 }
 
+// path: absolute audio file. lang: BCP-47 hint ("" / undefined → settings / auto).
+function* transcribe(path: string, lang?: string): HostIoSteps<TranscribeResult> {
+  const ep = endpoint();
+  // Remote mode skips the local ffmpeg silence gate by design (no local deps);
+  // the GPU daemon owns its own no-speech handling.
+  if (ep.length) return yield* transcribeRemote(ep, path, lang);
+
+  const cfg = configuredEngine();
+  if (cfg === "parakeet") return yield* transcribeParakeet(path);
+  if (cfg === "whisper") return yield* transcribeWhisper(path, lang);
+
+  const saved = yield* savedEngineChoice();
+  if (saved === "parakeet") return yield* transcribeParakeet(path);
+  if (saved === "whisper") return yield* transcribeWhisper(path, lang);
+
+  if (yield* isParakeetReady()) return yield* transcribeParakeet(path);
+  return yield* transcribeWhisper(path, lang);
+}
+
 function* present(name: string): HostIoSteps<boolean> {
   if (ranOk((yield* exec({ bin: name, args: name === "ffmpeg" ? ["-version"] : ["--help"] })))) return true;
   return (yield* findLocalBin(name)) !== null;
 }
 
-function* transcribeStatus(): HostIoSteps<StatusResult> {
-  const ep = endpoint();
-  if (ep.length) return { state: "ready", reason: "remote: " + ep };
-  const hasFfmpeg = (yield* present("ffmpeg"));
-  const hasEngine = (yield* present("whisper-cli"));
-  const hasModel = (yield* host.io.fs.fileExists(modelPath())) && (yield* host.io.fs.fileExists(modelDonePath()));
+function* whisperTranscribeStatus(): HostIoSteps<StatusResult> {
+  const hasFfmpeg = yield* present("ffmpeg");
+  const hasEngine = yield* present("whisper-cli");
+  const hasModel = yield* whisperModelInstalled();
   if (hasFfmpeg && hasEngine && hasModel) return { state: "ready" };
 
   const missing: string[] = [];
@@ -643,6 +811,24 @@ function* transcribeStatus(): HostIoSteps<StatusResult> {
   if (!hasFfmpeg) missing.push("ffmpeg");
   if (!hasModel) missing.push("model ggml-" + modelId() + ".bin");
   return { state: "unloaded", reason: "needs: " + missing.join(", ") + " (installed on first use)" };
+}
+
+function* transcribeStatus(): HostIoSteps<StatusResult> {
+  const ep = endpoint();
+  if (ep.length) return { state: "ready", reason: "remote: " + ep };
+
+  const selected = yield* selectedModel();
+  const parakeetReady = yield* isParakeetReady(selected);
+  const cfg = configuredEngine();
+  const saved = cfg === "auto" ? yield* savedEngineChoice() : null;
+  const preferred = cfg !== "auto" ? cfg : saved;
+
+  if (preferred === "parakeet" || (preferred === null && parakeetReady)) {
+    if (parakeetReady) return { state: "ready", reason: "parakeet: " + selected.label };
+    return { state: "unloaded", reason: "needs: " + selected.label + " (install in Transcriber glance)" };
+  }
+
+  return yield* whisperTranscribeStatus();
 }
 
 // ── glance (status + a manual pre-warm button) ───────────────────────
@@ -654,15 +840,44 @@ function* renderGlance(): HostIoSteps<GlanceView> {
       { kind: "badge", label: "Remote", tone: "ok" },
       { kind: "keyVal", key: "Endpoint", value: ep },
       { kind: "keyVal", key: "Language", value: language() },
-      { kind: "note", body: "GPU offload — local whisper.cpp/model are not used." },
+      { kind: "note", body: "GPU offload — local Parakeet/Whisper voice-note engines are not used." },
       { kind: "divider" },
       { kind: "button", label: "Settings", action: "settings" },
     ];
     return { title: "Transcriber", nodes };
   }
-  const st = (yield* transcribeStatus());
+
+  const selected = yield* selectedModel();
+  const parakeetReady = yield* isParakeetReady(selected);
+  const cfg = configuredEngine();
+  const saved = cfg === "auto" ? yield* savedEngineChoice() : null;
+  const preferred = cfg !== "auto" ? cfg : saved;
+  const lockedBySetting = cfg !== "auto";
+
+  if (preferred === "parakeet" || (preferred === null && parakeetReady)) {
+    const nodes: ViewNode[] = [
+      { kind: "badge", label: parakeetReady ? "Ready" : "Not installed", tone: parakeetReady ? "ok" : "warn" },
+      { kind: "keyVal", key: "Backend", value: "Parakeet" },
+      { kind: "keyVal", key: "Model", value: selected.label },
+      { kind: "keyVal", key: "Mode", value: "Live dictation + Voice notes" },
+      {
+        kind: "note",
+        body: parakeetReady
+          ? "Parakeet handles both live dictation and voice notes locally on CPU. No Whisper installation needed."
+          : "Install a Parakeet model above to enable both live dictation and voice notes.",
+      },
+      { kind: "divider" },
+    ];
+    if (!lockedBySetting) {
+      nodes.push({ kind: "button", label: "Use Whisper instead", action: "engine:whisper" });
+    }
+    nodes.push({ kind: "button", label: "Settings", action: "settings" });
+    return { title: "Transcriber", nodes };
+  }
+
+  const st = yield* whisperTranscribeStatus();
   const ready = st.state === "ready";
-  const hasModel = (yield* host.io.fs.fileExists(modelPath())) && (yield* host.io.fs.fileExists(modelDonePath()));
+  const hasModel = yield* whisperModelInstalled();
   const badge =
     st.state === "unavailable" ? "Unavailable" : ready ? "Ready" : hasModel ? "Idle" : "Not installed";
   const nodes: ViewNode[] = [];
@@ -672,25 +887,452 @@ function* renderGlance(): HostIoSteps<GlanceView> {
     tone: ready ? "ok" : st.state === "unavailable" ? "danger" : "warn",
   });
   nodes.push({ kind: "keyVal", key: "Model", value: "ggml-" + modelId() });
-  nodes.push({ kind: "keyVal", key: "Model file", value: (yield* modelFileLabel()) });
+  nodes.push({ kind: "keyVal", key: "Model file", value: yield* modelFileLabel() });
   nodes.push({ kind: "keyVal", key: "Language", value: language() });
   if (st.reason) nodes.push({ kind: "note", body: st.reason });
   nodes.push({ kind: "divider" });
   if (!hasModel) nodes.push({ kind: "button", label: "Install", action: "install" });
   nodes.push({ kind: "button", label: "Reinstall", action: "reinstall" });
+  if (parakeetReady && !lockedBySetting) {
+    nodes.push({ kind: "button", label: "Use Parakeet instead", action: "engine:parakeet" });
+  }
   nodes.push({ kind: "button", label: "Settings", action: "settings" });
   return { title: "Transcriber", nodes };
 }
 
 function* glanceAction(action: string): HostIoSteps<GlanceView> {
-  if (action === "install" || action === "reinstall") {
-    const ffmpeg = (yield* ensureFfmpeg());
+  if (action === "engine:parakeet" || action === "engine:whisper") {
+    if (configuredEngine() === "auto") {
+      yield* saveEngineChoice(action === "engine:parakeet" ? "parakeet" : "whisper");
+    }
+  } else if (action === "install" || action === "reinstall") {
+    const ffmpeg = yield* ensureFfmpeg();
     if (!("error" in ffmpeg)) {
-      const engine = (yield* ensureEngine());
-      if (!("error" in engine)) (yield* ensureModel(action === "reinstall"));
+      const engine = yield* ensureEngine();
+      if (!("error" in engine)) {
+        const installed = yield* ensureModel(action === "reinstall");
+        if (!("error" in installed) && configuredEngine() === "auto") {
+          const parakeetReady = yield* isParakeetReady();
+          if (parakeetReady) yield* saveEngineChoice("whisper");
+        }
+      }
     }
   }
   return yield* renderGlance();
+}
+
+interface TranscriberTrayAction {
+  id: string;
+  label: string;
+  tone?: Tone;
+}
+
+interface TranscriberTrayMetric {
+  label: string;
+  value: string;
+}
+
+interface TranscriberTrayItem {
+  id: string;
+  title: string;
+  detail: string;
+  tone: Tone;
+  actions: TranscriberTrayAction[];
+}
+
+interface TranscriberTrayStatus {
+  visible: boolean;
+  badge: string;
+  tone: Tone;
+  tooltip: string;
+  title: string;
+  subtitle: string;
+  metrics: TranscriberTrayMetric[];
+  items: TranscriberTrayItem[];
+  actions: TranscriberTrayAction[];
+}
+
+let lastTrayNotice: string | null = null;
+
+function formatMbLabel(bytes: number | null, fallbackMb: number): string {
+  const computed = bytes !== null && bytes > 0 ? Math.round(bytes / (1024 * 1024)) : 0;
+  const mb = computed >= 1 ? computed : fallbackMb;
+  if (mb >= 1024) return (mb / 1024).toFixed(1) + " GB";
+  return String(mb) + " MB";
+}
+
+function formatCompactSizeBadge(bytes: number | null, fallbackMb: number): string {
+  const computed = bytes !== null && bytes > 0 ? Math.round(bytes / (1024 * 1024)) : 0;
+  const mb = computed >= 1 ? computed : fallbackMb;
+  if (mb >= 1024) return (mb / 1024).toFixed(1) + "G";
+  return String(mb) + "M";
+}
+
+function formatParakeetBadge(model: Model): string {
+  const match = model.size.match(/^(\d+(?:\.\d+)?)\s*(MB|GB)$/i);
+  if (match) {
+    const unit = match[2].toUpperCase() === "GB" ? "G" : "M";
+    return match[1] + unit;
+  }
+  return formatCompactSizeBadge(model.bytes, Math.round(model.bytes / 1_000_000));
+}
+
+function* buildTrayStatus(): HostIoSteps<TranscriberTrayStatus> {
+  // Shares the single live-dictation job/status source with glance and agent commands (setup.ts).
+  const status = yield* getDictationStatus();
+  const active = status.activeJob;
+  const runningJob = active
+    ? { mode: active.mode, cancelled: active.state === "cancelling", model: { label: active.modelLabel } }
+    : null;
+  const selected = findModel(status.selectedModelId) ?? (yield* selectedModel());
+  const parakeetReady = status.ready;
+  const altParakeet: DictationModelStatus | null = status.models.find((m) => m.ready && !m.selected) || null;
+
+  const ep = endpoint();
+  const whisperModel = modelId();
+  const lang = language();
+  const hasWhisperFiles = ep.length ? false : yield* whisperModelInstalled();
+  const whisperReady = ep.length
+    ? true
+    : hasWhisperFiles
+      ? (yield* whisperTranscribeStatus()).state === "ready"
+      : false;
+  const whisperBytes = ep.length ? null : yield* modelFileBytes(modelPath());
+  const whisperFootprint = formatMbLabel(whisperBytes, modelSizeMb(whisperModel));
+
+  const liveStatusLabel = runningJob
+    ? runningJob.cancelled
+      ? "Cancelling setup"
+      : runningJob.mode === "install"
+        ? "Installing " + runningJob.model.label
+        : "Testing " + runningJob.model.label
+    : parakeetReady
+      ? "Ready (" + selected.label + ")"
+      : "Setup required";
+
+  const dictationItemActions: TranscriberTrayAction[] = [];
+  if (runningJob && runningJob.mode === "install" && !runningJob.cancelled) {
+    dictationItemActions.push({ id: "cancel-install", label: "Cancel", tone: "warn" });
+  } else if (altParakeet) {
+    dictationItemActions.push({ id: "toggle-model", label: "Use " + altParakeet.label, tone: "default" });
+  }
+
+  // Remote GPU endpoint always takes precedence for voice notes.
+  if (ep.length) {
+    const badge = runningJob ? (runningJob.mode === "install" ? "Installing" : "Testing") : "Remote";
+    const tone: Tone = runningJob ? "accent" : "ok";
+    const items: TranscriberTrayItem[] = [
+      {
+        id: "dictation:" + selected.id,
+        title: selected.label,
+        detail: "Live dictation · CPU · " + selected.size + " · " + (runningJob ? liveStatusLabel : parakeetReady ? "Ready" : "Not installed"),
+        tone: runningJob ? "accent" : parakeetReady ? "ok" : "muted",
+        actions: dictationItemActions,
+      },
+      {
+        id: "whisper:remote",
+        title: "Remote GPU",
+        detail: "Voice notes · " + ep + " · lang: " + lang,
+        tone: "ok",
+        actions: [],
+      },
+    ];
+    const metrics: TranscriberTrayMetric[] = [
+      { label: "Live STT", value: liveStatusLabel },
+      { label: "Voice notes", value: "Remote GPU" },
+      { label: "Device", value: "Remote GPU" },
+    ];
+    const actions: TranscriberTrayAction[] = [];
+    if (runningJob && runningJob.mode === "install" && !runningJob.cancelled) {
+      actions.push({ id: "cancel-install", label: "Cancel install", tone: "warn" });
+    } else if (altParakeet) {
+      actions.push({ id: "toggle-model", label: "Switch to " + altParakeet.label, tone: "default" });
+    }
+
+    return {
+      visible: true,
+      badge,
+      tone,
+      tooltip: "Transcriber · " + liveStatusLabel + " · Remote GPU",
+      title: "Transcriber",
+      subtitle: lastTrayNotice || "Remote GPU offload · " + selected.label,
+      metrics,
+      items,
+      actions,
+    };
+  }
+
+  const resolved = yield* resolveLocalEngine(parakeetReady, whisperReady);
+
+  // Parakeet selected (either explicitly or automatically because Parakeet is installed).
+  if (resolved.engine === "parakeet") {
+    const badge = runningJob
+      ? runningJob.mode === "install"
+        ? "Installing"
+        : "Testing"
+      : parakeetReady
+        ? formatParakeetBadge(selected)
+        : "Setup";
+    const tone: Tone = runningJob ? "accent" : parakeetReady ? "ok" : "warn";
+    const deviceLabel = "CPU · " + selected.size;
+    const items: TranscriberTrayItem[] = [
+      {
+        id: "dictation:" + selected.id,
+        title: selected.label,
+        detail:
+          "Recommended · Real-time transcription & voice notes · CPU · " +
+          selected.size +
+          " · " +
+          (runningJob ? liveStatusLabel : parakeetReady ? "Ready" : "Not installed"),
+        tone: runningJob ? "accent" : parakeetReady ? "ok" : "warn",
+        actions: dictationItemActions,
+      },
+    ];
+    // Show Whisper only as a quiet, explained alternative when engine selection isn't locked.
+    if (!resolved.lockedBySetting && !(runningJob && runningJob.mode === "install" && !runningJob.cancelled)) {
+      items.push({
+        id: "whisper:" + whisperModel,
+        title: "Whisper (" + whisperModel + ")",
+        detail:
+          "Alternative · Voice notes only (no real-time), wider language support · " +
+          (whisperReady ? "Ready" : "Not installed"),
+        tone: "muted",
+        actions: [{ id: "use-whisper", label: "Use", tone: "default" }],
+      });
+    }
+
+    const metrics: TranscriberTrayMetric[] = [
+      { label: "Mode", value: runningJob ? liveStatusLabel : parakeetReady ? "Real-time + Voice" : "Setup needed" },
+      { label: "Engine", value: "Parakeet (Recommended)" },
+      { label: "Device", value: deviceLabel },
+    ];
+
+    const actions: TranscriberTrayAction[] = [];
+    if (runningJob && runningJob.mode === "install" && !runningJob.cancelled) {
+      actions.push({ id: "cancel-install", label: "Cancel install", tone: "warn" });
+    } else if (altParakeet) {
+      actions.push({ id: "toggle-model", label: "Switch to " + altParakeet.label, tone: "default" });
+    }
+
+    const defaultSubtitle = parakeetReady
+      ? "Real-time transcription & voice notes · " + selected.label + " (Recommended)"
+      : "Install " + selected.label + " for real-time transcription & voice notes";
+
+    return {
+      visible: true,
+      badge,
+      tone,
+      tooltip: "Transcriber · Real-time transcription (" + liveStatusLabel + ") · " + deviceLabel,
+      title: "Transcriber",
+      subtitle: lastTrayNotice || defaultSubtitle,
+      metrics,
+      items,
+      actions,
+    };
+  }
+
+  // Whisper selected (explicitly, or automatically because Whisper is installed and Parakeet is not).
+  if (resolved.engine === "whisper") {
+    const badge = runningJob
+      ? runningJob.mode === "install"
+        ? "Installing"
+        : "Testing"
+      : whisperReady
+        ? formatCompactSizeBadge(whisperBytes, modelSizeMb(whisperModel))
+        : "Setup";
+    const tone: Tone = runningJob ? "accent" : whisperReady ? "ok" : "warn";
+    const deviceLabel = "CPU · " + whisperFootprint;
+
+    const whisperItemActions: TranscriberTrayAction[] = [];
+    if (!whisperReady) {
+      whisperItemActions.push({ id: "install-whisper", label: "Install", tone: "accent" });
+    }
+
+    const items: TranscriberTrayItem[] = [
+      {
+        id: "whisper:" + whisperModel,
+        title: "Whisper (" + whisperModel + ")",
+        detail:
+          "Voice notes only (no real-time) · wider language support · " +
+          whisperFootprint +
+          " · " +
+          (whisperReady ? "Ready" : "Not installed"),
+        tone: whisperReady ? "ok" : "warn",
+        actions: whisperItemActions,
+      },
+    ];
+    if (parakeetReady || runningJob || !resolved.lockedBySetting) {
+      const parakeetActions = dictationItemActions.slice();
+      if (parakeetReady && !resolved.lockedBySetting) {
+        parakeetActions.push({ id: "use-parakeet", label: "Use", tone: "accent" });
+      }
+      items.push({
+        id: "dictation:" + selected.id,
+        title: selected.label,
+        detail:
+          "Recommended · Real-time transcription & voice notes · CPU · " +
+          selected.size +
+          " · " +
+          (runningJob ? liveStatusLabel : parakeetReady ? "Ready" : "Not installed"),
+        tone: runningJob ? "accent" : parakeetReady ? "ok" : "muted",
+        actions: parakeetActions,
+      });
+    }
+
+    const metrics: TranscriberTrayMetric[] = [
+      { label: "Mode", value: whisperReady ? "Voice notes only" : "Setup needed" },
+      { label: "Engine", value: "Whisper" },
+      { label: "Device", value: deviceLabel },
+    ];
+
+    const actions: TranscriberTrayAction[] = [];
+    if (runningJob && runningJob.mode === "install" && !runningJob.cancelled) {
+      actions.push({ id: "cancel-install", label: "Cancel install", tone: "warn" });
+    } else if (!whisperReady) {
+      actions.push({ id: "install-whisper", label: "Install Whisper", tone: "accent" });
+    } else if (!resolved.lockedBySetting) {
+      actions.push({ id: "use-parakeet", label: "Use Parakeet (Recommended)", tone: "accent" });
+    }
+
+    const defaultSubtitle = whisperReady
+      ? "Whisper (" + whisperModel + ") · Voice notes only (no real-time)"
+      : "Install Whisper (" + whisperModel + ") for voice-note transcription";
+
+    return {
+      visible: true,
+      badge,
+      tone,
+      tooltip: "Transcriber · Whisper (" + whisperModel + ") · " + (whisperReady ? "Ready" : "Not installed") + " · " + deviceLabel,
+      title: "Transcriber",
+      subtitle: lastTrayNotice || defaultSubtitle,
+      metrics,
+      items,
+      actions,
+    };
+  }
+
+  // Auto mode with neither engine installed yet.
+  const badge = runningJob ? (runningJob.mode === "install" ? "Installing" : "Testing") : "Setup";
+  const tone: Tone = runningJob ? "accent" : "warn";
+  const deviceLabel = "CPU · " + selected.size;
+  const items: TranscriberTrayItem[] = [
+    {
+      id: "dictation:" + selected.id,
+      title: selected.label,
+      detail:
+        "Recommended · Real-time transcription & voice notes · CPU · " +
+        selected.size +
+        " · " +
+        (runningJob ? liveStatusLabel : "Not installed"),
+      tone: runningJob ? "accent" : "muted",
+      actions: dictationItemActions,
+    },
+    {
+      id: "whisper:" + whisperModel,
+      title: "Whisper (" + whisperModel + ")",
+      detail:
+        "Alternative · Voice notes only (no real-time), wider language support · " +
+        whisperFootprint +
+        " · Not installed",
+      tone: "muted",
+      actions: [{ id: "install-whisper", label: "Install", tone: "accent" }],
+    },
+  ];
+  const metrics: TranscriberTrayMetric[] = [
+    { label: "Mode", value: runningJob ? liveStatusLabel : "Setup needed" },
+    { label: "Engine", value: "Parakeet (Recommended)" },
+    { label: "Device", value: deviceLabel },
+  ];
+  const actions: TranscriberTrayAction[] = [];
+  if (runningJob && runningJob.mode === "install" && !runningJob.cancelled) {
+    actions.push({ id: "cancel-install", label: "Cancel install", tone: "warn" });
+  }
+
+  return {
+    visible: true,
+    badge,
+    tone,
+    tooltip: "Transcriber · Setup needed · Parakeet (Recommended) or Whisper",
+    title: "Transcriber",
+    subtitle: lastTrayNotice || "Recommended: Parakeet for fast real-time transcription & voice notes",
+    metrics,
+    items,
+    actions,
+  };
+}
+
+function* handleTrayAction(actionId: string, itemId?: string): HostIoSteps<TranscriberTrayStatus> {
+  const action = String(actionId || "").trim();
+  if (action === "refresh") {
+    lastTrayNotice = null;
+  } else if (action === "cancel-install") {
+    const cancelled = yield* cancelInstall();
+    lastTrayNotice = cancelled.ok
+      ? "Cancelling dictation installation…"
+      : cancelled.outcome === "failed"
+        ? cancelled.failure.message
+        : cancelled.message;
+  } else if (action === "use-parakeet" || action === "use-whisper") {
+    const target: LocalEngine = action === "use-parakeet" ? "parakeet" : "whisper";
+    const cfg = configuredEngine();
+    if (cfg !== "auto" && cfg !== target) {
+      lastTrayNotice = "Local backend is set to " + (cfg === "parakeet" ? "Parakeet" : "Whisper") + " in Settings.";
+    } else {
+      const saved = yield* saveEngineChoice(target);
+      lastTrayNotice = saved
+        ? "Switched local backend to " + (target === "parakeet" ? "Parakeet" : "Whisper") + "."
+        : "Could not save backend selection.";
+    }
+  } else if (action === "toggle-model" || action === "select-model") {
+    const status = yield* getDictationStatus();
+    if (!status.runtimeInstalled) {
+      lastTrayNotice = "Dictation runtime is not installed yet.";
+    } else {
+      const requestedId = itemId && itemId.startsWith("dictation:") ? itemId.slice("dictation:".length) : itemId;
+      const entry = action === "select-model" && requestedId
+        ? status.models.find((m) => m.ready && m.id === requestedId)
+        : status.models.find((m) => m.ready && !m.selected);
+      const target = entry ? findModel(entry.id) : undefined;
+      if (!target) {
+        lastTrayNotice = "No alternate installed Parakeet model available.";
+      } else {
+        // selectInstalledModel enforces the busy/installed guards shared with glance and agent commands.
+        const selection = yield* selectInstalledModel(target);
+        lastTrayNotice = selection.ok
+          ? "Switched Parakeet model to " + target.label + "."
+          : selection.outcome === "failed"
+            ? selection.failure.message
+            : selection.message;
+      }
+    }
+  } else if (action === "install-whisper") {
+    if (endpoint().length) {
+      lastTrayNotice = "Remote endpoint configured — local Whisper install skipped.";
+    } else {
+      const ffmpeg = yield* ensureFfmpeg();
+      if ("error" in ffmpeg) {
+        lastTrayNotice = ffmpeg.error;
+      } else {
+        const engine = yield* ensureEngine();
+        if ("error" in engine) {
+          lastTrayNotice = engine.error;
+        } else {
+          const model = yield* ensureModel(false);
+          if ("error" in model) {
+            lastTrayNotice = model.error;
+          } else {
+            if (configuredEngine() === "auto" && (yield* isParakeetReady())) {
+              yield* saveEngineChoice("whisper");
+            }
+            lastTrayNotice = "Whisper ggml-" + modelId() + " ready.";
+          }
+        }
+      }
+    }
+  } else {
+    lastTrayNotice = "Unsupported action: " + action;
+  }
+  return yield* buildTrayStatus();
 }
 
 const plugin: PluginModule = {
@@ -698,6 +1340,8 @@ const plugin: PluginModule = {
   transcribeStatus: () => host.io.run(transcribeStatus()),
   dictationLaunch: () => host.io.run(dictationLaunch()),
   onAgentCommand: (ctx) => host.io.run(onAgentCommand(ctx)),
+  trayStatus: () => host.io.run(buildTrayStatus()),
+  trayAction: (actionId: string, itemId?: string) => host.io.run(handleTrayAction(actionId, itemId)),
   renderGlance: (_ctx, bundle?: string) => host.io.run(modelGlance(renderGlance(), bundle)),
   glanceAction: (action, _ctx, bundle?: string) => host.io.run(
     action.startsWith("dictation:") ? modelGlanceAction(action, renderGlance(), bundle) : modelGlance(glanceAction(action), bundle),

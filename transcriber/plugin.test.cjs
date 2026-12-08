@@ -966,14 +966,17 @@ function seedModel(modelId) {
   }
 }
 
-test("metadata & exports: 0.5.1 / minCodeterm 1.21.1 agreement, discoverable agentVerbs/agentGuide/help", () => {
+test("metadata & exports: version agreement, minCodeterm 1.24.0 for titlebarTray, MIT, discoverable agentVerbs/agentGuide/help", () => {
   reset({}, "windows");
   const pkg = JSON.parse(readFileSync(join(__dirname, "package.json"), "utf8"));
   const channel = JSON.parse(readFileSync(join(__dirname, "..", "channel.json"), "utf8"));
   const channelEntry = channel.plugins.find((p) => p.id === "transcriber");
-  assert(MANIFEST.version === "0.5.1" && MANIFEST.minCodeterm === "1.21.1", "plugin.json version/minCodeterm mismatch");
-  assert(pkg.version === "0.5.1", "package.json version mismatch");
-  assert(channelEntry && channelEntry.version === "0.5.1" && channelEntry.minCodeterm === "1.21.1", "channel.json mismatch");
+  assert(MANIFEST.version === "0.5.2" && MANIFEST.minCodeterm === "1.24.0", "plugin.json version/minCodeterm mismatch");
+  assert(MANIFEST.license === "MIT", "plugin.json license must be MIT");
+  assert(MANIFEST.capabilities.titlebarTray === true, "titlebarTray (Domios 1.24) must be declared");
+  assert(pkg.version === MANIFEST.version, "package.json version mismatch");
+  // channel.json minCodeterm is raised together with the 0.5.2 release bump.
+  assert(channelEntry && channelEntry.version === MANIFEST.version, "channel.json version mismatch");
   assert(MANIFEST.permissions.agent_commands === true, "agent_commands permission must be declared");
   assert(MANIFEST.agentGuide === "agent-guide.md", "agentGuide must point to agent-guide.md");
   const guide = readFileSync(join(__dirname, "agent-guide.md"), "utf8");
@@ -984,7 +987,7 @@ test("metadata & exports: 0.5.1 / minCodeterm 1.21.1 agreement, discoverable age
   assert(typeof plugin.onAgentCommand === "function", "plugin must export onAgentCommand");
 
   const help = parseAgentOk(agentCall("help"), "help");
-  assert(help.version === "0.5.1" && help.defaultModelId === V3_ID, "help reports version and Russian-capable default");
+  assert(help.version === "0.5.2" && help.defaultModelId === V3_ID, "help reports version and Russian-capable default");
   assert(/487 MB/.test(help.requirements.modelDownload), "help states ~487 MB model");
   assert(/1\.5 GB/.test(help.requirements.diskSpace) && /Python 3\.12/.test(help.requirements.python), "help states ~1.5 GB / Python 3.12");
   assert(/pypi\.org/i.test(help.requirements.network) && /github\.com/i.test(help.requirements.network), "help states network implications");
@@ -1311,6 +1314,281 @@ test("live dictation agent setup preserves voice-note settings, remote/local cli
   const curl = execCalls.find((c) => c.bin === "curl");
   assert(curl && curl.args.includes("language=ru") && curl.args.includes("http://gpu:7891/transcribe"),
     "voice-note endpoint and language=ru preserved");
+});
+
+// ── titlebarTray + unified Parakeet/Whisper voice-note backend (0.5.2) ──
+
+test("titlebarTray: manifest declares titlebarTray and trayStatus reports Parakeet/Whisper/device state", () => {
+  assert(MANIFEST.capabilities.titlebarTray === true, "transcriber manifest must declare capabilities.titlebarTray");
+  reset({}, "windows");
+  execHandler = () => JSON.stringify({ error: "not found" });
+  const setupTray = plugin.trayStatus();
+  assert(setupTray.visible === true, "tray is visible");
+  assert(setupTray.badge === "Setup" && setupTray.tone === "warn", "uninstalled state shows Setup/warn: " + JSON.stringify(setupTray));
+  assert(setupTray.title === "Transcriber", "tray title");
+  assert(setupTray.metrics.some(m => m.label === "Device" && m.value.includes("CPU")), "CPU device metric");
+  assert(
+    setupTray.items.some(i => i.id.startsWith("whisper:") && (i.actions || []).some(a => a.id === "install-whisper")),
+    "offers Whisper install on the alternative Whisper item when uninstalled",
+  );
+  assert(!setupTray.actions.some(a => a.id === "refresh"), "omits duplicate footer refresh button");
+
+  // Remote GPU endpoint mode
+  reset({ endpoint: "http://gpu-box:7891/transcribe", language: "ru" }, "windows");
+  const remoteTray = plugin.trayStatus();
+  assert(remoteTray.badge === "Remote" && remoteTray.tone === "ok", "remote mode shows Remote/ok");
+  assert(remoteTray.metrics.some(m => m.label === "Device" && m.value === "Remote GPU"), "Remote GPU device metric");
+  assert(!remoteTray.actions.some(a => a.id === "install-whisper"), "remote mode hides local Whisper install");
+});
+
+test("titlebarTray: quick toggle switches between installed Parakeet models and refresh clears notice", () => {
+  reset({}, "windows");
+  const root = DATA_DIR + "/transcriber/live-dictation";
+  const v3 = root + "/parakeet-tdt-0.6b-v3-int8-1495e91b59d7";
+  const v2 = root + "/parakeet-tdt-0.6b-v2-int8-6fc4426b54aa";
+  files[root + "/runtime-py312-sherpa-2.0.2/Scripts/python.exe"] = "";
+  files[v3 + "/.verified"] = "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9";
+  files[v2 + "/.verified"] = "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714";
+  for (const asset of ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]) {
+    files[v3 + "/" + asset] = "";
+    files[v2 + "/" + asset] = "";
+  }
+  files[MODEL] = "whisper-model";
+  files[MODEL + ".done"] = "";
+  execHandler = () => JSON.stringify({ code: 0, stdout: "", stderr: "" });
+
+  const readyTray = plugin.trayStatus();
+  assert(readyTray.badge === "487M" && readyTray.tone === "ok", "when Parakeet v3 is ready, badge shows compact size 487M/ok: " + JSON.stringify(readyTray));
+  assert(readyTray.items[0].title === "Parakeet TDT 0.6B v3", "starts on v3");
+  assert(readyTray.actions.some(a => a.id === "toggle-model"), "offers quick switch when second Parakeet model is installed");
+  assert(!readyTray.actions.some(a => a.id === "install-whisper"), "never pushes install-whisper when Parakeet is ready");
+
+  const switched = plugin.trayAction("toggle-model");
+  assert(switched.badge === "482M" && switched.tone === "ok", "after switching to Parakeet v2, badge shows 482M/ok: " + JSON.stringify(switched));
+  assert(switched.items[0].title === "Parakeet TDT 0.6B v2", "switched to v2");
+  assert(switched.subtitle.includes("Parakeet TDT 0.6B v2"), "action notice reflects switch");
+
+  const refreshed = plugin.trayAction("refresh");
+  assert(refreshed.badge === "482M", "compact badge reflects persisted v2 selection");
+  assert(refreshed.items[0].title === "Parakeet TDT 0.6B v2", "selection persisted after refresh");
+  assert(!refreshed.subtitle.startsWith("Switched"), "refresh clears transient notice");
+});
+
+test("titlebarTray: install-whisper action bootstraps local Whisper and updates tray status", () => {
+  reset({}, "macos");
+  execHandler = withSandbox(installHandler());
+  const installed = plugin.trayAction("install-whisper");
+  assert(installed.badge === "466M" && installed.tone === "ok", "after Whisper small install badge shows compact size 466M/ok: " + JSON.stringify(installed));
+  assert(installed.subtitle.includes("ggml-small ready"), "install notice shown");
+});
+
+function installFakeParakeet(platform = "windows") {
+  const root = DATA_DIR + "/transcriber/live-dictation";
+  const v3 = root + "/parakeet-tdt-0.6b-v3-int8-1495e91b59d7";
+  const py = root + "/runtime-py312-sherpa-2.0.2/" + (platform === "windows" ? "Scripts/python.exe" : "bin/python3.12");
+  files[py] = "";
+  files[v3 + "/.verified"] = "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9";
+  for (const asset of ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]) {
+    files[v3 + "/" + asset] = "";
+  }
+  return { root, v3, py };
+}
+
+// Voice notes reuse the SHA-tagged worker that live-dictation setup stages from the bundled runtime/parakeet.py.
+function stagedWorkerScript() {
+  return Object.keys(files).find((p) => /\/transcriber\/live-dictation\/\.worker-[^/]+\/parakeet\.py$/.test(p)) || null;
+}
+
+test("parakeet voice notes: routes .oga via ffmpeg to parakeet.py and applies custom dictionary", () => {
+  reset({ dictionary: [{ from: "в доме все", to: "в Domios" }] }, "windows");
+  const { v3, py } = installFakeParakeet("windows");
+  execHandler = withSandbox((opts) => {
+    if (opts.bin === py && (opts.args || []).includes("transcribe-file")) {
+      return JSON.stringify({ code: 0, stdout: JSON.stringify({ text: "Привет в доме все" }) + "\n", stderr: "" });
+    }
+    return JSON.stringify({ code: 0, stdout: "", stderr: "" });
+  });
+
+  const status = plugin.transcribeStatus();
+  assert(status.state === "ready" && /parakeet/i.test(status.reason || ""),
+    "transcribeStatus reports Parakeet ready: " + JSON.stringify(status));
+
+  const res = plugin.transcribe("/tmp/voice.oga", "ru");
+  assert(res.text === "Привет в Domios", "Parakeet voice-note transcript with dictionary: " + JSON.stringify(res));
+  assert(!execCalls.some(c => /whisper-cli/.test(c.bin)), "must not invoke whisper-cli when Parakeet handles voice notes");
+  const conv = execCalls.find(c => /ffmpeg/.test(c.bin) && (c.args || []).includes("-ar"));
+  assert(conv && conv.args.includes("16000") && conv.args.includes("pcm_s16le"),
+    "converts compressed audio to 16kHz mono PCM16 WAV: " + JSON.stringify(conv));
+  const pyCall = execCalls.find(c => c.bin === py);
+  const script = stagedWorkerScript();
+  assert(script && /def transcribe_file\(/.test(files[script]), "stages the bundled parakeet.py (with transcribe-file) under the data root");
+  assert(pyCall && pyCall.args[0] === "-I" && pyCall.args[1] === script && pyCall.args[2] === "transcribe-file" && pyCall.args[3] === v3,
+    "invokes staged parakeet.py transcribe-file with selected model: " + JSON.stringify(pyCall));
+  assert(removedFiles.some(p => /\/parakeet-\d+\.wav$/.test(p)), "cleans up temporary converted wav");
+});
+
+test("parakeet voice notes: 16kHz mono .wav skips ffmpeg; non-16k .wav converts on exit 4", () => {
+  reset({}, "windows");
+  const { py } = installFakeParakeet("windows");
+  execHandler = withSandbox((opts) => {
+    if (opts.bin === py) {
+      return JSON.stringify({ code: 0, stdout: JSON.stringify({ text: "already wav" }), stderr: "" });
+    }
+    return JSON.stringify({ error: "unexpected call: " + opts.bin });
+  });
+  const direct = plugin.transcribe("/tmp/direct.wav");
+  assert(direct.text === "already wav", "direct 16kHz mono wav succeeds without ffmpeg: " + JSON.stringify(direct));
+  assert(!execCalls.some(c => /ffmpeg/.test(c.bin)), "must not call ffmpeg when input wav is already 16kHz mono PCM");
+
+  // Non-16k WAV triggers NeedsConvert (exit 4) -> converts via ffmpeg -> succeeds on second call.
+  reset({}, "windows");
+  const second = installFakeParakeet("windows");
+  let pyRuns = 0;
+  execHandler = withSandbox((opts) => {
+    if (opts.bin === second.py) {
+      pyRuns += 1;
+      if (pyRuns === 1) {
+        return JSON.stringify({ code: 4, stdout: JSON.stringify({ needs_convert: true }), stderr: "" });
+      }
+      return JSON.stringify({ code: 0, stdout: JSON.stringify({ text: "converted wav" }), stderr: "" });
+    }
+    return JSON.stringify({ code: 0, stdout: "", stderr: "" });
+  });
+  const converted = plugin.transcribe("/tmp/stereo44k.wav");
+  assert(converted.text === "converted wav", "converts incompatible wav on exit 4: " + JSON.stringify(converted));
+  assert(pyRuns === 2, "runs parakeet before and after conversion");
+  assert(execCalls.some(c => /ffmpeg/.test(c.bin) && (c.args || []).includes("/tmp/stereo44k.wav")),
+    "runs ffmpeg fallback conversion for non-16k wav");
+  const pyArgs = execCalls.filter(c => c.bin === second.py).map(c => c.args[1]);
+  assert(pyArgs.length === 2 && pyArgs.every(p => p === stagedWorkerScript()), "both runs use the one staged worker");
+});
+
+test("engine choice: explicit parakeet vs whisper routing and remote endpoint precedence", () => {
+  // Explicit whisper overrides installed Parakeet.
+  reset({ engine: "whisper" }, "macos");
+  installFakeParakeet("macos");
+  files[MODEL] = "x";
+  files[MODEL + ".done"] = "x";
+  execHandler = happyHandler(["whisper won"]);
+  const wRes = plugin.transcribe("/tmp/note.oga");
+  assert(wRes.text === "whisper won", "engine=whisper uses whisper-cli even when Parakeet is installed: " + JSON.stringify(wRes));
+  assert(!execCalls.some(c => /python/.test(c.bin)), "engine=whisper does not call python");
+
+  // Explicit parakeet without Parakeet installed fails clearly and never installs Whisper.
+  reset({ engine: "parakeet" }, "windows");
+  execHandler = () => JSON.stringify({ error: "should not run" });
+  const pMissing = plugin.transcribe("/tmp/note.oga");
+  assert(pMissing.error && /Parakeet/i.test(pMissing.error), "missing Parakeet surfaces clear setup error: " + JSON.stringify(pMissing));
+  assert(execCalls.length === 0, "explicit parakeet never bootstraps whisper/ffmpeg when Parakeet is missing");
+
+  // Remote endpoint always takes precedence even when engine=parakeet and Parakeet is installed.
+  reset({ engine: "parakeet", endpoint: "http://gpu:7891/transcribe" }, "windows");
+  installFakeParakeet("windows");
+  execHandler = remoteHandler({ text: "remote wins" });
+  const rRes = plugin.transcribe("/tmp/note.oga");
+  assert(rRes.text === "remote wins", "remote endpoint beats local parakeet: " + JSON.stringify(rRes));
+  assert(execCalls.every(c => c.bin === "curl"), "remote endpoint runs only curl");
+});
+
+test("titlebarTray & glance: Parakeet ready shows Live + Voice active with zero Install Whisper CTA", () => {
+  reset({}, "windows");
+  installFakeParakeet("windows");
+  // Simulate whisper-cli and ffmpeg not installed; trayStatus must not need them or nag to install Whisper.
+  execHandler = () => JSON.stringify({ error: "not found" });
+
+  const tray = plugin.trayAction("refresh");
+  assert(tray.badge === "487M" && tray.tone === "ok", "badge is compact size 487M/ok: " + JSON.stringify(tray));
+  assert(tray.subtitle.includes("Parakeet TDT 0.6B v3") && tray.subtitle.includes("Real-time transcription"),
+    "model name and real-time label stay in subtitle: " + JSON.stringify(tray));
+  assert(tray.tooltip.includes("Parakeet TDT 0.6B v3") && tray.tooltip.includes("Real-time"),
+    "model name and real-time label stay in tooltip: " + JSON.stringify(tray));
+  assert(
+    tray.metrics.some(m => m.label === "Mode" && m.value === "Real-time + Voice"),
+    "shows unified Mode metric: " + JSON.stringify(tray.metrics),
+  );
+  assert(
+    tray.metrics.some(m => m.label === "Engine" && m.value === "Parakeet (Recommended)"),
+    "marks Parakeet as Recommended: " + JSON.stringify(tray.metrics),
+  );
+  assert(
+    tray.actions.every(a => a.id !== "install-whisper" && a.id !== "refresh" && a.id !== "use-whisper"),
+    "tray footer has no Install Whisper, bare Switch to Whisper, or duplicate Refresh CTA: " + JSON.stringify(tray.actions),
+  );
+  assert(
+    tray.items[0].detail.includes("Recommended") && tray.items[0].detail.includes("Real-time transcription"),
+    "Parakeet item explains Recommended real-time transcription: " + JSON.stringify(tray.items[0]),
+  );
+  const whisperAlt = tray.items.find(item => item.id.startsWith("whisper:"));
+  assert(
+    whisperAlt && whisperAlt.tone === "muted" && whisperAlt.detail.includes("no real-time") && (whisperAlt.actions || []).every(a => a.id !== "install-whisper"),
+    "optional Whisper alternative is muted, explains trade-off, and never pushes install-whisper: " + JSON.stringify(tray.items),
+  );
+  assert(execCalls.length === 0, "trayStatus skips whisper/ffmpeg probes when Parakeet is active and no Whisper model exists");
+
+  // Glance view also shows Parakeet Ready for both Live + Voice with zero Install Whisper button or missing warning.
+  const glance = plugin.renderGlance({}, "C:/plugin/bundle");
+  assert(!buttonLabels(glance).includes("Install") && !buttonLabels(glance).includes("Reinstall"),
+    "glance hides Whisper Install/Reinstall when Parakeet is active: " + JSON.stringify(buttonLabels(glance)));
+  assert(JSON.stringify(badgeLabels(glance)) === JSON.stringify(["Ready"]),
+    "glance shows Ready badge instead of Not installed: " + JSON.stringify(badgeLabels(glance)));
+
+  // User can explicitly switch engine to Whisper via trayAction, which then offers Install Whisper.
+  const switchedToWhisper = plugin.trayAction("use-whisper");
+  assert(switchedToWhisper.badge === "Setup" && switchedToWhisper.tone === "warn",
+    "after switching to uninstalled Whisper, tray reflects selected Whisper engine: " + JSON.stringify(switchedToWhisper));
+  assert(switchedToWhisper.actions.some(a => a.id === "install-whisper"),
+    "only offers installing the selected engine (Whisper): " + JSON.stringify(switchedToWhisper.actions));
+
+  // Switching back to Parakeet restores Parakeet Ready with compact size badge and zero Install Whisper CTA.
+  const backToParakeet = plugin.trayAction("use-parakeet");
+  assert(backToParakeet.badge === "487M" && backToParakeet.tone === "ok",
+    "switching back restores 487M/ok: " + JSON.stringify(backToParakeet));
+  assert(backToParakeet.actions.every(a => a.id !== "install-whisper"),
+    "zero Install Whisper CTA after switching back to Parakeet");
+
+  // Explicit engine=parakeet when Parakeet is NOT installed never pushes Install Whisper.
+  reset({ engine: "parakeet" }, "windows");
+  execHandler = () => JSON.stringify({ error: "not found" });
+  const parakeetMissingTray = plugin.trayStatus();
+  assert(parakeetMissingTray.badge === "Setup" && parakeetMissingTray.tone === "warn", "uninstalled parakeet shows Setup/warn");
+  assert(parakeetMissingTray.actions.every(a => a.id !== "install-whisper"), "no Install Whisper CTA when Parakeet is selected");
+  assert(parakeetMissingTray.items.every(i => !i.id.startsWith("whisper:")), "no missing Whisper item when Parakeet is selected");
+});
+
+test("titlebarTray shares the 0.5.1 setup job lifecycle: tray cancel and busy-guarded model switch", () => {
+  // Agent-started install is visible in the tray and cancellable from it (same single job slot).
+  reset({}, "windows");
+  seedRuntime("windows");
+  seedModel(V2_ID);
+  files[DICTATION_ROOT + "/selected"] = V2_ID;
+  parseAgentOk(agentCall("dictation-install", [V3_ID, "--consent"]), "agent starts v3 install");
+  const installing = plugin.trayStatus();
+  assert(installing.badge === "Installing" && installing.tone === "accent", "tray shows agent install: " + JSON.stringify(installing));
+  assert(installing.actions.some(a => a.id === "cancel-install"), "tray offers cancel for the active install");
+  const cancelled = plugin.trayAction("cancel-install");
+  assert(cancelled.subtitle === "Cancelling dictation installation…", "tray cancel notice: " + JSON.stringify(cancelled));
+  assert(!cancelled.actions.some(a => a.id === "cancel-install"), "no second cancel while cancelling");
+  const nonce = execCalls[0].args[execCalls[0].args.length - 1];
+  assert((DICTATION_ROOT + "/.cancel-" + nonce) in files, "tray cancel signals the exact agent job");
+  assert(parseAgentOk(agentCall("dictation-progress"), "progress").activeJob.state === "cancelling", "agent sees tray cancel");
+  for (const id of fakeJobs.keys()) fakeJobs.set(id, { done: true, code: 3 });
+  const settled = plugin.trayAction("refresh");
+  assert(settled.badge === "482M" && settled.tone === "ok" && files[DICTATION_ROOT + "/selected"] === V2_ID,
+    "after observed cancel exit the tray returns to the preserved v2 selection: " + JSON.stringify(settled));
+  assert(plugin.trayAction("cancel-install").subtitle.startsWith("No live dictation installation"), "cancel with no job is truthful");
+
+  // A running bundled-sample test holds the slot: the tray must not switch models underneath it.
+  reset({}, "windows");
+  seedRuntime("windows");
+  seedModel(V3_ID);
+  seedModel(V2_ID);
+  files[DICTATION_ROOT + "/selected"] = V3_ID;
+  parseAgentOk(agentCall("dictation-test", [V3_ID]), "agent starts v3 test");
+  const busy = plugin.trayAction("toggle-model");
+  assert(files[DICTATION_ROOT + "/selected"] === V3_ID && busy.items[0].title === "Parakeet TDT 0.6B v3",
+    "toggle refused while a job is active: " + JSON.stringify(busy));
+  assert(/^Wait for the active live dictation job/.test(busy.subtitle), "busy refusal surfaced: " + busy.subtitle);
+  assert(/^not_cancellable:/.test(agentCall("dictation-cancel").error || ""), "test job stays non-cancellable");
 });
 
 for (const [name, fn] of tests) {

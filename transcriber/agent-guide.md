@@ -45,4 +45,4 @@ Before requesting installation, tell the owner:
 
 ## Preserved boundaries
 
-Live dictation setup never modifies voice-note Whisper settings (`model`, `language`, `endpoint`), inbound `integrations.voice_transcribe`, custom dictionary rules, local microphone/OS permissions, or the chat composer draft.
+Live dictation setup never modifies voice-note settings (`engine`, Whisper `model`, `language`, `endpoint`), inbound `integrations.voice_transcribe`, custom dictionary rules, local microphone/OS permissions, or the chat composer draft. With `engine` = `auto`, local voice notes switch to Parakeet once a model is installed; a remote `endpoint` always takes precedence.

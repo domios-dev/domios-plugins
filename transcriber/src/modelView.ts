@@ -12,7 +12,7 @@ import {
 
 export function* modelGlance(clip: HostIoSteps<GlanceView>, bundle?: string): HostIoSteps<GlanceView> {
   const status = yield* getDictationStatus();
-  const nodes: ViewNode[] = [{ kind: "text", text: "Live dictation" }];
+  const nodes: ViewNode[] = [{ kind: "text", text: "Parakeet (Live dictation + Voice notes)" }];
   if (!status.runtimeInstalled) {
     nodes.push({ kind: "note", body: "Setup uses local CPU inference and needs a supported 64-bit Python 3.12 installation." });
   }

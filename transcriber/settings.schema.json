@@ -33,29 +33,41 @@
   },
   {
     "kind": "section",
-    "title": "Voice-note transcription",
-    "description": "Use the Transcriber glance panel or supported `domios plugin transcriber` dictation commands to install, select or test a live Parakeet dictation model.",
+    "title": "Transcription backend",
+    "description": "Choose one local transcription backend (Parakeet handles both live dictation and voice notes; Whisper handles voice notes via whisper.cpp). Use the Transcriber glance panel or supported `domios plugin transcriber` dictation commands to install, select or test a Parakeet model; the titlebar tray switches backends and installed models.",
     "fields": [
+      {
+        "kind": "select",
+        "key": "engine",
+        "label": "Local backend",
+        "default": "auto",
+        "options": [
+          ["auto", "Auto (prefer Parakeet when installed)"],
+          ["parakeet", "Parakeet (live dictation + voice notes)"],
+          ["whisper", "Whisper (whisper.cpp voice notes)"]
+        ],
+        "description": "Select which local engine handles voice-note transcription. Auto uses Parakeet whenever installed, otherwise Whisper. Remote endpoint always takes precedence when set."
+      },
       {
         "kind": "text",
         "key": "model",
-        "label": "Model",
+        "label": "Whisper model",
         "placeholder": "small",
-        "description": "whisper.cpp model id (ggml-<model>.bin). small = multilingual, good balance. base = faster/lighter; medium / large-v3 = more accurate, slower."
+        "description": "whisper.cpp model id (ggml-<model>.bin) used only when Whisper is selected. small = multilingual, good balance; base = faster/lighter; medium / large-v3 = more accurate."
       },
       {
         "kind": "text",
         "key": "language",
         "label": "Language hint",
         "placeholder": "auto",
-        "description": "BCP-47 code (e.g. en, ru). auto detects the language per clip."
+        "description": "BCP-47 code (e.g. en, ru) for Whisper and remote endpoints. auto detects per clip. Parakeet v3 detects 25 European languages automatically."
       },
       {
         "kind": "text",
         "key": "endpoint",
         "label": "Remote endpoint",
         "placeholder": "",
-        "description": "Optional GPU offload URL (e.g. http://host:7891/transcribe). When set, audio is uploaded there instead of running whisper.cpp locally \u2014 no ffmpeg/model download. Leave empty for offline local mode."
+        "description": "Optional GPU offload URL (e.g. http://host:7891/transcribe). When set, voice notes are uploaded there instead of running locally \u2014 no local engine/model needed. Leave empty for offline local mode."
       }
     ]
   }

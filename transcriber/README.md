@@ -31,11 +31,25 @@ Audio travels over a local connection to the active plugin worker. The worker ru
 
 - Provides the **transcriber** capability. CodeTerm hands it a recorded audio file
   (`.oga`/`.webm`/`.opus`/`.mp3`/…); it returns the transcript.
-- It is a **one-shot** engine — no daemon, no HTTP server. Per clip it runs:
-  1. `ffmpeg -i <input> -ar 16000 -ac 1 -f wav <tmp>.wav` — decode to 16 kHz mono WAV.
-  2. `whisper-cli -m <model> -f <tmp>.wav -l <lang|auto> -nt -oj -of <tmp>` — transcribe to a JSON sidecar.
-  3. Read the JSON, join the segments, delete the temp files.
-- A glance view shows whether the engine is set up and lets you pre-warm it.
+- One local backend handles voice notes, chosen by the `engine` setting:
+  - `auto` (default) uses Parakeet once a live-dictation model is installed, otherwise Whisper.
+    A backend picked from the glance panel or titlebar tray is remembered.
+  - `parakeet` — the installed live-dictation model transcribes voice notes too. 16 kHz mono
+    PCM WAV goes straight to `parakeet.py transcribe-file`; other formats are first converted
+    with `ffmpeg -ar 16000 -ac 1 -c:a pcm_s16le`. Nothing is installed for Whisper.
+  - `whisper` — **one-shot** whisper.cpp, no daemon: `ffmpeg` decodes to 16 kHz mono WAV,
+    `whisper-cli -m <model> -f <tmp>.wav -l <lang|auto> -nt -oj -of <tmp>` writes a JSON
+    sidecar, and the segments are joined and the temp files deleted.
+- A remote `endpoint`, when set, always takes precedence over both local backends.
+- A glance view shows whether the active backend is set up and lets you pre-warm Whisper.
+
+## Titlebar tray
+
+On Domios 1.24+ the titlebar tray shows the active backend. When it is ready, the badge
+shows the compact model size (`487M` for Parakeet v3), or `Setup`, `Installing`, `Testing`
+or `Remote`. The popover can switch between Parakeet and Whisper, switch between
+installed Parakeet models, install Whisper, and cancel an in-progress Parakeet installation.
+It uses the same setup job and guards as the glance panel and agent commands.
 
 ## Self-bootstrap (first use)
 
@@ -57,8 +71,9 @@ plugin returns a clear message telling you exactly what to install by hand.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `model` | `small` | whisper.cpp model id. `base` is faster/lighter; `medium`/`large-v3` are more accurate. |
-| `language` | `auto` | BCP-47 hint (e.g. `en`, `ru`). `auto` detects per clip. |
+| `engine` | `auto` | Local voice-note backend: `auto`, `parakeet` or `whisper`. |
+| `model` | `small` | whisper.cpp model id (Whisper only). `base` is faster/lighter; `medium`/`large-v3` are more accurate. |
+| `language` | `auto` | BCP-47 hint (e.g. `en`, `ru`) for Whisper and remote endpoints. `auto` detects per clip. Parakeet v3 detects its 25 languages automatically. |
 
 Set them with `codeterm plugin config transcriber --set model=base --set language=ru`.
 
