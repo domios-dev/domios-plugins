@@ -19,7 +19,7 @@ function fixture(replies = []) {
  const context={host,module:{exports:{}},exports:{}};
  require('../scripts/host-io-fixture.cjs').attachHostIo(context.host);
  vm.runInNewContext(fs.readFileSync(__dirname+'/plugin.js','utf8'),context);
- return {host,plugin:context.module.exports.default,files,requests,writes,config,advance:()=>clock+=20000};
+ return {host,plugin:context.module.exports.default,files,requests,writes,config,advance:(ms=20000)=>clock+=ms};
 }
 function sseReply(value) {
  const m=value.choices[0].message;
@@ -434,14 +434,19 @@ test('stream failure and cancellation close the job without executing partial to
   f.host.fetch.streamPoll=()=>({done:false,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"late","type":"function","function":{"name":"write_file","arguments":"{}"}}]},"finish_reason":null}]}\n\n']});
   const p=f.plugin;openChat(p,'interrupted','coding');p.sendMessage('interrupted','test');p.pump('interrupted');
   if(cancel) p.closeSession('interrupted');
-  else { f.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[],error:'connection lost'});p.pump('interrupted');assert.equal(p.poll('interrupted').messages.at(-1).systemSubtype,'turn_stop_reason'); }
+  else {
+   f.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[],error:'connection lost'});p.pump('interrupted');
+   const last=p.poll('interrupted');
+   assert.equal(last.done,false);assert.equal(last.messages.at(-1).content,'Model server unreachable (http://localhost:1234, fixture): no connection; retrying 1/4 in 5 s');
+   assert.equal(last.messages.find(m=>m.type==='tool_call').toolStatus,'abandoned');
+  }
   assert.equal(closed,1);assert.equal(f.files.has('/project/a.txt'),false);
   const h=storedHistory(f,'interrupted');
   assert.equal(h.turns.filter(t=>t.role==='assistant').length,0);
  }
 });
 
-test('body read failure retains final partial chunks, ends quietly and permits the next prompt',()=>{
+test('body read failure retains final partial chunks and retries the request after a backoff',()=>{
  const f=fixture();let closed=0;const diagnostics=[];
  f.host.log=(level,message)=>diagnostics.push({level,message});
  f.host.fetch.streamClose=()=>{closed++};
@@ -453,27 +458,29 @@ test('body read failure retains final partial chunks, ends quietly and permits t
  f.host.fetch.streamPoll=()=>polls.shift();
  const p=f.plugin;openChat(p,'truncated','coding');p.sendMessage('truncated','first');p.pump('truncated');
  const first=p.poll('truncated');const partial=first.messages.at(-1);
- p.pump('truncated');const stopped=p.poll('truncated',first.cursor);
- assert.equal(stopped.done,true);
- assert.deepEqual(JSON.parse(JSON.stringify(stopped.messages.map(m=>({id:m.id,type:m.type,content:m.content,systemSubtype:m.systemSubtype})))),[
+ p.pump('truncated');const waiting=p.poll('truncated',first.cursor);
+ assert.equal(waiting.done,false);
+ assert.deepEqual(JSON.parse(JSON.stringify(waiting.messages.map(m=>({id:m.id,type:m.type,content:m.content,systemSubtype:m.systemSubtype})))),[
   {id:partial.id,type:'assistant',content:'partial tail'},
-  {id:stopped.messages[1].id,type:'system',content:'Response interrupted',systemSubtype:'turn_stop_reason'},
+  {id:waiting.messages[1].id,type:'system',content:'Model server unreachable (http://localhost:1234, fixture): connection lost mid-response; retrying 1/4 in 5 s',systemSubtype:'warning'},
  ]);
  assert.deepEqual(JSON.parse(JSON.stringify(p.completedUsage('truncated'))),[]);
- p.pump('truncated');assert.equal(p.poll('truncated',stopped.cursor).messages.length,0);
+ p.pump('truncated');assert.equal(p.poll('truncated',waiting.cursor).messages.length,0,'nothing is sent before the backoff ends');
  assert.equal(f.requests.length,1);assert.equal(closed,1);
  assert.deepEqual(diagnostics.filter(entry=>entry.message.startsWith('[rotterdom.stream]')),[{level:'debug',message:'[rotterdom.stream] body_read_failed'}]);
  assert.equal(diagnostics.some(entry=>entry.message.includes('private.invalid')),false);
+ assert.equal(p.poll('truncated').messages.some(m=>m.content.includes('private.invalid')),false,'the host error text is never shown');
  f.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[sseReply({...reply('recovered'),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}})]});
- p.sendMessage('truncated','second');p.pump('truncated');
- assert.equal(p.poll('truncated').messages.at(-1).content,'recovered');
- assert.equal(p.completedUsage('truncated').length,1);assert.equal(p.completedUsage('truncated')[0].response_id,'2:1');
- assert.equal(f.requests.length,2);
+ f.advance(5000);p.pump('truncated');p.pump('truncated');
+ const recovered=p.poll('truncated');
+ assert.equal(recovered.done,true);assert.equal(recovered.messages.at(-1).content,'recovered');
+ assert.equal(p.completedUsage('truncated').length,1);assert.equal(p.completedUsage('truncated')[0].response_id,'1:1','the retry is the same round');
+ assert.equal(f.requests.length,2);assert.deepEqual(f.requests[1].messages,f.requests[0].messages);
  const late=fixture();
  late.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[sseReply({...reply('complete text'),usage:{total_tokens:10,prompt_tokens:7,completion_tokens:3}})],error:'stream failed: error decoding response body'});
  openChat(late.plugin,'late-error','coding');late.plugin.sendMessage('late-error','one');late.plugin.pump('late-error');
  assert.deepEqual(JSON.parse(JSON.stringify(late.plugin.completedUsage('late-error'))),[]);
- assert.equal(late.plugin.poll('late-error').messages.at(-1).systemSubtype,'turn_stop_reason');
+ assert.equal(late.plugin.poll('late-error').messages.at(-1).systemSubtype,'warning');
 });
 
 
@@ -524,7 +531,8 @@ test('fallback call identity changes by run and round and malformed batches exec
  assert.ok(keys[0].includes('run_1_round_1'));assert.ok(keys[1].includes('run_1_round_2'));
  const bad=fixture([reply('',[call('good','write_file',{path:'bad.txt',expected:'',content:'bad'}),{id:'bad',type:'function',function:{name:'write_file',arguments:'{"path":'}}])]);
  openChat(bad.plugin,'malformed-batch','coding');bad.plugin.sendMessage('malformed-batch','x');bad.plugin.pump('malformed-batch');
- assert.equal(bad.files.has('/project/bad.txt'),false);assert.equal(bad.plugin.poll('malformed-batch').messages.at(-1).systemSubtype,'turn_stop_reason');
+ // An unusable response executes nothing; the model request (not an effect) is asked again after a backoff.
+ assert.equal(bad.files.has('/project/bad.txt'),false);assert.equal(bad.plugin.poll('malformed-batch').messages.at(-1).content,'Model server failed (http://localhost:1234, fixture): incomplete response; retrying 1/4 in 5 s');
  assert.throws(()=>p.__test.finishToolCalls([{index:0,name:'read_file',args:'{}'}]),/identity/);
 });
 
@@ -552,6 +560,81 @@ test('native result boundary waits for sibling results and consumes one original
  consume(p,'boundary',idle,[{sendId:'fresh-original',text:'opaque-fresh'}]);p.pump('boundary');p.pump('boundary');
  assert.equal(p.inboundBoundaryStatus('boundary',ready.boundaryId).state,'consumed');
  assert.equal(f.requests.length,3);assert.equal(p.poll('boundary').done,true);
+});
+
+/** Pumps until the session opens an inbound boundary other than idle (or gives up). */
+function untilRoundBoundary(p,id,steps=8){for(let i=0;i<steps;i++){const b=p.inboundBoundary(id);if(b&&b.kind!=='idle')return b;p.pump(id)}return p.inboundBoundary(id)}
+
+test('every tool round ends at an inbound boundary: a send queued during a multi-tool turn joins the next model request',()=>{
+ const f=fixture([reply('',[call('w1','write_file',{path:'once.txt',content:'one',expected:''}),call('r2','read_file',{path:'b.txt'})]),reply('',[call('r3','read_file',{path:'b.txt'})]),reply('finished')]);
+ f.files.set('/project/b.txt','B');let writes=0;const write=f.host.writeFileAtomic;
+ f.host.writeFileAtomic=(path,body)=>{if(path==='/project/once.txt')writes++;return write(path,body)};
+ const p=f.plugin,id='round-steer';openBound(f,id);p.sendMessage(id,'go');
+ const ready=untilRoundBoundary(p,id);
+ assert.equal(ready.kind,'domios_result');assert.equal(ready.callId,'r2','the last result of the round');assert.equal(ready.run,1);assert.equal(ready.round,1);
+ const rows=p.poll(id).messages;
+ assert.equal(rows.find(row=>row.id===ready.resultId).toolId,'r2');assert.equal(rows.filter(row=>row.type==='tool_result').length,2);
+ for(let i=0;i<3;i++)p.pump(id);
+ assert.equal(f.requests.length,1,'no model request while the boundary is open');assert.equal(p.poll(id).done,false);
+ const consumed=consume(p,id,ready,[{sendId:'steer-1',text:'STEER NOW'}]);assert.equal(consumed.state,'consumed');
+ assert.equal(p.poll(id).messages.at(-1).id,'steer-1');
+ p.pump(id);
+ const second=f.requests[1].messages;
+ assert.deepEqual(second.slice(-3).map(turn=>turn.role),['tool','tool','user']);assert.equal(second.at(-1).content,'STEER NOW');
+ const next=untilRoundBoundary(p,id);
+ assert.equal(next.callId,'r3');assert.equal(next.round,2);assert.notEqual(next.boundaryId,ready.boundaryId);
+ assert.equal(consume(p,id,next).state,'released');
+ p.pump(id);p.pump(id);
+ assert.equal(f.requests.length,3);assert.equal(f.requests[2].messages.at(-1).role,'tool');
+ assert.equal(p.poll(id).done,true);assert.equal(p.poll(id).messages.at(-1).content,'finished');
+ assert.equal(p.inboundBoundary(id).kind,'idle');
+ assert.equal(writes,1,'no tool effect replays across a boundary');
+ assert.equal(p.inboundBoundaryStatus(id,ready.boundaryId).state,'consumed');
+});
+
+test('a round boundary with nothing queued releases and the turn goes on unchanged',()=>{
+ const script=()=>[reply('',[call('r1','read_file',{path:'b.txt'})]),reply('',[call('r2','read_file',{path:'b.txt'})]),reply('done')];
+ const plain=fixture(script());plain.files.set('/project/b.txt','B');
+ openChat(plain.plugin,'plain','coding');plain.plugin.sendMessage('plain','go');for(let i=0;i<8&&!plain.plugin.poll('plain').done;i++)plain.plugin.pump('plain');
+ const f=fixture(script());f.files.set('/project/b.txt','B');const p=f.plugin,id='round-release';
+ openBound(f,id);p.sendMessage(id,'go');
+ let released=0;
+ for(let i=0;i<12&&!p.poll(id).done;i++){const b=p.inboundBoundary(id);if(b&&b.kind!=='idle'){assert.equal(consume(p,id,b).state,'released');released++}p.pump(id)}
+ assert.equal(released,2);assert.equal(p.poll(id).messages.at(-1).content,'done');
+ assert.equal(f.requests.length,3);assert.equal(plain.requests.length,3);
+ for(let i=0;i<3;i++)assert.deepEqual(f.requests[i].messages.slice(1),plain.requests[i].messages.slice(1),`request ${i} matches a session without boundaries`);
+});
+
+test('a round boundary keeps Stop, the deadline, frozen receipts and the receipt cap',()=>{
+ const rounds=n=>[...Array.from({length:n},(_,i)=>reply('',[call(`r${i}`,'read_file',{path:'b.txt'})])),reply('done')];
+ // Owner Stop while waiting at a round boundary.
+ let f=fixture(rounds(2));f.files.set('/project/b.txt','B');let p=f.plugin;openBound(f,'round-stop');p.sendMessage('round-stop','go');
+ let ready=untilRoundBoundary(p,'round-stop');assert.equal(ready.kind,'domios_result');
+ assert.equal(p.cancelTurn('round-stop').cancelled,true);assert.equal(p.poll('round-stop').done,true);
+ assert.equal(p.inboundBoundary('round-stop').kind,'idle');assert.equal(consume(p,'round-stop',ready).state,'refused_before_acceptance');
+ p.pump('round-stop');assert.equal(f.requests.length,1);
+ // The deadline still ends a turn waiting at a round boundary.
+ f=fixture(rounds(2));f.files.set('/project/b.txt','B');p=f.plugin;openBound(f,'round-deadline');p.sendMessage('round-deadline','go');
+ ready=untilRoundBoundary(p,'round-deadline');assert.equal(ready.kind,'domios_result');
+ f.advance();p.pump('round-deadline');
+ assert.equal(p.poll('round-deadline').done,true);assert.equal(p.poll('round-deadline').messages.at(-1).content,'turn deadline exceeded');assert.equal(f.requests.length,1);
+ // A consume whose persistence is unknown freezes the session: no request, no new boundary.
+ f=fixture(rounds(2));f.files.set('/project/b.txt','B');p=f.plugin;openBound(f,'round-frozen');p.sendMessage('round-frozen','go');
+ ready=untilRoundBoundary(p,'round-frozen');const write=f.host.writeFileAtomic;f.host.writeFileAtomic=()=>false;
+ assert.equal(consume(p,'round-frozen',ready,[{sendId:'frozen-1',text:'opaque'}]).state,'unknown');
+ for(let i=0;i<3;i++)p.pump('round-frozen');
+ assert.equal(f.requests.length,1);assert.equal(p.inboundBoundary('round-frozen'),null);assert.throws(()=>p.sendMessage('round-frozen','x'),/busy/);
+ f.host.writeFileAtomic=write;
+ // Released round boundaries do not fill the receipt cap of a long session: only the newest empty releases stay.
+ const n=80;f=fixture(rounds(n));f.files.set('/project/b.txt','B');p=f.plugin;
+ f.config.profiles[0]={...profile,budgets:{tokens:1_000_000,turns:n+5,deadlineMs:3_600_000}};
+ openBound(f,'round-many');p.sendMessage('round-many','go');
+ let released=0;
+ for(let i=0;i<6*n&&!p.poll('round-many').done;i++){const b=p.inboundBoundary('round-many');if(b&&b.kind!=='idle'){assert.equal(consume(p,'round-many',b).state,'released');released++}p.pump('round-many')}
+ assert.equal(released,n);assert.equal(p.poll('round-many').messages.at(-1).content,'done');
+ const receipts=Object.values(storedHistory(f,'round-many').inbound.receipts);
+ assert.equal(receipts.length,64);assert.ok(receipts.every(r=>r.state==='released'&&r.sendIds.length===0));
+ assert.equal(receipts.at(-1).callId,`r${n-1}`);
 });
 
 test('uncertain context persistence freezes then reconciles without replaying payload',()=>{
@@ -1854,12 +1937,16 @@ test('a server that still cannot parse the repaired request ends the turn with a
  p.closeSession(id);
 });
 
-test('an ordinary server error is not retried and keeps its plain stop reason',()=>{
+test('an ordinary server error is retried unchanged after a backoff, never with repaired text',()=>{
  const f=fixture(),p=f.plugin,id='plain500';
  const bodies=rawStreams(f,[{done:true,status:500,chunks:['{"error":{"message":"model overloaded"}}']}]);
  openChat(p,id,'coding');p.sendMessage(id,'one');for(let i=0;i<3;i++)p.pump(id);
  assert.equal(bodies.length,1);
- assert.equal(p.poll(id).messages.filter(m=>m.systemSubtype==='turn_stop_reason').at(-1).content,'Response interrupted');
+ assert.equal(p.poll(id).messages.at(-1).content,'Model server failed (http://localhost:1234, fixture): HTTP 500; retrying 1/4 in 5 s');
+ f.advance(5000);for(let i=0;i<3;i++)p.pump(id);
+ assert.equal(bodies.length,2);assert.equal(bodies[1],bodies[0]);
+ assert.equal(p.poll(id).messages.at(-1).content,'fine');
+ assert.equal(p.poll(id).messages.some(m=>m.systemSubtype==='turn_stop_reason'),false);
  p.closeSession(id);
 });
 

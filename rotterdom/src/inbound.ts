@@ -35,6 +35,21 @@ function receipt(identity: BoundaryIdentity, sendIds: string[], state: BoundaryR
   const { sessionId,bindingNonce,boundaryId,run,round,kind,callId,resultId } = identity;
   return { sessionId,bindingNonce,boundaryId,run,round,kind,...(callId ? {callId}:{}),...(resultId ? {resultId}:{}),sendIds,state };
 }
+/**
+ * Empty releases kept: every tool round opens a boundary and most are released with nothing to hand over. Such a
+ * receipt holds no claim (no send to keep from being consumed twice) and the host only ever tracks its latest few
+ * boundaries, so the oldest ones are dropped instead of filling the receipt cap of a long-lived session.
+ */
+export const RELEASED_RECEIPTS_KEPT = 64;
+
+function withReceipt(receipts: Record<string, BoundaryReceipt>, boundaryId: string, accepted: BoundaryReceipt): Record<string, BoundaryReceipt> {
+  const next = { ...receipts, [boundaryId]: accepted };
+  if (accepted.sendIds.length) return next;
+  const empty = Object.keys(next).filter((id) => next[id].state === "released" && next[id].sendIds.length === 0);
+  for (const id of empty.slice(0, Math.max(0, empty.length - RELEASED_RECEIPTS_KEPT))) delete next[id];
+  return next;
+}
+
 export function inboundBoundary(s: BoundarySession): ReadyBoundary | null {
   const caller=s.history.profile.ownTab;
   if (!caller || s.frozen) return null;
@@ -128,7 +143,7 @@ export function* consumeInboundBoundary(s:BoundarySession, request:ConsumeReques
   if (sendIds.some(id=>own(inbound.claims,id) || s.history.turns.some(turn=>turn.sourceId === id || turn.toolCalls?.some(call=>call.sourceId === id)))) return reject();
   if (ready.kind === "idle" && !sendIds.length) return receipt(ready,[],"released");
   const accepted=receipt(ready,sendIds,sendIds.length ? "consumed" : "released");
-  const nextInbound:InboundState={...inbound,ready:undefined,claims:{...inbound.claims},receipts:{...inbound.receipts,[ready.boundaryId]:accepted}};
+  const nextInbound:InboundState={...inbound,ready:undefined,claims:{...inbound.claims},receipts:withReceipt(inbound.receipts,ready.boundaryId,accepted)};
   for (const [id,hash] of digests) Object.defineProperty(nextInbound.claims,id,{value:{hash,boundaryId:ready.boundaryId},enumerable:true,writable:true,configurable:true});
   const nextRun = ready.kind === "idle" ? ready.run : s.history.run;
   let nextRowSeq = s.history.nextRow ?? 0;

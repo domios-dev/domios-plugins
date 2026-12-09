@@ -27,6 +27,46 @@ export const COMPLETED_USAGE_LIMIT = 1024;
 export const MAX_CONSECUTIVE_TRUNCATIONS = 3;
 export const TRUNCATED_TEXT_CONTINUE_PROMPT = "continue exactly where you stopped";
 
+/**
+ * Waits before each automatic retry of a model request that failed in transport (about 2 minutes in all).
+ * A local model server that is down or restarting announces nothing when it comes back, so the only way to
+ * notice is to try again; the bound keeps a server that stays down from holding the turn open for long.
+ */
+export const TRANSIENT_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000] as const;
+
+/**
+ * The cause of a model request failure that may pass on its own (the server is down, restarting, overloaded or
+ * cut the answer off), or null for one that will not. Every such failure happens before the response completed,
+ * so before any of its tool calls ran: the model request is not an effect and sending it again is safe.
+ */
+export function transientModelFailure(classification: string, hostError?: string): string | null {
+  switch (classification) {
+    case "transport_failed":
+      if (hostError && /refused/i.test(hostError)) return "connection refused";
+      if (hostError && /reset/i.test(hostError)) return "connection reset";
+      if (hostError && /timed? ?out/i.test(hostError)) return "timed out";
+      return "no connection";
+    case "body_read_failed":
+      return "connection lost mid-response";
+    case "invalid_sse":
+      return "invalid event stream";
+    case "incomplete_response":
+      return "incomplete response";
+    case "http_status_unavailable":
+      return "no response status";
+  }
+  const http = /^http_(\d+)$/.exec(classification);
+  const status = http ? Number(http[1]) : 0;
+  return status === 429 || (status >= 500 && status <= 599) ? `HTTP ${status}` : null;
+}
+
+/** "Model server unreachable (http://127.0.0.1:18084, qwen): connection refused": endpoint origin, model, cause. */
+export function modelServerFailureText(baseUrl: string, model: string, cause: string): string {
+  const origin = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i.exec(baseUrl)?.[0] ?? baseUrl;
+  const what = /^(?:connection|no connection|timed out)/.test(cause) ? "Model server unreachable" : "Model server failed";
+  return `${what} (${origin}, ${model}): ${cause}`;
+}
+
 export function truncatedToolErrorText(limitTokens: number): string {
   return `your tool call was cut off at the output limit (${limitTokens} tokens); nothing was executed; split the content into smaller calls (for example write a skeleton, then edit_file section by section)`;
 }

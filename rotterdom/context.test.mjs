@@ -51,8 +51,14 @@ import {
 } from "./src/context.ts";
 import { truncateMiddle } from "./src/meter.ts";
 import { parseEndpointPropsVision, propsUrlForEndpoint } from "./src/providers/types.ts";
-import { MAX_CONSECUTIVE_TRUNCATIONS } from "./src/loop.ts";
+import {
+  MAX_CONSECUTIVE_TRUNCATIONS,
+  TRANSIENT_RETRY_DELAYS_MS,
+  modelServerFailureText,
+  transientModelFailure,
+} from "./src/loop.ts";
 import { validateSpecializationContext } from "./src/specializations.ts";
+import { WINDOWS_HIDDEN_START_PROCESS } from "./src/runtime.ts";
 
 function historySegments(env, id) {
   const base = `/instance/rotterdom/session-${id}`;
@@ -185,6 +191,8 @@ function installRuntime(config, opts = {}) {
       streamPoll: () => {
         const next = streamReplies.shift();
         if (!next) throw new Error("unexpected extra stream request");
+        // `{ poll }` scripts a raw host poll answer (a transport error, an HTTP status) instead of a reply.
+        if (next.poll) return next.poll;
         return { done: true, status: 200, chunks: [sseReply(next)] };
       },
       streamClose: () => {},
@@ -626,7 +634,7 @@ test("5. Compaction failure falls back to deterministic trimming with a warning 
   assert.deepEqual(plugin.closeSession("fail-sess"), { sessionId: "fail-sess", processExited: true });
 });
 
-test("6. Bounded call ledger folds older calls into compact fingerprints, preserves at-most-once & collision refusal across reload, and refuses at fingerprint cap with zero silent eviction", () => {
+test("6. Bounded call ledger folds older calls into compact fingerprints, preserves at-most-once & collision refusal across reload, evicts the oldest settled fingerprints at the cap and refuses only when unconfirmed effects alone exceed it", () => {
   const history = createHistory("bounded-ledger", baseProfile);
   const bounds = { recentLimit: 3, recentMaxBytes: 64 * 1024, fingerprintLimit: 4 };
 
@@ -669,78 +677,117 @@ test("6. Bounded call ledger folds older calls into compact fingerprints, preser
   const sig2SameArgs = callSignature("write_file", JSON.stringify({ expected: "", content: "v2", path: "f2.txt" }), baseProfile);
   assert.match(claim(history, "brand-new-id-for-c2", sig2SameArgs, bounds), /unconfirmed; never replayed/i);
 
-  // Fingerprint cap reached (4/4): admitting a brand-new call c8 MUST throw CallLedgerLimitError requiring a fresh session, with ZERO silent eviction!
-  const snapshotBeforeCap = JSON.stringify({ ledger: history.ledger, callFingerprints: history.callFingerprints });
+  // Fingerprint cap reached (4/4): a brand-new call c8 is admitted by evicting the OLDEST settled fingerprint (c1);
+  // the uncertain c2 stays tracked, so its effect still refuses to replay under any id.
+  assert.deepEqual(history.callFingerprints.map((fp) => fp.id), ["c1", "c2", "c3", "c4"]);
   const sig8 = callSignature("write_file", JSON.stringify({ path: "f8.txt", content: "v8", expected: "" }), baseProfile);
-  assert.throws(() => claim(history, "c8", sig8, bounds), (err) => {
-    assert.ok(err instanceof CallLedgerLimitError);
-    assert.match(err.message, /fresh session/i);
-    return true;
-  });
-  // Zero silent eviction: ledger and fingerprints are byte-identical before and after cap refusal, and c1 is still protected!
-  assert.equal(JSON.stringify({ ledger: history.ledger, callFingerprints: history.callFingerprints }), snapshotBeforeCap);
-  assert.equal(history.callFingerprints.length, 4);
-  assert.ok(history.callFingerprints.some((fp) => fp.id === "c1"));
-  assert.match(claim(history, "c1", sig1Altered, bounds), /different arguments/i);
+  assert.equal(claim(history, "c8", sig8, bounds), null);
+  complete(history, "c8", JSON.stringify({ ok: 8 }));
+  assert.deepEqual(history.callFingerprints.map((fp) => fp.id), ["c2", "c3", "c4", "c5"]);
+  assert.match(claim(history, "brand-new-id-for-c2", sig2SameArgs, bounds), /unconfirmed; never replayed/i);
+  assert.match(claim(history, "c2", sig2SameArgs, bounds), /unconfirmed; never replayed/i);
+  // A still-tracked settled id keeps refusing a reuse.
+  const sig3 = callSignature("write_file", JSON.stringify({ path: "f3.txt", content: "v3", expected: "" }), baseProfile);
+  assert.match(claim(history, "c3", sig3, bounds), /already settled; never replayed/i);
+  // Settled fingerprints go oldest first, skipping uncertain ones: c3, then c4 (c2 is kept).
+  for (const i of [9, 10]) {
+    const sig = callSignature("write_file", JSON.stringify({ path: `f${i}.txt`, content: `v${i}`, expected: "" }), baseProfile);
+    assert.equal(claim(history, `c${i}`, sig, bounds), null);
+    complete(history, `c${i}`, JSON.stringify({ ok: i }));
+  }
+  assert.deepEqual(history.callFingerprints.map((fp) => fp.id), ["c2", "c5", "c6", "c7"]);
+  assert.equal(history.callFingerprints.find((fp) => fp.id === "c2").state, "uncertain");
+  assert.match(claim(history, "c5", "write_file:altered", bounds), /different arguments/i);
 
-  // Verify recover() respects folded fingerprints too.
+  // Verify recover() respects folded fingerprints too: an evicted id (c1) is answered as unconfirmed, never run.
   history.turns.push({
     role: "assistant",
     content: "",
     toolCalls: [
       { id: "c1", name: "write_file", arguments: "{}" },
       { id: "c2", name: "write_file", arguments: "{}" },
+      { id: "c5", name: "write_file", arguments: "{}" },
     ],
   });
   recover(history);
-  assert.match(history.turns.find((t) => t.toolCallId === "c1").content, /already settled/);
+  assert.match(history.turns.find((t) => t.toolCallId === "c1").content, /unconfirmed; never replayed/);
   assert.match(history.turns.find((t) => t.toolCallId === "c2").content, /unconfirmed/);
+  assert.match(history.turns.find((t) => t.toolCallId === "c5").content, /already settled/);
+
+  // Uncertain fingerprints are never evicted: when they alone would exceed the cap, the call is refused and nothing changes.
+  const stuck = createHistory("uncertain-cap", baseProfile);
+  for (let i = 1; i <= 7; i++) {
+    assert.equal(claim(stuck, `u${i}`, `write_file:{"path":"u${i}"}`, bounds), null);
+    complete(stuck, `u${i}`, "{}", true);
+  }
+  assert.deepEqual(stuck.callFingerprints.map((fp) => fp.state), ["uncertain", "uncertain", "uncertain", "uncertain"]);
+  const stuckBefore = JSON.stringify({ ledger: stuck.ledger, callFingerprints: stuck.callFingerprints });
+  assert.throws(() => claim(stuck, "u8", `write_file:{"path":"u8"}`, bounds), (err) => {
+    assert.ok(err instanceof CallLedgerLimitError);
+    assert.match(err.message, /5 tool effects with an unconfirmed outcome exceed the cap of 4; open a fresh session/);
+    return true;
+  });
+  assert.equal(JSON.stringify({ ledger: stuck.ledger, callFingerprints: stuck.callFingerprints }), stuckBefore);
 
   // Verify production defaults are finite and bounded.
   assert.equal(LEDGER_RECENT_LIMIT, 64);
   assert.equal(CALL_FINGERPRINT_LIMIT, 2048);
 
-  // Verify live session refusal at fingerprint cap stops cleanly without executing the tool or evicting fingerprints.
+  // A live session at the production cap: settled fingerprints make room (oldest first, an eighth of the cap at
+  // once) and the tool runs; the eviction survives a reload. With unconfirmed effects filling the cap it refuses.
   const capConfig = {
     endpoints: [{ id: "local", baseUrl: "http://127.0.0.1:1234/v1", discoverModels: false, models: [{ id: "m-cap", contextWindow: 16_000 }] }],
     profiles: [{ ...baseProfile, id: "cap-prof", model: "m-cap" }],
     defaultProfile: "cap-prof",
   };
-  let capFileWrites = 0;
-  const capEnv = installRuntime(capConfig, {
-    streamReplies: [
-      makeReply("", { calls: [makeToolCall("overflow-call", "write_file", { path: "nope.txt", content: "x", expected: "" })] }),
-    ],
-  });
-  const capOrigWrite = globalThis.host.writeFileAtomic;
-  globalThis.host.writeFileAtomic = (p, s) => {
-    if (p === "/project/nope.txt") capFileWrites++;
-    return capOrigWrite(p, s);
-  };
-  plugin.openSession({ tabId: "cap-live", config: { profile: "cap-prof" } });
-  plugin.closeSession("cap-live");
-  // Seed persisted History v2 at exact LEDGER_RECENT_LIMIT + CALL_FINGERPRINT_LIMIT.
-  const seeded = readHistory(capEnv, "cap-live");
-  for (let i = 0; i < LEDGER_RECENT_LIMIT; i++) {
-    seeded.ledger[`recent-${i}`] = { signature: `read_file:{"path":"r${i}"}`, state: "completed", result: "{}" };
-  }
-  seeded.callFingerprints = Array.from({ length: CALL_FINGERPRINT_LIMIT }, (_, i) => ({
-    id: `fp-${i}`,
-    argsDigest: digestCallSignature(`read_file:{"path":"f${i}"}`),
-    state: "settled",
-  }));
-  writeHistory(capEnv, seeded);
+  for (const recentState of ["completed", "claimed"]) {
+    const tab = `cap-${recentState}`;
+    let capFileWrites = 0;
+    const capEnv = installRuntime(capConfig, {
+      streamReplies: [
+        makeReply("", { calls: [makeToolCall(`overflow-${recentState}`, "write_file", { path: "nope.txt", content: "x", expected: "" })] }),
+        makeReply("written"),
+      ],
+    });
+    const capOrigWrite = globalThis.host.writeFileAtomic;
+    globalThis.host.writeFileAtomic = (p, s) => {
+      if (p === "/project/nope.txt") capFileWrites++;
+      return capOrigWrite(p, s);
+    };
+    plugin.openSession({ tabId: tab, config: { profile: "cap-prof" } });
+    plugin.closeSession(tab);
+    // Seed the persisted history at exactly LEDGER_RECENT_LIMIT + CALL_FINGERPRINT_LIMIT.
+    const seeded = readHistory(capEnv, tab);
+    for (let i = 0; i < LEDGER_RECENT_LIMIT; i++) {
+      seeded.ledger[`recent-${i}`] = { signature: `read_file:{"path":"r${i}"}`, state: recentState, result: "{}" };
+    }
+    seeded.callFingerprints = Array.from({ length: CALL_FINGERPRINT_LIMIT }, (_, i) => ({
+      id: `fp-${i}`,
+      argsDigest: digestCallSignature(`read_file:{"path":"f${i}"}`),
+      state: recentState === "completed" ? "settled" : "uncertain",
+    }));
+    writeHistory(capEnv, seeded);
 
-  plugin.openSession({ tabId: "cap-live", config: { profile: "cap-prof" } });
-  plugin.sendMessage("cap-live", "try writing");
-  const capPolled = drain("cap-live");
-  assert.equal(capPolled.done, true);
-  assert.equal(capFileWrites, 0);
-  assert.match(capPolled.messages.at(-1).content, /fresh session/i);
-  const afterCap = readHistory(capEnv, "cap-live");
-  assert.equal(afterCap.callFingerprints.length, CALL_FINGERPRINT_LIMIT);
-  assert.equal(afterCap.callFingerprints[0].id, "fp-0"); // Oldest fingerprint NOT evicted!
-  plugin.closeSession("cap-live");
+    plugin.openSession({ tabId: tab, config: { profile: "cap-prof" } });
+    plugin.sendMessage(tab, "try writing");
+    const capPolled = drain(tab);
+    assert.equal(capPolled.done, true);
+    const afterCap = readHistory(capEnv, tab);
+    if (recentState === "completed") {
+      assert.equal(capFileWrites, 1);
+      assert.equal(capPolled.messages.at(-1).content, "written");
+      const evicted = 1 + CALL_FINGERPRINT_LIMIT / 8;
+      assert.equal(afterCap.callFingerprints.length, CALL_FINGERPRINT_LIMIT + 1 - evicted);
+      assert.equal(afterCap.callFingerprints[0].id, `fp-${evicted}`);
+      assert.equal(afterCap.callFingerprints.at(-1).id, "recent-0");
+    } else {
+      assert.equal(capFileWrites, 0);
+      assert.match(capPolled.messages.at(-1).content, /unconfirmed outcome exceed the cap of 2048; open a fresh session/);
+      assert.equal(afterCap.callFingerprints.length, CALL_FINGERPRINT_LIMIT);
+      assert.equal(afterCap.callFingerprints[0].id, "fp-0");
+    }
+    plugin.closeSession(tab);
+  }
 });
 
 test("7. mode=limited executes multi-turn + tools with ZERO summarization calls, pins Layer 1 + pinnedState + pending tool results, emits context_epoch_boundary, and fails closed on unknown window or indivisible overflow", () => {
@@ -3307,5 +3354,190 @@ test("34. A compaction excerpt never splits a surrogate pair (Columbus: its tail
       assert.equal(lone(input), false, `prefix ${JSON.stringify(prefix)} budget ${budget}`);
       assert.ok(estimateTextTokens(input) <= budget);
     }
+  }
+});
+
+test("35. Transient model-server failures are classified; only those retry, never a refused repair or a client error", () => {
+  const refused = "request failed: error sending request for url (http://127.0.0.1:18084/v1/chat/completions): connection refused";
+  assert.equal(transientModelFailure("transport_failed", refused), "connection refused");
+  assert.equal(transientModelFailure("transport_failed", "connection reset"), "connection reset");
+  assert.equal(transientModelFailure("transport_failed", "request failed: operation timed out"), "timed out");
+  assert.equal(transientModelFailure("transport_failed", "request failed: error sending request for url (x)"), "no connection");
+  assert.equal(transientModelFailure("body_read_failed", "stream failed: error decoding response body"), "connection lost mid-response");
+  assert.equal(transientModelFailure("invalid_sse"), "invalid event stream");
+  assert.equal(transientModelFailure("incomplete_response"), "incomplete response");
+  assert.equal(transientModelFailure("http_status_unavailable"), "no response status");
+  for (const status of [429, 500, 502, 503, 599]) assert.equal(transientModelFailure(`http_${status}`), `HTTP ${status}`);
+  for (const status of [400, 401, 403, 404, 413, 422, 600]) assert.equal(transientModelFailure(`http_${status}`), null);
+  assert.equal(transientModelFailure("something_else"), null);
+  assert.equal(
+    modelServerFailureText("http://127.0.0.1:18084/v1", "qwen4-35b-a3b", "connection refused"),
+    "Model server unreachable (http://127.0.0.1:18084, qwen4-35b-a3b): connection refused",
+  );
+  assert.equal(modelServerFailureText("https://api.example.test/v1", "m", "HTTP 503"), "Model server failed (https://api.example.test, m): HTTP 503");
+  // A modest bound: a few attempts over about two minutes.
+  assert.ok(TRANSIENT_RETRY_DELAYS_MS.length >= 3 && TRANSIENT_RETRY_DELAYS_MS.length <= 5);
+  const total = TRANSIENT_RETRY_DELAYS_MS.reduce((a, b) => a + b, 0);
+  assert.ok(total >= 60_000 && total <= 180_000, `total backoff ${total} ms`);
+});
+
+const RETRY_CONFIG = {
+  endpoints: [{ id: "local", baseUrl: "http://127.0.0.1:18084/v1", discoverModels: false, models: [{ id: "qwen4-35b-a3b", contextWindow: 32_000 }] }],
+  profiles: [{ ...baseProfile, id: "retry", model: "qwen4-35b-a3b", budgets: { tokens: 100_000, turns: 3, deadlineMs: 600_000 } }],
+  defaultProfile: "retry",
+};
+const REFUSED = { poll: { done: true, chunks: [], error: "request failed: error sending request for url (http://127.0.0.1:18084/v1/chat/completions): connection refused" } };
+const stopReasons = (id) => plugin.poll(id).messages.filter((m) => m.systemSubtype === "turn_stop_reason").map((m) => m.content);
+const warnings = (id) => plugin.poll(id).messages.filter((m) => m.systemSubtype === "warning").map((m) => m.content);
+
+test("36. A model server that comes back within the bound: the request is retried after its backoff, the tool effect before it runs once, and the turn completes", () => {
+  let writes = 0;
+  const env = installRuntime(RETRY_CONFIG, {
+    streamReplies: [
+      makeReply("", { calls: [makeToolCall("w-once", "write_file", { path: "once.txt", content: "x", expected: "" })] }),
+      REFUSED,
+      { poll: { done: true, status: 503, chunks: ['{"error":"loading model"}'] } },
+      makeReply("done"),
+    ],
+  });
+  const origWrite = globalThis.host.writeFileAtomic;
+  globalThis.host.writeFileAtomic = (p, s) => {
+    if (p === "/project/once.txt") writes++;
+    return origWrite(p, s);
+  };
+  const id = "retry-ok";
+  plugin.openSession({ tabId: id, config: { profile: "retry" } });
+  plugin.sendMessage(id, "write it");
+  for (let i = 0; i < 10; i++) plugin.pump(id);
+  assert.equal(env.streamRequests.length, 2, "the tool ran, then the next request failed");
+  assert.equal(writes, 1);
+  assert.equal(plugin.poll(id).done, false, "the turn stays busy while it waits");
+  assert.deepEqual(warnings(id), [
+    "Model server unreachable (http://127.0.0.1:18084, qwen4-35b-a3b): connection refused; retrying 1/4 in 5 s",
+  ]);
+  // No request before the backoff ends (injected clock; nothing sleeps).
+  env.advance(TRANSIENT_RETRY_DELAYS_MS[0] - 1);
+  for (let i = 0; i < 5; i++) plugin.pump(id);
+  assert.equal(env.streamRequests.length, 2);
+  env.advance(1);
+  plugin.pump(id);
+  assert.equal(env.streamRequests.length, 3);
+  plugin.pump(id);
+  assert.equal(warnings(id).at(-1), "Model server failed (http://127.0.0.1:18084, qwen4-35b-a3b): HTTP 503; retrying 2/4 in 15 s");
+  env.advance(TRANSIENT_RETRY_DELAYS_MS[1]);
+  const polled = drain(id);
+  assert.equal(polled.done, true);
+  assert.equal(polled.messages.at(-1).content, "done");
+  assert.deepEqual(stopReasons(id), []);
+  assert.equal(env.streamRequests.length, 4);
+  assert.equal(writes, 1, "the tool effect never replays");
+  // The retried request sends the same context (the tool result included); retries do not use up turn rounds.
+  assert.deepEqual(env.streamRequests[3].messages, env.streamRequests[1].messages);
+  assert.ok(env.streamRequests[3].messages.some((m) => m.role === "tool" && m.tool_call_id === "w-once"));
+  assert.deepEqual(plugin.completedUsage(id).map((u) => u.response_id), ["1:1", "1:2"]);
+  plugin.closeSession(id);
+});
+
+test("37. A model server that stays down: the retries stop at the bound with the precise cause, a later turn starts fresh", () => {
+  const n = TRANSIENT_RETRY_DELAYS_MS.length;
+  const env = installRuntime(RETRY_CONFIG, { streamReplies: [...Array.from({ length: n + 1 }, () => REFUSED), makeReply("back")] });
+  const id = "retry-bound";
+  plugin.openSession({ tabId: id, config: { profile: "retry" } });
+  plugin.sendMessage(id, "hello");
+  for (let i = 0; i <= n; i++) {
+    plugin.pump(id);
+    plugin.pump(id);
+    env.advance(TRANSIENT_RETRY_DELAYS_MS[i] ?? 0);
+  }
+  assert.equal(plugin.poll(id).done, true);
+  assert.equal(env.streamRequests.length, n + 1);
+  assert.equal(warnings(id).length, n);
+  assert.deepEqual(stopReasons(id), [
+    `Model server unreachable (http://127.0.0.1:18084, qwen4-35b-a3b): connection refused; gave up after ${n} automatic retries.`,
+  ]);
+  plugin.sendMessage(id, "again");
+  assert.equal(drain(id).messages.at(-1).content, "back");
+  plugin.closeSession(id);
+});
+
+test("38. Owner Stop ends a turn waiting to retry at once; a client error and a refused repair are never retried; the deadline bounds the wait", () => {
+  let env = installRuntime(RETRY_CONFIG, { streamReplies: [REFUSED] });
+  plugin.openSession({ tabId: "retry-stop", config: { profile: "retry" } });
+  plugin.sendMessage("retry-stop", "hello");
+  plugin.pump("retry-stop");
+  plugin.pump("retry-stop");
+  assert.equal(warnings("retry-stop").length, 1);
+  assert.deepEqual(plugin.cancelTurn("retry-stop"), { cancelled: true });
+  assert.equal(plugin.poll("retry-stop").done, true);
+  assert.deepEqual(stopReasons("retry-stop"), ["Turn cancelled by owner."]);
+  env.advance(TRANSIENT_RETRY_DELAYS_MS[0]);
+  plugin.pump("retry-stop");
+  assert.equal(env.streamRequests.length, 1, "no retry after Stop");
+  plugin.closeSession("retry-stop");
+
+  env = installRuntime(RETRY_CONFIG, { streamReplies: [{ poll: { done: true, status: 400, chunks: ['{"error":"bad request"}'] } }] });
+  plugin.openSession({ tabId: "retry-400", config: { profile: "retry" } });
+  plugin.sendMessage("retry-400", "hello");
+  drain("retry-400");
+  assert.equal(env.streamRequests.length, 1);
+  assert.deepEqual(stopReasons("retry-400"), ["Response interrupted"]);
+  plugin.closeSession("retry-400");
+
+  const parseError = JSON.stringify({ error: { code: 500, message: "[json.exception.parse_error.101] parse error: invalid string", type: "server_error" } });
+  env = installRuntime(RETRY_CONFIG, {
+    streamReplies: [{ poll: { done: true, status: 500, chunks: [parseError] } }, { poll: { done: true, status: 500, chunks: [parseError] } }],
+  });
+  plugin.openSession({ tabId: "retry-repair", config: { profile: "retry" } });
+  plugin.sendMessage("retry-repair", "hello");
+  drain("retry-repair");
+  assert.equal(env.streamRequests.length, 2, "only the one repaired retry");
+  assert.match(stopReasons("retry-repair")[0], /even after one retry with its text repaired/);
+  plugin.closeSession("retry-repair");
+
+  const short = { ...RETRY_CONFIG, profiles: [{ ...RETRY_CONFIG.profiles[0], budgets: { tokens: 100_000, turns: 3, deadlineMs: 4_000 } }] };
+  env = installRuntime(short, { streamReplies: [REFUSED] });
+  plugin.openSession({ tabId: "retry-deadline", config: { profile: "retry" } });
+  plugin.sendMessage("retry-deadline", "hello");
+  drain("retry-deadline");
+  assert.equal(env.streamRequests.length, 1);
+  assert.deepEqual(warnings("retry-deadline"), []);
+  assert.deepEqual(stopReasons("retry-deadline"), ["Model server unreachable (http://127.0.0.1:18084, qwen4-35b-a3b): connection refused."]);
+  plugin.closeSession("retry-deadline");
+});
+
+test("39. Windows shell commands start with the hidden Start-Process prelude and keep the user command unchanged after it", () => {
+  const command = "$srv = Start-Process -FilePath node -ArgumentList 'public/backend/server.mjs' -RedirectStandardOutput r79q.out -PassThru; exit 0";
+  const config = {
+    endpoints: [{ id: "local", baseUrl: "http://127.0.0.1:1234/v1", discoverModels: false, models: ["m-win"] }],
+    profiles: [{ ...baseProfile, id: "win", model: "m-win", allow: [...baseProfile.allow, "shell"] }],
+    defaultProfile: "win",
+  };
+  for (const platform of ["windows", "linux"]) {
+    installRuntime(config, { streamReplies: [makeReply("", { calls: [makeToolCall(`sh-${platform}`, "shell", { command })] }), makeReply("ok")] });
+    const starts = [];
+    globalThis.host.platform = () => platform;
+    globalThis.host.exec.start = (opts) => {
+      starts.push(opts);
+      return { jobId: "exec-1" };
+    };
+    const tab = `prelude-${platform}`;
+    plugin.openSession({ tabId: tab, config: { profile: "win" } });
+    plugin.sendMessage(tab, "start the server");
+    drain(tab);
+    assert.equal(starts.length, 1);
+    if (platform === "windows") {
+      assert.equal(starts[0].bin, "powershell");
+      assert.deepEqual(starts[0].args.slice(0, 3), ["-NoProfile", "-NonInteractive", "-Command"]);
+      const composed = starts[0].args[3];
+      assert.ok(composed.startsWith(WINDOWS_HIDDEN_START_PROCESS), "the prelude comes first");
+      assert.match(WINDOWS_HIDDEN_START_PROCESS, /-WindowStyle Hidden/);
+      assert.match(WINDOWS_HIDDEN_START_PROCESS, /\^-\(nnw\|no\\w\*\|wi\\w\*\)/, "an explicit -NoNewWindow or -WindowStyle is left alone");
+      assert.equal(composed, `${WINDOWS_HIDDEN_START_PROCESS}Set-Location -LiteralPath '/project'; if (!$?) { exit 1 }; ${command}`);
+    } else {
+      assert.equal(starts[0].bin, "sh");
+      assert.equal(starts[0].args[1].includes("Start-Process {"), false, "POSIX shells get no prelude");
+      assert.equal(starts[0].args[1], `cd '/project' && ${command}`);
+    }
+    plugin.closeSession(tab);
   }
 });

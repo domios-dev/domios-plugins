@@ -232,6 +232,20 @@ function* read(path: string): HostIoSteps<string> {
   return content;
 }
 
+/**
+ * Windows PowerShell prelude of every shell command: `Start-Process` opens its child hidden. The exec shell itself
+ * has no window, but Start-Process without -NoNewWindow gives its child a new, visible console (a Windows Terminal
+ * window popping up for every `Start-Process node ...`). A plain `$PSDefaultParameterValues` WindowStyle default
+ * cannot be used: Windows PowerShell 5.1 then refuses an explicit -NoNewWindow ("Parameters -NoNewWindow and
+ * -WindowStyle cannot be specified at the same time"), and a script-block default cannot leave it unset. So a
+ * function shadows the cmdlet (aliases `start`/`saps` resolve to it too) and adds `-WindowStyle Hidden` only when
+ * the call names neither -NoNewWindow (any prefix, or -nnw) nor -WindowStyle. It prints nothing and leaves exit
+ * codes and the call's output (-PassThru) as they were.
+ */
+export const WINDOWS_HIDDEN_START_PROCESS =
+  "function Start-Process { if (@($args | Where-Object { $_ -is [string] -and $_ -match '^-(nnw|no\\w*|wi\\w*)(:.*)?$' }).Count) " +
+  "{ Microsoft.PowerShell.Management\\Start-Process @args } else { Microsoft.PowerShell.Management\\Start-Process @args -WindowStyle Hidden } }; ";
+
 export function* execute(profile: Profile, name: string, raw: unknown, deadline: number): HostIoSteps<unknown | Pending> {
   if (!permitted(profile, name, yield* ioValue<boolean>({ op: "projectWriteAllowed", root: profile.root }))) {
     throw new Error(`tool refused: ${name}`);
@@ -251,7 +265,7 @@ export function* execute(profile: Profile, name: string, raw: unknown, deadline:
     if (!workdir) throw new Error("root unavailable or denied by host");
     const windows = host.platform() === "windows";
     const cmd = windows
-      ? `Set-Location -LiteralPath ${host.shell.quoteFor(workdir, "windows")}; if (!$?) { exit 1 }; ${a.command}`
+      ? `${WINDOWS_HIDDEN_START_PROCESS}Set-Location -LiteralPath ${host.shell.quoteFor(workdir, "windows")}; if (!$?) { exit 1 }; ${a.command}`
       : `cd ${host.shell.quoteFor(workdir, host.platform())} && ${a.command}`;
     const reqTimeout = typeof a.timeout_ms === "number" ? Math.max(1000, Math.min(300000, a.timeout_ms)) : 120000;
     let result: HostIoResult<"execStart">;
