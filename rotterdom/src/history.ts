@@ -666,7 +666,10 @@ type Stamp = [{ tx?: number }, number];
 /** The live log cursor of each session; only a save or an explicit adopt() replaces it. */
 const cursors = new Map<string, LogCursor>();
 /** Sessions with a save in progress: saves of one session never interleave (every host step yields the VM). */
-const saving = new Set<string>();
+const saving = new Map<string, { token: number; startedAt: number }>();
+let saveTokenSeq = 0;
+/** Lease past which an in-flight save whose generator was abandoned mid-yield is reclaimed (strictly above SAVE_WAIT_MS). */
+export const SAVE_IN_FLIGHT_LEASE_MS = 120_000;
 /** Write attempts per session, so a load that raced a write is never adopted. */
 const writeCounts = new Map<string, number>();
 /** Ordinals of a delta whose write reported failure; its bytes may still have landed. */
@@ -693,11 +696,22 @@ function bumpWrites(id: string): void {
   writeCounts.set(id, (writeCounts.get(id) ?? 0) + 1);
 }
 
+function isSaving(id: string): boolean {
+  const entry = saving.get(id);
+  if (!entry) return false;
+  if (host.unixNowMs() - entry.startedAt < SAVE_IN_FLIGHT_LEASE_MS) return true;
+  // Abandoned save generator never ran finally: reclaim the lease and mark the cursor broken so the next save resyncs.
+  saving.delete(id);
+  const cursor = cursors.get(id);
+  if (cursor) cursor.broken = true;
+  return false;
+}
+
 function* awaitSaves(id: string, base: string): HostIoSteps<void> {
-  if (!saving.has(id)) return;
+  if (!isSaving(id)) return;
   // Bounded by time, not steps: a slow write of the save in flight is no reason to fail this one.
   const until = host.unixNowMs() + SAVE_WAIT_MS;
-  for (let step = 0; saving.has(id); step++) {
+  for (let step = 0; isSaving(id); step++) {
     if (host.unixNowMs() >= until || step >= SAVE_WAIT_MAX_STEPS) throw new Error("history persistence busy; execution stopped");
     // Any host step lets the save in flight progress.
     yield* logFs().fileExists(segmentPath(base, 0));
@@ -1323,11 +1337,12 @@ export function* save(history: History): HostIoSteps<void> {
   const id = history.id;
   const base = yield* basePath(id);
   yield* awaitSaves(id, base);
-  saving.add(id);
+  const token = ++saveTokenSeq;
+  saving.set(id, { token, startedAt: host.unixNowMs() });
   try {
     yield* saveLocked(history, base);
   } finally {
-    saving.delete(id);
+    if (saving.get(id)?.token === token) saving.delete(id);
   }
 }
 
@@ -2315,7 +2330,7 @@ export function* advanceHydration(
   }
 
   // 3. Defer finalize while a save/resync is in flight (0 I/O; next call finalizes) or if superseded by adopt()/close().
-  if (saving.has(pending.id)) return { done: false };
+  if (isSaving(pending.id)) return { done: false };
   if (isCurrent && !isCurrent()) return { done: false };
 
   const finalized = finalizeWindow(

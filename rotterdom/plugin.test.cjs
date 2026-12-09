@@ -2710,3 +2710,126 @@ test('poll catches hydration errors without throwing, logs once, and delivers pu
  );
  fMissing2.plugin.closeSession('missing-hydrate');
 });
+
+test('abandoned hydration generator mid-yield does not wedge hydratingInFlight; lease reclaim completes hydration and delivers full window', () => {
+ const id = 'abandon-hydrate';
+ const f = fixture([reply('recovered-after-abandon')]);
+ const h = withStrictContinuationHost(f, { dirListing: true, limit: 256 });
+ seedLargeV4Session(f, id, { segments: 130, turnsPerSegment: 1, ctxFrom: 0 });
+ openChat(f.plugin, id, 'coding');
+
+ // Start a hydration advance via poll(), then abandon its generator mid-yield on readFileRange (never resume, never call return()).
+ const origRun = f.host.io.run;
+ let abandonedGen = null;
+ f.host.io.run = steps => {
+  if (!abandonedGen) {
+   let r = steps.next();
+   while (!r.done) {
+    if (r.value && r.value.op === 'readFileRange') {
+     abandonedGen = steps; // intentionally leaked/abandoned without .next() or .return(), matching host AsyncJobTimedOut
+     throw new Error('AsyncJobTimedOut');
+    }
+    throw new Error(`unexpected op before readFileRange: ${r.value?.op}`);
+   }
+   return r.value;
+  }
+  return origRun(steps);
+ };
+
+ // Host throws AsyncJobTimedOut and abandons the generator mid-yield — s.hydratingInFlight is NEVER cleared by finally!
+ assert.throws(() => f.plugin.poll(id), /AsyncJobTimedOut/);
+ assert.ok(abandonedGen, 'captured abandoned hydration generator mid-yield');
+ f.host.io.run = origRun;
+
+ // While within the 60s lease, another poll skips advanceSessionHydration (0 readFileRange steps).
+ f.advance(30_000);
+ const beforeStaleCheck = h.counts.length;
+ f.plugin.poll(id);
+ assert.equal(h.counts[beforeStaleCheck] ?? 0, 0, 'hydration stays serialized before lease expiry');
+
+ // Advance past the 60s lease: the next poll reclaims the stale marker and completes hydration.
+ f.advance(31_000);
+ let readCalls = 0;
+ const origRange = f.host.readFileRange;
+ f.host.readFileRange = (p, o, m) => { readCalls++; return origRange(p, o, m); };
+ for (let i = 0; i < 6; i++) f.plugin.poll(id);
+ assert.ok(readCalls > 0, 'reclaimed lease resumed segment reads');
+
+ // First model request now carries the FULL 130-turn window (not gated forever, no missing turns).
+ f.plugin.sendMessage(id, 'hello-after-abandon');
+ let guard = 0;
+ while (!f.plugin.poll(id).done && guard++ < 10) f.plugin.pump(id);
+ assert.equal(f.plugin.poll(id).done, true);
+ assert.equal(f.requests.length, 1, 'first model request was sent once hydration completed');
+ const sentTurns = f.requests[0].messages.map(m => m.content).filter(c => typeof c === 'string' && /^turn-\d+$/.test(c));
+ assert.equal(sentTurns.length, 130, `expected all 130 window turns after lease reclaim, got ${sentTurns.length}`);
+ assert.equal(sentTurns[0], 'turn-0');
+ assert.equal(sentTurns[129], 'turn-129');
+ f.plugin.closeSession(id);
+});
+
+test('abandoned save generator mid-yield does not strand saving lease or block hydration finalize forever', () => {
+ const id = 'abandon-save';
+ const f = fixture([reply('recovered-save')]);
+ withStrictContinuationHost(f, { dirListing: true, limit: 256 });
+ f.host.fetch.async = (_req, then) => then({ status: 200, body: JSON.stringify(reply('COMPACTED_AFTER_ABANDON')) });
+ const meta = seedLargeV4Session(f, id, { segments: 130, turnsPerSegment: 1, ctxFrom: 0 });
+ openChat(f.plugin, id, 'coding');
+
+ // Start sendMessage -> save(), then abandon the generator mid-yield at appendFile without calling return().
+ const origRun = f.host.io.run;
+ let abandonedSaveGen = null;
+ f.host.io.run = steps => {
+  if (!abandonedSaveGen) {
+   let r = steps.next();
+   while (!r.done) {
+    const req = r.value;
+    if (req && req.op === 'appendFile') {
+     abandonedSaveGen = steps; // abandoned mid-yield: save()'s finally never runs
+     throw new Error('AsyncJobTimedOut');
+    }
+    let v;
+    if (req.op === 'readFileRange') v = f.host.readFileRange(req.path, req.offset, req.maxBytes);
+    else if (req.op === 'fileSize') v = f.host.fileSize(req.path);
+    else if (req.op === 'makeDirs') v = f.host.makeDirs(req.path);
+    else if (req.op === 'fileExists') v = f.host.fileExists(req.path);
+    else if (req.op === 'dataDir') v = f.host.dataDir();
+    else throw new Error(`unexpected op before appendFile: ${req.op}`);
+    r = steps.next(v);
+   }
+   return r.value;
+  }
+  return origRun(steps);
+ };
+
+ assert.throws(() => f.plugin.sendMessage(id, 'abandoned-send'), /AsyncJobTimedOut/);
+ assert.ok(abandonedSaveGen, 'captured abandoned save generator mid-yield');
+ f.host.io.run = origRun;
+
+ // Before the 120s save lease expires, poll reads remaining segments but defers finalize while saving lease is active.
+ for (let i = 0; i < 4; i++) f.plugin.poll(id);
+ assert.throws(() => f.plugin.compactSession(id), /still loading/);
+
+ // Advance past the 120s save lease: poll reclaims the stale save lease (marking cursor broken for resync) and finalizes hydration.
+ f.advance(125_000);
+ f.plugin.poll(id);
+
+ // First pump closes out the expired abandoned turn (saving cleanly via resync+rotate without 'history persistence busy').
+ f.plugin.pump(id);
+ assert.equal(f.plugin.poll(id).done, true);
+
+ // Now a fresh sendMessage + pump delivers all 130 window turns, and compactSession persists ctx.
+ f.plugin.sendMessage(id, 'after-save-lease');
+ let guard = 0;
+ while (!f.plugin.poll(id).done && guard++ < 10) f.plugin.pump(id);
+ assert.equal(f.plugin.poll(id).done, true);
+ assert.equal(f.requests.length, 1);
+ const sentTurns = f.requests[0].messages.map(m => m.content).filter(c => typeof c === 'string' && /^turn-\d+$/.test(c));
+ assert.equal(sentTurns.length, 130, `expected all 130 window turns after save lease reclaim, got ${sentTurns.length}`);
+
+ const compacted = JSON.parse(JSON.stringify(f.plugin.compactSession(id)));
+ assert.equal(compacted.compacted, true);
+ const tailText = f.files.get(`${meta.base}.t${historySegments(f, id).length - 1}.jsonl`);
+ assert.ok(tailText.includes('"t":"ctx"'), 'compaction persisted ctx after reclaimed save lease');
+ f.plugin.closeSession(id);
+});

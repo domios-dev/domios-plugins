@@ -76,8 +76,8 @@ interface Session extends LoopState, inbound.BoundarySession {
   imageCache: ImageDataCache;
   /** Resumable older-segment/pin hydration cursor when `openSession` hit its per-call I/O budget. */
   hydration?: PendingHydration;
-  /** True while an `advanceSessionHydration` call is suspended at host I/O (serializes concurrent advancers). */
-  hydratingInFlight?: boolean;
+  /** Lease token + start timestamp while an `advanceSessionHydration` call is suspended at host I/O (serializes concurrent advancers and reclaims abandoned generators). */
+  hydratingInFlight?: { token: number; startedAt: number };
   /** Last hydration error logged during `poll` so repeated polls do not spam logs. */
   hydrationPollErrorLogged?: string;
   /** True when > `MAX_HYDRATE_IMAGES_PER_CALL` uncached vision image paths remain to hydrate across calls. */
@@ -962,20 +962,28 @@ function* startRequest(s: Session, repair = false): HostIoSteps<void> {
   };
 }
 
+/** Lease past which an in-flight hydration advance whose generator was abandoned mid-yield is reclaimed. */
+export const HYDRATION_IN_FLIGHT_LEASE_MS = 60_000;
+let hydrationAdvanceToken = 0;
+
 /**
  * Advances resumable context-window / pin / vision-image hydration by at most one bounded step (`<= 96` host I/O
  * continuations). When context hydration completes, merges the full older window + pins ahead of any turns
  * appended since reopen without losing turns or prematurely narrowing `ctx.from`.
  */
 function* advanceSessionHydration(s: Session): HostIoSteps<void> {
-  if (s.hydratingInFlight) return;
-  s.hydratingInFlight = true;
+  const now = host.unixNowMs();
+  if (s.hydratingInFlight && now - s.hydratingInFlight.startedAt < HYDRATION_IN_FLIGHT_LEASE_MS) return;
+  const token = ++hydrationAdvanceToken;
+  s.hydratingInFlight = { token, startedAt: now };
   try {
     const pending = s.hydration;
     if (pending) {
       const id = s.history.id;
-      const step = yield* advanceHydration(pending, () => sessions.get(id) === s && s.hydration === pending);
-      if (!step.done || sessions.get(id) !== s || s.hydration !== pending) return;
+      const isCurrent = () =>
+        sessions.get(id) === s && s.hydration === pending && s.hydratingInFlight?.token === token;
+      const step = yield* advanceHydration(pending, isCurrent);
+      if (!step.done || !isCurrent()) return;
       s.hydration = undefined;
       const restored = step.turns ?? [];
       const restoredTxs = new Set(restored.map((t) => t.tx!));
@@ -1000,16 +1008,19 @@ function* advanceSessionHydration(s: Session): HostIoSteps<void> {
       return;
     }
     if (s.imageHydrationNeeded) {
+      const id = s.history.id;
       const vision = yield* resolveModelVision(s.endpoint, s.history.profile.model, s.allEndpoints);
+      if (sessions.get(id) !== s || s.hydratingInFlight?.token !== token) return;
       if (!vision) {
         s.imageHydrationNeeded = false;
         return;
       }
       const res = yield* hydrateCachedImages(s.history.turns, true, s.imageCache, s.imageHydrationAttempted);
+      if (sessions.get(id) !== s || s.hydratingInFlight?.token !== token) return;
       if (res.remaining === 0) s.imageHydrationNeeded = false;
     }
   } finally {
-    s.hydratingInFlight = false;
+    if (s.hydratingInFlight?.token === token) s.hydratingInFlight = undefined;
   }
 }
 
@@ -1732,6 +1743,7 @@ export function* cancelTurn(id: string): HostIoSteps<{ cancelled: boolean }> {
 export function* close(id: string): HostIoSteps<ChatBackendCloseReceipt> {
   const s = session(id);
   s.hydration = undefined;
+  s.hydratingInFlight = undefined;
   s.imageHydrationNeeded = false;
   if (s.frozen) yield* cancel(s);
   else if (!s.done) yield* stop(s, "Turn cancelled; uncertain calls will not replay.");

@@ -1834,7 +1834,9 @@ function* io(budget, steps) {
   return budget ? yield* budget.run(steps) : yield* steps;
 }
 var cursors = /* @__PURE__ */ new Map();
-var saving = /* @__PURE__ */ new Set();
+var saving = /* @__PURE__ */ new Map();
+var saveTokenSeq = 0;
+var SAVE_IN_FLIGHT_LEASE_MS = 12e4;
 var writeCounts = /* @__PURE__ */ new Map();
 var unconfirmed = /* @__PURE__ */ new Map();
 var commitObservers = /* @__PURE__ */ new Map();
@@ -1850,10 +1852,19 @@ function observeCommits(id, observer) {
 function bumpWrites(id) {
   writeCounts.set(id, (writeCounts.get(id) ?? 0) + 1);
 }
+function isSaving(id) {
+  const entry = saving.get(id);
+  if (!entry) return false;
+  if (host.unixNowMs() - entry.startedAt < SAVE_IN_FLIGHT_LEASE_MS) return true;
+  saving.delete(id);
+  const cursor = cursors.get(id);
+  if (cursor) cursor.broken = true;
+  return false;
+}
 function* awaitSaves(id, base) {
-  if (!saving.has(id)) return;
+  if (!isSaving(id)) return;
   const until = host.unixNowMs() + SAVE_WAIT_MS;
-  for (let step = 0; saving.has(id); step++) {
+  for (let step = 0; isSaving(id); step++) {
     if (host.unixNowMs() >= until || step >= SAVE_WAIT_MAX_STEPS) throw new Error("history persistence busy; execution stopped");
     yield* logFs().fileExists(segmentPath(base, 0));
   }
@@ -2368,11 +2379,12 @@ function* save(history) {
   const id = history.id;
   const base = yield* basePath(id);
   yield* awaitSaves(id, base);
-  saving.add(id);
+  const token = ++saveTokenSeq;
+  saving.set(id, { token, startedAt: host.unixNowMs() });
   try {
     yield* saveLocked(history, base);
   } finally {
-    saving.delete(id);
+    if (saving.get(id)?.token === token) saving.delete(id);
   }
 }
 function* saveLocked(history, base) {
@@ -3109,7 +3121,7 @@ function* advanceHydration(pending, isCurrent) {
     }
     pending.pinsRemaining.shift();
   }
-  if (saving.has(pending.id)) return { done: false };
+  if (isSaving(pending.id)) return { done: false };
   if (isCurrent && !isCurrent()) return { done: false };
   const finalized = finalizeWindow(
     pending.id,
@@ -8861,15 +8873,20 @@ function* startRequest(s, repair = false) {
     ...repair ? { repaired: true } : {}
   };
 }
+var HYDRATION_IN_FLIGHT_LEASE_MS = 6e4;
+var hydrationAdvanceToken = 0;
 function* advanceSessionHydration(s) {
-  if (s.hydratingInFlight) return;
-  s.hydratingInFlight = true;
+  const now = host.unixNowMs();
+  if (s.hydratingInFlight && now - s.hydratingInFlight.startedAt < HYDRATION_IN_FLIGHT_LEASE_MS) return;
+  const token = ++hydrationAdvanceToken;
+  s.hydratingInFlight = { token, startedAt: now };
   try {
     const pending = s.hydration;
     if (pending) {
       const id = s.history.id;
-      const step = yield* advanceHydration(pending, () => sessions.get(id) === s && s.hydration === pending);
-      if (!step.done || sessions.get(id) !== s || s.hydration !== pending) return;
+      const isCurrent = () => sessions.get(id) === s && s.hydration === pending && s.hydratingInFlight?.token === token;
+      const step = yield* advanceHydration(pending, isCurrent);
+      if (!step.done || !isCurrent()) return;
       s.hydration = void 0;
       const restored = step.turns ?? [];
       const restoredTxs = new Set(restored.map((t) => t.tx));
@@ -8894,16 +8911,19 @@ function* advanceSessionHydration(s) {
       return;
     }
     if (s.imageHydrationNeeded) {
+      const id = s.history.id;
       const vision = yield* resolveModelVision(s.endpoint, s.history.profile.model, s.allEndpoints);
+      if (sessions.get(id) !== s || s.hydratingInFlight?.token !== token) return;
       if (!vision) {
         s.imageHydrationNeeded = false;
         return;
       }
       const res = yield* hydrateCachedImages(s.history.turns, true, s.imageCache, s.imageHydrationAttempted);
+      if (sessions.get(id) !== s || s.hydratingInFlight?.token !== token) return;
       if (res.remaining === 0) s.imageHydrationNeeded = false;
     }
   } finally {
-    s.hydratingInFlight = false;
+    if (s.hydratingInFlight?.token === token) s.hydratingInFlight = void 0;
   }
 }
 function* compact(id, instructions) {
@@ -9548,6 +9568,7 @@ function* cancelTurn(id) {
 function* close(id) {
   const s = session(id);
   s.hydration = void 0;
+  s.hydratingInFlight = void 0;
   s.imageHydrationNeeded = false;
   if (s.frozen) yield* cancel(s);
   else if (!s.done) yield* stop(s, "Turn cancelled; uncertain calls will not replay.");
