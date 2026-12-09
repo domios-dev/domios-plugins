@@ -99,8 +99,13 @@ export class EffectUnconfirmed extends Error {
 }
 
 export class CallLedgerLimitError extends Error {
-  constructor() {
-    super("call ledger fingerprint limit reached; open a fresh session");
+  /** Without counts: the recent window is full of calls of the response in progress. */
+  constructor(uncertain?: number, limit?: number) {
+    super(
+      uncertain === undefined
+        ? "call ledger limit reached; open a fresh session"
+        : `call ledger limit reached: ${uncertain} tool effects with an unconfirmed outcome exceed the cap of ${limit}; open a fresh session`,
+    );
   }
 }
 
@@ -314,25 +319,44 @@ export function claim(
   if (currentKeys.length - toFold.length >= recentLimit) {
     throw new CallLedgerLimitError();
   }
-  if (fingerprints.length + toFold.length > fingerprintLimit) {
-    throw new CallLedgerLimitError();
-  }
 
-  if (toFold.length > 0) {
-    if (!history.callFingerprints) history.callFingerprints = [];
-    for (const key of toFold) {
-      const rec = history.ledger[key];
-      history.callFingerprints.push({
-        id: key,
-        argsDigest: digestCallSignature(rec.signature),
-        state: rec.state === "completed" ? "settled" : "uncertain",
-      });
-      delete history.ledger[key];
-    }
-  }
+  // Everything is decided before anything changes: a refusal leaves the ledger and the fingerprints untouched.
+  const folded: CallFingerprint[] = toFold.map((key) => ({
+    id: key,
+    argsDigest: digestCallSignature(history.ledger[key].signature),
+    state: history.ledger[key].state === "completed" ? "settled" : "uncertain",
+  }));
+  const next = fingerprints.length + folded.length > fingerprintLimit
+    ? evictSettledFingerprints([...fingerprints, ...folded], fingerprintLimit)
+    : null;
+
+  if (next) history.callFingerprints = next;
+  else if (folded.length > 0) (history.callFingerprints ??= []).push(...folded);
+  for (const key of toFold) delete history.ledger[key];
 
   history.ledger[id] = { signature, state: "claimed" };
   return null;
+}
+
+/**
+ * Makes room in a fingerprint list that grew past `limit` by dropping its oldest `settled` entries; the list is
+ * ordered oldest first. An eviction takes a further eighth of the cap at once, so a session at the cap rewrites
+ * its persisted fingerprints (one `fpreset`) once per that many folds rather than on every call.
+ *
+ * Why this keeps "never replay": a settled fingerprint records a call whose result was confirmed. Forgetting it
+ * only loses the refusal of that exact call id coming back thousands of calls later; ids are minted by the server
+ * or scoped by run and round, a crash recovery answers an unknown id as unconfirmed (`recover` never executes), and
+ * the call's transcript turn stays on disk. An `uncertain` fingerprint is never evicted: it is what refuses
+ * re-running an effect whose outcome is unknown, under its own id or as the same effect under a new id. When the
+ * uncertain ones alone exceed the cap the session refuses new tool calls, as before.
+ */
+function evictSettledFingerprints(list: CallFingerprint[], limit: number): CallFingerprint[] {
+  const overflow = list.length - limit;
+  let settled = 0;
+  for (const fp of list) if (fp.state === "settled") settled++;
+  if (settled < overflow) throw new CallLedgerLimitError(list.length - settled, limit);
+  let evict = Math.min(settled, overflow + Math.floor(limit / 8));
+  return list.filter((fp) => !(fp.state === "settled" && evict-- > 0));
 }
 
 export function complete(history: History, id: string, result: string, unconfirmed = false): void {
@@ -421,6 +445,7 @@ function legacySegmentPath(base: string, seg: number): string {
   return seg === 0 ? `${base}.jsonl` : `${base}.${seg}.jsonl`;
 }
 
+/** A live session never holds more than the cap (`claim` evicts settled fingerprints first), so a longer list is corrupt. */
 function validateFingerprints(raw: unknown): void {
   if (raw === undefined) return;
   if (!Array.isArray(raw) || raw.length > CALL_FINGERPRINT_LIMIT) {

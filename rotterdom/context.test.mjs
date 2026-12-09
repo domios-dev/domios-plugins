@@ -626,7 +626,7 @@ test("5. Compaction failure falls back to deterministic trimming with a warning 
   assert.deepEqual(plugin.closeSession("fail-sess"), { sessionId: "fail-sess", processExited: true });
 });
 
-test("6. Bounded call ledger folds older calls into compact fingerprints, preserves at-most-once & collision refusal across reload, and refuses at fingerprint cap with zero silent eviction", () => {
+test("6. Bounded call ledger folds older calls into compact fingerprints, preserves at-most-once & collision refusal across reload, evicts the oldest settled fingerprints at the cap and refuses only when unconfirmed effects alone exceed it", () => {
   const history = createHistory("bounded-ledger", baseProfile);
   const bounds = { recentLimit: 3, recentMaxBytes: 64 * 1024, fingerprintLimit: 4 };
 
@@ -669,78 +669,117 @@ test("6. Bounded call ledger folds older calls into compact fingerprints, preser
   const sig2SameArgs = callSignature("write_file", JSON.stringify({ expected: "", content: "v2", path: "f2.txt" }), baseProfile);
   assert.match(claim(history, "brand-new-id-for-c2", sig2SameArgs, bounds), /unconfirmed; never replayed/i);
 
-  // Fingerprint cap reached (4/4): admitting a brand-new call c8 MUST throw CallLedgerLimitError requiring a fresh session, with ZERO silent eviction!
-  const snapshotBeforeCap = JSON.stringify({ ledger: history.ledger, callFingerprints: history.callFingerprints });
+  // Fingerprint cap reached (4/4): a brand-new call c8 is admitted by evicting the OLDEST settled fingerprint (c1);
+  // the uncertain c2 stays tracked, so its effect still refuses to replay under any id.
+  assert.deepEqual(history.callFingerprints.map((fp) => fp.id), ["c1", "c2", "c3", "c4"]);
   const sig8 = callSignature("write_file", JSON.stringify({ path: "f8.txt", content: "v8", expected: "" }), baseProfile);
-  assert.throws(() => claim(history, "c8", sig8, bounds), (err) => {
-    assert.ok(err instanceof CallLedgerLimitError);
-    assert.match(err.message, /fresh session/i);
-    return true;
-  });
-  // Zero silent eviction: ledger and fingerprints are byte-identical before and after cap refusal, and c1 is still protected!
-  assert.equal(JSON.stringify({ ledger: history.ledger, callFingerprints: history.callFingerprints }), snapshotBeforeCap);
-  assert.equal(history.callFingerprints.length, 4);
-  assert.ok(history.callFingerprints.some((fp) => fp.id === "c1"));
-  assert.match(claim(history, "c1", sig1Altered, bounds), /different arguments/i);
+  assert.equal(claim(history, "c8", sig8, bounds), null);
+  complete(history, "c8", JSON.stringify({ ok: 8 }));
+  assert.deepEqual(history.callFingerprints.map((fp) => fp.id), ["c2", "c3", "c4", "c5"]);
+  assert.match(claim(history, "brand-new-id-for-c2", sig2SameArgs, bounds), /unconfirmed; never replayed/i);
+  assert.match(claim(history, "c2", sig2SameArgs, bounds), /unconfirmed; never replayed/i);
+  // A still-tracked settled id keeps refusing a reuse.
+  const sig3 = callSignature("write_file", JSON.stringify({ path: "f3.txt", content: "v3", expected: "" }), baseProfile);
+  assert.match(claim(history, "c3", sig3, bounds), /already settled; never replayed/i);
+  // Settled fingerprints go oldest first, skipping uncertain ones: c3, then c4 (c2 is kept).
+  for (const i of [9, 10]) {
+    const sig = callSignature("write_file", JSON.stringify({ path: `f${i}.txt`, content: `v${i}`, expected: "" }), baseProfile);
+    assert.equal(claim(history, `c${i}`, sig, bounds), null);
+    complete(history, `c${i}`, JSON.stringify({ ok: i }));
+  }
+  assert.deepEqual(history.callFingerprints.map((fp) => fp.id), ["c2", "c5", "c6", "c7"]);
+  assert.equal(history.callFingerprints.find((fp) => fp.id === "c2").state, "uncertain");
+  assert.match(claim(history, "c5", "write_file:altered", bounds), /different arguments/i);
 
-  // Verify recover() respects folded fingerprints too.
+  // Verify recover() respects folded fingerprints too: an evicted id (c1) is answered as unconfirmed, never run.
   history.turns.push({
     role: "assistant",
     content: "",
     toolCalls: [
       { id: "c1", name: "write_file", arguments: "{}" },
       { id: "c2", name: "write_file", arguments: "{}" },
+      { id: "c5", name: "write_file", arguments: "{}" },
     ],
   });
   recover(history);
-  assert.match(history.turns.find((t) => t.toolCallId === "c1").content, /already settled/);
+  assert.match(history.turns.find((t) => t.toolCallId === "c1").content, /unconfirmed; never replayed/);
   assert.match(history.turns.find((t) => t.toolCallId === "c2").content, /unconfirmed/);
+  assert.match(history.turns.find((t) => t.toolCallId === "c5").content, /already settled/);
+
+  // Uncertain fingerprints are never evicted: when they alone would exceed the cap, the call is refused and nothing changes.
+  const stuck = createHistory("uncertain-cap", baseProfile);
+  for (let i = 1; i <= 7; i++) {
+    assert.equal(claim(stuck, `u${i}`, `write_file:{"path":"u${i}"}`, bounds), null);
+    complete(stuck, `u${i}`, "{}", true);
+  }
+  assert.deepEqual(stuck.callFingerprints.map((fp) => fp.state), ["uncertain", "uncertain", "uncertain", "uncertain"]);
+  const stuckBefore = JSON.stringify({ ledger: stuck.ledger, callFingerprints: stuck.callFingerprints });
+  assert.throws(() => claim(stuck, "u8", `write_file:{"path":"u8"}`, bounds), (err) => {
+    assert.ok(err instanceof CallLedgerLimitError);
+    assert.match(err.message, /5 tool effects with an unconfirmed outcome exceed the cap of 4; open a fresh session/);
+    return true;
+  });
+  assert.equal(JSON.stringify({ ledger: stuck.ledger, callFingerprints: stuck.callFingerprints }), stuckBefore);
 
   // Verify production defaults are finite and bounded.
   assert.equal(LEDGER_RECENT_LIMIT, 64);
   assert.equal(CALL_FINGERPRINT_LIMIT, 2048);
 
-  // Verify live session refusal at fingerprint cap stops cleanly without executing the tool or evicting fingerprints.
+  // A live session at the production cap: settled fingerprints make room (oldest first, an eighth of the cap at
+  // once) and the tool runs; the eviction survives a reload. With unconfirmed effects filling the cap it refuses.
   const capConfig = {
     endpoints: [{ id: "local", baseUrl: "http://127.0.0.1:1234/v1", discoverModels: false, models: [{ id: "m-cap", contextWindow: 16_000 }] }],
     profiles: [{ ...baseProfile, id: "cap-prof", model: "m-cap" }],
     defaultProfile: "cap-prof",
   };
-  let capFileWrites = 0;
-  const capEnv = installRuntime(capConfig, {
-    streamReplies: [
-      makeReply("", { calls: [makeToolCall("overflow-call", "write_file", { path: "nope.txt", content: "x", expected: "" })] }),
-    ],
-  });
-  const capOrigWrite = globalThis.host.writeFileAtomic;
-  globalThis.host.writeFileAtomic = (p, s) => {
-    if (p === "/project/nope.txt") capFileWrites++;
-    return capOrigWrite(p, s);
-  };
-  plugin.openSession({ tabId: "cap-live", config: { profile: "cap-prof" } });
-  plugin.closeSession("cap-live");
-  // Seed persisted History v2 at exact LEDGER_RECENT_LIMIT + CALL_FINGERPRINT_LIMIT.
-  const seeded = readHistory(capEnv, "cap-live");
-  for (let i = 0; i < LEDGER_RECENT_LIMIT; i++) {
-    seeded.ledger[`recent-${i}`] = { signature: `read_file:{"path":"r${i}"}`, state: "completed", result: "{}" };
-  }
-  seeded.callFingerprints = Array.from({ length: CALL_FINGERPRINT_LIMIT }, (_, i) => ({
-    id: `fp-${i}`,
-    argsDigest: digestCallSignature(`read_file:{"path":"f${i}"}`),
-    state: "settled",
-  }));
-  writeHistory(capEnv, seeded);
+  for (const recentState of ["completed", "claimed"]) {
+    const tab = `cap-${recentState}`;
+    let capFileWrites = 0;
+    const capEnv = installRuntime(capConfig, {
+      streamReplies: [
+        makeReply("", { calls: [makeToolCall(`overflow-${recentState}`, "write_file", { path: "nope.txt", content: "x", expected: "" })] }),
+        makeReply("written"),
+      ],
+    });
+    const capOrigWrite = globalThis.host.writeFileAtomic;
+    globalThis.host.writeFileAtomic = (p, s) => {
+      if (p === "/project/nope.txt") capFileWrites++;
+      return capOrigWrite(p, s);
+    };
+    plugin.openSession({ tabId: tab, config: { profile: "cap-prof" } });
+    plugin.closeSession(tab);
+    // Seed the persisted history at exactly LEDGER_RECENT_LIMIT + CALL_FINGERPRINT_LIMIT.
+    const seeded = readHistory(capEnv, tab);
+    for (let i = 0; i < LEDGER_RECENT_LIMIT; i++) {
+      seeded.ledger[`recent-${i}`] = { signature: `read_file:{"path":"r${i}"}`, state: recentState, result: "{}" };
+    }
+    seeded.callFingerprints = Array.from({ length: CALL_FINGERPRINT_LIMIT }, (_, i) => ({
+      id: `fp-${i}`,
+      argsDigest: digestCallSignature(`read_file:{"path":"f${i}"}`),
+      state: recentState === "completed" ? "settled" : "uncertain",
+    }));
+    writeHistory(capEnv, seeded);
 
-  plugin.openSession({ tabId: "cap-live", config: { profile: "cap-prof" } });
-  plugin.sendMessage("cap-live", "try writing");
-  const capPolled = drain("cap-live");
-  assert.equal(capPolled.done, true);
-  assert.equal(capFileWrites, 0);
-  assert.match(capPolled.messages.at(-1).content, /fresh session/i);
-  const afterCap = readHistory(capEnv, "cap-live");
-  assert.equal(afterCap.callFingerprints.length, CALL_FINGERPRINT_LIMIT);
-  assert.equal(afterCap.callFingerprints[0].id, "fp-0"); // Oldest fingerprint NOT evicted!
-  plugin.closeSession("cap-live");
+    plugin.openSession({ tabId: tab, config: { profile: "cap-prof" } });
+    plugin.sendMessage(tab, "try writing");
+    const capPolled = drain(tab);
+    assert.equal(capPolled.done, true);
+    const afterCap = readHistory(capEnv, tab);
+    if (recentState === "completed") {
+      assert.equal(capFileWrites, 1);
+      assert.equal(capPolled.messages.at(-1).content, "written");
+      const evicted = 1 + CALL_FINGERPRINT_LIMIT / 8;
+      assert.equal(afterCap.callFingerprints.length, CALL_FINGERPRINT_LIMIT + 1 - evicted);
+      assert.equal(afterCap.callFingerprints[0].id, `fp-${evicted}`);
+      assert.equal(afterCap.callFingerprints.at(-1).id, "recent-0");
+    } else {
+      assert.equal(capFileWrites, 0);
+      assert.match(capPolled.messages.at(-1).content, /unconfirmed outcome exceed the cap of 2048; open a fresh session/);
+      assert.equal(afterCap.callFingerprints.length, CALL_FINGERPRINT_LIMIT);
+      assert.equal(afterCap.callFingerprints[0].id, "fp-0");
+    }
+    plugin.closeSession(tab);
+  }
 });
 
 test("7. mode=limited executes multi-turn + tools with ZERO summarization calls, pins Layer 1 + pinnedState + pending tool results, emits context_epoch_boundary, and fails closed on unknown window or indivisible overflow", () => {
