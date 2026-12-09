@@ -32,6 +32,7 @@ function runSteps(steps) {
     else if (req.op === "fileSize") res = globalThis.host.fileSize(req.path);
     else if (req.op === "makeDirs") res = globalThis.host.makeDirs(req.path);
     else if (req.op === "removeFile") res = globalThis.host.removeFile(req.path);
+    else if (req.op === "readDir") res = globalThis.host.fs?.readDir ? globalThis.host.fs.readDir(req.path) : [];
     else throw new Error(`unexpected host io op: ${req.op}`);
     step = steps.next(res);
   }

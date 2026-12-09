@@ -28,14 +28,14 @@ module.exports = __toCommonJS(plugin_exports);
 function* ioValue(request2) {
   return yield request2;
 }
-function defineProviderIo(source, io) {
+function defineProviderIo(source, io2) {
   const exports = { ...source };
   for (const key of Object.keys(source)) {
     const value = source[key];
     if (typeof value !== "function") continue;
     exports[key] = function(...args) {
       const result = value.apply(source, args);
-      return result && typeof result.next === "function" ? io().run(result) : result;
+      return result && typeof result.next === "function" ? io2().run(result) : result;
     };
   }
   return exports;
@@ -1780,11 +1780,44 @@ function segmentCap() {
 }
 var HISTORY_CONTEXT_LOAD_BYTES = 4 * 1024 * 1024;
 var HISTORY_FIRST_PAGE_ROWS = 300;
+var HISTORY_LOAD_IO_BUDGET = 96;
+var HISTORY_PAGE_IO_BUDGET = 96;
+var PIN_IO_RESERVE = 20;
+var MAX_CKPT_SCAN_SEGMENTS = 16;
+var MAX_START_LOG_SEGMENTS = 32;
+var MAX_LOCATE_GAP_RESTARTS = 2;
 var READ_CHUNK_BYTES = 1024 * 1024;
 var TAIL_READ_LIMIT = 4 * 1024 * 1024;
 var HEAD_READ_LIMIT = 1024 * 1024;
 var HEADER_PROBE_BYTES = 4096;
 var PERSISTED_USAGE_LIMIT = 1024;
+var IoBudget = class {
+  constructor(limit) {
+    this.limit = limit;
+    this.used = 0;
+  }
+  left() {
+    return this.limit - this.used;
+  }
+  *run(steps) {
+    let next = steps.next();
+    while (!next.done) {
+      this.used++;
+      let reply;
+      try {
+        reply = yield next.value;
+      } catch (error) {
+        next = steps.throw(error);
+        continue;
+      }
+      next = steps.next(reply);
+    }
+    return next.value;
+  }
+};
+function* io(budget, steps) {
+  return budget ? yield* budget.run(steps) : yield* steps;
+}
 var cursors = /* @__PURE__ */ new Map();
 var saving = /* @__PURE__ */ new Set();
 var writeCounts = /* @__PURE__ */ new Map();
@@ -1812,7 +1845,7 @@ function* awaitSaves(id, base) {
 }
 var UNREADABLE_ATTEMPTS = 3;
 var UNREADABLE_WINDOW_MS = 2e3;
-var UNREADABLE_GAP_MAX_STEPS = 1 << 16;
+var UNREADABLE_GAP_MAX_STEPS = 24;
 function unreadable(path, attempts, elapsed) {
   const elapsedMs = Math.round(elapsed);
   const name = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
@@ -1821,17 +1854,17 @@ function unreadable(path, attempts, elapsed) {
     `history unreadable: ${name} exists but could not be read (${attempts} attempts over ${elapsedMs} ms; another process, such as an antivirus scan, may be holding it). Nothing was written; retry once the file is readable; execution stopped`
   );
 }
-function* readExisting(path, read2) {
+function* readExisting(path, read2, budget) {
   const started = host.unixNowMs();
   for (let attempt = 1; ; attempt++) {
     const value = yield* read2();
     if (value !== null) return value;
-    if (!(yield* logFs().fileExists(path))) return null;
+    if (!(yield* io(budget, logFs().fileExists(path)))) return null;
     const elapsed = host.unixNowMs() - started;
     if (attempt >= UNREADABLE_ATTEMPTS || elapsed >= UNREADABLE_WINDOW_MS) throw unreadable(path, attempt, elapsed);
     const next = started + attempt * UNREADABLE_WINDOW_MS / UNREADABLE_ATTEMPTS;
     for (let step = 0; step < UNREADABLE_GAP_MAX_STEPS && host.unixNowMs() < next; step++) {
-      if (!(yield* logFs().fileExists(path))) break;
+      if (!(yield* io(budget, logFs().fileExists(path)))) break;
     }
   }
 }
@@ -1885,6 +1918,88 @@ function headerLine(id, gen, seg, tx, ckpt = false) {
 }
 function recordJson(value) {
   return JSON.stringify(value.tx === void 0 ? value : { ...value, tx: void 0 });
+}
+function snapshotInbound(inbound) {
+  if (!inbound) return {};
+  const receipts = /* @__PURE__ */ new Map();
+  for (const key of Object.keys(inbound.receipts ?? {})) receipts.set(key, inbound.receipts[key]);
+  const claims = /* @__PURE__ */ new Map();
+  for (const key of Object.keys(inbound.claims ?? {})) claims.set(key, inbound.claims[key]);
+  return {
+    inboundReadyJson: JSON.stringify(inbound.ready),
+    inboundContJson: JSON.stringify(inbound.continuation),
+    inboundReceipts: receipts,
+    inboundClaims: claims
+  };
+}
+function diffInbound(prev, cur, out) {
+  const patch = { t: "inbound" };
+  let changed = false;
+  const readyJson = JSON.stringify(cur.ready);
+  if (readyJson !== prev.inboundReadyJson) {
+    patch.ready = cur.ready ?? null;
+    changed = true;
+  }
+  const contJson = JSON.stringify(cur.continuation);
+  if (contJson !== prev.inboundContJson) {
+    patch.continuation = cur.continuation ?? null;
+    changed = true;
+  }
+  const prevReceipts = prev.inboundReceipts ?? /* @__PURE__ */ new Map();
+  const nextReceipts = /* @__PURE__ */ new Map();
+  const rSet = {};
+  let hasRSet = false;
+  for (const key of Object.keys(cur.receipts ?? {})) {
+    const rec = cur.receipts[key];
+    nextReceipts.set(key, rec);
+    if (prevReceipts.get(key) !== rec) {
+      setOwn(rSet, key, rec);
+      hasRSet = true;
+    }
+  }
+  const rDel = [];
+  for (const key of prevReceipts.keys()) {
+    if (!nextReceipts.has(key)) rDel.push(key);
+  }
+  if (hasRSet) {
+    patch.rSet = rSet;
+    changed = true;
+  }
+  if (rDel.length) {
+    patch.rDel = rDel;
+    changed = true;
+  }
+  const prevClaims = prev.inboundClaims ?? /* @__PURE__ */ new Map();
+  const nextClaims = /* @__PURE__ */ new Map();
+  const cSet = {};
+  let hasCSet = false;
+  for (const key of Object.keys(cur.claims ?? {})) {
+    const entry = cur.claims[key];
+    nextClaims.set(key, entry);
+    if (prevClaims.get(key) !== entry) {
+      setOwn(cSet, key, entry);
+      hasCSet = true;
+    }
+  }
+  const cDel = [];
+  for (const key of prevClaims.keys()) {
+    if (!nextClaims.has(key)) cDel.push(key);
+  }
+  if (hasCSet) {
+    patch.cSet = cSet;
+    changed = true;
+  }
+  if (cDel.length) {
+    patch.cDel = cDel;
+    changed = true;
+  }
+  if (changed) out.push(line(patch));
+  return {
+    inboundReadyJson: readyJson,
+    inboundContJson: contJson,
+    inboundReceipts: nextReceipts,
+    inboundClaims: nextClaims
+  };
 }
 function shallowFields(value) {
   if (!value) return void 0;
@@ -1976,8 +2091,21 @@ function diff(prev, h) {
     if (taskResultJson !== prev.taskResultJson) assign("taskResult", h.taskResult);
   }
   const inboundSame = sameShallow(h.inbound, prev.inbound, prev.inboundFields);
-  if (!inboundSame) assign("inbound", h.inbound);
+  let inboundSnap;
+  const inboundDelta = [];
+  if (!inboundSame) {
+    if (!h.inbound) {
+      assign("inbound", void 0);
+      inboundSnap = {};
+    } else if (!prev.inbound || !prev.inboundReceipts || !prev.inboundClaims) {
+      assign("inbound", h.inbound);
+      inboundSnap = snapshotInbound(h.inbound);
+    } else {
+      inboundSnap = diffInbound(prev, h.inbound, inboundDelta);
+    }
+  }
   if (Object.keys(set).length || unset.length) head.push(line({ t: "state", ...set, ...unset.length ? { unset } : {} }));
+  if (inboundDelta.length) head.push(...inboundDelta);
   let compactionJson = prev.compactionJson;
   if (h.compaction !== prev.compactionRef) {
     compactionJson = JSON.stringify(h.compaction);
@@ -2055,6 +2183,10 @@ function diff(prev, h) {
         compactionJson,
         inbound: h.inbound,
         inboundFields: inboundSame ? prev.inboundFields : shallowFields(h.inbound),
+        inboundReadyJson: inboundSame ? prev.inboundReadyJson : inboundSnap?.inboundReadyJson,
+        inboundContJson: inboundSame ? prev.inboundContJson : inboundSnap?.inboundContJson,
+        inboundReceipts: inboundSame ? prev.inboundReceipts : inboundSnap?.inboundReceipts,
+        inboundClaims: inboundSame ? prev.inboundClaims : inboundSnap?.inboundClaims,
         ctx,
         ctxTurns,
         complete: true,
@@ -2116,10 +2248,13 @@ function* startLog(history, base) {
   const gen = newGeneration();
   const delta = diff(emptyState(), history);
   const first = delta.head.join("") + delta.tail.join("");
-  const segments = [{ tx: 0, lines: [first], bytes: utf8Length2(first) }];
-  const cap = segmentCap();
+  const firstBytes = utf8Length2(first);
+  const bodyBytes = delta.body.map((text) => utf8Length2(text));
+  const totalBytes = firstBytes + bodyBytes.reduce((sum, n) => sum + n, 0);
+  const segments = [{ tx: 0, lines: [first], bytes: firstBytes }];
+  const cap = Math.max(segmentCap(), Math.ceil(totalBytes / MAX_START_LOG_SEGMENTS));
   delta.body.forEach((text, tx) => {
-    const bytes = utf8Length2(text);
+    const bytes = bodyBytes[tx];
     let seg = segments[segments.length - 1];
     if (seg.bytes + bytes > cap && seg.bytes > 0 && (segments.length > 1 || seg.lines.length > 1)) {
       seg = { tx, lines: [], bytes: 0 };
@@ -2171,7 +2306,7 @@ function* resync(history) {
   const pending = unconfirmed.get(id);
   unconfirmed.delete(id);
   cursors.delete(id);
-  const loaded = yield* readLog(id, 0, false);
+  const loaded = yield* readLog(id, 0, false, { stateOnly: true });
   const cursor = loaded?.cursor;
   if (!cursor) return void 0;
   const { ctx, nextTx } = cursor.state;
@@ -2291,13 +2426,14 @@ function parseHeader(raw) {
     return null;
   }
 }
-function* readWhole(path) {
+function* readWhole(path, budget) {
   const fs = logFs();
   if (typeof fs.readFileRange === "function") {
     const parts = [];
     let offset = 0;
     for (; ; ) {
-      const range = yield* fs.readFileRange(path, offset, READ_CHUNK_BYTES);
+      if (budget && budget.left() <= 0) return offset === 0 ? null : { text: parts.join(""), complete: false };
+      const range = yield* io(budget, fs.readFileRange(path, offset, READ_CHUNK_BYTES));
       if (!range) return offset === 0 ? null : { text: parts.join(""), complete: false };
       parts.push(range.text);
       if (range.eof) break;
@@ -2306,10 +2442,12 @@ function* readWhole(path) {
     }
     return { text: parts.join(""), complete: true };
   }
-  const tail = yield* fs.readFileTail(path, TAIL_READ_LIMIT);
+  if (budget && budget.left() <= 0) return null;
+  const tail = yield* io(budget, fs.readFileTail(path, TAIL_READ_LIMIT));
   if (tail === null) return null;
   if (utf8Length2(tail) < TAIL_READ_LIMIT - 4) return { text: tail, complete: true };
-  const head = yield* fs.readFileHead(path, HEAD_READ_LIMIT);
+  if (budget && budget.left() <= 0) return { text: tail, complete: false };
+  const head = yield* io(budget, fs.readFileHead(path, HEAD_READ_LIMIT));
   logWarning(`${path} exceeds the ${TAIL_READ_LIMIT}-byte read window; its middle is unread (host readFileRange unavailable)`);
   return { text: `${head ?? ""}
 ${tail}`, complete: false };
@@ -2344,9 +2482,9 @@ function parseLines(raw, where) {
   }
   return { records, sizes, complete: torn ? raw.slice(0, raw.length - lines[last].length) : raw, torn };
 }
-function* readSegment(base, id, gen, seg, mustRead = false) {
+function* readSegment(base, id, gen, seg, mustRead = false, budget) {
   const path = segmentPath(base, seg);
-  const raw = mustRead ? yield* readExisting(path, () => readWhole(path)) : yield* readWhole(path);
+  const raw = mustRead ? yield* readExisting(path, () => readWhole(path, budget), budget) : yield* readWhole(path, budget);
   if (!raw) return null;
   const header = parseHeader(raw.text);
   if (!header || header.v !== HISTORY_VERSION || header.id !== id || header.gen !== gen || header.seg !== seg || !isOrdinal(header.tx)) {
@@ -2363,9 +2501,9 @@ function* readSegment(base, id, gen, seg, mustRead = false) {
     torn: parsed.torn || !raw.complete
   };
 }
-function* readCheckpoint(base, id, gen, seg) {
+function* readCheckpoint(base, id, gen, seg, budget) {
   const path = checkpointPath(base, seg);
-  const raw = yield* readWhole(path);
+  const raw = yield* readWhole(path, budget);
   if (!raw) return null;
   try {
     const ckpt = JSON.parse(raw.text);
@@ -2391,8 +2529,11 @@ function newReplay(id) {
     records: []
   };
 }
+function setOwn(obj, key, value) {
+  Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
+}
 function setLedger(h, key, rec) {
-  Object.defineProperty(h.ledger, key, { value: rec, enumerable: true, writable: true, configurable: true });
+  setOwn(h.ledger, key, rec);
 }
 function validContextSpec(value) {
   return isObject(value) && isOrdinal(value.from) && Array.isArray(value.pin) && value.pin.every(isOrdinal);
@@ -2472,6 +2613,50 @@ function replaySegment(r, seg, opts) {
           if (Object.prototype.hasOwnProperty.call(rec, key)) r.h[key] = rec[key];
         }
         for (const key of rec.unset ?? []) delete r.h[key];
+        return;
+      }
+      case "inbound": {
+        const cur = r.h.inbound ? {
+          ...r.h.inbound,
+          receipts: Object.assign(/* @__PURE__ */ Object.create(null), r.h.inbound.receipts),
+          claims: Object.assign(
+            /* @__PURE__ */ Object.create(null),
+            r.h.inbound.claims
+          )
+        } : { receipts: /* @__PURE__ */ Object.create(null), claims: /* @__PURE__ */ Object.create(null) };
+        if (Object.prototype.hasOwnProperty.call(rec, "ready")) {
+          if (rec.ready === null) delete cur.ready;
+          else if (isObject(rec.ready)) cur.ready = rec.ready;
+          else return skip(rec);
+        }
+        if (Object.prototype.hasOwnProperty.call(rec, "continuation")) {
+          if (rec.continuation === null) delete cur.continuation;
+          else if (isObject(rec.continuation)) cur.continuation = rec.continuation;
+          else return skip(rec);
+        }
+        if (rec.rSet !== void 0) {
+          if (!isObject(rec.rSet)) return skip(rec);
+          for (const key of Object.keys(rec.rSet)) {
+            const val = rec.rSet[key];
+            if (isObject(val)) setOwn(cur.receipts, key, val);
+          }
+        }
+        if (rec.rDel !== void 0) {
+          if (!Array.isArray(rec.rDel)) return skip(rec);
+          for (const key of rec.rDel) if (typeof key === "string") delete cur.receipts[key];
+        }
+        if (rec.cSet !== void 0) {
+          if (!isObject(rec.cSet)) return skip(rec);
+          for (const key of Object.keys(rec.cSet)) {
+            const val = rec.cSet[key];
+            if (isObject(val)) setOwn(cur.claims, key, val);
+          }
+        }
+        if (rec.cDel !== void 0) {
+          if (!Array.isArray(rec.cDel)) return skip(rec);
+          for (const key of rec.cDel) if (typeof key === "string") delete cur.claims[key];
+        }
+        r.h.inbound = cur;
         return;
       }
       case "compaction":
@@ -2556,16 +2741,56 @@ function mergeBySeq(turns, events) {
   while (e < pending.length) out.push({ event: pending[e++] });
   return out;
 }
-function* probeHeader(base, id, gen, seg, headers, blocked) {
+function* listSessionFiles(base, budget) {
+  const slash = Math.max(base.lastIndexOf("/"), base.lastIndexOf("\\"));
+  const dir = slash > 0 ? base.slice(0, slash) : "";
+  const prefix = `${base.slice(slash + 1)}.`;
+  const segs = [];
+  const ckpts = /* @__PURE__ */ new Set();
+  const legacy = [];
+  if (!dir || typeof logFs().readDir !== "function") return { segs, ckpts, legacy };
+  let entries;
+  try {
+    entries = yield* io(budget, logFs().readDir(dir));
+  } catch {
+    return { segs, ckpts, legacy };
+  }
+  if (!Array.isArray(entries)) return { segs, ckpts, legacy };
+  for (const entry of entries) {
+    const name = entry && typeof entry === "object" && typeof entry.name === "string" ? entry.name : "";
+    if (!name.startsWith(prefix)) continue;
+    const rest = name.slice(prefix.length);
+    if (rest === "jsonl") {
+      legacy.push(0);
+      continue;
+    }
+    const tSeg = /^t([0-9]+)\.jsonl$/.exec(rest);
+    if (tSeg) {
+      segs.push(Number(tSeg[1]));
+      continue;
+    }
+    const ckpt = /^t([0-9]+)\.ckpt\.json$/.exec(rest);
+    if (ckpt) {
+      ckpts.add(Number(ckpt[1]));
+      continue;
+    }
+    const leg = /^([1-9][0-9]*)\.jsonl$/.exec(rest);
+    if (leg) legacy.push(Number(leg[1]));
+  }
+  segs.sort((a, b) => a - b);
+  legacy.sort((a, b) => a - b);
+  return { segs, ckpts, legacy };
+}
+function* probeHeader(base, id, gen, seg, headers, blocked, budget) {
   const known = headers.get(seg);
   if (known) return known;
   const path = segmentPath(base, seg);
-  const head = () => logFs().readFileHead(path, HEADER_PROBE_BYTES);
+  const head = () => io(budget, logFs().readFileHead(path, HEADER_PROBE_BYTES));
   let raw = null;
   if (!blocked) raw = yield* head();
   else {
     try {
-      raw = yield* readExisting(path, head);
+      raw = yield* readExisting(path, head, budget);
     } catch (error) {
       blocked.set(seg, error);
     }
@@ -2578,9 +2803,9 @@ function* probeHeader(base, id, gen, seg, headers, blocked) {
   headers.set(seg, found);
   return found;
 }
-function* locateLog(id, base) {
+function* locateLog(id, base, budget) {
   const first = segmentPath(base, 0);
-  const raw = yield* readExisting(first, () => logFs().readFileHead(first, HEADER_PROBE_BYTES));
+  const raw = yield* readExisting(first, () => io(budget, logFs().readFileHead(first, HEADER_PROBE_BYTES)), budget);
   if (raw === null) return null;
   const header = parseHeader(raw);
   if (!header) throw new Error("invalid persisted history");
@@ -2593,45 +2818,105 @@ function* locateLog(id, base) {
   const gen = header.gen;
   const headers = /* @__PURE__ */ new Map([[0, header]]);
   const blocked = /* @__PURE__ */ new Map();
+  const listing = yield* listSessionFiles(base, budget);
+  const segs = listing.segs;
+  const hasListing = segs.length > 0 && segs[0] === 0;
+  if (hasListing) {
+    if (segs.length === 1) return { gen, last: 0, headers, diskSegs: segs, diskCkpts: listing.ckpts };
+    const top = segs[segs.length - 1];
+    if (yield* probeHeader(base, id, gen, top, headers, blocked, budget)) {
+      return { gen, last: top, headers, diskSegs: segs, diskCkpts: listing.ckpts };
+    }
+    let loIdx = 0;
+    let hiIdx = segs.length - 1;
+    if (hiIdx >= 2 && (yield* probeHeader(base, id, gen, segs[hiIdx - 1], headers, blocked, budget))) {
+      loIdx = hiIdx - 1;
+    } else {
+      while (hiIdx - loIdx > 1 && (!budget || budget.left() > 4)) {
+        const midIdx = loIdx + hiIdx >> 1;
+        if (yield* probeHeader(base, id, gen, segs[midIdx], headers, blocked, budget)) loIdx = midIdx;
+        else hiIdx = midIdx;
+      }
+    }
+    let restarts2 = 0;
+    for (; ; ) {
+      const lastSeg = segs[loIdx];
+      let nextIdx = -1;
+      for (let i = loIdx + 1; i < segs.length && segs[i] <= lastSeg + LOCATE_GAP_PROBES && (!budget || budget.left() > 4); i++) {
+        if (yield* probeHeader(base, id, gen, segs[i], headers, blocked, budget)) {
+          nextIdx = i;
+          break;
+        }
+      }
+      if (nextIdx < 0 || restarts2 >= MAX_LOCATE_GAP_RESTARTS) {
+        for (let seg = lastSeg + 1; seg <= lastSeg + LOCATE_GAP_PROBES; seg++) {
+          if (blocked.has(seg)) throw blocked.get(seg);
+        }
+        return { gen, last: lastSeg, headers, diskSegs: segs, diskCkpts: listing.ckpts };
+      }
+      logWarning(`segment ${lastSeg + 1} of session ${id} is missing or unreadable; continuing from segment ${segs[nextIdx]}`);
+      loIdx = nextIdx;
+      restarts2++;
+      let hi = segs.length - 1;
+      while (hi - loIdx > 1 && (!budget || budget.left() > 4)) {
+        const mid = loIdx + hi >> 1;
+        if (yield* probeHeader(base, id, gen, segs[mid], headers, blocked, budget)) loIdx = mid;
+        else hi = mid;
+      }
+    }
+  }
   let lo = 0;
+  let restarts = 0;
   for (; ; ) {
     let step = 1;
-    while (yield* probeHeader(base, id, gen, lo + step, headers, blocked)) {
+    while ((!budget || budget.left() > 6) && (yield* probeHeader(base, id, gen, lo + step, headers, blocked, budget))) {
       lo += step;
       step *= 2;
     }
     let hi = lo + step;
-    while (hi - lo > 1) {
+    while (hi - lo > 1 && (!budget || budget.left() > 6)) {
       const mid = lo + hi >> 1;
-      if (yield* probeHeader(base, id, gen, mid, headers, blocked)) lo = mid;
+      if (yield* probeHeader(base, id, gen, mid, headers, blocked, budget)) lo = mid;
       else hi = mid;
     }
     let next = -1;
-    for (let seg = lo + 2; seg <= lo + LOCATE_GAP_PROBES; seg++) {
-      if (yield* probeHeader(base, id, gen, seg, headers, blocked)) {
+    for (let seg = lo + 2; seg <= lo + LOCATE_GAP_PROBES && (!budget || budget.left() > 4); seg++) {
+      if (yield* probeHeader(base, id, gen, seg, headers, blocked, budget)) {
         next = seg;
         break;
       }
     }
-    if (next < 0) {
+    if (next < 0 || restarts >= MAX_LOCATE_GAP_RESTARTS) {
       for (let seg = lo + 1; seg <= lo + LOCATE_GAP_PROBES; seg++) if (blocked.has(seg)) throw blocked.get(seg);
       return { gen, last: lo, headers };
     }
     logWarning(`segment ${lo + 1} of session ${id} is missing or unreadable; continuing from segment ${next}`);
     lo = next;
+    restarts++;
   }
 }
-function* segmentOfTx(base, id, loc, tx, hi) {
+function* segmentOfTx(base, id, loc, tx, hi, budget) {
   let lo = 0;
+  let upper = hi;
   let found = null;
-  while (lo <= hi) {
-    const mid = lo + hi >> 1;
-    const header = yield* probeHeader(base, id, loc.gen, mid, loc.headers);
+  for (const [seg, header] of loc.headers) {
+    if (seg < 0 || seg > hi) continue;
+    if (header.tx <= tx) {
+      if (found === null || seg > found) found = seg;
+      if (seg + 1 > lo) lo = seg + 1;
+    } else if (seg - 1 < upper) {
+      upper = seg - 1;
+    }
+  }
+  while (lo <= upper) {
+    if (budget && budget.left() <= 0) return found;
+    const mid = lo + upper >> 1;
+    const header = yield* probeHeader(base, id, loc.gen, mid, loc.headers, void 0, budget);
     if (!header) return found;
     if (header.tx <= tx) {
       found = mid;
       lo = mid + 1;
-    } else hi = mid - 1;
+    } else upper = mid - 1;
   }
   return found;
 }
@@ -2648,6 +2933,7 @@ function* loadSession(id, maxRows = HISTORY_FIRST_PAGE_ROWS) {
   return {
     history: read2.history,
     records: read2.records,
+    nextTx: read2.nextTx,
     adopt: () => {
       unconfirmed.delete(id);
       if (!read2.cursor) {
@@ -2659,25 +2945,36 @@ function* loadSession(id, maxRows = HISTORY_FIRST_PAGE_ROWS) {
     }
   };
 }
-function* readLog(id, maxRows, wait) {
+function* readLog(id, maxRows, wait, opts) {
   const base = yield* basePath(id, false);
   if (wait) yield* awaitSaves(id, base);
   const writes = writeCounts.get(id) ?? 0;
-  const loc = yield* locateLog(id, base);
-  if (!loc) return yield* loadLegacy(id, base, maxRows, writes);
+  const budget = new IoBudget(HISTORY_LOAD_IO_BUDGET);
+  const loc = yield* locateLog(id, base, budget);
+  if (!loc) return yield* loadLegacy(id, base, maxRows, writes, budget);
   const segments = /* @__PURE__ */ new Map();
   const read2 = function* (seg) {
-    if (!segments.has(seg)) segments.set(seg, yield* readSegment(base, id, loc.gen, seg, true));
+    if (!segments.has(seg)) {
+      const parsed = yield* readSegment(base, id, loc.gen, seg, true, budget);
+      if (parsed) loc.headers.set(seg, parsed.header);
+      segments.set(seg, parsed);
+    }
     return segments.get(seg) ?? null;
   };
   let start = loc.last;
   let ckpt = null;
+  let ckptScanned = 0;
   for (; ; ) {
     const seg = yield* read2(start);
+    ckptScanned++;
     if (start === 0) break;
-    if (seg?.header.ckpt) {
-      ckpt = yield* readCheckpoint(base, id, loc.gen, start);
+    const mayHaveCkpt = !loc.diskCkpts || loc.diskCkpts.size === 0 || loc.diskCkpts.has(start);
+    if (seg?.header.ckpt && mayHaveCkpt) {
+      ckpt = yield* readCheckpoint(base, id, loc.gen, start, budget);
       if (ckpt) break;
+    }
+    if (ckptScanned >= MAX_CKPT_SCAN_SEGMENTS || budget.left() <= 2) {
+      throw new Error(`history checkpoint unavailable within ${ckptScanned} segments of tail (segment ${loc.last})`);
     }
     start--;
   }
@@ -2690,28 +2987,50 @@ function* readLog(id, maxRows, wait) {
   const inWindow = (tx) => tx >= r.ctx.from;
   let windowBytes = 0;
   for (const [tx, bytes2] of r.turnBytes) if (inWindow(tx)) windowBytes += bytes2;
-  const rowCount = () => r.records.reduce((n, record) => n + transcriptRowCount(record), 0);
+  let rowsLoaded = r.records.reduce((n, record) => n + transcriptRowCount(record), 0);
+  const unloadedPins = r.ctx.pin.filter((pin) => pin < r.ctx.from && !r.turns.has(pin));
+  const pinReserve = !opts?.stateOnly && unloadedPins.length > 0 ? PIN_IO_RESERVE : 0;
   let low = start;
-  let budgetCut = false;
-  while (low > 0) {
-    const lowTx = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
-    const needWindow = lowTx > r.ctx.from;
-    if (needWindow && windowBytes >= HISTORY_CONTEXT_LOAD_BYTES) budgetCut = true;
-    if (!(needWindow && !budgetCut) && rowCount() >= maxRows) break;
-    low--;
-    const parsed = yield* read2(low);
-    if (!parsed) continue;
-    const before = new Set(r.turnBytes.keys());
-    replaySegment(r, parsed, { state: false, rows: true });
-    for (const [tx, bytes2] of r.turnBytes) if (!before.has(tx) && inWindow(tx)) windowBytes += bytes2;
+  let byteBudgetCut = false;
+  let ioBudgetCut = false;
+  if (!opts?.stateOnly) {
+    while (low > 0) {
+      const lowTx = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
+      const needWindow = lowTx > r.ctx.from;
+      if (needWindow && windowBytes >= HISTORY_CONTEXT_LOAD_BYTES) byteBudgetCut = true;
+      const wantMoreWindow = needWindow && !byteBudgetCut;
+      const wantMoreRows = rowsLoaded < maxRows;
+      if (!wantMoreWindow && !wantMoreRows) break;
+      if (budget.left() <= pinReserve + 1) {
+        if (wantMoreWindow) ioBudgetCut = true;
+        break;
+      }
+      low--;
+      const parsed = yield* read2(low);
+      if (!parsed) continue;
+      const beforeRecords = r.records.length;
+      const prevTurnCount = r.turnBytes.size;
+      const seenTurns = prevTurnCount > 0 ? new Set(r.turnBytes.keys()) : null;
+      replaySegment(r, parsed, { state: false, rows: true });
+      if (r.turnBytes.size > prevTurnCount) {
+        for (const [tx, bytes2] of r.turnBytes) {
+          if ((!seenTurns || !seenTurns.has(tx)) && inWindow(tx)) windowBytes += bytes2;
+        }
+      }
+      for (let i = beforeRecords; i < r.records.length; i++) {
+        rowsLoaded += transcriptRowCount(r.records[i]);
+      }
+    }
+    for (const pin of r.ctx.pin) {
+      if (r.turns.has(pin) || pin >= r.ctx.from) continue;
+      if (budget.left() < 2) break;
+      const seg = yield* segmentOfTx(base, id, loc, pin, Math.max(0, low - 1), budget);
+      if (seg === null || budget.left() < 1) continue;
+      const parsed = yield* read2(seg);
+      if (parsed) replaySegment(r, parsed, { state: false, rows: false, want: (tx) => tx === pin });
+    }
   }
-  for (const pin of r.ctx.pin) {
-    if (r.turns.has(pin) || pin >= r.ctx.from) continue;
-    const seg = yield* segmentOfTx(base, id, loc, pin, Math.max(0, low - 1));
-    if (seg === null) continue;
-    const parsed = yield* read2(seg);
-    if (parsed) replaySegment(r, parsed, { state: false, rows: false, want: (tx) => tx === pin });
-  }
+  const budgetCut = byteBudgetCut || ioBudgetCut;
   const window = [...r.turns.keys()].filter(inWindow).sort((a, b) => a - b);
   let bytes = 0;
   let cut = 0;
@@ -2719,12 +3038,13 @@ function* readLog(id, maxRows, wait) {
     bytes += r.turnBytes.get(window[i]) ?? 0;
     if (bytes > HISTORY_CONTEXT_LOAD_BYTES) {
       cut = i + 1;
-      budgetCut = true;
+      byteBudgetCut = true;
       break;
     }
   }
+  const effectiveBudgetCut = budgetCut || byteBudgetCut;
   let kept = window.slice(cut);
-  if (budgetCut) {
+  if (effectiveBudgetCut) {
     while (kept.length && r.turns.get(kept[0]).role === "tool") kept = kept.slice(1);
   }
   const pins = r.ctx.pin.filter((tx) => tx < r.ctx.from && r.turns.has(tx));
@@ -2738,6 +3058,7 @@ function* readLog(id, maxRows, wait) {
   for (const turn of r.turns.values()) if (turn.rowSeq !== void 0 && turn.rowSeq >= nextRow) nextRow = turn.rowSeq + 1;
   for (const event of r.events) if (event.seq >= nextRow) nextRow = event.seq + 1;
   if (nextRow > (h.nextRow ?? 0)) h.nextRow = nextRow;
+  const inboundSnap = snapshotInbound(h.inbound);
   const state = {
     profileRef: h.profile,
     profileJson: JSON.stringify(h.profile),
@@ -2750,10 +3071,11 @@ function* readLog(id, maxRows, wait) {
     compactionJson: JSON.stringify(h.compaction),
     inbound: h.inbound,
     inboundFields: shallowFields(h.inbound),
+    ...inboundSnap,
     ctx: r.ctx,
     ctxTurns: new Map(turns.map((turn) => [turn.tx, turn])),
-    complete: !budgetCut && pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length,
-    loadedFrom: budgetCut ? kept[0] ?? r.nextTx : r.ctx.from,
+    complete: !effectiveBudgetCut && pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length,
+    loadedFrom: effectiveBudgetCut ? kept[0] ?? r.nextTx : r.ctx.from,
     usage: (h.usage ?? []).slice(),
     events: (h.events ?? []).slice(),
     ledger: new Map(Object.keys(h.ledger).map((key) => [key, h.ledger[key]])),
@@ -2777,13 +3099,14 @@ function* readLog(id, maxRows, wait) {
   const answered = h.turns.length;
   recover(h);
   for (const turn of h.turns.slice(answered)) r.records.push({ turn });
-  if (budgetCut) {
+  if (effectiveBudgetCut) {
     const seq = h.nextRow ?? 0;
     h.nextRow = seq + 1;
+    const reason = byteBudgetCut ? `exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget` : "exceeds the reopen load budget";
     const event = {
       id: `row_${id}_${seq}`,
       type: "system",
-      content: `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.`,
+      content: `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context ${reason} and stays in the transcript.`,
       systemSubtype: "warning",
       seq
     };
@@ -2791,11 +3114,11 @@ function* readLog(id, maxRows, wait) {
     r.records.push({ event });
   }
   r.records.sort((a, b) => recordTx(a) - recordTx(b));
-  return { history: h, records: newestRecords(r.records, maxRows), replayed, cursor, writes };
+  return { history: h, records: newestRecords(r.records, maxRows), replayed, nextTx: r.nextTx, cursor, writes };
 }
-function* loadLegacy(id, base, maxRows, writes) {
+function* loadLegacy(id, base, maxRows, writes, budget) {
   const legacyPath = legacySegmentPath(base, 0);
-  const first = yield* readExisting(legacyPath, () => readWhole(legacyPath));
+  const first = yield* readExisting(legacyPath, () => readWhole(legacyPath, budget), budget);
   if (first === null) return null;
   const raws = [first.text];
   const header = parseHeader(first.text);
@@ -2804,8 +3127,15 @@ function* loadLegacy(id, base, maxRows, writes) {
     throw new Error(`unsupported persisted history version: ${String(header.v)} (expected ${HISTORY_VERSION})`);
   }
   if (header.id !== id || header.seg !== 0 || typeof header.gen !== "string") throw new Error("invalid persisted history");
+  const listedSegs = (yield* listSessionFiles(base, budget)).legacy;
+  const maxListed = listedSegs.length ? listedSegs[listedSegs.length - 1] : void 0;
   for (let seg = 1; ; seg++) {
-    const raw = yield* readWhole(legacySegmentPath(base, seg));
+    if (maxListed !== void 0 && seg > maxListed) break;
+    if (budget && budget.left() < 2) {
+      logWarning(`legacy log for session ${id} exceeded the reopen load budget at segment ${seg}; loaded segments 0..${seg - 1}`);
+      break;
+    }
+    const raw = yield* readWhole(legacySegmentPath(base, seg), budget);
     const next = raw === null ? null : parseHeader(raw.text);
     if (!next || next.v !== LEGACY_HISTORY_VERSION || next.id !== id || next.gen !== header.gen || next.seg !== seg) break;
     raws.push(raw.text);
@@ -2813,7 +3143,8 @@ function* loadLegacy(id, base, maxRows, writes) {
   const h = validated(id, legacyReplay(id, raws));
   if (h.occupancy) h.occupancy = { ...h.occupancy, measured: false };
   recover(h);
-  return { history: h, records: newestRecords(mergeBySeq(h.turns, h.events ?? []), maxRows), replayed: [], writes };
+  const merged = mergeBySeq(h.turns, h.events ?? []);
+  return { history: h, records: newestRecords(merged, maxRows), replayed: [], nextTx: merged.length, writes };
 }
 function keepRanges(list, ranges) {
   if (!Array.isArray(ranges)) return null;
@@ -2972,26 +3303,39 @@ function* readTranscriptPage(id, beforeTx, maxRows, gen) {
     throw new Error("invalid cursor");
   }
   if (!isOrdinal(beforeTx) || beforeTx === 0) return { records: [], cursor: null, gen: cursor.gen };
+  const budget = new IoBudget(HISTORY_PAGE_IO_BUDGET);
   const loc = { gen: cursor.gen, last: cursor.seg, headers: cursor.headers };
-  let seg = yield* segmentOfTx(cursor.base, id, loc, beforeTx - 1, cursor.seg);
+  let seg = yield* segmentOfTx(cursor.base, id, loc, beforeTx - 1, cursor.seg, budget);
   const collected = [];
   let rows = 0;
   let full = false;
   let retry = null;
+  let emptyStreak = 0;
+  let earliestSeenTx = beforeTx;
   while (seg !== null && seg >= 0 && !full) {
     let records;
-    if (cursor.page?.seg === seg) records = cursor.page.records;
-    else {
-      const parsed = yield* readSegment(cursor.base, id, cursor.gen, seg);
-      if (!parsed) {
-        retry = collected.length ? recordTx(collected[collected.length - 1]) : beforeTx;
+    let segStartTx;
+    if (cursor.page?.seg === seg) {
+      records = cursor.page.records;
+      segStartTx = cursor.headers.get(seg)?.tx;
+    } else {
+      if (budget.left() < 2) {
+        retry = collected.length ? recordTx(collected[collected.length - 1]) : earliestSeenTx;
         break;
       }
+      const parsed = yield* readSegment(cursor.base, id, cursor.gen, seg, false, budget);
+      if (!parsed) {
+        retry = collected.length ? recordTx(collected[collected.length - 1]) : earliestSeenTx;
+        break;
+      }
+      cursor.headers.set(seg, parsed.header);
+      segStartTx = parsed.header.tx;
       const r = newReplay(id);
       replaySegment(r, parsed, { state: false, rows: true });
       records = r.records.sort((a, b) => recordTx(a) - recordTx(b));
       if (seg !== cursor.seg) cursor.page = { seg, records };
     }
+    let addedHere = 0;
     for (let i = records.length - 1; i >= 0; i--) {
       const record = records[i];
       if (recordTx(record) >= beforeTx) continue;
@@ -3002,11 +3346,25 @@ function* readTranscriptPage(id, beforeTx, maxRows, gen) {
       }
       collected.push(record);
       rows += n;
+      addedHere++;
+    }
+    if (segStartTx !== void 0 && segStartTx < earliestSeenTx) earliestSeenTx = segStartTx;
+    if (full || seg === 0) break;
+    if (addedHere === 0 && segStartTx !== void 0 && segStartTx > 0) {
+      emptyStreak++;
+      if (emptyStreak >= 2 && budget.left() >= 2) {
+        const jumpTo = yield* segmentOfTx(cursor.base, id, loc, segStartTx - 1, seg - 1, budget);
+        seg = jumpTo !== null && jumpTo < seg ? jumpTo : seg - 1;
+        emptyStreak = 0;
+        continue;
+      }
+    } else {
+      emptyStreak = 0;
     }
     seg--;
   }
   collected.reverse();
-  if (retry !== null) return { records: collected, cursor: retry, gen: cursor.gen };
+  if (retry !== null) return { records: collected, cursor: retry > 0 ? retry : null, gen: cursor.gen };
   const oldest = collected.length ? recordTx(collected[0]) : 0;
   return { records: collected, cursor: oldest > 0 ? oldest : null, gen: cursor.gen };
 }
@@ -3277,7 +3635,7 @@ var SEARCH_WALK_BUDGET = 64;
 var SEARCH_TIMEOUT_MS = 3e4;
 var MAX_MATCHES = 200;
 var SKIP_DIRS = ["node_modules", ".git", "target", "dist", ".next", ".turbo", ".venv", "__pycache__"];
-var IoBudget = class {
+var IoBudget2 = class {
   constructor(limit) {
     this.limit = limit;
     this.used = 0;
@@ -3596,7 +3954,7 @@ function* execute(profile, name, raw, deadline) {
     const rawPattern = a.pattern || "**/*";
     const pattern = globPattern(rawPattern);
     if (name === "search" && (!a.text || a.text.length > 4096)) throw new Error("invalid search text");
-    const budget = new IoBudget(IO_BUDGET);
+    const budget = new IoBudget2(IO_BUDGET);
     const root = yield* budget.run(host.io.fs.canonicalPath(profile.root));
     if (!root) throw new Error("root unavailable or denied by host");
     const normRoot = root.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").replace(/\/+$/, "");
@@ -3704,6 +4062,7 @@ function* execute(profile, name, raw, deadline) {
 // rotterdom/src/images.ts
 var MAX_IMAGE_ATTACHMENTS_PER_TURN = 16;
 var MAX_INBOUND_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+var MAX_HYDRATE_IMAGES_PER_CALL = 32;
 var IMAGE_ATTACHMENT_ESTIMATED_TOKENS = 1024;
 var MIME_BY_EXT = {
   png: "image/png",
@@ -3899,11 +4258,15 @@ function resolveImageUrlForWire(ref, vision, imageCache) {
 }
 function* hydrateCachedImages(turns, vision, imageCache) {
   if (!vision) return;
-  for (const turn of turns) {
+  let reads = 0;
+  for (let i = turns.length - 1; i >= 0 && reads < MAX_HYDRATE_IMAGES_PER_CALL; i--) {
+    const turn = turns[i];
     if (turn.role !== "user" || !turn.attachments?.length) continue;
     for (const ref of turn.attachments) {
+      if (reads >= MAX_HYDRATE_IMAGES_PER_CALL) break;
       if (resolveImageUrlForWire(ref, true, imageCache)) continue;
       if (!ref.path) continue;
+      reads++;
       try {
         const text = yield* host.io.fs.readFile(ref.path);
         if (!text) continue;
@@ -7814,7 +8177,7 @@ function recordTimes(records) {
   }
   return times;
 }
-function restoredRows(s, records) {
+function restoredRows(s, records, nextTx) {
   const seen = /* @__PURE__ */ new Set();
   const times = recordTimes(records);
   const maxSeq = emitRecordRows(records, (s.history.nextRow ?? 0) - 1, (type, content, extra, record, index) => {
@@ -7832,6 +8195,7 @@ function restoredRows(s, records) {
   });
   const oldest = records.length ? (records[0].turn ?? records[0].event).tx : void 0;
   if (oldest !== void 0) s.pageFloor = oldest;
+  else if (nextTx !== void 0 && nextTx > 0) s.pageFloor = nextTx;
   s.history.nextRow = Math.max(s.history.nextRow ?? 0, maxSeq + 1);
 }
 var PAGE_CURSOR = /^([0-9]{1,15})\.([A-Za-z0-9-]{1,64})$/;
@@ -7969,7 +8333,7 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
       emitCommittedEvents(s, events);
     }
   };
-  restoredRows(s, loaded?.records ?? []);
+  restoredRows(s, loaded?.records ?? [], loaded?.nextTx);
   if (ownTab && history.inbound?.ready) {
     const ready = { ...history.inbound.ready, bindingNonce: ownTab.bindingNonce };
     history.inbound.ready = ready;
@@ -9640,6 +10004,8 @@ var plugin_default = defineProviderIo({
       HISTORY_REWRITE_SEGMENT_BYTES,
       HISTORY_CONTEXT_LOAD_BYTES,
       HISTORY_FIRST_PAGE_ROWS,
+      HISTORY_LOAD_IO_BUDGET,
+      HISTORY_PAGE_IO_BUDGET,
       partialJsonObject,
       LEDGER_RECENT_LIMIT,
       CALL_FINGERPRINT_LIMIT,

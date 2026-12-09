@@ -1,7 +1,7 @@
 import { stateDir } from "../../shared/src/host-paths";
 import type { AgentTaskResult, ChatTimelineMarker, HostIoFs, HostIoSteps, UsageTokens } from "@codeterm/plugin-sdk";
 import type { ChatTurn, ContextMode, Profile } from "./types";
-import type { InboundState } from "./inbound";
+import type { BoundaryReceipt, InboundState } from "./inbound";
 import { canonicalToolArgs, isEffectful } from "./toolspec";
 import { wellFormed } from "./textCut";
 import {
@@ -515,11 +515,54 @@ function segmentCap(): number {
 export const HISTORY_CONTEXT_LOAD_BYTES = 4 * 1024 * 1024;
 /** Rows restored into a reopened session: the UI's first page, read from the tail. */
 export const HISTORY_FIRST_PAGE_ROWS = 300;
+/**
+ * Maximum host I/O continuations a single history load (`loadSession` / `peek` / `resync`) or page read
+ * (`readTranscriptPage`) may spend. The host caps one plugin call at 256 continuations; staying well below
+ * half leaves room for profile revisions, context-window discovery, and the post-open save.
+ */
+export const HISTORY_LOAD_IO_BUDGET = 96;
+export const HISTORY_PAGE_IO_BUDGET = 96;
+/** Steps kept aside inside `readLog` for locating/reading pinned turns older than the loaded tail. */
+const PIN_IO_RESERVE = 20;
+/** Maximum checkpoint-scan segments walked backward if the tail checkpoint is missing or invalid. */
+const MAX_CKPT_SCAN_SEGMENTS = 16;
+/** Maximum segments created in one `startLog` migration write so it stays well below 256 continuations. */
+const MAX_START_LOG_SEGMENTS = 32;
+/** Maximum gap-recovery restarts in `locateLog` so missing segments never loop unboundedly. */
+const MAX_LOCATE_GAP_RESTARTS = 2;
 const READ_CHUNK_BYTES = 1024 * 1024;
 const TAIL_READ_LIMIT = 4 * 1024 * 1024;
 const HEAD_READ_LIMIT = 1024 * 1024;
 const HEADER_PROBE_BYTES = 4096;
 const PERSISTED_USAGE_LIMIT = 1024;
+
+/** Counts the host I/O continuations spent by a single history operation. */
+class IoBudget {
+  used = 0;
+  constructor(readonly limit: number) {}
+  left(): number {
+    return this.limit - this.used;
+  }
+  *run<T>(steps: HostIoSteps<T>): HostIoSteps<T> {
+    let next = steps.next();
+    while (!next.done) {
+      this.used++;
+      let reply: unknown;
+      try {
+        reply = yield next.value;
+      } catch (error) {
+        next = steps.throw(error);
+        continue;
+      }
+      next = steps.next(reply);
+    }
+    return next.value;
+  }
+}
+
+function* io<T>(budget: IoBudget | undefined, steps: HostIoSteps<T>): HostIoSteps<T> {
+  return budget ? yield* budget.run(steps) : yield* steps;
+}
 
 interface FingerprintSnapshot {
   id: string;
@@ -545,6 +588,10 @@ interface PersistedState {
   compactionJson?: string;
   inbound?: InboundState;
   inboundFields?: Map<string, unknown>;
+  inboundReadyJson?: string;
+  inboundContJson?: string;
+  inboundReceipts?: Map<string, BoundaryReceipt>;
+  inboundClaims?: Map<string, { hash: string; boundaryId: string }>;
   ctx: ContextWindowSpec;
   /** The persisted context turns held in memory, by transcript ordinal. */
   ctxTurns: Map<number, ChatTurn>;
@@ -640,8 +687,8 @@ function* awaitSaves(id: string, base: string): HostIoSteps<void> {
 const UNREADABLE_ATTEMPTS = 3;
 /** Host time those reads are spread over before the load or save fails closed. */
 const UNREADABLE_WINDOW_MS = 2_000;
-/** Host steps between two reads at most: ends the pause on a host whose clock does not advance. */
-const UNREADABLE_GAP_MAX_STEPS = 1 << 16;
+/** Host steps between two reads at most: bounded well below the host's 256-continuation ceiling. */
+const UNREADABLE_GAP_MAX_STEPS = 24;
 
 /** A file that still exists but could not be read: the load or save stops rather than taking it for absent. */
 function unreadable(path: string, attempts: number, elapsed: number): Error {
@@ -659,17 +706,17 @@ function unreadable(path: string, attempts: number, elapsed: number): Error {
  * does not exist; an existing file is read again, spread over a short window of host time (a plugin cannot sleep:
  * cheap host steps pass the time), and throws `history unreadable` if it still cannot be read.
  */
-function* readExisting<T>(path: string, read: () => HostIoSteps<T | null>): HostIoSteps<T | null> {
+function* readExisting<T>(path: string, read: () => HostIoSteps<T | null>, budget?: IoBudget): HostIoSteps<T | null> {
   const started = host.unixNowMs();
   for (let attempt = 1; ; attempt++) {
     const value = yield* read();
     if (value !== null) return value;
-    if (!(yield* logFs().fileExists(path))) return null;
+    if (!(yield* io(budget, logFs().fileExists(path)))) return null;
     const elapsed = host.unixNowMs() - started;
     if (attempt >= UNREADABLE_ATTEMPTS || elapsed >= UNREADABLE_WINDOW_MS) throw unreadable(path, attempt, elapsed);
     const next = started + (attempt * UNREADABLE_WINDOW_MS) / UNREADABLE_ATTEMPTS;
     for (let step = 0; step < UNREADABLE_GAP_MAX_STEPS && host.unixNowMs() < next; step++) {
-      if (!(yield* logFs().fileExists(path))) break;
+      if (!(yield* io(budget, logFs().fileExists(path)))) break;
     }
   }
 }
@@ -747,6 +794,100 @@ function headerLine(id: string, gen: string, seg: number, tx: number, ckpt = fal
 /** A turn or event as stored: the record carries its ordinal, the object never a stale one. */
 function recordJson(value: { tx?: number }): string {
   return JSON.stringify(value.tx === undefined ? value : { ...value, tx: undefined });
+}
+
+function snapshotInbound(inbound: InboundState | undefined): {
+  inboundReadyJson?: string;
+  inboundContJson?: string;
+  inboundReceipts?: Map<string, BoundaryReceipt>;
+  inboundClaims?: Map<string, { hash: string; boundaryId: string }>;
+} {
+  if (!inbound) return {};
+  const receipts = new Map<string, BoundaryReceipt>();
+  for (const key of Object.keys(inbound.receipts ?? {})) receipts.set(key, inbound.receipts[key]);
+  const claims = new Map<string, { hash: string; boundaryId: string }>();
+  for (const key of Object.keys(inbound.claims ?? {})) claims.set(key, inbound.claims[key]);
+  return {
+    inboundReadyJson: JSON.stringify(inbound.ready),
+    inboundContJson: JSON.stringify(inbound.continuation),
+    inboundReceipts: receipts,
+    inboundClaims: claims,
+  };
+}
+
+/** Emits only changed inbound fields/entries instead of re-serializing the entire claims+receipts maps on every round. */
+function diffInbound(
+  prev: PersistedState,
+  cur: InboundState,
+  out: string[],
+): ReturnType<typeof snapshotInbound> {
+  const patch: Record<string, unknown> = { t: "inbound" };
+  let changed = false;
+  const readyJson = JSON.stringify(cur.ready);
+  if (readyJson !== prev.inboundReadyJson) {
+    patch.ready = cur.ready ?? null;
+    changed = true;
+  }
+  const contJson = JSON.stringify(cur.continuation);
+  if (contJson !== prev.inboundContJson) {
+    patch.continuation = cur.continuation ?? null;
+    changed = true;
+  }
+  const prevReceipts = prev.inboundReceipts ?? new Map<string, BoundaryReceipt>();
+  const nextReceipts = new Map<string, BoundaryReceipt>();
+  const rSet: Record<string, BoundaryReceipt> = {};
+  let hasRSet = false;
+  for (const key of Object.keys(cur.receipts ?? {})) {
+    const rec = cur.receipts[key];
+    nextReceipts.set(key, rec);
+    if (prevReceipts.get(key) !== rec) {
+      setOwn(rSet, key, rec);
+      hasRSet = true;
+    }
+  }
+  const rDel: string[] = [];
+  for (const key of prevReceipts.keys()) {
+    if (!nextReceipts.has(key)) rDel.push(key);
+  }
+  if (hasRSet) {
+    patch.rSet = rSet;
+    changed = true;
+  }
+  if (rDel.length) {
+    patch.rDel = rDel;
+    changed = true;
+  }
+  const prevClaims = prev.inboundClaims ?? new Map<string, { hash: string; boundaryId: string }>();
+  const nextClaims = new Map<string, { hash: string; boundaryId: string }>();
+  const cSet: Record<string, { hash: string; boundaryId: string }> = {};
+  let hasCSet = false;
+  for (const key of Object.keys(cur.claims ?? {})) {
+    const entry = cur.claims[key];
+    nextClaims.set(key, entry);
+    if (prevClaims.get(key) !== entry) {
+      setOwn(cSet, key, entry);
+      hasCSet = true;
+    }
+  }
+  const cDel: string[] = [];
+  for (const key of prevClaims.keys()) {
+    if (!nextClaims.has(key)) cDel.push(key);
+  }
+  if (hasCSet) {
+    patch.cSet = cSet;
+    changed = true;
+  }
+  if (cDel.length) {
+    patch.cDel = cDel;
+    changed = true;
+  }
+  if (changed) out.push(line(patch));
+  return {
+    inboundReadyJson: readyJson,
+    inboundContJson: contJson,
+    inboundReceipts: nextReceipts,
+    inboundClaims: nextClaims,
+  };
 }
 
 function shallowFields(value: object | undefined): Map<string, unknown> | undefined {
@@ -864,8 +1005,21 @@ function diff(prev: PersistedState, h: History): Delta {
     if (taskResultJson !== prev.taskResultJson) assign("taskResult", h.taskResult);
   }
   const inboundSame = sameShallow(h.inbound, prev.inbound, prev.inboundFields);
-  if (!inboundSame) assign("inbound", h.inbound);
+  let inboundSnap: ReturnType<typeof snapshotInbound> | undefined;
+  const inboundDelta: string[] = [];
+  if (!inboundSame) {
+    if (!h.inbound) {
+      assign("inbound", undefined);
+      inboundSnap = {};
+    } else if (!prev.inbound || !prev.inboundReceipts || !prev.inboundClaims) {
+      assign("inbound", h.inbound);
+      inboundSnap = snapshotInbound(h.inbound);
+    } else {
+      inboundSnap = diffInbound(prev, h.inbound, inboundDelta);
+    }
+  }
   if (Object.keys(set).length || unset.length) head.push(line({ t: "state", ...set, ...(unset.length ? { unset } : {}) }));
+  if (inboundDelta.length) head.push(...inboundDelta);
 
   let compactionJson = prev.compactionJson;
   if (h.compaction !== prev.compactionRef) {
@@ -947,6 +1101,10 @@ function diff(prev: PersistedState, h: History): Delta {
         compactionJson,
         inbound: h.inbound,
         inboundFields: inboundSame ? prev.inboundFields : shallowFields(h.inbound),
+        inboundReadyJson: inboundSame ? prev.inboundReadyJson : inboundSnap?.inboundReadyJson,
+        inboundContJson: inboundSame ? prev.inboundContJson : inboundSnap?.inboundContJson,
+        inboundReceipts: inboundSame ? prev.inboundReceipts : inboundSnap?.inboundReceipts,
+        inboundClaims: inboundSame ? prev.inboundClaims : inboundSnap?.inboundClaims,
         ctx,
         ctxTurns,
         complete: true,
@@ -1022,10 +1180,14 @@ function* startLog(history: History, base: string): HostIoSteps<void> {
   const gen = newGeneration();
   const delta = diff(emptyState(), history);
   const first = delta.head.join("") + delta.tail.join("");
-  const segments: { tx: number; lines: string[]; bytes: number }[] = [{ tx: 0, lines: [first], bytes: utf8Length(first) }];
-  const cap = segmentCap();
+  const firstBytes = utf8Length(first);
+  const bodyBytes = delta.body.map((text) => utf8Length(text));
+  const totalBytes = firstBytes + bodyBytes.reduce((sum, n) => sum + n, 0);
+  const segments: { tx: number; lines: string[]; bytes: number }[] = [{ tx: 0, lines: [first], bytes: firstBytes }];
+  // Keep one migration write well below the host's 256-continuation ceiling.
+  const cap = Math.max(segmentCap(), Math.ceil(totalBytes / MAX_START_LOG_SEGMENTS));
   delta.body.forEach((text, tx) => {
-    const bytes = utf8Length(text);
+    const bytes = bodyBytes[tx];
     let seg = segments[segments.length - 1];
     if (seg.bytes + bytes > cap && seg.bytes > 0 && (segments.length > 1 || seg.lines.length > 1)) {
       seg = { tx, lines: [], bytes: 0 };
@@ -1085,7 +1247,7 @@ function* resync(history: History): HostIoSteps<LogCursor | undefined> {
   const pending = unconfirmed.get(id);
   unconfirmed.delete(id);
   cursors.delete(id);
-  const loaded = yield* readLog(id, 0, false);
+  const loaded = yield* readLog(id, 0, false, { stateOnly: true });
   const cursor = loaded?.cursor;
   if (!cursor) return undefined;
   const { ctx, nextTx } = cursor.state;
@@ -1227,13 +1389,14 @@ function parseHeader(raw: string): (Record<string, unknown> & { t: "header" }) |
 }
 
 /** Whole-file read through ranged chunks; without readFileRange, the tail window (plus the head beyond 4 MiB). */
-function* readWhole(path: string): HostIoSteps<{ text: string; complete: boolean } | null> {
+function* readWhole(path: string, budget?: IoBudget): HostIoSteps<{ text: string; complete: boolean } | null> {
   const fs = logFs();
   if (typeof fs.readFileRange === "function") {
     const parts: string[] = [];
     let offset = 0;
     for (;;) {
-      const range = yield* fs.readFileRange(path, offset, READ_CHUNK_BYTES);
+      if (budget && budget.left() <= 0) return offset === 0 ? null : { text: parts.join(""), complete: false };
+      const range = yield* io(budget, fs.readFileRange(path, offset, READ_CHUNK_BYTES));
       if (!range) return offset === 0 ? null : { text: parts.join(""), complete: false };
       parts.push(range.text);
       if (range.eof) break;
@@ -1243,11 +1406,13 @@ function* readWhole(path: string): HostIoSteps<{ text: string; complete: boolean
     }
     return { text: parts.join(""), complete: true };
   }
-  const tail = yield* fs.readFileTail(path, TAIL_READ_LIMIT);
+  if (budget && budget.left() <= 0) return null;
+  const tail = yield* io(budget, fs.readFileTail(path, TAIL_READ_LIMIT));
   if (tail === null) return null;
   if (utf8Length(tail) < TAIL_READ_LIMIT - 4) return { text: tail, complete: true };
+  if (budget && budget.left() <= 0) return { text: tail, complete: false };
   // Larger than the tail window: read the head too; the unread middle splits two lines, which parse skips.
-  const head = yield* fs.readFileHead(path, HEAD_READ_LIMIT);
+  const head = yield* io(budget, fs.readFileHead(path, HEAD_READ_LIMIT));
   logWarning(`${path} exceeds the ${TAIL_READ_LIMIT}-byte read window; its middle is unread (host readFileRange unavailable)`);
   return { text: `${head ?? ""}\n${tail}`, complete: false };
 }
@@ -1297,9 +1462,18 @@ function parseLines(raw: string, where: string): { records: Record<string, unkno
 }
 
 /** A segment of generation `gen`; null when missing or not of it. With `mustRead`, an existing segment that cannot be read throws. */
-function* readSegment(base: string, id: string, gen: string, seg: number, mustRead = false): HostIoSteps<ParsedSegment | null> {
+function* readSegment(
+  base: string,
+  id: string,
+  gen: string,
+  seg: number,
+  mustRead = false,
+  budget?: IoBudget,
+): HostIoSteps<ParsedSegment | null> {
   const path = segmentPath(base, seg);
-  const raw = mustRead ? yield* readExisting(path, () => readWhole(path)) : yield* readWhole(path);
+  const raw = mustRead
+    ? yield* readExisting(path, () => readWhole(path, budget), budget)
+    : yield* readWhole(path, budget);
   if (!raw) return null;
   const header = parseHeader(raw.text);
   if (!header || header.v !== HISTORY_VERSION || header.id !== id || header.gen !== gen || header.seg !== seg || !isOrdinal(header.tx)) {
@@ -1317,9 +1491,15 @@ function* readSegment(base: string, id: string, gen: string, seg: number, mustRe
   };
 }
 
-function* readCheckpoint(base: string, id: string, gen: string, seg: number): HostIoSteps<Record<string, unknown> | null> {
+function* readCheckpoint(
+  base: string,
+  id: string,
+  gen: string,
+  seg: number,
+  budget?: IoBudget,
+): HostIoSteps<Record<string, unknown> | null> {
   const path = checkpointPath(base, seg);
-  const raw = yield* readWhole(path);
+  const raw = yield* readWhole(path, budget);
   if (!raw) return null;
   try {
     const ckpt: unknown = JSON.parse(raw.text);
@@ -1362,8 +1542,12 @@ function newReplay(id: string): Replay {
   };
 }
 
+function setOwn<T>(obj: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
 function setLedger(h: History, key: string, rec: CallRecord): void {
-  Object.defineProperty(h.ledger, key, { value: rec, enumerable: true, writable: true, configurable: true });
+  setOwn(h.ledger, key, rec);
 }
 
 function validContextSpec(value: unknown): value is ContextWindowSpec {
@@ -1450,6 +1634,52 @@ function replaySegment(r: Replay, seg: ParsedSegment, opts: { state: boolean; ro
           if (Object.prototype.hasOwnProperty.call(rec, key)) (r.h as unknown as Record<string, unknown>)[key] = rec[key];
         }
         for (const key of (rec.unset as string[] | undefined) ?? []) delete (r.h as unknown as Record<string, unknown>)[key];
+        return;
+      }
+      case "inbound": {
+        const cur: InboundState = r.h.inbound
+          ? {
+              ...r.h.inbound,
+              receipts: Object.assign(Object.create(null) as Record<string, BoundaryReceipt>, r.h.inbound.receipts),
+              claims: Object.assign(
+                Object.create(null) as Record<string, { hash: string; boundaryId: string }>,
+                r.h.inbound.claims,
+              ),
+            }
+          : { receipts: Object.create(null), claims: Object.create(null) };
+        if (Object.prototype.hasOwnProperty.call(rec, "ready")) {
+          if (rec.ready === null) delete cur.ready;
+          else if (isObject(rec.ready)) cur.ready = rec.ready as unknown as InboundState["ready"];
+          else return skip(rec);
+        }
+        if (Object.prototype.hasOwnProperty.call(rec, "continuation")) {
+          if (rec.continuation === null) delete cur.continuation;
+          else if (isObject(rec.continuation)) cur.continuation = rec.continuation as unknown as InboundState["continuation"];
+          else return skip(rec);
+        }
+        if (rec.rSet !== undefined) {
+          if (!isObject(rec.rSet)) return skip(rec);
+          for (const key of Object.keys(rec.rSet)) {
+            const val = rec.rSet[key];
+            if (isObject(val)) setOwn(cur.receipts, key, val as unknown as BoundaryReceipt);
+          }
+        }
+        if (rec.rDel !== undefined) {
+          if (!Array.isArray(rec.rDel)) return skip(rec);
+          for (const key of rec.rDel) if (typeof key === "string") delete cur.receipts[key];
+        }
+        if (rec.cSet !== undefined) {
+          if (!isObject(rec.cSet)) return skip(rec);
+          for (const key of Object.keys(rec.cSet)) {
+            const val = rec.cSet[key];
+            if (isObject(val)) setOwn(cur.claims, key, val as unknown as { hash: string; boundaryId: string });
+          }
+        }
+        if (rec.cDel !== undefined) {
+          if (!Array.isArray(rec.cDel)) return skip(rec);
+          for (const key of rec.cDel) if (typeof key === "string") delete cur.claims[key];
+        }
+        r.h.inbound = cur;
         return;
       }
       case "compaction":
@@ -1544,10 +1774,63 @@ function mergeBySeq(turns: readonly ChatTurn[], events: readonly PersistedTimeli
   return out;
 }
 
+interface SessionDirListing {
+  segs: number[];
+  ckpts: Set<number>;
+  legacy: number[];
+}
+
 interface LogLocation {
   gen: string;
   last: number;
   headers: Map<number, SegmentHeader>;
+  diskSegs?: number[];
+  diskCkpts?: Set<number>;
+}
+
+/** One `readDir` over the plugin state directory to discover this session's existing segments and checkpoints. */
+function* listSessionFiles(base: string, budget?: IoBudget): HostIoSteps<SessionDirListing> {
+  const slash = Math.max(base.lastIndexOf("/"), base.lastIndexOf("\\"));
+  const dir = slash > 0 ? base.slice(0, slash) : "";
+  const prefix = `${base.slice(slash + 1)}.`;
+  const segs: number[] = [];
+  const ckpts = new Set<number>();
+  const legacy: number[] = [];
+  if (!dir || typeof logFs().readDir !== "function") return { segs, ckpts, legacy };
+  let entries: unknown;
+  try {
+    entries = yield* io(budget, logFs().readDir(dir));
+  } catch {
+    return { segs, ckpts, legacy };
+  }
+  if (!Array.isArray(entries)) return { segs, ckpts, legacy };
+  for (const entry of entries) {
+    const name =
+      entry && typeof entry === "object" && typeof (entry as { name?: unknown }).name === "string"
+        ? (entry as { name: string }).name
+        : "";
+    if (!name.startsWith(prefix)) continue;
+    const rest = name.slice(prefix.length);
+    if (rest === "jsonl") {
+      legacy.push(0);
+      continue;
+    }
+    const tSeg = /^t([0-9]+)\.jsonl$/.exec(rest);
+    if (tSeg) {
+      segs.push(Number(tSeg[1]));
+      continue;
+    }
+    const ckpt = /^t([0-9]+)\.ckpt\.json$/.exec(rest);
+    if (ckpt) {
+      ckpts.add(Number(ckpt[1]));
+      continue;
+    }
+    const leg = /^([1-9][0-9]*)\.jsonl$/.exec(rest);
+    if (leg) legacy.push(Number(leg[1]));
+  }
+  segs.sort((a, b) => a - b);
+  legacy.sort((a, b) => a - b);
+  return { segs, ckpts, legacy };
 }
 
 /**
@@ -1561,16 +1844,17 @@ function* probeHeader(
   seg: number,
   headers: Map<number, SegmentHeader>,
   blocked?: Map<number, Error>,
+  budget?: IoBudget,
 ): HostIoSteps<SegmentHeader | null> {
   const known = headers.get(seg);
   if (known) return known;
   const path = segmentPath(base, seg);
-  const head = () => logFs().readFileHead(path, HEADER_PROBE_BYTES);
+  const head = () => io(budget, logFs().readFileHead(path, HEADER_PROBE_BYTES));
   let raw: string | null = null;
   if (!blocked) raw = yield* head();
   else {
     try {
-      raw = yield* readExisting(path, head);
+      raw = yield* readExisting(path, head, budget);
     } catch (error) {
       blocked.set(seg, error as Error);
     }
@@ -1584,12 +1868,20 @@ function* probeHeader(
   return found;
 }
 
-/** Segment 0's header, then the last segment of its generation by exponential and binary search over headers. */
-function* locateLog(id: string, base: string): HostIoSteps<LogLocation | null> {
+/**
+ * Segment 0's header, then the last segment of its generation. Uses the single directory listing when available
+ * (O(1) — 3 host steps regardless of segment count in the normal case, O(log N) bounded binary search on stale
+ * tails); falls back to bounded exponential + binary search on hosts/mocks whose `readDir` omits segment 0.
+ */
+function* locateLog(
+  id: string,
+  base: string,
+  budget?: IoBudget,
+): HostIoSteps<LogLocation | null> {
   const first = segmentPath(base, 0);
   // "No log" only when there is none: a segment 0 that exists but cannot be read (a lock, a sandbox refusal)
   // must never let a save start a new generation over it, or an open start an empty session.
-  const raw = yield* readExisting(first, () => logFs().readFileHead(first, HEADER_PROBE_BYTES));
+  const raw = yield* readExisting(first, () => io(budget, logFs().readFileHead(first, HEADER_PROBE_BYTES)), budget);
   if (raw === null) return null;
   const header = parseHeader(raw);
   if (!header) throw new Error("invalid persisted history");
@@ -1602,29 +1894,84 @@ function* locateLog(id: string, base: string): HostIoSteps<LogLocation | null> {
   const gen = header.gen;
   const headers = new Map<number, SegmentHeader>([[0, header as unknown as SegmentHeader]]);
   const blocked = new Map<number, Error>();
+
+  const listing = yield* listSessionFiles(base, budget);
+  const segs = listing.segs;
+  const hasListing = segs.length > 0 && segs[0] === 0;
+  if (hasListing) {
+    if (segs.length === 1) return { gen, last: 0, headers, diskSegs: segs, diskCkpts: listing.ckpts };
+    const top = segs[segs.length - 1];
+    if (yield* probeHeader(base, id, gen, top, headers, blocked, budget)) {
+      return { gen, last: top, headers, diskSegs: segs, diskCkpts: listing.ckpts };
+    }
+    let loIdx = 0;
+    let hiIdx = segs.length - 1;
+    // Fast check: a single stale segment past the active tail.
+    if (hiIdx >= 2 && (yield* probeHeader(base, id, gen, segs[hiIdx - 1], headers, blocked, budget))) {
+      loIdx = hiIdx - 1;
+    } else {
+      while (hiIdx - loIdx > 1 && (!budget || budget.left() > 4)) {
+        const midIdx = (loIdx + hiIdx) >> 1;
+        if (yield* probeHeader(base, id, gen, segs[midIdx], headers, blocked, budget)) loIdx = midIdx;
+        else hiIdx = midIdx;
+      }
+    }
+    let restarts = 0;
+    for (;;) {
+      const lastSeg = segs[loIdx];
+      let nextIdx = -1;
+      for (
+        let i = loIdx + 1;
+        i < segs.length && segs[i] <= lastSeg + LOCATE_GAP_PROBES && (!budget || budget.left() > 4);
+        i++
+      ) {
+        if (yield* probeHeader(base, id, gen, segs[i], headers, blocked, budget)) {
+          nextIdx = i;
+          break;
+        }
+      }
+      if (nextIdx < 0 || restarts >= MAX_LOCATE_GAP_RESTARTS) {
+        for (let seg = lastSeg + 1; seg <= lastSeg + LOCATE_GAP_PROBES; seg++) {
+          if (blocked.has(seg)) throw blocked.get(seg)!;
+        }
+        return { gen, last: lastSeg, headers, diskSegs: segs, diskCkpts: listing.ckpts };
+      }
+      logWarning(`segment ${lastSeg + 1} of session ${id} is missing or unreadable; continuing from segment ${segs[nextIdx]}`);
+      loIdx = nextIdx;
+      restarts++;
+      let hi = segs.length - 1;
+      while (hi - loIdx > 1 && (!budget || budget.left() > 4)) {
+        const mid = (loIdx + hi) >> 1;
+        if (yield* probeHeader(base, id, gen, segs[mid], headers, blocked, budget)) loIdx = mid;
+        else hi = mid;
+      }
+    }
+  }
+
   let lo = 0;
+  let restarts = 0;
   for (;;) {
     let step = 1;
-    while (yield* probeHeader(base, id, gen, lo + step, headers, blocked)) {
+    while ((!budget || budget.left() > 6) && (yield* probeHeader(base, id, gen, lo + step, headers, blocked, budget))) {
       lo += step;
       step *= 2;
     }
     let hi = lo + step;
-    while (hi - lo > 1) {
+    while (hi - lo > 1 && (!budget || budget.left() > 6)) {
       const mid = (lo + hi) >> 1;
-      if (yield* probeHeader(base, id, gen, mid, headers, blocked)) lo = mid;
+      if (yield* probeHeader(base, id, gen, mid, headers, blocked, budget)) lo = mid;
       else hi = mid;
     }
     // The search assumes contiguous segments; one that is missing or invalid must not hide later ones. (Segment
     // lo + 1 was probed by the search.)
     let next = -1;
-    for (let seg = lo + 2; seg <= lo + LOCATE_GAP_PROBES; seg++) {
-      if (yield* probeHeader(base, id, gen, seg, headers, blocked)) {
+    for (let seg = lo + 2; seg <= lo + LOCATE_GAP_PROBES && (!budget || budget.left() > 4); seg++) {
+      if (yield* probeHeader(base, id, gen, seg, headers, blocked, budget)) {
         next = seg;
         break;
       }
     }
-    if (next < 0) {
+    if (next < 0 || restarts >= MAX_LOCATE_GAP_RESTARTS) {
       // The end is only where the next segments are absent or of another log: one that exists but could not be
       // read may continue this log, and writing past an earlier segment would reuse its ordinals.
       for (let seg = lo + 1; seg <= lo + LOCATE_GAP_PROBES; seg++) if (blocked.has(seg)) throw blocked.get(seg)!;
@@ -1632,21 +1979,40 @@ function* locateLog(id: string, base: string): HostIoSteps<LogLocation | null> {
     }
     logWarning(`segment ${lo + 1} of session ${id} is missing or unreadable; continuing from segment ${next}`);
     lo = next;
+    restarts++;
   }
 }
 
-/** The segment whose ordinals cover `tx`, searching segments 0..`hi` by their headers. */
-function* segmentOfTx(base: string, id: string, loc: LogLocation, tx: number, hi: number): HostIoSteps<number | null> {
+/** The segment whose ordinals cover `tx`, searching segments 0..`hi` by their headers (narrowed by cache first). */
+function* segmentOfTx(
+  base: string,
+  id: string,
+  loc: LogLocation,
+  tx: number,
+  hi: number,
+  budget?: IoBudget,
+): HostIoSteps<number | null> {
   let lo = 0;
+  let upper = hi;
   let found: number | null = null;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const header = yield* probeHeader(base, id, loc.gen, mid, loc.headers);
+  for (const [seg, header] of loc.headers) {
+    if (seg < 0 || seg > hi) continue;
+    if (header.tx <= tx) {
+      if (found === null || seg > found) found = seg;
+      if (seg + 1 > lo) lo = seg + 1;
+    } else if (seg - 1 < upper) {
+      upper = seg - 1;
+    }
+  }
+  while (lo <= upper) {
+    if (budget && budget.left() <= 0) return found;
+    const mid = (lo + upper) >> 1;
+    const header = yield* probeHeader(base, id, loc.gen, mid, loc.headers, undefined, budget);
     if (!header) return found;
     if (header.tx <= tx) {
       found = mid;
       lo = mid + 1;
-    } else hi = mid - 1;
+    } else upper = mid - 1;
   }
   return found;
 }
@@ -1655,6 +2021,8 @@ export interface LoadedHistory {
   history: History;
   /** The newest transcript records (the first page of rows), oldest first; their objects carry `tx`. */
   records: TranscriptRecord[];
+  /** Next transcript ordinal of the log (used to anchor `pageFloor` even when tail segments hold no rows). */
+  nextTx: number;
   /**
    * Makes this load the session's save base: later saves diff against `history`. A load never touches the live
    * cursor by itself, so reading a session (peek, a task lookup) cannot disturb saves of the open one.
@@ -1668,6 +2036,8 @@ interface ReadLog {
   records: TranscriptRecord[];
   /** Every transcript record replayed, oldest first (resync matches a failed delta against them). */
   replayed: TranscriptRecord[];
+  /** Next transcript ordinal of the log. */
+  nextTx: number;
   /** The log position this read describes; none for a legacy log (the next save starts a new log). */
   cursor?: LogCursor;
   /** The session's write count when the read began: a write since then may be missing from the read. */
@@ -1686,8 +2056,9 @@ export function* peek(id: string): HostIoSteps<{ history: History; adopt: () => 
 
 /**
  * Loads a session from the tail of its log: the state from the newest checkpoint plus the records after it,
- * the model context (pinned turns and the window from `ctx.from`, newest first within the load budget) and the
- * newest `maxRows` rows of transcript. A pre-0.2.10 log loads whole and migrates into a new log on the next save.
+ * the model context (pinned turns and the window from `ctx.from`, newest first within the byte and host-I/O load
+ * budgets) and up to `maxRows` newest rows of transcript. A pre-0.2.10 log loads within the same I/O budget and
+ * migrates into a new log on the next save.
  */
 export function* loadSession(id: string, maxRows = HISTORY_FIRST_PAGE_ROWS): HostIoSteps<LoadedHistory | null> {
   const read = yield* readLog(id, maxRows, true);
@@ -1695,6 +2066,7 @@ export function* loadSession(id: string, maxRows = HISTORY_FIRST_PAGE_ROWS): Hos
   return {
     history: read.history,
     records: read.records,
+    nextTx: read.nextTx,
     adopt: () => {
       unconfirmed.delete(id);
       if (!read.cursor) {
@@ -1708,30 +2080,46 @@ export function* loadSession(id: string, maxRows = HISTORY_FIRST_PAGE_ROWS): Hos
   };
 }
 
-function* readLog(id: string, maxRows: number, wait: boolean): HostIoSteps<ReadLog | null> {
+function* readLog(
+  id: string,
+  maxRows: number,
+  wait: boolean,
+  opts?: { stateOnly?: boolean },
+): HostIoSteps<ReadLog | null> {
   const base = yield* basePath(id, false);
   if (wait) yield* awaitSaves(id, base);
   const writes = writeCounts.get(id) ?? 0;
-  const loc = yield* locateLog(id, base);
-  if (!loc) return yield* loadLegacy(id, base, maxRows, writes);
+  const budget = new IoBudget(HISTORY_LOAD_IO_BUDGET);
+  const loc = yield* locateLog(id, base, budget);
+  if (!loc) return yield* loadLegacy(id, base, maxRows, writes, budget);
 
   const segments = new Map<number, ParsedSegment | null>();
   // A segment that exists but cannot be read stops the load: replaying past it would lose its state and reuse
   // its ordinals. A missing or invalid one is a hole.
   const read = function* (seg: number): HostIoSteps<ParsedSegment | null> {
-    if (!segments.has(seg)) segments.set(seg, yield* readSegment(base, id, loc.gen, seg, true));
+    if (!segments.has(seg)) {
+      const parsed = yield* readSegment(base, id, loc.gen, seg, true, budget);
+      if (parsed) loc.headers.set(seg, parsed.header);
+      segments.set(seg, parsed);
+    }
     return segments.get(seg) ?? null;
   };
 
   // State: the newest valid checkpoint at or before the tail, then every record after it.
   let start = loc.last;
   let ckpt: Record<string, unknown> | null = null;
+  let ckptScanned = 0;
   for (;;) {
     const seg = yield* read(start);
+    ckptScanned++;
     if (start === 0) break;
-    if (seg?.header.ckpt) {
-      ckpt = yield* readCheckpoint(base, id, loc.gen, start);
+    const mayHaveCkpt = !loc.diskCkpts || loc.diskCkpts.size === 0 || loc.diskCkpts.has(start);
+    if (seg?.header.ckpt && mayHaveCkpt) {
+      ckpt = yield* readCheckpoint(base, id, loc.gen, start, budget);
       if (ckpt) break;
+    }
+    if (ckptScanned >= MAX_CKPT_SCAN_SEGMENTS || budget.left() <= 2) {
+      throw new Error(`history checkpoint unavailable within ${ckptScanned} segments of tail (segment ${loc.last})`);
     }
     start--;
   }
@@ -1742,34 +2130,56 @@ function* readLog(id: string, maxRows: number, wait: boolean): HostIoSteps<ReadL
     if (parsed) replaySegment(r, parsed, { state: true, rows: true });
   }
 
-  // Context window and first page: read back from the tail while either still needs older segments.
+  // Context window and first page: read back from the tail while either still needs older segments and I/O budget remains.
   const inWindow = (tx: number) => tx >= r.ctx.from;
   let windowBytes = 0;
   for (const [tx, bytes] of r.turnBytes) if (inWindow(tx)) windowBytes += bytes;
-  const rowCount = () => r.records.reduce((n, record) => n + transcriptRowCount(record), 0);
+  let rowsLoaded = r.records.reduce((n, record) => n + transcriptRowCount(record), 0);
+  const unloadedPins = r.ctx.pin.filter((pin) => pin < r.ctx.from && !r.turns.has(pin));
+  const pinReserve = !opts?.stateOnly && unloadedPins.length > 0 ? PIN_IO_RESERVE : 0;
   let low = start;
-  let budgetCut = false;
-  while (low > 0) {
-    const lowTx = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
-    const needWindow = lowTx > r.ctx.from;
-    if (needWindow && windowBytes >= HISTORY_CONTEXT_LOAD_BYTES) budgetCut = true;
-    if (!(needWindow && !budgetCut) && rowCount() >= maxRows) break;
-    low--;
-    const parsed = yield* read(low);
-    if (!parsed) continue;
-    const before = new Set(r.turnBytes.keys());
-    replaySegment(r, parsed, { state: false, rows: true });
-    for (const [tx, bytes] of r.turnBytes) if (!before.has(tx) && inWindow(tx)) windowBytes += bytes;
-  }
+  let byteBudgetCut = false;
+  let ioBudgetCut = false;
+  if (!opts?.stateOnly) {
+    while (low > 0) {
+      const lowTx = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
+      const needWindow = lowTx > r.ctx.from;
+      if (needWindow && windowBytes >= HISTORY_CONTEXT_LOAD_BYTES) byteBudgetCut = true;
+      const wantMoreWindow = needWindow && !byteBudgetCut;
+      const wantMoreRows = rowsLoaded < maxRows;
+      if (!wantMoreWindow && !wantMoreRows) break;
+      if (budget.left() <= pinReserve + 1) {
+        if (wantMoreWindow) ioBudgetCut = true;
+        break;
+      }
+      low--;
+      const parsed = yield* read(low);
+      if (!parsed) continue;
+      const beforeRecords = r.records.length;
+      const prevTurnCount = r.turnBytes.size;
+      const seenTurns = prevTurnCount > 0 ? new Set(r.turnBytes.keys()) : null;
+      replaySegment(r, parsed, { state: false, rows: true });
+      if (r.turnBytes.size > prevTurnCount) {
+        for (const [tx, bytes] of r.turnBytes) {
+          if ((!seenTurns || !seenTurns.has(tx)) && inWindow(tx)) windowBytes += bytes;
+        }
+      }
+      for (let i = beforeRecords; i < r.records.length; i++) {
+        rowsLoaded += transcriptRowCount(r.records[i]);
+      }
+    }
 
-  // Pinned turns older than everything read: one segment each, located by header.
-  for (const pin of r.ctx.pin) {
-    if (r.turns.has(pin) || pin >= r.ctx.from) continue;
-    const seg = yield* segmentOfTx(base, id, loc, pin, Math.max(0, low - 1));
-    if (seg === null) continue;
-    const parsed = yield* read(seg);
-    if (parsed) replaySegment(r, parsed, { state: false, rows: false, want: (tx) => tx === pin });
+    // Pinned turns older than everything read: located by header within remaining I/O budget.
+    for (const pin of r.ctx.pin) {
+      if (r.turns.has(pin) || pin >= r.ctx.from) continue;
+      if (budget.left() < 2) break;
+      const seg = yield* segmentOfTx(base, id, loc, pin, Math.max(0, low - 1), budget);
+      if (seg === null || budget.left() < 1) continue;
+      const parsed = yield* read(seg);
+      if (parsed) replaySegment(r, parsed, { state: false, rows: false, want: (tx) => tx === pin });
+    }
   }
+  const budgetCut = byteBudgetCut || ioBudgetCut;
 
   const window = [...r.turns.keys()].filter(inWindow).sort((a, b) => a - b);
   let bytes = 0;
@@ -1778,12 +2188,13 @@ function* readLog(id: string, maxRows: number, wait: boolean): HostIoSteps<ReadL
     bytes += r.turnBytes.get(window[i]) ?? 0;
     if (bytes > HISTORY_CONTEXT_LOAD_BYTES) {
       cut = i + 1;
-      budgetCut = true;
+      byteBudgetCut = true;
       break;
     }
   }
+  const effectiveBudgetCut = budgetCut || byteBudgetCut;
   let kept = window.slice(cut);
-  if (budgetCut) {
+  if (effectiveBudgetCut) {
     // Never open the window on a tool result whose call was left behind.
     while (kept.length && r.turns.get(kept[0])!.role === "tool") kept = kept.slice(1);
   }
@@ -1801,6 +2212,7 @@ function* readLog(id: string, maxRows: number, wait: boolean): HostIoSteps<ReadL
   for (const event of r.events) if (event.seq >= nextRow) nextRow = event.seq + 1;
   if (nextRow > (h.nextRow ?? 0)) h.nextRow = nextRow;
 
+  const inboundSnap = snapshotInbound(h.inbound);
   const state: PersistedState = {
     profileRef: h.profile,
     profileJson: JSON.stringify(h.profile),
@@ -1813,10 +2225,11 @@ function* readLog(id: string, maxRows: number, wait: boolean): HostIoSteps<ReadL
     compactionJson: JSON.stringify(h.compaction),
     inbound: h.inbound,
     inboundFields: shallowFields(h.inbound),
+    ...inboundSnap,
     ctx: r.ctx,
     ctxTurns: new Map(turns.map((turn) => [turn.tx!, turn])),
-    complete: !budgetCut && pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length,
-    loadedFrom: budgetCut ? (kept[0] ?? r.nextTx) : r.ctx.from,
+    complete: !effectiveBudgetCut && pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length,
+    loadedFrom: effectiveBudgetCut ? (kept[0] ?? r.nextTx) : r.ctx.from,
     usage: (h.usage ?? []).slice(),
     events: (h.events ?? []).slice(),
     ledger: new Map(Object.keys(h.ledger).map((key) => [key, h.ledger[key]])),
@@ -1842,13 +2255,16 @@ function* readLog(id: string, maxRows: number, wait: boolean): HostIoSteps<ReadL
   recover(h);
   // Results recovered for unanswered calls are new transcript entries: they show as the newest rows.
   for (const turn of h.turns.slice(answered)) r.records.push({ turn });
-  if (budgetCut) {
+  if (effectiveBudgetCut) {
     const seq = h.nextRow ?? 0;
     h.nextRow = seq + 1;
+    const reason = byteBudgetCut
+      ? `exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget`
+      : "exceeds the reopen load budget";
     const event: PersistedTimelineEvent = {
       id: `row_${id}_${seq}`,
       type: "system",
-      content: `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.`,
+      content: `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context ${reason} and stays in the transcript.`,
       systemSubtype: "warning",
       seq,
     };
@@ -1856,13 +2272,19 @@ function* readLog(id: string, maxRows: number, wait: boolean): HostIoSteps<ReadL
     r.records.push({ event });
   }
   r.records.sort((a, b) => recordTx(a) - recordTx(b));
-  return { history: h, records: newestRecords(r.records, maxRows), replayed, cursor, writes };
+  return { history: h, records: newestRecords(r.records, maxRows), replayed, nextTx: r.nextTx, cursor, writes };
 }
 
-/** Pre-0.2.10 (version 3) log: replayed whole, tolerantly; the next save writes it into a new log. */
-function* loadLegacy(id: string, base: string, maxRows: number, writes: number): HostIoSteps<ReadLog | null> {
+/** Pre-0.2.10 (version 3) log: replayed within the load I/O budget, tolerantly; the next save writes it into a new log. */
+function* loadLegacy(
+  id: string,
+  base: string,
+  maxRows: number,
+  writes: number,
+  budget?: IoBudget,
+): HostIoSteps<ReadLog | null> {
   const legacyPath = legacySegmentPath(base, 0);
-  const first = yield* readExisting(legacyPath, () => readWhole(legacyPath));
+  const first = yield* readExisting(legacyPath, () => readWhole(legacyPath, budget), budget);
   if (first === null) return null;
   const raws = [first.text];
   const header = parseHeader(first.text);
@@ -1871,8 +2293,15 @@ function* loadLegacy(id: string, base: string, maxRows: number, writes: number):
     throw new Error(`unsupported persisted history version: ${String(header.v)} (expected ${HISTORY_VERSION})`);
   }
   if (header.id !== id || header.seg !== 0 || typeof header.gen !== "string") throw new Error("invalid persisted history");
+  const listedSegs = (yield* listSessionFiles(base, budget)).legacy;
+  const maxListed = listedSegs.length ? listedSegs[listedSegs.length - 1] : undefined;
   for (let seg = 1; ; seg++) {
-    const raw = yield* readWhole(legacySegmentPath(base, seg));
+    if (maxListed !== undefined && seg > maxListed) break;
+    if (budget && budget.left() < 2) {
+      logWarning(`legacy log for session ${id} exceeded the reopen load budget at segment ${seg}; loaded segments 0..${seg - 1}`);
+      break;
+    }
+    const raw = yield* readWhole(legacySegmentPath(base, seg), budget);
     const next = raw === null ? null : parseHeader(raw.text);
     if (!next || next.v !== LEGACY_HISTORY_VERSION || next.id !== id || next.gen !== header.gen || next.seg !== seg) break;
     raws.push(raw!.text);
@@ -1880,7 +2309,8 @@ function* loadLegacy(id: string, base: string, maxRows: number, writes: number):
   const h = validated(id, legacyReplay(id, raws));
   if (h.occupancy) h.occupancy = { ...h.occupancy, measured: false };
   recover(h);
-  return { history: h, records: newestRecords(mergeBySeq(h.turns, h.events ?? []), maxRows), replayed: [], writes };
+  const merged = mergeBySeq(h.turns, h.events ?? []);
+  return { history: h, records: newestRecords(merged, maxRows), replayed: [], nextTx: merged.length, writes };
 }
 
 function keepRanges<T>(list: T[], ranges: unknown): T[] | null {
@@ -2058,27 +2488,40 @@ export function* readTranscriptPage(
     throw new Error("invalid cursor");
   }
   if (!isOrdinal(beforeTx) || beforeTx === 0) return { records: [], cursor: null, gen: cursor.gen };
+  const budget = new IoBudget(HISTORY_PAGE_IO_BUDGET);
   const loc: LogLocation = { gen: cursor.gen, last: cursor.seg, headers: cursor.headers };
-  let seg = yield* segmentOfTx(cursor.base, id, loc, beforeTx - 1, cursor.seg);
+  let seg = yield* segmentOfTx(cursor.base, id, loc, beforeTx - 1, cursor.seg, budget);
   const collected: TranscriptRecord[] = [];
   let rows = 0;
   let full = false;
   let retry: number | null = null;
+  let emptyStreak = 0;
+  let earliestSeenTx = beforeTx;
   while (seg !== null && seg >= 0 && !full) {
     let records: TranscriptRecord[];
-    if (cursor.page?.seg === seg) records = cursor.page.records;
-    else {
-      const parsed = yield* readSegment(cursor.base, id, cursor.gen, seg);
-      if (!parsed) {
-        // Unreadable now (a host error or a missing file): what was read so far, and a cursor that retries here.
-        retry = collected.length ? recordTx(collected[collected.length - 1]) : beforeTx;
+    let segStartTx: number | undefined;
+    if (cursor.page?.seg === seg) {
+      records = cursor.page.records;
+      segStartTx = cursor.headers.get(seg)?.tx;
+    } else {
+      if (budget.left() < 2) {
+        retry = collected.length ? recordTx(collected[collected.length - 1]) : earliestSeenTx;
         break;
       }
+      const parsed = yield* readSegment(cursor.base, id, cursor.gen, seg, false, budget);
+      if (!parsed) {
+        // Unreadable now (a host error or a missing file): what was read so far, and a cursor that retries here.
+        retry = collected.length ? recordTx(collected[collected.length - 1]) : earliestSeenTx;
+        break;
+      }
+      cursor.headers.set(seg, parsed.header);
+      segStartTx = parsed.header.tx;
       const r = newReplay(id);
       replaySegment(r, parsed, { state: false, rows: true });
       records = r.records.sort((a, b) => recordTx(a) - recordTx(b));
       if (seg !== cursor.seg) cursor.page = { seg, records };
     }
+    let addedHere = 0;
     for (let i = records.length - 1; i >= 0; i--) {
       const record = records[i];
       if (recordTx(record) >= beforeTx) continue;
@@ -2089,11 +2532,26 @@ export function* readTranscriptPage(
       }
       collected.push(record);
       rows += n;
+      addedHere++;
+    }
+    if (segStartTx !== undefined && segStartTx < earliestSeenTx) earliestSeenTx = segStartTx;
+    if (full || seg === 0) break;
+    if (addedHere === 0 && segStartTx !== undefined && segStartTx > 0) {
+      // Skip arbitrarily long runs of zero-turn segments via header binary search.
+      emptyStreak++;
+      if (emptyStreak >= 2 && budget.left() >= 2) {
+        const jumpTo = yield* segmentOfTx(cursor.base, id, loc, segStartTx - 1, seg - 1, budget);
+        seg = jumpTo !== null && jumpTo < seg ? jumpTo : seg - 1;
+        emptyStreak = 0;
+        continue;
+      }
+    } else {
+      emptyStreak = 0;
     }
     seg--;
   }
   collected.reverse();
-  if (retry !== null) return { records: collected, cursor: retry, gen: cursor.gen };
+  if (retry !== null) return { records: collected, cursor: retry > 0 ? retry : null, gen: cursor.gen };
   const oldest = collected.length ? recordTx(collected[0]) : 0;
   return { records: collected, cursor: oldest > 0 ? oldest : null, gen: cursor.gen };
 }

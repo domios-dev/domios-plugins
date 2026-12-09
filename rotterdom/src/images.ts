@@ -8,6 +8,8 @@ import { headUnits } from "./textCut";
 
 export const MAX_IMAGE_ATTACHMENTS_PER_TURN = 16;
 export const MAX_INBOUND_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+/** Maximum uncached image files hydrated per model request so image hydration never approaches the 256-step host ceiling. */
+export const MAX_HYDRATE_IMAGES_PER_CALL = 32;
 /** Approximate prompt token cost of one live image_url content part for context budgeting. */
 export const IMAGE_ATTACHMENT_ESTIMATED_TOKENS = 1_024;
 
@@ -283,11 +285,15 @@ export function* hydrateCachedImages(
   imageCache: ImageDataCache,
 ): HostIoSteps<void> {
   if (!vision) return;
-  for (const turn of turns) {
+  let reads = 0;
+  for (let i = turns.length - 1; i >= 0 && reads < MAX_HYDRATE_IMAGES_PER_CALL; i--) {
+    const turn = turns[i];
     if (turn.role !== "user" || !turn.attachments?.length) continue;
     for (const ref of turn.attachments) {
+      if (reads >= MAX_HYDRATE_IMAGES_PER_CALL) break;
       if (resolveImageUrlForWire(ref, true, imageCache)) continue;
       if (!ref.path) continue;
+      reads++;
       try {
         const text = yield* host.io.fs.readFile(ref.path);
         if (!text) continue;

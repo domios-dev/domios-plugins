@@ -516,7 +516,7 @@ function recordTimes(records: readonly TranscriptRecord[]): Map<TranscriptRecord
 }
 
 /** The reopened session's rows: the newest transcript records, read from the log tail (the UI's first page). */
-function restoredRows(s: Session, records: readonly TranscriptRecord[]): void {
+function restoredRows(s: Session, records: readonly TranscriptRecord[], nextTx?: number): void {
   const seen = new Set<string>();
   const times = recordTimes(records);
   const maxSeq = emitRecordRows(records, (s.history.nextRow ?? 0) - 1, (type, content, extra, record, index) => {
@@ -535,6 +535,7 @@ function restoredRows(s: Session, records: readonly TranscriptRecord[]): void {
   });
   const oldest = records.length ? (records[0].turn ?? records[0].event)!.tx : undefined;
   if (oldest !== undefined) s.pageFloor = oldest;
+  else if (nextTx !== undefined && nextTx > 0) s.pageFloor = nextTx;
   s.history.nextRow = Math.max(s.history.nextRow ?? 0, maxSeq + 1);
 }
 
@@ -715,7 +716,7 @@ export function* open(
       emitCommittedEvents(s, events);
     },
   };
-  restoredRows(s, loaded?.records ?? []);
+  restoredRows(s, loaded?.records ?? [], loaded?.nextTx);
   if (ownTab && history.inbound?.ready) {
     const ready = { ...history.inbound.ready, bindingNonce: ownTab.bindingNonce };
     history.inbound.ready = ready;

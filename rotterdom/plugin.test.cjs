@@ -2029,3 +2029,336 @@ test('inbound caps evict oldest settled claims and receipts while preserving fro
  assert.equal(f.plugin.poll(id).messages.at(-1).content,'after-reload');
  f.plugin.closeSession(id);
 });
+
+/**
+ * Installs yielding 1.24.1 log primitives (appendFile, readFileRange, fileSize) plus optional real readDir
+ * over `f.files`, and wraps `host.io.run` to count EVERY host I/O continuation and enforce the host's
+ * 256-continuation ceiling (`ContinuationLimit { limit: 256 }`).
+ */
+function withStrictContinuationHost(f, { dirListing = true, limit = 256 } = {}) {
+ const enc = s => Buffer.from(s, 'utf8');
+ const io = f.host.io;
+ const appends = [];
+ const counts = [];
+ f.host.appendFile = (p, s) => { appends.push({ path: p, bytes: Buffer.byteLength(s), text: s }); f.files.set(p, (f.files.get(p) ?? '') + s); return true; };
+ f.host.fileSize = p => f.files.has(p) ? enc(f.files.get(p)).length : null;
+ f.host.readFileRange = (p, offset, maxBytes) => {
+  if (!f.files.has(p)) return null;
+  const buf = enc(f.files.get(p)), size = buf.length;
+  let start = Math.min(offset, size); while (start < size && (buf[start] & 0xc0) === 0x80) start++;
+  let end = Math.min(size, start + maxBytes); if (end < size) while (end > start && (buf[end] & 0xc0) === 0x80) end--;
+  return { text: buf.subarray(start, end).toString('utf8'), offset: start, bytes: end - start, size, eof: end >= size };
+ };
+ f.host.removeFile = p => { f.files.delete(p); return true; };
+ if (dirListing) {
+  f.host.fs.readDir = dir => {
+   const prefix = dir.endsWith('/') ? dir : `${dir}/`;
+   const out = [];
+   for (const key of f.files.keys()) {
+    if (!key.startsWith(prefix)) continue;
+    const name = key.slice(prefix.length);
+    if (name.includes('/')) continue;
+    out.push({ name, path: key, isFile: true, isDir: false, size: f.files.get(key).length, modifiedMs: null, createdMs: null });
+   }
+   return out;
+  };
+ }
+ io.fs.appendFile = function* (path, contents) { return yield { op: 'appendFile', path, contents }; };
+ io.fs.readFileRange = function* (path, offset, maxBytes) { return yield { op: 'readFileRange', path, offset, maxBytes }; };
+ io.fs.fileSize = function* (path) { return yield { op: 'fileSize', path }; };
+ const origRun = io.run;
+ io.run = steps => {
+  let n = 0;
+  const wrapped = (function* () {
+   let r = steps.next();
+   while (!r.done) {
+    n++;
+    if (n > limit) throw new Error(`ContinuationLimit { limit: ${limit} }`);
+    const req = r.value;
+    let v;
+    try {
+     if (req.op === 'appendFile') v = f.host.appendFile(req.path, req.contents);
+     else if (req.op === 'readFileRange') v = f.host.readFileRange(req.path, req.offset, req.maxBytes);
+     else if (req.op === 'fileSize') v = f.host.fileSize(req.path);
+     else v = yield req;
+    } catch (e) { r = steps.throw(e); continue; }
+    r = steps.next(v);
+   }
+   return r.value;
+  })();
+  try { return origRun(wrapped); }
+  finally { counts.push(n); }
+ };
+ return { counts, appends, lastSteps: () => counts.at(-1) ?? 0 };
+}
+
+/** Synthesizes a v4 multi-segment session directly in `f.files` without running thousands of turns. */
+function seedLargeV4Session(f, id, opts) {
+ const {
+  segments,
+  turnsPerSegment = 1,
+  zeroTurnStart = -1,
+  zeroTurnEnd = -1,
+  ctxFrom = 0,
+  ctxPin = [],
+  compactionSummary = 'Persisted compaction summary',
+  extraStateLine = '',
+  profileObj = profile,
+ } = opts;
+ const base = `/instance/rotterdom/session-${id}`;
+ const gen = `synth-${id}-g1`;
+ const v = f.plugin.__test.HISTORY_VERSION;
+ let tx = 0;
+ let seq = 0;
+ for (let seg = 0; seg < segments; seg++) {
+  const segTx = tx;
+  const ckpt = seg > 0;
+  const lines = [JSON.stringify({ t: 'header', v, id, gen, seg, tx: segTx, ...(ckpt ? { ckpt: true } : {}) })];
+  if (seg === 0) {
+   lines.push(JSON.stringify({ t: 'profile', profile: profileObj }));
+   lines.push(JSON.stringify({ t: 'state', run: 1, nextRow: 0 }));
+  }
+  const isZero = seg >= zeroTurnStart && seg <= zeroTurnEnd;
+  if (!isZero) {
+   for (let j = 0; j < turnsPerSegment; j++) {
+    const role = tx % 2 === 0 ? 'user' : 'assistant';
+    lines.push(JSON.stringify({
+     t: 'turn',
+     tx,
+     at: 100 + tx,
+     turn: { role, content: `turn-${tx}`, sourceId: `row_${id}_${seq}`, rowSeq: seq },
+    }));
+    tx++;
+    seq++;
+   }
+  }
+  if (extraStateLine) lines.push(extraStateLine);
+  f.files.set(`${base}.t${seg}.jsonl`, `${lines.join('\n')}\n`);
+ }
+ // Write the newest 4 checkpoints (matching CHECKPOINTS_KEPT = 4).
+ const lastSeg = segments - 1;
+ const lastHeaderTx = JSON.parse(f.files.get(`${base}.t${lastSeg}.jsonl`).split('\n')[0]).tx;
+ const ckptObj = {
+  t: 'ckpt',
+  v,
+  id,
+  gen,
+  seg: lastSeg,
+  tx: lastHeaderTx,
+  profile: profileObj,
+  compaction: { mode: 'compact', epoch: 3, summary: compactionSummary, compactedTurnCount: ctxFrom },
+  state: {
+   run: 500,
+   nextRow: seq,
+   inbound: {
+    receipts: { [`${id}:idle:500`]: { sessionId: id, bindingNonce: `nonce-${id}`, boundaryId: `${id}:idle:500`, run: 500, round: 0, kind: 'idle', sendIds: seq >= 2 ? [`row_${id}_${seq - 2}`] : [], state: seq >= 2 ? 'consumed' : 'released' } },
+    claims: seq >= 2 ? { [`row_${id}_${seq - 2}`]: { hash: f.host.sha256(`turn-${tx - 2}`), boundaryId: `${id}:idle:500` } } : {},
+   },
+  },
+  ctx: { pin: ctxPin, from: ctxFrom },
+  ledger: [['call-1', { signature: 'read_file:{"path":"a.txt"}', state: 'completed', result: '{"ok":true}' }]],
+  fps: [{ id: 'fp-1', argsDigest: f.host.sha256('read_file:{}'), state: 'settled' }],
+  usage: [{ response_id: '500:1', timestamp: 100, model: profileObj.model, tokens: { input: 10, uncached_input: 10, output: 5 } }],
+  events: [],
+ };
+ f.files.set(`${base}.t${lastSeg}.ckpt.json`, `${JSON.stringify(ckptObj)}\n`);
+ return { totalTx: tx, lastSeg, gen, base };
+}
+
+test('openSession, historyPage, inboundBoundaryStatus, and resync stay under a fixed host I/O bound on 10k-record / 10k-segment sessions', () => {
+ // 1. 10,000 segments (10,000 records, ctx.from = 0, pinned tx = 0) with real readDir: constant host steps, well below 256.
+ const f10k = fixture([reply('after-10k-reopen'), reply('after-resync')]);
+ const h10k = withStrictContinuationHost(f10k, { dirListing: true, limit: 256 });
+ const meta10k = seedLargeV4Session(f10k, 'ten-k', {
+  segments: 10_000,
+  turnsPerSegment: 1,
+  ctxFrom: 0,
+  ctxPin: [0],
+ });
+ assert.equal(meta10k.totalTx, 10_000);
+
+ const beforeOpen = h10k.counts.length;
+ openBound(f10k, 'ten-k');
+ const openSteps10k = h10k.counts[beforeOpen];
+ assert.ok(openSteps10k <= 128, `openSession on 10,000 segments used ${openSteps10k} steps (expected <= 128)`);
+
+ // Synchronous reopen-path queries use 0 host I/O steps.
+ const beforeSync = h10k.counts.length;
+ const polled = f10k.plugin.poll('ten-k');
+ const info = f10k.plugin.sessionInfo('ten-k');
+ const usage = f10k.plugin.completedUsage('ten-k');
+ const boundary = f10k.plugin.inboundBoundary('ten-k');
+ assert.equal(h10k.counts.length, beforeSync, 'poll/sessionInfo/completedUsage/inboundBoundary use 0 host I/O');
+ assert.equal(polled.done, true);
+ assert.ok(polled.messages.some(m => m.content === 'turn-9999'), 'newest turn restored');
+ assert.ok(polled.messages.some(m => m.systemSubtype === 'warning' && /load budget/.test(m.content)), 'budget cut surfaced');
+ assert.equal(info.model, 'fixture');
+ assert.equal(usage.length, 1);
+ assert.equal(boundary.kind, 'idle');
+
+ // Earlier segments on disk are untouched; historyPage stays bounded per call and makes forward progress.
+ let cursor = null;
+ let maxPageSteps = 0;
+ let pagedIds = new Set(polled.messages.map(m => m.id));
+ for (let i = 0; i < 6; i++) {
+  const beforePage = h10k.counts.length;
+  const page = f10k.plugin.historyPage('ten-k', cursor, 50);
+  const pageSteps = h10k.counts[beforePage] ?? 0;
+  if (pageSteps > maxPageSteps) maxPageSteps = pageSteps;
+  assert.ok(pageSteps <= 112, `historyPage call ${i} used ${pageSteps} steps (expected <= 112)`);
+  assert.ok(page.messages.length > 0 && page.messages.length <= 50);
+  for (const m of page.messages) {
+   assert.equal(pagedIds.has(m.id), false, `duplicate row ${m.id}`);
+   pagedIds.add(m.id);
+  }
+  cursor = page.cursor;
+  assert.notEqual(cursor, null);
+ }
+ assert.ok(maxPageSteps <= 112, `max historyPage steps ${maxPageSteps}`);
+
+ // inboundBoundaryStatus stays bounded well below 256 even on 10,000 segments.
+ const beforeStatus = h10k.counts.length;
+ const rec = f10k.plugin.inboundBoundaryStatus('ten-k', 'ten-k:idle:500');
+ const statusSteps = h10k.counts[beforeStatus];
+ assert.equal(rec.state, 'consumed');
+ assert.ok(statusSteps <= 112, `inboundBoundaryStatus used ${statusSteps} steps (expected <= 112)`);
+
+ // sendMessage + pump after reopen works and stays bounded; a failed write triggers stateOnly resync in <= 20 steps.
+ const beforeSend = h10k.counts.length;
+ f10k.plugin.sendMessage('ten-k', 'hello after 10k');
+ f10k.plugin.pump('ten-k');
+ for (const stepCount of h10k.counts.slice(beforeSend)) {
+  assert.ok(stepCount <= 128, `post-reopen send/pump used ${stepCount} steps`);
+ }
+ assert.equal(f10k.plugin.poll('ten-k').messages.at(-1).content, 'after-10k-reopen');
+
+ // Simulate a failed append so the next save executes resync() on the 10,000-segment log.
+ const realAppend = f10k.host.appendFile;
+ let failOnce = true;
+ f10k.host.appendFile = (p, s) => { if (failOnce) { failOnce = false; return false; } return realAppend(p, s); };
+ try { f10k.plugin.sendMessage('ten-k', 'fails-first-write'); } catch {}
+ const beforeResync = h10k.counts.length;
+ f10k.plugin.pump('ten-k');
+ for (const stepCount of h10k.counts.slice(beforeResync)) {
+  assert.ok(stepCount <= 64, `resync save on 10,000 segments used ${stepCount} steps`);
+ }
+ f10k.plugin.closeSession('ten-k');
+
+ // 2. Same 10,000-segment session WITHOUT readDir (fallback host stub) ALSO stays well below 256 steps!
+ const fStub = fixture([reply('ok')]);
+ const hStub = withStrictContinuationHost(fStub, { dirListing: false, limit: 256 });
+ seedLargeV4Session(fStub, 'ten-k-stub', { segments: 10_000, turnsPerSegment: 1, ctxFrom: 0 });
+ const beforeStub = hStub.counts.length;
+ openChat(fStub.plugin, 'ten-k-stub', 'coding');
+ const stubSteps = hStub.counts[beforeStub];
+ assert.ok(stubSteps <= 128, `openSession without readDir on 10,000 segments used ${stubSteps} steps (expected <= 128)`);
+ assert.ok(fStub.plugin.poll('ten-k-stub').messages.some(m => m.content === 'turn-9999'));
+ fStub.plugin.closeSession('ten-k-stub');
+
+ // 3. Session with 250 consecutive zero-turn tail segments (like sparse state-heavy segments):
+ //    openSession stays bounded AND historyPage(id, null, 50) still jumps past all 250 empty segments to older rows!
+ const fSparse = fixture();
+ const hSparse = withStrictContinuationHost(fSparse, { dirListing: true, limit: 256 });
+ seedLargeV4Session(fSparse, 'sparse-tail', {
+  segments: 300,
+  turnsPerSegment: 2,
+  zeroTurnStart: 50,
+  zeroTurnEnd: 299,
+  ctxFrom: 0,
+ });
+ const beforeSparse = hSparse.counts.length;
+ openChat(fSparse.plugin, 'sparse-tail', 'coding');
+ assert.ok(hSparse.counts[beforeSparse] <= 128, `sparse tail openSession used ${hSparse.counts[beforeSparse]} steps`);
+ const beforeJump = hSparse.counts.length;
+ const firstOlder = fSparse.plugin.historyPage('sparse-tail', null, 50);
+ const jumpSteps = hSparse.counts[beforeJump];
+ assert.ok(jumpSteps <= 112, `historyPage across 250 zero-turn segments used ${jumpSteps} steps`);
+ assert.equal(firstOlder.messages.length, 50);
+ assert.equal(firstOlder.messages.at(-1).content, 'turn-99', 'jumped cleanly past 250 zero-turn tail segments');
+ fSparse.plugin.closeSession('sparse-tail');
+});
+
+test('incremental inbound deltas keep per-round appends small and replay exact inbound state across reload', () => {
+ const id = 'inbound-delta';
+ const f = fixture([
+  reply('', [call('c1', 'read_file', { path: 'a.txt' })]),
+  reply('', [call('c2', 'read_file', { path: 'a.txt' })]),
+  reply('done-1'),
+  reply('done-2'),
+ ]);
+ const h = withStrictContinuationHost(f, { dirListing: true, limit: 256 });
+ f.files.set('/project/a.txt', 'hello');
+ openBound(f, id);
+ f.plugin.closeSession(id);
+ // Seed 200 existing receipts + 200 claims so a full inbound dump would be ~80 KB per save.
+ const seeded = storedHistory(f, id), nonce = seeded.profile.ownTab.bindingNonce;
+ seeded.run = 200;
+ const receipts = {}, claims = {};
+ for (let i = 1; i <= 200; i++) {
+  const bId = `${id}:idle:${i}`, sId = `seed-send-${i}`;
+  receipts[bId] = { sessionId: id, bindingNonce: nonce, boundaryId: bId, run: i, round: 0, kind: 'idle', sendIds: [sId], state: 'consumed' };
+  claims[sId] = { hash: f.host.sha256(sId), boundaryId: bId };
+ }
+ seeded.inbound = { receipts, claims };
+ storeHistory(f, seeded);
+
+ openBound(f, id);
+ h.appends.length = 0;
+ const idle = f.plugin.inboundBoundary(id);
+ assert.equal(consume(f.plugin, id, idle, [{ sendId: 'delta-send-1', text: 'start' }]).state, 'consumed');
+ const rb1 = untilRoundBoundary(f.plugin, id);
+ assert.equal(consume(f.plugin, id, rb1, [{ sendId: 'delta-send-2', text: 'steer' }]).state, 'consumed');
+ const rb2 = untilRoundBoundary(f.plugin, id);
+ assert.equal(consume(f.plugin, id, rb2, []).state, 'released');
+ f.plugin.pump(id); f.plugin.pump(id);
+ assert.equal(f.plugin.poll(id).done, true);
+
+ // Every inbound append wrote a compact {"t":"inbound",...} delta (< 2 KiB), never dumping the ~80 KiB full inbound map!
+ const inboundAppends = h.appends.filter(a => a.text.includes('"t":"inbound"'));
+ assert.ok(inboundAppends.length >= 4, `expected incremental inbound deltas, got ${inboundAppends.length}`);
+ for (const a of h.appends) {
+  assert.ok(a.bytes < 4096, `append was ${a.bytes} bytes (full inbound dump would be ~80 KB)`);
+ }
+ // Close and reopen: every seeded + incremental receipt and claim survived intact.
+ f.plugin.closeSession(id);
+ openBound(f, id);
+ const idle2 = f.plugin.inboundBoundary(id);
+ assert.equal(consume(f.plugin, id, idle2, [{ sendId: 'seed-send-1', text: 'seed-send-1' }]).state, 'refused_before_acceptance');
+ assert.equal(consume(f.plugin, id, idle2, [{ sendId: 'delta-send-1', text: 'start' }]).state, 'refused_before_acceptance');
+ assert.equal(consume(f.plugin, id, idle2, [{ sendId: 'delta-send-2', text: 'steer' }]).state, 'refused_before_acceptance');
+ assert.equal(consume(f.plugin, id, idle2, [{ sendId: 'delta-send-3', text: 'fresh' }]).state, 'consumed');
+ f.plugin.pump(id); f.plugin.pump(id);
+ assert.equal(f.plugin.poll(id).messages.at(-1).content, 'done-2');
+ f.plugin.closeSession(id);
+});
+
+test('vision session with 300 historical image turns bounds per-request image hydration well below 256 continuations', () => {
+ const f = fixture([reply('saw recent images')]);
+ f.config.endpoints[0].models = [{ id: 'fixture', vision: true }];
+ const h = withStrictContinuationHost(f, { dirListing: true, limit: 256 });
+ openChat(f.plugin, 'many-img', 'coding');
+ f.plugin.closeSession('many-img');
+ const hist = storedHistory(f, 'many-img');
+ hist.turns = [];
+ for (let i = 0; i < 300; i++) {
+  const imgPath = `/project/img-${i}.png`;
+  f.files.set(imgPath, `data:image/png;base64,AAAA${i}`);
+  hist.turns.push({
+   role: 'user',
+   content: `check image ${i}`,
+   attachments: [{ id: `att-${i}`, mimeType: 'image/png', path: imgPath }],
+   rowSeq: i * 2,
+  });
+  hist.turns.push({ role: 'assistant', content: `ok ${i}`, rowSeq: i * 2 + 1 });
+ }
+ hist.nextRow = 600;
+ storeHistory(f, hist);
+ openChat(f.plugin, 'many-img', 'coding');
+ const beforeSend = h.counts.length;
+ f.plugin.sendMessage('many-img', 'latest');
+ const sendSteps = h.counts[beforeSend];
+ assert.ok(sendSteps <= 80, `sendMessage with 300 historical image turns used ${sendSteps} steps (expected <= 80)`);
+ f.plugin.pump('many-img');
+ assert.equal(f.plugin.poll('many-img').messages.at(-1).content, 'saw recent images');
+ f.plugin.closeSession('many-img');
+});
