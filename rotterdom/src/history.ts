@@ -1114,6 +1114,8 @@ function diff(prev: PersistedState, h: History): Delta {
       if (stamped.length) commitObservers.get(h.id)?.(stamped);
       const ctxTurns = new Map<number, ChatTurn>();
       for (const turn of h.turns) if (typeof turn.tx === "number") ctxTurns.set(turn.tx, turn);
+      const live = cursors.get(h.id);
+      const stillHydrating = live ? live.state.hydrating === true : prev.hydrating === true;
       return {
         profileRef: h.profile,
         profileJson,
@@ -1132,8 +1134,8 @@ function diff(prev: PersistedState, h: History): Delta {
         inboundClaims: inboundSame ? prev.inboundClaims : inboundSnap?.inboundClaims,
         ctx,
         ctxTurns,
-        complete: prev.hydrating ? false : true,
-        ...(prev.hydrating ? { hydrating: true } : {}),
+        complete: stillHydrating ? false : true,
+        ...(stillHydrating ? { hydrating: true } : {}),
         loadedFrom: ctx.from,
         usage: (h.usage ?? []).slice(-PERSISTED_USAGE_LIMIT),
         events: events.slice(-MAX_PERSISTED_EVENTS),
@@ -2079,7 +2081,9 @@ export interface PendingHydration {
   meters: Map<number, string | null>;
   /** Pinned ordinals `< ctx.from` still waiting to be loaded. */
   pinsRemaining: number[];
-  /** True only when the 4 MiB byte budget (`HISTORY_CONTEXT_LOAD_BYTES`) cut the window. */
+  /** Window segments that were missing or had an invalid header (surfaced as visible warnings). */
+  missingSegments: number[];
+  /** True only when the 4 MiB byte budget (`HISTORY_CONTEXT_LOAD_BYTES`) or an oversized segment cut the window. */
   byteBudgetCut: boolean;
 }
 
@@ -2087,8 +2091,8 @@ export interface HydrationStepResult {
   done: boolean;
   /** When `done === true`, the restored context turns (pins + window), ordinal order, with meters applied. */
   turns?: ChatTurn[];
-  /** When `done === true` and the 4 MiB byte budget cut the window, the visible warning message. */
-  warning?: string;
+  /** Visible warning rows (byte-budget cut, missing/corrupt window segments). */
+  warnings?: string[];
 }
 
 export interface LoadedHistory {
@@ -2097,6 +2101,8 @@ export interface LoadedHistory {
   records: TranscriptRecord[];
   /** Next transcript ordinal of the log (used to anchor `pageFloor` even when tail segments hold no rows). */
   nextTx: number;
+  /** Visible warnings about missing/corrupt window segments encountered during `loadSession`. */
+  warnings?: string[];
   /** Present when older context segments or pins still need to load across subsequent `poll`/`pump` calls. */
   hydration?: PendingHydration;
   /**
@@ -2114,6 +2120,8 @@ interface ReadLog {
   replayed: TranscriptRecord[];
   /** Next transcript ordinal of the log. */
   nextTx: number;
+  /** Visible warnings about missing/corrupt window segments encountered during load. */
+  warnings?: string[];
   /** Present when older context segments or pins still need to finish loading across subsequent calls. */
   hydration?: PendingHydration;
   /** The log position this read describes; none for a legacy log (the next save starts a new log). */
@@ -2127,18 +2135,24 @@ function estimatedSegmentReads(sizes: Map<number, number> | undefined, seg: numb
   return bytes !== undefined && bytes > 0 ? Math.max(1, Math.ceil(bytes / READ_CHUNK_BYTES)) : 1;
 }
 
+function missingSegmentWarning(id: string, seg: number): string {
+  return `History segment session-${id}.t${seg}.jsonl is missing or has an invalid header; older context could not be restored from it.`;
+}
+
 function finalizeWindow(
+  id: string,
   ctx: ContextWindowSpec,
   turnsMap: Map<number, ChatTurn>,
   turnBytesMap: Map<number, number>,
   metersMap: Map<number, string | null>,
   priorByteCut: boolean,
+  missingSegments: readonly number[] = [],
 ): {
   turns: ChatTurn[];
   pins: number[];
   kept: number[];
   byteBudgetCut: boolean;
-  warning?: string;
+  warnings: string[];
 } {
   const inWindow = (tx: number) => tx >= ctx.from;
   const window = [...turnsMap.keys()].filter(inWindow).sort((a, b) => a - b);
@@ -2154,7 +2168,7 @@ function finalizeWindow(
     }
   }
   let kept = window.slice(cut);
-  if (byteBudgetCut) {
+  if (byteBudgetCut || missingSegments.length > 0) {
     // Never open the window on a tool result whose call was left behind.
     while (kept.length && turnsMap.get(kept[0])!.role === "tool") kept = kept.slice(1);
   }
@@ -2166,17 +2180,25 @@ function finalizeWindow(
     else if (meter !== undefined) turn.meter = meter;
     return turn;
   });
-  const warning = byteBudgetCut
-    ? `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.`
-    : undefined;
-  return { turns, pins, kept, byteBudgetCut, warning };
+  const warnings: string[] = [];
+  for (const seg of missingSegments) warnings.push(missingSegmentWarning(id, seg));
+  if (byteBudgetCut) {
+    warnings.push(
+      `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.`,
+    );
+  }
+  return { turns, pins, kept, byteBudgetCut, warnings };
 }
 
 /**
  * Advances a resumable context/pin hydration by at most `HISTORY_LOAD_IO_BUDGET` host I/O steps. Never half-reads
- * a segment and never narrows `ctx.from` unless the 4 MiB byte budget (`HISTORY_CONTEXT_LOAD_BYTES`) is exceeded.
+ * a segment, never finalizes while a save/resync is in flight (`saving.has(id)`), and never narrows `ctx.from`
+ * unless the 4 MiB byte budget (`HISTORY_CONTEXT_LOAD_BYTES`) is exceeded.
  */
-export function* advanceHydration(pending: PendingHydration): HostIoSteps<HydrationStepResult> {
+export function* advanceHydration(
+  pending: PendingHydration,
+  isCurrent?: () => boolean,
+): HostIoSteps<HydrationStepResult> {
   const budget = new IoBudget(HISTORY_LOAD_IO_BUDGET, "context");
   const inWindow = (tx: number) => tx >= pending.ctx.from;
   let progress = false;
@@ -2194,8 +2216,8 @@ export function* advanceHydration(pending: PendingHydration): HostIoSteps<Hydrat
     records: [],
   });
 
-  // 1. Continue walking older context segments until `ctx.from` or the 4 MiB byte budget is reached.
-  while (pending.low > 0 && !pending.byteBudgetCut) {
+  // 1. Continue walking older context segments until `ctx.from`, missing segment, or 4 MiB byte budget is reached.
+  while (pending.low > 0 && !pending.byteBudgetCut && pending.missingSegments.length === 0) {
     const lowTx = pending.loc.headers.get(pending.low)?.tx ?? 0;
     if (lowTx <= pending.ctx.from) break;
     if (pending.windowBytes >= HISTORY_CONTEXT_LOAD_BYTES) {
@@ -2205,7 +2227,11 @@ export function* advanceHydration(pending: PendingHydration): HostIoSteps<Hydrat
     const nextSeg = pending.low - 1;
     const needed = estimatedSegmentReads(pending.loc.diskSegSizes, nextSeg);
     if (budget.left() < needed) {
-      if (!progress) throw new HistoryIoBudgetError("context", budget.limit, budget.used);
+      if (!progress) {
+        // Single segment exceeds an entire fresh 96-step budget: cut above it as a load-budget cut so the session cannot wedge.
+        pending.byteBudgetCut = true;
+        break;
+      }
       return { done: false };
     }
     let parsed: ParsedSegment | null;
@@ -2213,14 +2239,20 @@ export function* advanceHydration(pending: PendingHydration): HostIoSteps<Hydrat
       parsed = yield* readSegment(pending.base, pending.id, pending.gen, nextSeg, true, budget);
     } catch (error) {
       if (error instanceof HistoryIoBudgetError) {
-        if (!progress) throw error;
+        if (!progress) {
+          pending.byteBudgetCut = true;
+          break;
+        }
         return { done: false };
       }
       throw error;
     }
     pending.low = nextSeg;
     progress = true;
-    if (!parsed) continue;
+    if (!parsed) {
+      pending.missingSegments.push(nextSeg);
+      break;
+    }
     pending.loc.headers.set(nextSeg, parsed.header);
     const prevTurnCount = pending.turnBytes.size;
     const seenTurns = prevTurnCount > 0 ? new Set(pending.turnBytes.keys()) : null;
@@ -2233,7 +2265,7 @@ export function* advanceHydration(pending: PendingHydration): HostIoSteps<Hydrat
   }
 
   const lowTxNow = pending.loc.headers.get(pending.low)?.tx ?? 0;
-  if (pending.low > 0 && lowTxNow > pending.ctx.from && !pending.byteBudgetCut) {
+  if (pending.low > 0 && lowTxNow > pending.ctx.from && !pending.byteBudgetCut && pending.missingSegments.length === 0) {
     return { done: false };
   }
 
@@ -2257,7 +2289,8 @@ export function* advanceHydration(pending: PendingHydration): HostIoSteps<Hydrat
         const needed = estimatedSegmentReads(pending.loc.diskSegSizes, seg);
         if (budget.left() < needed) {
           if (!progress && pending.loc.headers.size === headersBefore) {
-            throw new HistoryIoBudgetError("pins", budget.limit, budget.used);
+            pending.pinsRemaining.shift();
+            continue;
           }
           return { done: false };
         }
@@ -2265,7 +2298,10 @@ export function* advanceHydration(pending: PendingHydration): HostIoSteps<Hydrat
       }
     } catch (error) {
       if (error instanceof HistoryIoBudgetError) {
-        if (!progress && pending.loc.headers.size === headersBefore) throw error;
+        if (!progress && pending.loc.headers.size === headersBefore) {
+          pending.pinsRemaining.shift();
+          continue;
+        }
         return { done: false };
       }
       throw error;
@@ -2278,13 +2314,18 @@ export function* advanceHydration(pending: PendingHydration): HostIoSteps<Hydrat
     pending.pinsRemaining.shift();
   }
 
-  // 3. Complete! Finalize window (applying ONLY the 4 MiB byte budget if exceeded) and update live cursor state.
+  // 3. Defer finalize while a save/resync is in flight (0 I/O; next call finalizes) or if superseded by adopt()/close().
+  if (saving.has(pending.id)) return { done: false };
+  if (isCurrent && !isCurrent()) return { done: false };
+
   const finalized = finalizeWindow(
+    pending.id,
     pending.ctx,
     pending.turns,
     pending.turnBytes,
     pending.meters,
     pending.byteBudgetCut,
+    pending.missingSegments,
   );
   const cursor = cursors.get(pending.id);
   if (cursor && cursor.gen === pending.gen) {
@@ -2303,14 +2344,14 @@ export function* advanceHydration(pending: PendingHydration): HostIoSteps<Hydrat
       ...cursor.state,
       ctxTurns: nextCtxTurns,
       hydrating: false,
-      complete: !finalized.byteBudgetCut && finalized.pins.length === expectedPins,
+      complete: !finalized.byteBudgetCut && pending.missingSegments.length === 0 && finalized.pins.length === expectedPins,
       loadedFrom: finalized.byteBudgetCut ? (finalized.kept[0] ?? pending.initialNextTx) : pending.ctx.from,
     };
   }
   return {
     done: true,
     turns: finalized.turns,
-    ...(finalized.warning ? { warning: finalized.warning } : {}),
+    ...(finalized.warnings.length ? { warnings: finalized.warnings } : {}),
   };
 }
 
@@ -2339,6 +2380,7 @@ export function* loadSession(id: string, maxRows = HISTORY_FIRST_PAGE_ROWS): Hos
     history: read.history,
     records: read.records,
     nextTx: read.nextTx,
+    ...(read.warnings?.length ? { warnings: read.warnings } : {}),
     ...(read.hydration ? { hydration: read.hydration } : {}),
     adopt: () => {
       unconfirmed.delete(id);
@@ -2413,6 +2455,7 @@ function* readLog(
   for (const [tx, bytes] of r.turnBytes) if (inWindow(tx)) windowBytes += bytes;
   let rowsLoaded = r.records.reduce((n, record) => n + transcriptRowCount(record), 0);
   const pinsRemaining = opts?.stateOnly ? [] : r.ctx.pin.filter((pin) => pin < r.ctx.from && !r.turns.has(pin));
+  const missingSegments: number[] = [];
   let low = start;
   let byteBudgetCut = false;
   if (!opts?.stateOnly) {
@@ -2434,7 +2477,13 @@ function* readLog(
         throw error;
       }
       low = nextSeg;
-      if (!parsed) continue;
+      if (!parsed) {
+        if (wantMoreWindow) {
+          missingSegments.push(nextSeg);
+          break;
+        }
+        continue;
+      }
       const beforeRecords = r.records.length;
       const prevTurnCount = r.turnBytes.size;
       const seenTurns = prevTurnCount > 0 ? new Set(r.turnBytes.keys()) : null;
@@ -2449,9 +2498,9 @@ function* readLog(
       }
     }
 
-    // Only begin loading pinned turns once the contiguous window itself is complete (or byte-cut).
+    // Only begin loading pinned turns once the contiguous window itself is complete (or cut/stopped at missing segment).
     const lowTxAfter = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
-    const windowDone = low === 0 || lowTxAfter <= r.ctx.from || byteBudgetCut;
+    const windowDone = low === 0 || lowTxAfter <= r.ctx.from || byteBudgetCut || missingSegments.length > 0;
     if (windowDone) {
       while (pinsRemaining.length > 0) {
         const pin = pinsRemaining[0];
@@ -2482,12 +2531,14 @@ function* readLog(
   }
 
   const lowTxFinal = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
-  const moreWindowNeeded = !opts?.stateOnly && low > 0 && lowTxFinal > r.ctx.from && !byteBudgetCut;
+  const moreWindowNeeded =
+    !opts?.stateOnly && low > 0 && lowTxFinal > r.ctx.from && !byteBudgetCut && missingSegments.length === 0;
   const morePinsNeeded = !opts?.stateOnly && pinsRemaining.length > 0;
   const hydrating = moreWindowNeeded || morePinsNeeded;
 
   let turns: ChatTurn[];
   let byteWarning: string | undefined;
+  let missingWarnings: string[] = [];
   let finalByteCut = false;
   let loadedFrom = r.ctx.from;
   let complete = false;
@@ -2497,12 +2548,16 @@ function* readLog(
     const loadedPins = r.ctx.pin.filter((tx) => tx < r.ctx.from && r.turns.has(tx));
     turns = contextTurns(r, [...loadedPins, ...partialWindow]);
   } else {
-    const finalized = finalizeWindow(r.ctx, r.turns, r.turnBytes, r.meters, byteBudgetCut);
+    const finalized = finalizeWindow(id, r.ctx, r.turns, r.turnBytes, r.meters, byteBudgetCut, missingSegments);
     turns = finalized.turns;
     finalByteCut = finalized.byteBudgetCut;
-    byteWarning = finalized.warning;
+    missingWarnings = missingSegments.map((seg) => missingSegmentWarning(id, seg));
+    byteWarning = finalByteCut ? finalized.warnings[finalized.warnings.length - 1] : undefined;
     loadedFrom = finalByteCut ? (finalized.kept[0] ?? r.nextTx) : r.ctx.from;
-    complete = !finalByteCut && finalized.pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length;
+    complete =
+      !finalByteCut &&
+      missingSegments.length === 0 &&
+      finalized.pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length;
   }
 
   finishReplay(r);
@@ -2590,6 +2645,7 @@ function* readLog(
         turnBytes: r.turnBytes,
         meters: r.meters,
         pinsRemaining,
+        missingSegments,
         byteBudgetCut,
       }
     : undefined;
@@ -2598,6 +2654,7 @@ function* readLog(
     records: newestRecords(r.records, maxRows),
     replayed,
     nextTx: r.nextTx,
+    ...(missingWarnings.length ? { warnings: missingWarnings } : {}),
     ...(hydration ? { hydration } : {}),
     cursor,
     writes,

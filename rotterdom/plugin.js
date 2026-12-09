@@ -2188,6 +2188,8 @@ function diff(prev, h) {
       if (stamped.length) commitObservers.get(h.id)?.(stamped);
       const ctxTurns = /* @__PURE__ */ new Map();
       for (const turn of h.turns) if (typeof turn.tx === "number") ctxTurns.set(turn.tx, turn);
+      const live = cursors.get(h.id);
+      const stillHydrating = live ? live.state.hydrating === true : prev.hydrating === true;
       return {
         profileRef: h.profile,
         profileJson,
@@ -2206,8 +2208,8 @@ function diff(prev, h) {
         inboundClaims: inboundSame ? prev.inboundClaims : inboundSnap?.inboundClaims,
         ctx,
         ctxTurns,
-        complete: prev.hydrating ? false : true,
-        ...prev.hydrating ? { hydrating: true } : {},
+        complete: stillHydrating ? false : true,
+        ...stillHydrating ? { hydrating: true } : {},
         loadedFrom: ctx.from,
         usage: (h.usage ?? []).slice(-PERSISTED_USAGE_LIMIT),
         events: events.slice(-MAX_PERSISTED_EVENTS),
@@ -2961,7 +2963,10 @@ function estimatedSegmentReads(sizes, seg) {
   const bytes = sizes?.get(seg);
   return bytes !== void 0 && bytes > 0 ? Math.max(1, Math.ceil(bytes / READ_CHUNK_BYTES)) : 1;
 }
-function finalizeWindow(ctx, turnsMap, turnBytesMap, metersMap, priorByteCut) {
+function missingSegmentWarning(id, seg) {
+  return `History segment session-${id}.t${seg}.jsonl is missing or has an invalid header; older context could not be restored from it.`;
+}
+function finalizeWindow(id, ctx, turnsMap, turnBytesMap, metersMap, priorByteCut, missingSegments = []) {
   const inWindow = (tx) => tx >= ctx.from;
   const window = [...turnsMap.keys()].filter(inWindow).sort((a, b) => a - b);
   let bytes = 0;
@@ -2976,7 +2981,7 @@ function finalizeWindow(ctx, turnsMap, turnBytesMap, metersMap, priorByteCut) {
     }
   }
   let kept = window.slice(cut);
-  if (byteBudgetCut) {
+  if (byteBudgetCut || missingSegments.length > 0) {
     while (kept.length && turnsMap.get(kept[0]).role === "tool") kept = kept.slice(1);
   }
   const pins = ctx.pin.filter((tx) => tx < ctx.from && turnsMap.has(tx));
@@ -2987,10 +2992,16 @@ function finalizeWindow(ctx, turnsMap, turnBytesMap, metersMap, priorByteCut) {
     else if (meter !== void 0) turn.meter = meter;
     return turn;
   });
-  const warning = byteBudgetCut ? `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.` : void 0;
-  return { turns, pins, kept, byteBudgetCut, warning };
+  const warnings = [];
+  for (const seg of missingSegments) warnings.push(missingSegmentWarning(id, seg));
+  if (byteBudgetCut) {
+    warnings.push(
+      `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.`
+    );
+  }
+  return { turns, pins, kept, byteBudgetCut, warnings };
 }
-function* advanceHydration(pending) {
+function* advanceHydration(pending, isCurrent) {
   const budget = new IoBudget(HISTORY_LOAD_IO_BUDGET, "context");
   const inWindow = (tx) => tx >= pending.ctx.from;
   let progress = false;
@@ -3006,7 +3017,7 @@ function* advanceHydration(pending) {
     meters: pending.meters,
     records: []
   });
-  while (pending.low > 0 && !pending.byteBudgetCut) {
+  while (pending.low > 0 && !pending.byteBudgetCut && pending.missingSegments.length === 0) {
     const lowTx = pending.loc.headers.get(pending.low)?.tx ?? 0;
     if (lowTx <= pending.ctx.from) break;
     if (pending.windowBytes >= HISTORY_CONTEXT_LOAD_BYTES) {
@@ -3016,7 +3027,10 @@ function* advanceHydration(pending) {
     const nextSeg = pending.low - 1;
     const needed = estimatedSegmentReads(pending.loc.diskSegSizes, nextSeg);
     if (budget.left() < needed) {
-      if (!progress) throw new HistoryIoBudgetError("context", budget.limit, budget.used);
+      if (!progress) {
+        pending.byteBudgetCut = true;
+        break;
+      }
       return { done: false };
     }
     let parsed;
@@ -3024,14 +3038,20 @@ function* advanceHydration(pending) {
       parsed = yield* readSegment(pending.base, pending.id, pending.gen, nextSeg, true, budget);
     } catch (error) {
       if (error instanceof HistoryIoBudgetError) {
-        if (!progress) throw error;
+        if (!progress) {
+          pending.byteBudgetCut = true;
+          break;
+        }
         return { done: false };
       }
       throw error;
     }
     pending.low = nextSeg;
     progress = true;
-    if (!parsed) continue;
+    if (!parsed) {
+      pending.missingSegments.push(nextSeg);
+      break;
+    }
     pending.loc.headers.set(nextSeg, parsed.header);
     const prevTurnCount = pending.turnBytes.size;
     const seenTurns = prevTurnCount > 0 ? new Set(pending.turnBytes.keys()) : null;
@@ -3043,7 +3063,7 @@ function* advanceHydration(pending) {
     }
   }
   const lowTxNow = pending.loc.headers.get(pending.low)?.tx ?? 0;
-  if (pending.low > 0 && lowTxNow > pending.ctx.from && !pending.byteBudgetCut) {
+  if (pending.low > 0 && lowTxNow > pending.ctx.from && !pending.byteBudgetCut && pending.missingSegments.length === 0) {
     return { done: false };
   }
   while (pending.pinsRemaining.length > 0) {
@@ -3065,7 +3085,8 @@ function* advanceHydration(pending) {
         const needed = estimatedSegmentReads(pending.loc.diskSegSizes, seg);
         if (budget.left() < needed) {
           if (!progress && pending.loc.headers.size === headersBefore) {
-            throw new HistoryIoBudgetError("pins", budget.limit, budget.used);
+            pending.pinsRemaining.shift();
+            continue;
           }
           return { done: false };
         }
@@ -3073,7 +3094,10 @@ function* advanceHydration(pending) {
       }
     } catch (error) {
       if (error instanceof HistoryIoBudgetError) {
-        if (!progress && pending.loc.headers.size === headersBefore) throw error;
+        if (!progress && pending.loc.headers.size === headersBefore) {
+          pending.pinsRemaining.shift();
+          continue;
+        }
         return { done: false };
       }
       throw error;
@@ -3085,12 +3109,16 @@ function* advanceHydration(pending) {
     }
     pending.pinsRemaining.shift();
   }
+  if (saving.has(pending.id)) return { done: false };
+  if (isCurrent && !isCurrent()) return { done: false };
   const finalized = finalizeWindow(
+    pending.id,
     pending.ctx,
     pending.turns,
     pending.turnBytes,
     pending.meters,
-    pending.byteBudgetCut
+    pending.byteBudgetCut,
+    pending.missingSegments
   );
   const cursor = cursors.get(pending.id);
   if (cursor && cursor.gen === pending.gen) {
@@ -3108,14 +3136,14 @@ function* advanceHydration(pending) {
       ...cursor.state,
       ctxTurns: nextCtxTurns,
       hydrating: false,
-      complete: !finalized.byteBudgetCut && finalized.pins.length === expectedPins,
+      complete: !finalized.byteBudgetCut && pending.missingSegments.length === 0 && finalized.pins.length === expectedPins,
       loadedFrom: finalized.byteBudgetCut ? finalized.kept[0] ?? pending.initialNextTx : pending.ctx.from
     };
   }
   return {
     done: true,
     turns: finalized.turns,
-    ...finalized.warning ? { warning: finalized.warning } : {}
+    ...finalized.warnings.length ? { warnings: finalized.warnings } : {}
   };
 }
 function* load(id) {
@@ -3132,6 +3160,7 @@ function* loadSession(id, maxRows = HISTORY_FIRST_PAGE_ROWS) {
     history: read2.history,
     records: read2.records,
     nextTx: read2.nextTx,
+    ...read2.warnings?.length ? { warnings: read2.warnings } : {},
     ...read2.hydration ? { hydration: read2.hydration } : {},
     adopt: () => {
       unconfirmed.delete(id);
@@ -3190,6 +3219,7 @@ function* readLog(id, maxRows, wait, opts) {
   for (const [tx, bytes] of r.turnBytes) if (inWindow(tx)) windowBytes += bytes;
   let rowsLoaded = r.records.reduce((n, record) => n + transcriptRowCount(record), 0);
   const pinsRemaining = opts?.stateOnly ? [] : r.ctx.pin.filter((pin) => pin < r.ctx.from && !r.turns.has(pin));
+  const missingSegments = [];
   let low = start;
   let byteBudgetCut = false;
   if (!opts?.stateOnly) {
@@ -3211,7 +3241,13 @@ function* readLog(id, maxRows, wait, opts) {
         throw error;
       }
       low = nextSeg;
-      if (!parsed) continue;
+      if (!parsed) {
+        if (wantMoreWindow) {
+          missingSegments.push(nextSeg);
+          break;
+        }
+        continue;
+      }
       const beforeRecords = r.records.length;
       const prevTurnCount = r.turnBytes.size;
       const seenTurns = prevTurnCount > 0 ? new Set(r.turnBytes.keys()) : null;
@@ -3226,7 +3262,7 @@ function* readLog(id, maxRows, wait, opts) {
       }
     }
     const lowTxAfter = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
-    const windowDone = low === 0 || lowTxAfter <= r.ctx.from || byteBudgetCut;
+    const windowDone = low === 0 || lowTxAfter <= r.ctx.from || byteBudgetCut || missingSegments.length > 0;
     if (windowDone) {
       while (pinsRemaining.length > 0) {
         const pin = pinsRemaining[0];
@@ -3256,11 +3292,12 @@ function* readLog(id, maxRows, wait, opts) {
     }
   }
   const lowTxFinal = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
-  const moreWindowNeeded = !opts?.stateOnly && low > 0 && lowTxFinal > r.ctx.from && !byteBudgetCut;
+  const moreWindowNeeded = !opts?.stateOnly && low > 0 && lowTxFinal > r.ctx.from && !byteBudgetCut && missingSegments.length === 0;
   const morePinsNeeded = !opts?.stateOnly && pinsRemaining.length > 0;
   const hydrating = moreWindowNeeded || morePinsNeeded;
   let turns;
   let byteWarning;
+  let missingWarnings = [];
   let finalByteCut = false;
   let loadedFrom = r.ctx.from;
   let complete2 = false;
@@ -3269,12 +3306,13 @@ function* readLog(id, maxRows, wait, opts) {
     const loadedPins = r.ctx.pin.filter((tx) => tx < r.ctx.from && r.turns.has(tx));
     turns = contextTurns(r, [...loadedPins, ...partialWindow]);
   } else {
-    const finalized = finalizeWindow(r.ctx, r.turns, r.turnBytes, r.meters, byteBudgetCut);
+    const finalized = finalizeWindow(id, r.ctx, r.turns, r.turnBytes, r.meters, byteBudgetCut, missingSegments);
     turns = finalized.turns;
     finalByteCut = finalized.byteBudgetCut;
-    byteWarning = finalized.warning;
+    missingWarnings = missingSegments.map((seg) => missingSegmentWarning(id, seg));
+    byteWarning = finalByteCut ? finalized.warnings[finalized.warnings.length - 1] : void 0;
     loadedFrom = finalByteCut ? finalized.kept[0] ?? r.nextTx : r.ctx.from;
-    complete2 = !finalByteCut && finalized.pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length;
+    complete2 = !finalByteCut && missingSegments.length === 0 && finalized.pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length;
   }
   finishReplay(r);
   const h = r.h;
@@ -3355,6 +3393,7 @@ function* readLog(id, maxRows, wait, opts) {
     turnBytes: r.turnBytes,
     meters: r.meters,
     pinsRemaining,
+    missingSegments,
     byteBudgetCut
   } : void 0;
   return {
@@ -3362,6 +3401,7 @@ function* readLog(id, maxRows, wait, opts) {
     records: newestRecords(r.records, maxRows),
     replayed,
     nextTx: r.nextTx,
+    ...missingWarnings.length ? { warnings: missingWarnings } : {},
     ...hydration ? { hydration } : {},
     cursor,
     writes
@@ -8647,6 +8687,7 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
     s.imageHydrationNeeded = true;
   }
   restoredRows(s, loaded?.records ?? [], loaded?.nextTx);
+  for (const warning of loaded?.warnings ?? []) emitWarningEvent(s, warning);
   if (ownTab && history.inbound?.ready) {
     const ready = { ...history.inbound.ready, bindingNonce: ownTab.bindingNonce };
     history.inbound.ready = ready;
@@ -8821,41 +8862,48 @@ function* startRequest(s, repair = false) {
   };
 }
 function* advanceSessionHydration(s) {
-  if (s.hydration) {
-    const step = yield* advanceHydration(s.hydration);
-    if (!step.done) return;
+  if (s.hydratingInFlight) return;
+  s.hydratingInFlight = true;
+  try {
     const pending = s.hydration;
-    s.hydration = void 0;
-    const restored = step.turns ?? [];
-    const restoredTxs = new Set(restored.map((t) => t.tx));
-    const existingByTx = /* @__PURE__ */ new Map();
-    const appendedSinceOpen = [];
-    for (const turn of s.history.turns) {
-      if (typeof turn.tx === "number" && restoredTxs.has(turn.tx)) existingByTx.set(turn.tx, turn);
-      else if (turn.tx === void 0 || turn.tx >= pending.initialNextTx) appendedSinceOpen.push(turn);
-    }
-    const merged = restored.map((turn) => existingByTx.get(turn.tx) ?? turn);
-    s.history.turns = [...merged, ...appendedSinceOpen];
-    let nextRow = s.history.nextRow ?? 0;
-    for (const turn of merged) if (turn.rowSeq !== void 0 && turn.rowSeq >= nextRow) nextRow = turn.rowSeq + 1;
-    if (nextRow > (s.history.nextRow ?? 0)) s.history.nextRow = nextRow;
-    if (step.warning) {
-      emitWarningEvent(s, step.warning);
-      yield* save(s.history);
-    }
-    if (countUncachedImagePaths(s.history.turns, s.imageCache, s.imageHydrationAttempted) > MAX_HYDRATE_IMAGES_PER_CALL) {
-      s.imageHydrationNeeded = true;
-    }
-    return;
-  }
-  if (s.imageHydrationNeeded) {
-    const vision = yield* resolveModelVision(s.endpoint, s.history.profile.model, s.allEndpoints);
-    if (!vision) {
-      s.imageHydrationNeeded = false;
+    if (pending) {
+      const id = s.history.id;
+      const step = yield* advanceHydration(pending, () => sessions.get(id) === s && s.hydration === pending);
+      if (!step.done || sessions.get(id) !== s || s.hydration !== pending) return;
+      s.hydration = void 0;
+      const restored = step.turns ?? [];
+      const restoredTxs = new Set(restored.map((t) => t.tx));
+      const existingByTx = /* @__PURE__ */ new Map();
+      const appendedSinceOpen = [];
+      for (const turn of s.history.turns) {
+        if (typeof turn.tx === "number" && restoredTxs.has(turn.tx)) existingByTx.set(turn.tx, turn);
+        else if (turn.tx === void 0 || turn.tx >= pending.initialNextTx) appendedSinceOpen.push(turn);
+      }
+      const merged = restored.map((turn) => existingByTx.get(turn.tx) ?? turn);
+      s.history.turns = [...merged, ...appendedSinceOpen];
+      let nextRow = s.history.nextRow ?? 0;
+      for (const turn of merged) if (turn.rowSeq !== void 0 && turn.rowSeq >= nextRow) nextRow = turn.rowSeq + 1;
+      if (nextRow > (s.history.nextRow ?? 0)) s.history.nextRow = nextRow;
+      if (step.warnings?.length) {
+        for (const warning of step.warnings) emitWarningEvent(s, warning);
+        yield* save(s.history);
+      }
+      if (countUncachedImagePaths(s.history.turns, s.imageCache, s.imageHydrationAttempted) > MAX_HYDRATE_IMAGES_PER_CALL) {
+        s.imageHydrationNeeded = true;
+      }
       return;
     }
-    const res = yield* hydrateCachedImages(s.history.turns, true, s.imageCache, s.imageHydrationAttempted);
-    if (res.remaining === 0) s.imageHydrationNeeded = false;
+    if (s.imageHydrationNeeded) {
+      const vision = yield* resolveModelVision(s.endpoint, s.history.profile.model, s.allEndpoints);
+      if (!vision) {
+        s.imageHydrationNeeded = false;
+        return;
+      }
+      const res = yield* hydrateCachedImages(s.history.turns, true, s.imageCache, s.imageHydrationAttempted);
+      if (res.remaining === 0) s.imageHydrationNeeded = false;
+    }
+  } finally {
+    s.hydratingInFlight = false;
   }
 }
 function* compact(id, instructions) {
@@ -9472,7 +9520,19 @@ function poll(id, cursor) {
   const s = session(id);
   if (!s.hydration && !s.imageHydrationNeeded) return pollSync(s, cursor);
   return (function* () {
-    yield* advanceSessionHydration(s);
+    try {
+      yield* advanceSessionHydration(s);
+      s.hydrationPollErrorLogged = void 0;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (s.hydrationPollErrorLogged !== msg) {
+        s.hydrationPollErrorLogged = msg;
+        try {
+          host.log("warn", `[rotterdom.history] background hydration failed during poll: ${msg}`);
+        } catch {
+        }
+      }
+    }
     return pollSync(s, cursor);
   })();
 }
@@ -9487,6 +9547,8 @@ function* cancelTurn(id) {
 }
 function* close(id) {
   const s = session(id);
+  s.hydration = void 0;
+  s.imageHydrationNeeded = false;
   if (s.frozen) yield* cancel(s);
   else if (!s.done) yield* stop(s, "Turn cancelled; uncertain calls will not replay.");
   sessions.delete(id);

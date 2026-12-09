@@ -2567,3 +2567,146 @@ test('vision session with 300 historical image turns hydrates all images across 
  assert.equal(f.plugin.poll('many-img').messages.at(-1).content, 'saw all images');
  f.plugin.closeSession('many-img');
 });
+
+test('hydration completion interleaved with an in-flight save never leaves hydrating stuck true; later compaction persists ctx', () => {
+ const id = 'interleaved-save';
+ const f = fixture([reply('answer-after-interleave')]);
+ const h = withStrictContinuationHost(f, { dirListing: true, limit: 256 });
+ f.host.fetch.async = (_req, then) => then({ status: 200, body: JSON.stringify(reply('COMPACTED_SUMMARY')) });
+ const meta = seedLargeV4Session(f, id, { segments: 130, turnsPerSegment: 1, ctxFrom: 0 });
+ openChat(f.plugin, id, 'coding');
+
+ // Re-entrantly invoke poll(id) INSIDE sendMessage's appendFile while saving.has(id) is true!
+ const origAppend = f.host.appendFile;
+ let reentered = 0;
+ f.host.appendFile = (p, s) => {
+  if (reentered === 0 && p.includes(`session-${id}.t`)) {
+   reentered++;
+   // Inside save(): poll reads all remaining ~40 segments and reaches finalize while saving.has(id) is true.
+   f.plugin.poll(id);
+  }
+  return origAppend(p, s);
+ };
+
+ f.plugin.sendMessage(id, 'send-right-after-reopen');
+ assert.equal(reentered, 1, 'poll ran re-entrantly inside sendMessage appendFile');
+ assert.equal(f.requests.length, 0, 'model request stayed gated until save+hydration finalized');
+ let guard = 0;
+ while (!f.plugin.poll(id).done && guard++ < 20) f.plugin.pump(id);
+ assert.equal(f.plugin.poll(id).done, true);
+ assert.equal(f.requests.length, 1);
+ const sentTurns = f.requests[0].messages.map(m => m.content).filter(c => typeof c === 'string' && /^turn-\d+$/.test(c));
+ assert.equal(sentTurns.length, 130, 'all 130 window turns delivered after interleaved save+poll');
+
+ // Now compact: if hydrating had been left true by delta.commit(), nextContext() would refuse to persist ctx!
+ const compacted = JSON.parse(JSON.stringify(f.plugin.compactSession(id)));
+ assert.equal(compacted.compacted, true);
+ const tailText = f.files.get(`${meta.base}.t${historySegments(f, id).length - 1}.jsonl`);
+ assert.ok(tailText.includes('"t":"ctx"'), 'compaction persisted a ctx record after interleaved hydration+save');
+ const ctxLine = tailText.split('\n').filter(l => l.includes('"t":"ctx"')).at(-1);
+ const persistedCtx = JSON.parse(ctxLine);
+ assert.ok(persistedCtx.from > 0, `expected compacted ctx.from > 0, got ${persistedCtx.from}`);
+
+ // Reopen: only post-compaction turns (no duplicate pre-compaction window) reload.
+ f.plugin.closeSession(id);
+ openChat(f.plugin, id, 'coding');
+ assert.ok(storedHistory(f, id).turns.length < 130, 'reopened session reflects compacted ctx.from');
+ for (const n of h.counts) assert.ok(n <= 128, `call exceeded budget (${n} steps)`);
+ f.plugin.closeSession(id);
+});
+
+test('two concurrent hydration advancers serialize cleanly with zero TypeError or lost state', () => {
+ const id = 'concurrent-adv';
+ const f = fixture([reply('concurrent-ok')]);
+ const h = withStrictContinuationHost(f, { dirListing: true, limit: 256 });
+ seedLargeV4Session(f, id, { segments: 130, turnsPerSegment: 1, ctxFrom: 0 });
+ openChat(f.plugin, id, 'coding');
+ f.plugin.sendMessage(id, 'go');
+
+ // Re-entrantly invoke both poll(id) and a second pump(id) while the first pump's hydration is suspended at readFileRange.
+ const origRange = f.host.readFileRange;
+ let reentered = 0;
+ f.host.readFileRange = (p, offset, maxBytes) => {
+  if (reentered === 0 && p.includes(`session-${id}.t`)) {
+   reentered++;
+   f.plugin.poll(id);
+   f.plugin.pump(id);
+  }
+  return origRange(p, offset, maxBytes);
+ };
+
+ let guard = 0;
+ while (!f.plugin.poll(id).done && guard++ < 20) f.plugin.pump(id);
+ assert.equal(reentered, 1, 'second advancer ran re-entrantly during first advancer yield');
+ assert.equal(f.plugin.poll(id).done, true);
+ assert.equal(f.plugin.poll(id).messages.some(m => m.systemSubtype === 'turn_stop_reason'), false, 'no turn error from concurrent advancers');
+ assert.equal(f.requests.length, 1);
+ const sentTurns = f.requests[0].messages.map(m => m.content).filter(c => typeof c === 'string' && /^turn-\d+$/.test(c));
+ assert.equal(sentTurns.length, 130, 'full 130-turn window restored across concurrent advancers');
+ for (const n of h.counts) assert.ok(n <= 128, `call exceeded budget (${n} steps)`);
+ f.plugin.closeSession(id);
+});
+
+test('poll catches hydration errors without throwing, logs once, and delivers pump stop row; missing window segment emits a named warning', () => {
+ // 1. AV-locked older segment during hydration: poll never throws, logs once, and delivers pump's honest stop() row.
+ const id = 'poll-av-lock';
+ const f = fixture([reply('never-reached')]);
+ withStrictContinuationHost(f, { dirListing: true, limit: 256 });
+ seedLargeV4Session(f, id, { segments: 130, turnsPerSegment: 1, ctxFrom: 0 });
+ const logs = [];
+ f.host.log = (level, msg) => logs.push({ level, msg });
+ openChat(f.plugin, id, 'coding');
+ f.plugin.sendMessage(id, 'start');
+
+ let now = 1000;
+ f.host.unixNowMs = () => now;
+ const origExists = f.host.fileExists;
+ const origRange = f.host.readFileRange;
+ f.host.fileExists = p => { now += 50; return origExists(p); };
+ f.host.readFileRange = (p, offset, maxBytes) => {
+  if (p.endsWith('.t30.jsonl')) return null;
+  return origRange(p, offset, maxBytes);
+ };
+
+ // Two consecutive polls hit the locked segment: neither throws, and the warning is logged only once.
+ const p1 = f.plugin.poll(id);
+ const p2 = f.plugin.poll(id);
+ assert.equal(p1.done, false);
+ assert.equal(p2.done, false);
+ const pollWarnLogs = logs.filter(l => l.msg.includes('background hydration failed during poll'));
+ assert.equal(pollWarnLogs.length, 1, `expected poll to log hydration failure once, got ${pollWarnLogs.length}`);
+
+ // pump() reports the unreadable segment honestly via stop(), and poll() delivers that stop row!
+ f.plugin.pump(id);
+ const afterStop = f.plugin.poll(id);
+ assert.equal(afterStop.done, true);
+ assert.ok(
+  afterStop.messages.some(m => m.systemSubtype === 'turn_stop_reason' && /history unreadable: session-poll-av-lock\.t30\.jsonl/.test(m.content)),
+  'pump stop row delivered cleanly through poll()',
+ );
+ f.plugin.closeSession(id);
+
+ // 2. Missing / invalid-header window segment emits a visible warning row naming the segment (both in readLog and advanceHydration).
+ const fMissing1 = fixture();
+ withStrictContinuationHost(fMissing1, { dirListing: true, limit: 256 });
+ const m1 = seedLargeV4Session(fMissing1, 'missing-open', { segments: 10, turnsPerSegment: 1, ctxFrom: 0 });
+ fMissing1.files.set(`${m1.base}.t4.jsonl`, '{"t":"header","v":4,"id":"wrong","gen":"bad","seg":4,"tx":4}\n');
+ openChat(fMissing1.plugin, 'missing-open', 'coding');
+ assert.ok(
+  fMissing1.plugin.poll('missing-open').messages.some(m => m.systemSubtype === 'warning' && /session-missing-open\.t4\.jsonl/.test(m.content)),
+  'readLog emitted warning naming corrupt segment t4',
+ );
+ fMissing1.plugin.closeSession('missing-open');
+
+ const fMissing2 = fixture();
+ withStrictContinuationHost(fMissing2, { dirListing: true, limit: 256 });
+ const m2 = seedLargeV4Session(fMissing2, 'missing-hydrate', { segments: 130, turnsPerSegment: 1, ctxFrom: 0 });
+ fMissing2.files.set(`${m2.base}.t20.jsonl`, '{"t":"header","v":4,"id":"wrong","gen":"bad","seg":20,"tx":20}\n');
+ openChat(fMissing2.plugin, 'missing-hydrate', 'coding');
+ for (let i = 0; i < 6; i++) fMissing2.plugin.poll('missing-hydrate');
+ assert.ok(
+  fMissing2.plugin.poll('missing-hydrate').messages.some(m => m.systemSubtype === 'warning' && /session-missing-hydrate\.t20\.jsonl/.test(m.content)),
+  'advanceHydration emitted warning naming corrupt segment t20',
+ );
+ fMissing2.plugin.closeSession('missing-hydrate');
+});

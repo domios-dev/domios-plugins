@@ -76,6 +76,10 @@ interface Session extends LoopState, inbound.BoundarySession {
   imageCache: ImageDataCache;
   /** Resumable older-segment/pin hydration cursor when `openSession` hit its per-call I/O budget. */
   hydration?: PendingHydration;
+  /** True while an `advanceSessionHydration` call is suspended at host I/O (serializes concurrent advancers). */
+  hydratingInFlight?: boolean;
+  /** Last hydration error logged during `poll` so repeated polls do not spam logs. */
+  hydrationPollErrorLogged?: string;
   /** True when > `MAX_HYDRATE_IMAGES_PER_CALL` uncached vision image paths remain to hydrate across calls. */
   imageHydrationNeeded?: boolean;
   /** Image paths already attempted during multi-call vision hydration (prevents re-reading missing files). */
@@ -733,6 +737,7 @@ export function* open(
     s.imageHydrationNeeded = true;
   }
   restoredRows(s, loaded?.records ?? [], loaded?.nextTx);
+  for (const warning of loaded?.warnings ?? []) emitWarningEvent(s, warning);
   if (ownTab && history.inbound?.ready) {
     const ready = { ...history.inbound.ready, bindingNonce: ownTab.bindingNonce };
     history.inbound.ready = ready;
@@ -963,41 +968,48 @@ function* startRequest(s: Session, repair = false): HostIoSteps<void> {
  * appended since reopen without losing turns or prematurely narrowing `ctx.from`.
  */
 function* advanceSessionHydration(s: Session): HostIoSteps<void> {
-  if (s.hydration) {
-    const step = yield* advanceHydration(s.hydration);
-    if (!step.done) return;
+  if (s.hydratingInFlight) return;
+  s.hydratingInFlight = true;
+  try {
     const pending = s.hydration;
-    s.hydration = undefined;
-    const restored = step.turns ?? [];
-    const restoredTxs = new Set(restored.map((t) => t.tx!));
-    const existingByTx = new Map<number, ChatTurn>();
-    const appendedSinceOpen: ChatTurn[] = [];
-    for (const turn of s.history.turns) {
-      if (typeof turn.tx === "number" && restoredTxs.has(turn.tx)) existingByTx.set(turn.tx, turn);
-      else if (turn.tx === undefined || turn.tx >= pending.initialNextTx) appendedSinceOpen.push(turn);
-    }
-    const merged = restored.map((turn) => existingByTx.get(turn.tx!) ?? turn);
-    s.history.turns = [...merged, ...appendedSinceOpen];
-    let nextRow = s.history.nextRow ?? 0;
-    for (const turn of merged) if (turn.rowSeq !== undefined && turn.rowSeq >= nextRow) nextRow = turn.rowSeq + 1;
-    if (nextRow > (s.history.nextRow ?? 0)) s.history.nextRow = nextRow;
-    if (step.warning) {
-      emitWarningEvent(s, step.warning);
-      yield* save(s.history);
-    }
-    if (countUncachedImagePaths(s.history.turns, s.imageCache, s.imageHydrationAttempted) > MAX_HYDRATE_IMAGES_PER_CALL) {
-      s.imageHydrationNeeded = true;
-    }
-    return;
-  }
-  if (s.imageHydrationNeeded) {
-    const vision = yield* resolveModelVision(s.endpoint, s.history.profile.model, s.allEndpoints);
-    if (!vision) {
-      s.imageHydrationNeeded = false;
+    if (pending) {
+      const id = s.history.id;
+      const step = yield* advanceHydration(pending, () => sessions.get(id) === s && s.hydration === pending);
+      if (!step.done || sessions.get(id) !== s || s.hydration !== pending) return;
+      s.hydration = undefined;
+      const restored = step.turns ?? [];
+      const restoredTxs = new Set(restored.map((t) => t.tx!));
+      const existingByTx = new Map<number, ChatTurn>();
+      const appendedSinceOpen: ChatTurn[] = [];
+      for (const turn of s.history.turns) {
+        if (typeof turn.tx === "number" && restoredTxs.has(turn.tx)) existingByTx.set(turn.tx, turn);
+        else if (turn.tx === undefined || turn.tx >= pending.initialNextTx) appendedSinceOpen.push(turn);
+      }
+      const merged = restored.map((turn) => existingByTx.get(turn.tx!) ?? turn);
+      s.history.turns = [...merged, ...appendedSinceOpen];
+      let nextRow = s.history.nextRow ?? 0;
+      for (const turn of merged) if (turn.rowSeq !== undefined && turn.rowSeq >= nextRow) nextRow = turn.rowSeq + 1;
+      if (nextRow > (s.history.nextRow ?? 0)) s.history.nextRow = nextRow;
+      if (step.warnings?.length) {
+        for (const warning of step.warnings) emitWarningEvent(s, warning);
+        yield* save(s.history);
+      }
+      if (countUncachedImagePaths(s.history.turns, s.imageCache, s.imageHydrationAttempted) > MAX_HYDRATE_IMAGES_PER_CALL) {
+        s.imageHydrationNeeded = true;
+      }
       return;
     }
-    const res = yield* hydrateCachedImages(s.history.turns, true, s.imageCache, s.imageHydrationAttempted);
-    if (res.remaining === 0) s.imageHydrationNeeded = false;
+    if (s.imageHydrationNeeded) {
+      const vision = yield* resolveModelVision(s.endpoint, s.history.profile.model, s.allEndpoints);
+      if (!vision) {
+        s.imageHydrationNeeded = false;
+        return;
+      }
+      const res = yield* hydrateCachedImages(s.history.turns, true, s.imageCache, s.imageHydrationAttempted);
+      if (res.remaining === 0) s.imageHydrationNeeded = false;
+    }
+  } finally {
+    s.hydratingInFlight = false;
   }
 }
 
@@ -1683,7 +1695,20 @@ export function poll(
   const s = session(id);
   if (!s.hydration && !s.imageHydrationNeeded) return pollSync(s, cursor);
   return (function* (): HostIoSteps<ReturnType<typeof pollSync>> {
-    yield* advanceSessionHydration(s);
+    try {
+      yield* advanceSessionHydration(s);
+      s.hydrationPollErrorLogged = undefined;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (s.hydrationPollErrorLogged !== msg) {
+        s.hydrationPollErrorLogged = msg;
+        try {
+          host.log("warn", `[rotterdom.history] background hydration failed during poll: ${msg}`);
+        } catch {
+          /* logging is best effort */
+        }
+      }
+    }
     return pollSync(s, cursor);
   })();
 }
@@ -1706,6 +1731,8 @@ export function* cancelTurn(id: string): HostIoSteps<{ cancelled: boolean }> {
 
 export function* close(id: string): HostIoSteps<ChatBackendCloseReceipt> {
   const s = session(id);
+  s.hydration = undefined;
+  s.imageHydrationNeeded = false;
   if (s.frozen) yield* cancel(s);
   else if (!s.done) yield* stop(s, "Turn cancelled; uncertain calls will not replay.");
   sessions.delete(id);
