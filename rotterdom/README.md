@@ -2,7 +2,7 @@
 
 A lightweight, open, modular harness for OpenAI-compatible `/chat/completions` endpoints (LM Studio, Ollama, OpenRouter, hosted services) and built-in decision-only endpoints (TypeSafe Jev / System One). Watcher mode remains unsupported.
 
-Version 0.2.10 requires Domios 1.24.0. Build with `node scripts/build-plugin.mjs rotterdom`; test the built QuickJS-compatible bundle with `node rotterdom/plugin.test.cjs` and source fixtures with `npx tsx --test rotterdom/stream.test.mjs rotterdom/architecture.test.mjs rotterdom/context.test.mjs`.
+Version 0.2.11 requires Domios 1.24.0. Build with `node scripts/build-plugin.mjs rotterdom`; test the built QuickJS-compatible bundle with `node rotterdom/plugin.test.cjs` and source fixtures with `npx tsx --test rotterdom/stream.test.mjs rotterdom/architecture.test.mjs rotterdom/context.test.mjs`.
 
 ## Architecture
 
