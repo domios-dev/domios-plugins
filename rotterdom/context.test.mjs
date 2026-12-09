@@ -51,7 +51,12 @@ import {
 } from "./src/context.ts";
 import { truncateMiddle } from "./src/meter.ts";
 import { parseEndpointPropsVision, propsUrlForEndpoint } from "./src/providers/types.ts";
-import { MAX_CONSECUTIVE_TRUNCATIONS } from "./src/loop.ts";
+import {
+  MAX_CONSECUTIVE_TRUNCATIONS,
+  TRANSIENT_RETRY_DELAYS_MS,
+  modelServerFailureText,
+  transientModelFailure,
+} from "./src/loop.ts";
 import { validateSpecializationContext } from "./src/specializations.ts";
 
 function historySegments(env, id) {
@@ -185,6 +190,8 @@ function installRuntime(config, opts = {}) {
       streamPoll: () => {
         const next = streamReplies.shift();
         if (!next) throw new Error("unexpected extra stream request");
+        // `{ poll }` scripts a raw host poll answer (a transport error, an HTTP status) instead of a reply.
+        if (next.poll) return next.poll;
         return { done: true, status: 200, chunks: [sseReply(next)] };
       },
       streamClose: () => {},
@@ -3347,4 +3354,152 @@ test("34. A compaction excerpt never splits a surrogate pair (Columbus: its tail
       assert.ok(estimateTextTokens(input) <= budget);
     }
   }
+});
+
+test("35. Transient model-server failures are classified; only those retry, never a refused repair or a client error", () => {
+  const refused = "request failed: error sending request for url (http://127.0.0.1:18084/v1/chat/completions): connection refused";
+  assert.equal(transientModelFailure("transport_failed", refused), "connection refused");
+  assert.equal(transientModelFailure("transport_failed", "connection reset"), "connection reset");
+  assert.equal(transientModelFailure("transport_failed", "request failed: operation timed out"), "timed out");
+  assert.equal(transientModelFailure("transport_failed", "request failed: error sending request for url (x)"), "no connection");
+  assert.equal(transientModelFailure("body_read_failed", "stream failed: error decoding response body"), "connection lost mid-response");
+  assert.equal(transientModelFailure("invalid_sse"), "invalid event stream");
+  assert.equal(transientModelFailure("incomplete_response"), "incomplete response");
+  assert.equal(transientModelFailure("http_status_unavailable"), "no response status");
+  for (const status of [429, 500, 502, 503, 599]) assert.equal(transientModelFailure(`http_${status}`), `HTTP ${status}`);
+  for (const status of [400, 401, 403, 404, 413, 422, 600]) assert.equal(transientModelFailure(`http_${status}`), null);
+  assert.equal(transientModelFailure("something_else"), null);
+  assert.equal(
+    modelServerFailureText("http://127.0.0.1:18084/v1", "qwen4-35b-a3b", "connection refused"),
+    "Model server unreachable (http://127.0.0.1:18084, qwen4-35b-a3b): connection refused",
+  );
+  assert.equal(modelServerFailureText("https://api.example.test/v1", "m", "HTTP 503"), "Model server failed (https://api.example.test, m): HTTP 503");
+  // A modest bound: a few attempts over about two minutes.
+  assert.ok(TRANSIENT_RETRY_DELAYS_MS.length >= 3 && TRANSIENT_RETRY_DELAYS_MS.length <= 5);
+  const total = TRANSIENT_RETRY_DELAYS_MS.reduce((a, b) => a + b, 0);
+  assert.ok(total >= 60_000 && total <= 180_000, `total backoff ${total} ms`);
+});
+
+const RETRY_CONFIG = {
+  endpoints: [{ id: "local", baseUrl: "http://127.0.0.1:18084/v1", discoverModels: false, models: [{ id: "qwen4-35b-a3b", contextWindow: 32_000 }] }],
+  profiles: [{ ...baseProfile, id: "retry", model: "qwen4-35b-a3b", budgets: { tokens: 100_000, turns: 3, deadlineMs: 600_000 } }],
+  defaultProfile: "retry",
+};
+const REFUSED = { poll: { done: true, chunks: [], error: "request failed: error sending request for url (http://127.0.0.1:18084/v1/chat/completions): connection refused" } };
+const stopReasons = (id) => plugin.poll(id).messages.filter((m) => m.systemSubtype === "turn_stop_reason").map((m) => m.content);
+const warnings = (id) => plugin.poll(id).messages.filter((m) => m.systemSubtype === "warning").map((m) => m.content);
+
+test("36. A model server that comes back within the bound: the request is retried after its backoff, the tool effect before it runs once, and the turn completes", () => {
+  let writes = 0;
+  const env = installRuntime(RETRY_CONFIG, {
+    streamReplies: [
+      makeReply("", { calls: [makeToolCall("w-once", "write_file", { path: "once.txt", content: "x", expected: "" })] }),
+      REFUSED,
+      { poll: { done: true, status: 503, chunks: ['{"error":"loading model"}'] } },
+      makeReply("done"),
+    ],
+  });
+  const origWrite = globalThis.host.writeFileAtomic;
+  globalThis.host.writeFileAtomic = (p, s) => {
+    if (p === "/project/once.txt") writes++;
+    return origWrite(p, s);
+  };
+  const id = "retry-ok";
+  plugin.openSession({ tabId: id, config: { profile: "retry" } });
+  plugin.sendMessage(id, "write it");
+  for (let i = 0; i < 10; i++) plugin.pump(id);
+  assert.equal(env.streamRequests.length, 2, "the tool ran, then the next request failed");
+  assert.equal(writes, 1);
+  assert.equal(plugin.poll(id).done, false, "the turn stays busy while it waits");
+  assert.deepEqual(warnings(id), [
+    "Model server unreachable (http://127.0.0.1:18084, qwen4-35b-a3b): connection refused; retrying 1/4 in 5 s",
+  ]);
+  // No request before the backoff ends (injected clock; nothing sleeps).
+  env.advance(TRANSIENT_RETRY_DELAYS_MS[0] - 1);
+  for (let i = 0; i < 5; i++) plugin.pump(id);
+  assert.equal(env.streamRequests.length, 2);
+  env.advance(1);
+  plugin.pump(id);
+  assert.equal(env.streamRequests.length, 3);
+  plugin.pump(id);
+  assert.equal(warnings(id).at(-1), "Model server failed (http://127.0.0.1:18084, qwen4-35b-a3b): HTTP 503; retrying 2/4 in 15 s");
+  env.advance(TRANSIENT_RETRY_DELAYS_MS[1]);
+  const polled = drain(id);
+  assert.equal(polled.done, true);
+  assert.equal(polled.messages.at(-1).content, "done");
+  assert.deepEqual(stopReasons(id), []);
+  assert.equal(env.streamRequests.length, 4);
+  assert.equal(writes, 1, "the tool effect never replays");
+  // The retried request sends the same context (the tool result included); retries do not use up turn rounds.
+  assert.deepEqual(env.streamRequests[3].messages, env.streamRequests[1].messages);
+  assert.ok(env.streamRequests[3].messages.some((m) => m.role === "tool" && m.tool_call_id === "w-once"));
+  assert.deepEqual(plugin.completedUsage(id).map((u) => u.response_id), ["1:1", "1:2"]);
+  plugin.closeSession(id);
+});
+
+test("37. A model server that stays down: the retries stop at the bound with the precise cause, a later turn starts fresh", () => {
+  const n = TRANSIENT_RETRY_DELAYS_MS.length;
+  const env = installRuntime(RETRY_CONFIG, { streamReplies: [...Array.from({ length: n + 1 }, () => REFUSED), makeReply("back")] });
+  const id = "retry-bound";
+  plugin.openSession({ tabId: id, config: { profile: "retry" } });
+  plugin.sendMessage(id, "hello");
+  for (let i = 0; i <= n; i++) {
+    plugin.pump(id);
+    plugin.pump(id);
+    env.advance(TRANSIENT_RETRY_DELAYS_MS[i] ?? 0);
+  }
+  assert.equal(plugin.poll(id).done, true);
+  assert.equal(env.streamRequests.length, n + 1);
+  assert.equal(warnings(id).length, n);
+  assert.deepEqual(stopReasons(id), [
+    `Model server unreachable (http://127.0.0.1:18084, qwen4-35b-a3b): connection refused; gave up after ${n} automatic retries.`,
+  ]);
+  plugin.sendMessage(id, "again");
+  assert.equal(drain(id).messages.at(-1).content, "back");
+  plugin.closeSession(id);
+});
+
+test("38. Owner Stop ends a turn waiting to retry at once; a client error and a refused repair are never retried; the deadline bounds the wait", () => {
+  let env = installRuntime(RETRY_CONFIG, { streamReplies: [REFUSED] });
+  plugin.openSession({ tabId: "retry-stop", config: { profile: "retry" } });
+  plugin.sendMessage("retry-stop", "hello");
+  plugin.pump("retry-stop");
+  plugin.pump("retry-stop");
+  assert.equal(warnings("retry-stop").length, 1);
+  assert.deepEqual(plugin.cancelTurn("retry-stop"), { cancelled: true });
+  assert.equal(plugin.poll("retry-stop").done, true);
+  assert.deepEqual(stopReasons("retry-stop"), ["Turn cancelled by owner."]);
+  env.advance(TRANSIENT_RETRY_DELAYS_MS[0]);
+  plugin.pump("retry-stop");
+  assert.equal(env.streamRequests.length, 1, "no retry after Stop");
+  plugin.closeSession("retry-stop");
+
+  env = installRuntime(RETRY_CONFIG, { streamReplies: [{ poll: { done: true, status: 400, chunks: ['{"error":"bad request"}'] } }] });
+  plugin.openSession({ tabId: "retry-400", config: { profile: "retry" } });
+  plugin.sendMessage("retry-400", "hello");
+  drain("retry-400");
+  assert.equal(env.streamRequests.length, 1);
+  assert.deepEqual(stopReasons("retry-400"), ["Response interrupted"]);
+  plugin.closeSession("retry-400");
+
+  const parseError = JSON.stringify({ error: { code: 500, message: "[json.exception.parse_error.101] parse error: invalid string", type: "server_error" } });
+  env = installRuntime(RETRY_CONFIG, {
+    streamReplies: [{ poll: { done: true, status: 500, chunks: [parseError] } }, { poll: { done: true, status: 500, chunks: [parseError] } }],
+  });
+  plugin.openSession({ tabId: "retry-repair", config: { profile: "retry" } });
+  plugin.sendMessage("retry-repair", "hello");
+  drain("retry-repair");
+  assert.equal(env.streamRequests.length, 2, "only the one repaired retry");
+  assert.match(stopReasons("retry-repair")[0], /even after one retry with its text repaired/);
+  plugin.closeSession("retry-repair");
+
+  const short = { ...RETRY_CONFIG, profiles: [{ ...RETRY_CONFIG.profiles[0], budgets: { tokens: 100_000, turns: 3, deadlineMs: 4_000 } }] };
+  env = installRuntime(short, { streamReplies: [REFUSED] });
+  plugin.openSession({ tabId: "retry-deadline", config: { profile: "retry" } });
+  plugin.sendMessage("retry-deadline", "hello");
+  drain("retry-deadline");
+  assert.equal(env.streamRequests.length, 1);
+  assert.deepEqual(warnings("retry-deadline"), []);
+  assert.deepEqual(stopReasons("retry-deadline"), ["Model server unreachable (http://127.0.0.1:18084, qwen4-35b-a3b): connection refused."]);
+  plugin.closeSession("retry-deadline");
 });

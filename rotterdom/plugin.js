@@ -24,7 +24,7 @@ __export(plugin_exports, {
 });
 module.exports = __toCommonJS(plugin_exports);
 
-// ../../codeterm/packages/plugin-sdk/src/ioPrograms.ts
+// ../../codeterm/codeterm/packages/plugin-sdk/src/ioPrograms.ts
 function* ioValue(request2) {
   return yield request2;
 }
@@ -1419,8 +1419,11 @@ var EffectUnconfirmed = class extends Error {
   }
 };
 var CallLedgerLimitError = class extends Error {
-  constructor() {
-    super("call ledger fingerprint limit reached; open a fresh session");
+  /** Without counts: the recent window is full of calls of the response in progress. */
+  constructor(uncertain, limit) {
+    super(
+      uncertain === void 0 ? "call ledger limit reached; open a fresh session" : `call ledger limit reached: ${uncertain} tool effects with an unconfirmed outcome exceed the cap of ${limit}; open a fresh session`
+    );
   }
 };
 var SHA256_K = [
@@ -1660,23 +1663,25 @@ function claim(history, id, signature, bounds, protectedIds) {
   if (currentKeys.length - toFold.length >= recentLimit) {
     throw new CallLedgerLimitError();
   }
-  if (fingerprints.length + toFold.length > fingerprintLimit) {
-    throw new CallLedgerLimitError();
-  }
-  if (toFold.length > 0) {
-    if (!history.callFingerprints) history.callFingerprints = [];
-    for (const key of toFold) {
-      const rec = history.ledger[key];
-      history.callFingerprints.push({
-        id: key,
-        argsDigest: digestCallSignature(rec.signature),
-        state: rec.state === "completed" ? "settled" : "uncertain"
-      });
-      delete history.ledger[key];
-    }
-  }
+  const folded = toFold.map((key) => ({
+    id: key,
+    argsDigest: digestCallSignature(history.ledger[key].signature),
+    state: history.ledger[key].state === "completed" ? "settled" : "uncertain"
+  }));
+  const next = fingerprints.length + folded.length > fingerprintLimit ? evictSettledFingerprints([...fingerprints, ...folded], fingerprintLimit) : null;
+  if (next) history.callFingerprints = next;
+  else if (folded.length > 0) (history.callFingerprints ?? (history.callFingerprints = [])).push(...folded);
+  for (const key of toFold) delete history.ledger[key];
   history.ledger[id] = { signature, state: "claimed" };
   return null;
+}
+function evictSettledFingerprints(list, limit) {
+  const overflow = list.length - limit;
+  let settled = 0;
+  for (const fp of list) if (fp.state === "settled") settled++;
+  if (settled < overflow) throw new CallLedgerLimitError(list.length - settled, limit);
+  let evict = Math.min(settled, overflow + Math.floor(limit / 8));
+  return list.filter((fp) => !(fp.state === "settled" && evict-- > 0));
 }
 function complete(history, id, result, unconfirmed2 = false) {
   const existing = ownRecord(history.ledger, id);
@@ -7016,6 +7021,32 @@ function truncatedResponse(raw) {
 var COMPLETED_USAGE_LIMIT = 1024;
 var MAX_CONSECUTIVE_TRUNCATIONS = 3;
 var TRUNCATED_TEXT_CONTINUE_PROMPT = "continue exactly where you stopped";
+var TRANSIENT_RETRY_DELAYS_MS = [5e3, 15e3, 3e4, 6e4];
+function transientModelFailure(classification, hostError) {
+  switch (classification) {
+    case "transport_failed":
+      if (hostError && /refused/i.test(hostError)) return "connection refused";
+      if (hostError && /reset/i.test(hostError)) return "connection reset";
+      if (hostError && /timed? ?out/i.test(hostError)) return "timed out";
+      return "no connection";
+    case "body_read_failed":
+      return "connection lost mid-response";
+    case "invalid_sse":
+      return "invalid event stream";
+    case "incomplete_response":
+      return "incomplete response";
+    case "http_status_unavailable":
+      return "no response status";
+  }
+  const http = /^http_(\d+)$/.exec(classification);
+  const status = http ? Number(http[1]) : 0;
+  return status === 429 || status >= 500 && status <= 599 ? `HTTP ${status}` : null;
+}
+function modelServerFailureText(baseUrl, model, cause) {
+  const origin = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i.exec(baseUrl)?.[0] ?? baseUrl;
+  const what = /^(?:connection|no connection|timed out)/.test(cause) ? "Model server unreachable" : "Model server failed";
+  return `${what} (${origin}, ${model}): ${cause}`;
+}
 function truncatedToolErrorText(limitTokens) {
   return `your tool call was cut off at the output limit (${limitTokens} tokens); nothing was executed; split the content into smaller calls (for example write a skeleton, then edit_file section by section)`;
 }
@@ -7885,17 +7916,47 @@ function* stop(s, reason, systemRow = false) {
   s.boundary = void 0;
   s.candidate = void 0;
   s.consecutiveTruncations = 0;
+  s.transientRetries = 0;
+  s.retryAt = void 0;
   if (s.history.inbound) s.history.inbound = { ...s.history.inbound, ready: void 0, continuation: void 0 };
   row(s, systemRow ? "system" : "assistant", reason, systemRow ? { systemSubtype: "turn_stop_reason" } : {});
   s.done = true;
   yield* save(s.history);
 }
 var StreamInterrupted = class extends Error {
-  constructor(classification, message = "Response interrupted") {
+  constructor(classification, message = "Response interrupted", hostError, final = false) {
     super(message);
     this.classification = classification;
+    this.hostError = hostError;
+    this.final = final;
   }
 };
+function* scheduleModelRetry(s, cause) {
+  const attempt = (s.transientRetries ?? 0) + 1;
+  const delay = TRANSIENT_RETRY_DELAYS_MS[attempt - 1];
+  const now = host.unixNowMs();
+  if (delay === void 0 || now + delay >= s.deadline) return false;
+  const current = s.request;
+  if (current) {
+    try {
+      partial(s, current, true);
+    } catch (error) {
+      host.log("debug", `[rotterdom.stream] final render failed: ${String(error)}`);
+    }
+    abandonProvisional(s, current.provisional);
+    yield* ioValue({ op: "fetchStreamClose", job: current.job });
+    s.request = void 0;
+  }
+  s.rounds = Math.max(0, s.rounds - 1);
+  s.transientRetries = attempt;
+  s.retryAt = now + delay;
+  emitWarningEvent(
+    s,
+    `${modelServerFailureText(s.endpoint.baseUrl, s.history.profile.model, cause)}; retrying ${attempt}/${TRANSIENT_RETRY_DELAYS_MS.length} in ${Math.round(delay / 1e3)} s`
+  );
+  yield* save(s.history);
+  return true;
+}
 function textDue(shown, len, now, final) {
   if (len === shown.len) return false;
   return final || len <= PREVIEW_EVERY_POLL_CHARS || len >= shown.len * PREVIEW_GROWTH || now - shown.at >= len * PREVIEW_MS_PER_CHAR;
@@ -8163,6 +8224,12 @@ function* pump(id) {
   }
   try {
     if (host.unixNowMs() >= s.deadline) throw new Error("deadline budget exhausted");
+    if (s.retryAt !== void 0) {
+      if (host.unixNowMs() < s.retryAt) return;
+      s.retryAt = void 0;
+      yield* startRequest(s);
+      return;
+    }
     if (s.request) {
       const current = s.request;
       const pollResult = yield* ioValue({ op: "fetchStreamPoll", job: current.job });
@@ -8185,7 +8252,9 @@ function* pump(id) {
         }
         throw new StreamInterrupted(
           `http_${rejected.status}`,
-          malformed ? `The model server could not parse the request (HTTP ${rejected.status}), even after one retry with its text repaired.` : void 0
+          malformed ? `The model server could not parse the request (HTTP ${rejected.status}), even after one retry with its text repaired.` : void 0,
+          void 0,
+          malformed
         );
       }
       try {
@@ -8197,7 +8266,9 @@ function* pump(id) {
       }
       if (pollResult.error) {
         throw new StreamInterrupted(
-          pollResult.error.startsWith("stream failed") ? "body_read_failed" : "transport_failed"
+          pollResult.error.startsWith("stream failed") ? "body_read_failed" : "transport_failed",
+          void 0,
+          pollResult.error
         );
       }
       if (!pollResult.done) return;
@@ -8212,6 +8283,7 @@ function* pump(id) {
         host.log("debug", `[rotterdom.response] parser=truncated finish=length calls=${truncated.calls.length}`);
         yield* ioValue({ op: "fetchStreamClose", job: current.job });
         s.request = void 0;
+        s.transientRetries = 0;
         try {
           yield* recordAssistantCompletion(s, {
             turn: { role: "assistant", content: truncated.content },
@@ -8395,6 +8467,7 @@ function* pump(id) {
       yield* ioValue({ op: "fetchStreamClose", job: current.job });
       s.request = void 0;
       s.consecutiveTruncations = 0;
+      s.transientRetries = 0;
       yield* recordAssistantCompletion(s, completed);
       const outTokens = completed.usage?.output ?? 0;
       const elapsedMs = host.unixNowMs() - (current.firstTokenAt ?? current.startedAt);
@@ -8533,7 +8606,22 @@ function* pump(id) {
     if (e instanceof StreamInterrupted) {
       if (e.classification === "invalid_sse") host.log("debug", "[rotterdom.response] parser=error");
       host.log("debug", `[rotterdom.stream] ${e.classification}`);
-      yield* stop(s, e.message, true);
+      const cause = e.final ? null : transientModelFailure(e.classification, e.hostError);
+      if (!cause) {
+        yield* stop(s, e.message, true);
+        return;
+      }
+      try {
+        if (yield* scheduleModelRetry(s, cause)) return;
+      } catch (retryError) {
+        host.log("debug", `[rotterdom.stream] retry failed: ${String(retryError)}`);
+      }
+      const tried = s.transientRetries ?? 0;
+      yield* stop(
+        s,
+        `${modelServerFailureText(s.endpoint.baseUrl, s.history.profile.model, cause)}${tried ? `; gave up after ${tried} automatic ${tried === 1 ? "retry" : "retries"}` : ""}.`,
+        true
+      );
     } else if (e instanceof CompactionError || e instanceof ContextWindowError || e instanceof CallLedgerLimitError) {
       yield* stop(s, e.message, true);
     } else {
