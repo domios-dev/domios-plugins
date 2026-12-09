@@ -3503,6 +3503,7 @@ function* read(path) {
   }
   return content;
 }
+var WINDOWS_HIDDEN_START_PROCESS = "function Start-Process { if (@($args | Where-Object { $_ -is [string] -and $_ -match '^-(nnw|no\\w*|wi\\w*)(:.*)?$' }).Count) { Microsoft.PowerShell.Management\\Start-Process @args } else { Microsoft.PowerShell.Management\\Start-Process @args -WindowStyle Hidden } }; ";
 function* execute(profile, name, raw, deadline) {
   if (!permitted(profile, name, yield* ioValue({ op: "projectWriteAllowed", root: profile.root }))) {
     throw new Error(`tool refused: ${name}`);
@@ -3519,7 +3520,7 @@ function* execute(profile, name, raw, deadline) {
     const workdir = a.cwd ? yield* confinedPath(profile, a.cwd) : yield* host.io.fs.canonicalPath(profile.root);
     if (!workdir) throw new Error("root unavailable or denied by host");
     const windows = host.platform() === "windows";
-    const cmd = windows ? `Set-Location -LiteralPath ${host.shell.quoteFor(workdir, "windows")}; if (!$?) { exit 1 }; ${a.command}` : `cd ${host.shell.quoteFor(workdir, host.platform())} && ${a.command}`;
+    const cmd = windows ? `${WINDOWS_HIDDEN_START_PROCESS}Set-Location -LiteralPath ${host.shell.quoteFor(workdir, "windows")}; if (!$?) { exit 1 }; ${a.command}` : `cd ${host.shell.quoteFor(workdir, host.platform())} && ${a.command}`;
     const reqTimeout = typeof a.timeout_ms === "number" ? Math.max(1e3, Math.min(3e5, a.timeout_ms)) : 12e4;
     let result;
     try {

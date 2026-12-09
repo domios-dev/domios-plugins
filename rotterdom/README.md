@@ -48,6 +48,10 @@ Host-validated specializations arrive at top-level `openSession(ctx.specializati
 - When `tools.policy === "exclusive"`, `offeredTools` exposes strictly `allow` minus `deny` minus readOnly/host restrictions — zero generic coding tools and zero unlisted Domios tools.
 - Verified `plugin:<plugin-id>:<verb>` tools execute through the single authenticated Domios instance-CLI path (`domios.ts`: `--json plugin <id> <verb> ...` with `--from-pad -` stdin, never shell strings) under the owning plugin's own grants and policy. Reserved `plugin` management subcommands and smuggled body-source flags (`--from-file`, `--from-pad`, `--stdin`) are rejected.
 
+## Shell on Windows
+
+The `shell` tool runs `powershell -NoProfile -NonInteractive -Command` with no window of its own. Every command starts with a quiet prelude (`WINDOWS_HIDDEN_START_PROCESS` in `runtime.ts`) that shadows `Start-Process` (and its `start`/`saps` aliases) so a child it launches opens hidden instead of popping up a new console window. It adds `-WindowStyle Hidden` only when the call names neither `-NoNewWindow` (any prefix, or `-nnw`) nor `-WindowStyle`, because Windows PowerShell 5.1 refuses `-WindowStyle` together with `-NoNewWindow` (so a plain `$PSDefaultParameterValues` default would break such calls). It prints nothing and leaves exit codes and `-PassThru` output unchanged; the user command follows it unchanged. POSIX shells get no prelude.
+
 ## Context management, History v2 & bounded call ledger
 
 Profiles configure context handling under `context: { mode: "compact" | "limited", windowTokens?, compactThreshold?, reserveOutputTokens?, keepRecentTurns?, pinnedState?, pinInitialUserTurn?, compactInstructions? }` (default `mode: "compact"`, `compactThreshold: 0.80`; a predefined `"limited"` profile is bundled in `profiles.data.json`). Optional `compactInstructions` (<= 4 KiB) appends domain-specific preservation focus to the strictly tool-less compaction call and is persisted in the session history alongside `promptMode`, `customPrompt`, `basePrompt`/specialization metadata, and `pinnedState` so session reload restores them intact.

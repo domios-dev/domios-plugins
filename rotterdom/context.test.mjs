@@ -58,6 +58,7 @@ import {
   transientModelFailure,
 } from "./src/loop.ts";
 import { validateSpecializationContext } from "./src/specializations.ts";
+import { WINDOWS_HIDDEN_START_PROCESS } from "./src/runtime.ts";
 
 function historySegments(env, id) {
   const base = `/instance/rotterdom/session-${id}`;
@@ -3502,4 +3503,41 @@ test("38. Owner Stop ends a turn waiting to retry at once; a client error and a 
   assert.deepEqual(warnings("retry-deadline"), []);
   assert.deepEqual(stopReasons("retry-deadline"), ["Model server unreachable (http://127.0.0.1:18084, qwen4-35b-a3b): connection refused."]);
   plugin.closeSession("retry-deadline");
+});
+
+test("39. Windows shell commands start with the hidden Start-Process prelude and keep the user command unchanged after it", () => {
+  const command = "$srv = Start-Process -FilePath node -ArgumentList 'public/backend/server.mjs' -RedirectStandardOutput r79q.out -PassThru; exit 0";
+  const config = {
+    endpoints: [{ id: "local", baseUrl: "http://127.0.0.1:1234/v1", discoverModels: false, models: ["m-win"] }],
+    profiles: [{ ...baseProfile, id: "win", model: "m-win", allow: [...baseProfile.allow, "shell"] }],
+    defaultProfile: "win",
+  };
+  for (const platform of ["windows", "linux"]) {
+    installRuntime(config, { streamReplies: [makeReply("", { calls: [makeToolCall(`sh-${platform}`, "shell", { command })] }), makeReply("ok")] });
+    const starts = [];
+    globalThis.host.platform = () => platform;
+    globalThis.host.exec.start = (opts) => {
+      starts.push(opts);
+      return { jobId: "exec-1" };
+    };
+    const tab = `prelude-${platform}`;
+    plugin.openSession({ tabId: tab, config: { profile: "win" } });
+    plugin.sendMessage(tab, "start the server");
+    drain(tab);
+    assert.equal(starts.length, 1);
+    if (platform === "windows") {
+      assert.equal(starts[0].bin, "powershell");
+      assert.deepEqual(starts[0].args.slice(0, 3), ["-NoProfile", "-NonInteractive", "-Command"]);
+      const composed = starts[0].args[3];
+      assert.ok(composed.startsWith(WINDOWS_HIDDEN_START_PROCESS), "the prelude comes first");
+      assert.match(WINDOWS_HIDDEN_START_PROCESS, /-WindowStyle Hidden/);
+      assert.match(WINDOWS_HIDDEN_START_PROCESS, /\^-\(nnw\|no\\w\*\|wi\\w\*\)/, "an explicit -NoNewWindow or -WindowStyle is left alone");
+      assert.equal(composed, `${WINDOWS_HIDDEN_START_PROCESS}Set-Location -LiteralPath '/project'; if (!$?) { exit 1 }; ${command}`);
+    } else {
+      assert.equal(starts[0].bin, "sh");
+      assert.equal(starts[0].args[1].includes("Start-Process {"), false, "POSIX shells get no prelude");
+      assert.equal(starts[0].args[1], `cd '/project' && ${command}`);
+    }
+    plugin.closeSession(tab);
+  }
 });
