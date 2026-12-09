@@ -536,16 +536,34 @@ const HEAD_READ_LIMIT = 1024 * 1024;
 const HEADER_PROBE_BYTES = 4096;
 const PERSISTED_USAGE_LIMIT = 1024;
 
-/** Counts the host I/O continuations spent by a single history operation. */
+/** Raised when a history operation exhausts its host I/O continuation budget and must fail closed or resume. */
+export class HistoryIoBudgetError extends Error {
+  constructor(
+    readonly stage: string,
+    readonly limit: number,
+    readonly used: number,
+  ) {
+    super(`history ${stage} exceeded the ${limit}-step host I/O budget (${used} steps used); retry the operation`);
+    this.name = "HistoryIoBudgetError";
+  }
+}
+
+/** Enforces a hard ceiling on host I/O continuations for a single history operation (refuses steps past `limit`). */
 class IoBudget {
   used = 0;
-  constructor(readonly limit: number) {}
+  constructor(readonly limit: number, private stage = "load") {}
+  setStage(stage: string): void {
+    this.stage = stage;
+  }
   left(): number {
-    return this.limit - this.used;
+    return Math.max(0, this.limit - this.used);
   }
   *run<T>(steps: HostIoSteps<T>): HostIoSteps<T> {
     let next = steps.next();
     while (!next.done) {
+      if (this.used >= this.limit) {
+        throw new HistoryIoBudgetError(this.stage, this.limit, this.used);
+      }
       this.used++;
       let reply: unknown;
       try {
@@ -595,8 +613,10 @@ interface PersistedState {
   ctx: ContextWindowSpec;
   /** The persisted context turns held in memory, by transcript ordinal. */
   ctxTurns: Map<number, ChatTurn>;
-  /** Every persisted context turn is in `ctxTurns` (false after a load cut the window to its budget). */
+  /** Every persisted context turn is in `ctxTurns` (false after a byte-budget cut or while still hydrating). */
   complete: boolean;
+  /** True while older context segments or pins are still loading across calls; `nextContext` never narrows `ctx`. */
+  hydrating?: boolean;
   /** Persisted context turns with `ctx.from <= tx < loadedFrom` were not loaded. */
   loadedFrom: number;
   usage: CompletedUsage[];
@@ -635,6 +655,7 @@ interface LogCursor {
   /** A write failed and the tail on disk is unknown: the next save re-reads the log first. */
   broken?: boolean;
   headers: Map<number, SegmentHeader>;
+  diskSegSizes?: Map<number, number>;
   page?: { seg: number; records: TranscriptRecord[] };
   state: PersistedState;
 }
@@ -716,6 +737,8 @@ function* readExisting<T>(path: string, read: () => HostIoSteps<T | null>, budge
     if (attempt >= UNREADABLE_ATTEMPTS || elapsed >= UNREADABLE_WINDOW_MS) throw unreadable(path, attempt, elapsed);
     const next = started + (attempt * UNREADABLE_WINDOW_MS) / UNREADABLE_ATTEMPTS;
     for (let step = 0; step < UNREADABLE_GAP_MAX_STEPS && host.unixNowMs() < next; step++) {
+      // Reserve steps for the next retry read + fileExists check; never spin past the budget.
+      if (budget && budget.left() <= 2) throw new HistoryIoBudgetError("read", budget.limit, budget.used);
       if (!(yield* io(budget, logFs().fileExists(path)))) break;
     }
   }
@@ -953,6 +976,8 @@ function diffFingerprints(prev: FingerprintSnapshot[], cur: readonly CallFingerp
  * pinned ordinals plus everything from `from` on; turns appended later join it by construction.
  */
 function nextContext(prev: PersistedState, ctxTx: readonly number[], kept: number, foreign: number): ContextWindowSpec {
+  // Never narrow `ctx.from` or drop pins while older context segments are still hydrating across calls.
+  if (prev.hydrating) return prev.ctx;
   if (prev.complete && foreign === 0 && kept === prev.ctxTurns.size) return prev.ctx;
   let excludedMax = Math.max(prev.ctx.from, prev.loadedFrom) - 1;
   const current = new Set(ctxTx);
@@ -1107,7 +1132,8 @@ function diff(prev: PersistedState, h: History): Delta {
         inboundClaims: inboundSame ? prev.inboundClaims : inboundSnap?.inboundClaims,
         ctx,
         ctxTurns,
-        complete: true,
+        complete: prev.hydrating ? false : true,
+        ...(prev.hydrating ? { hydrating: true } : {}),
         loadedFrom: ctx.from,
         usage: (h.usage ?? []).slice(-PERSISTED_USAGE_LIMIT),
         events: events.slice(-MAX_PERSISTED_EVENTS),
@@ -1243,7 +1269,9 @@ function sameRecord(target: { tx?: number }, found: TranscriptRecord): boolean {
  */
 function* resync(history: History): HostIoSteps<LogCursor | undefined> {
   const id = history.id;
-  const failed = cursors.get(id)?.broken === true;
+  const prevCursor = cursors.get(id);
+  const failed = prevCursor?.broken === true;
+  const wasHydrating = prevCursor?.state.hydrating === true;
   const pending = unconfirmed.get(id);
   unconfirmed.delete(id);
   cursors.delete(id);
@@ -1273,7 +1301,13 @@ function* resync(history: History): HostIoSteps<LogCursor | undefined> {
   for (const turn of history.turns) {
     if (typeof turn.tx === "number" && turn.tx < nextTx && (turn.tx >= ctx.from || pins.has(turn.tx))) ctxTurns.set(turn.tx, turn);
   }
-  cursor.state = { ...cursor.state, ctxTurns, complete: false, loadedFrom: ctx.from };
+  cursor.state = {
+    ...cursor.state,
+    ctxTurns,
+    complete: false,
+    ...(wasHydrating ? { hydrating: true } : {}),
+    loadedFrom: ctx.from,
+  };
   if (failed) cursor.rotate = true;
   return cursor;
 }
@@ -1395,7 +1429,7 @@ function* readWhole(path: string, budget?: IoBudget): HostIoSteps<{ text: string
     const parts: string[] = [];
     let offset = 0;
     for (;;) {
-      if (budget && budget.left() <= 0) return offset === 0 ? null : { text: parts.join(""), complete: false };
+      // If `budget` is exhausted, `io()` throws `HistoryIoBudgetError` instead of returning a half-read prefix.
       const range = yield* io(budget, fs.readFileRange(path, offset, READ_CHUNK_BYTES));
       if (!range) return offset === 0 ? null : { text: parts.join(""), complete: false };
       parts.push(range.text);
@@ -1406,11 +1440,9 @@ function* readWhole(path: string, budget?: IoBudget): HostIoSteps<{ text: string
     }
     return { text: parts.join(""), complete: true };
   }
-  if (budget && budget.left() <= 0) return null;
   const tail = yield* io(budget, fs.readFileTail(path, TAIL_READ_LIMIT));
   if (tail === null) return null;
   if (utf8Length(tail) < TAIL_READ_LIMIT - 4) return { text: tail, complete: true };
-  if (budget && budget.left() <= 0) return { text: tail, complete: false };
   // Larger than the tail window: read the head too; the unread middle splits two lines, which parse skips.
   const head = yield* io(budget, fs.readFileHead(path, HEAD_READ_LIMIT));
   logWarning(`${path} exceeds the ${TAIL_READ_LIMIT}-byte read window; its middle is unread (host readFileRange unavailable)`);
@@ -1776,6 +1808,7 @@ function mergeBySeq(turns: readonly ChatTurn[], events: readonly PersistedTimeli
 
 interface SessionDirListing {
   segs: number[];
+  segSizes: Map<number, number>;
   ckpts: Set<number>;
   legacy: number[];
 }
@@ -1785,6 +1818,7 @@ interface LogLocation {
   last: number;
   headers: Map<number, SegmentHeader>;
   diskSegs?: number[];
+  diskSegSizes?: Map<number, number>;
   diskCkpts?: Set<number>;
 }
 
@@ -1794,16 +1828,18 @@ function* listSessionFiles(base: string, budget?: IoBudget): HostIoSteps<Session
   const dir = slash > 0 ? base.slice(0, slash) : "";
   const prefix = `${base.slice(slash + 1)}.`;
   const segs: number[] = [];
+  const segSizes = new Map<number, number>();
   const ckpts = new Set<number>();
   const legacy: number[] = [];
-  if (!dir || typeof logFs().readDir !== "function") return { segs, ckpts, legacy };
+  if (!dir || typeof logFs().readDir !== "function") return { segs, segSizes, ckpts, legacy };
   let entries: unknown;
   try {
     entries = yield* io(budget, logFs().readDir(dir));
-  } catch {
-    return { segs, ckpts, legacy };
+  } catch (error) {
+    if (error instanceof HistoryIoBudgetError) throw error;
+    return { segs, segSizes, ckpts, legacy };
   }
-  if (!Array.isArray(entries)) return { segs, ckpts, legacy };
+  if (!Array.isArray(entries)) return { segs, segSizes, ckpts, legacy };
   for (const entry of entries) {
     const name =
       entry && typeof entry === "object" && typeof (entry as { name?: unknown }).name === "string"
@@ -1817,7 +1853,10 @@ function* listSessionFiles(base: string, budget?: IoBudget): HostIoSteps<Session
     }
     const tSeg = /^t([0-9]+)\.jsonl$/.exec(rest);
     if (tSeg) {
-      segs.push(Number(tSeg[1]));
+      const seg = Number(tSeg[1]);
+      segs.push(seg);
+      const size = (entry as { size?: unknown }).size;
+      if (typeof size === "number" && Number.isFinite(size) && size > 0) segSizes.set(seg, size);
       continue;
     }
     const ckpt = /^t([0-9]+)\.ckpt\.json$/.exec(rest);
@@ -1830,12 +1869,12 @@ function* listSessionFiles(base: string, budget?: IoBudget): HostIoSteps<Session
   }
   segs.sort((a, b) => a - b);
   legacy.sort((a, b) => a - b);
-  return { segs, ckpts, legacy };
+  return { segs, segSizes, ckpts, legacy };
 }
 
 /**
  * Segment `seg`'s header if it belongs to generation `gen`. With `blocked`, an existing segment whose head still
- * cannot be read after the retries joins it with its error.
+ * cannot be read after the retries joins it with its error. Budget exhaustion always propagates (fail closed).
  */
 function* probeHeader(
   base: string,
@@ -1856,6 +1895,7 @@ function* probeHeader(
     try {
       raw = yield* readExisting(path, head, budget);
     } catch (error) {
+      if (error instanceof HistoryIoBudgetError) throw error;
       blocked.set(seg, error as Error);
     }
   }
@@ -1870,14 +1910,16 @@ function* probeHeader(
 
 /**
  * Segment 0's header, then the last segment of its generation. Uses the single directory listing when available
- * (O(1) — 3 host steps regardless of segment count in the normal case, O(log N) bounded binary search on stale
- * tails); falls back to bounded exponential + binary search on hosts/mocks whose `readDir` omits segment 0.
+ * (O(1) — 3 host steps regardless of segment count in the normal case, O(log N) binary search on stale tails);
+ * falls back to exponential + binary search on hosts/mocks whose `readDir` omits segment 0. Exhausting the I/O
+ * budget always throws `HistoryIoBudgetError` instead of returning a guessed `last`.
  */
 function* locateLog(
   id: string,
   base: string,
   budget?: IoBudget,
 ): HostIoSteps<LogLocation | null> {
+  budget?.setStage("locate");
   const first = segmentPath(base, 0);
   // "No log" only when there is none: a segment 0 that exists but cannot be read (a lock, a sandbox refusal)
   // must never let a save start a new generation over it, or an open start an empty session.
@@ -1899,10 +1941,12 @@ function* locateLog(
   const segs = listing.segs;
   const hasListing = segs.length > 0 && segs[0] === 0;
   if (hasListing) {
-    if (segs.length === 1) return { gen, last: 0, headers, diskSegs: segs, diskCkpts: listing.ckpts };
+    if (segs.length === 1) {
+      return { gen, last: 0, headers, diskSegs: segs, diskSegSizes: listing.segSizes, diskCkpts: listing.ckpts };
+    }
     const top = segs[segs.length - 1];
     if (yield* probeHeader(base, id, gen, top, headers, blocked, budget)) {
-      return { gen, last: top, headers, diskSegs: segs, diskCkpts: listing.ckpts };
+      return { gen, last: top, headers, diskSegs: segs, diskSegSizes: listing.segSizes, diskCkpts: listing.ckpts };
     }
     let loIdx = 0;
     let hiIdx = segs.length - 1;
@@ -1910,7 +1954,7 @@ function* locateLog(
     if (hiIdx >= 2 && (yield* probeHeader(base, id, gen, segs[hiIdx - 1], headers, blocked, budget))) {
       loIdx = hiIdx - 1;
     } else {
-      while (hiIdx - loIdx > 1 && (!budget || budget.left() > 4)) {
+      while (hiIdx - loIdx > 1) {
         const midIdx = (loIdx + hiIdx) >> 1;
         if (yield* probeHeader(base, id, gen, segs[midIdx], headers, blocked, budget)) loIdx = midIdx;
         else hiIdx = midIdx;
@@ -1920,27 +1964,26 @@ function* locateLog(
     for (;;) {
       const lastSeg = segs[loIdx];
       let nextIdx = -1;
-      for (
-        let i = loIdx + 1;
-        i < segs.length && segs[i] <= lastSeg + LOCATE_GAP_PROBES && (!budget || budget.left() > 4);
-        i++
-      ) {
+      for (let i = loIdx + 1; i < segs.length && segs[i] <= lastSeg + LOCATE_GAP_PROBES; i++) {
         if (yield* probeHeader(base, id, gen, segs[i], headers, blocked, budget)) {
           nextIdx = i;
           break;
         }
       }
-      if (nextIdx < 0 || restarts >= MAX_LOCATE_GAP_RESTARTS) {
+      if (nextIdx < 0) {
         for (let seg = lastSeg + 1; seg <= lastSeg + LOCATE_GAP_PROBES; seg++) {
           if (blocked.has(seg)) throw blocked.get(seg)!;
         }
-        return { gen, last: lastSeg, headers, diskSegs: segs, diskCkpts: listing.ckpts };
+        return { gen, last: lastSeg, headers, diskSegs: segs, diskSegSizes: listing.segSizes, diskCkpts: listing.ckpts };
+      }
+      if (restarts >= MAX_LOCATE_GAP_RESTARTS) {
+        throw new HistoryIoBudgetError("locate", budget?.limit ?? HISTORY_LOAD_IO_BUDGET, budget?.used ?? 0);
       }
       logWarning(`segment ${lastSeg + 1} of session ${id} is missing or unreadable; continuing from segment ${segs[nextIdx]}`);
       loIdx = nextIdx;
       restarts++;
       let hi = segs.length - 1;
-      while (hi - loIdx > 1 && (!budget || budget.left() > 4)) {
+      while (hi - loIdx > 1) {
         const mid = (loIdx + hi) >> 1;
         if (yield* probeHeader(base, id, gen, segs[mid], headers, blocked, budget)) loIdx = mid;
         else hi = mid;
@@ -1952,12 +1995,12 @@ function* locateLog(
   let restarts = 0;
   for (;;) {
     let step = 1;
-    while ((!budget || budget.left() > 6) && (yield* probeHeader(base, id, gen, lo + step, headers, blocked, budget))) {
+    while (yield* probeHeader(base, id, gen, lo + step, headers, blocked, budget)) {
       lo += step;
       step *= 2;
     }
     let hi = lo + step;
-    while (hi - lo > 1 && (!budget || budget.left() > 6)) {
+    while (hi - lo > 1) {
       const mid = (lo + hi) >> 1;
       if (yield* probeHeader(base, id, gen, mid, headers, blocked, budget)) lo = mid;
       else hi = mid;
@@ -1965,17 +2008,20 @@ function* locateLog(
     // The search assumes contiguous segments; one that is missing or invalid must not hide later ones. (Segment
     // lo + 1 was probed by the search.)
     let next = -1;
-    for (let seg = lo + 2; seg <= lo + LOCATE_GAP_PROBES && (!budget || budget.left() > 4); seg++) {
+    for (let seg = lo + 2; seg <= lo + LOCATE_GAP_PROBES; seg++) {
       if (yield* probeHeader(base, id, gen, seg, headers, blocked, budget)) {
         next = seg;
         break;
       }
     }
-    if (next < 0 || restarts >= MAX_LOCATE_GAP_RESTARTS) {
+    if (next < 0) {
       // The end is only where the next segments are absent or of another log: one that exists but could not be
       // read may continue this log, and writing past an earlier segment would reuse its ordinals.
       for (let seg = lo + 1; seg <= lo + LOCATE_GAP_PROBES; seg++) if (blocked.has(seg)) throw blocked.get(seg)!;
       return { gen, last: lo, headers };
+    }
+    if (restarts >= MAX_LOCATE_GAP_RESTARTS) {
+      throw new HistoryIoBudgetError("locate", budget?.limit ?? HISTORY_LOAD_IO_BUDGET, budget?.used ?? 0);
     }
     logWarning(`segment ${lo + 1} of session ${id} is missing or unreadable; continuing from segment ${next}`);
     lo = next;
@@ -2005,7 +2051,6 @@ function* segmentOfTx(
     }
   }
   while (lo <= upper) {
-    if (budget && budget.left() <= 0) return found;
     const mid = (lo + upper) >> 1;
     const header = yield* probeHeader(base, id, loc.gen, mid, loc.headers, undefined, budget);
     if (!header) return found;
@@ -2017,12 +2062,43 @@ function* segmentOfTx(
   return found;
 }
 
+/** Resumable cursor for loading older context segments and pinned turns across calls without narrowing `ctx`. */
+export interface PendingHydration {
+  readonly id: string;
+  readonly base: string;
+  readonly gen: string;
+  readonly loc: LogLocation;
+  readonly ctx: ContextWindowSpec;
+  /** Next transcript ordinal of the log when `openSession` read the tail. */
+  readonly initialNextTx: number;
+  /** Lowest segment index already read (the next segment to read is `low - 1`). */
+  low: number;
+  windowBytes: number;
+  turns: Map<number, ChatTurn>;
+  turnBytes: Map<number, number>;
+  meters: Map<number, string | null>;
+  /** Pinned ordinals `< ctx.from` still waiting to be loaded. */
+  pinsRemaining: number[];
+  /** True only when the 4 MiB byte budget (`HISTORY_CONTEXT_LOAD_BYTES`) cut the window. */
+  byteBudgetCut: boolean;
+}
+
+export interface HydrationStepResult {
+  done: boolean;
+  /** When `done === true`, the restored context turns (pins + window), ordinal order, with meters applied. */
+  turns?: ChatTurn[];
+  /** When `done === true` and the 4 MiB byte budget cut the window, the visible warning message. */
+  warning?: string;
+}
+
 export interface LoadedHistory {
   history: History;
   /** The newest transcript records (the first page of rows), oldest first; their objects carry `tx`. */
   records: TranscriptRecord[];
   /** Next transcript ordinal of the log (used to anchor `pageFloor` even when tail segments hold no rows). */
   nextTx: number;
+  /** Present when older context segments or pins still need to load across subsequent `poll`/`pump` calls. */
+  hydration?: PendingHydration;
   /**
    * Makes this load the session's save base: later saves diff against `history`. A load never touches the live
    * cursor by itself, so reading a session (peek, a task lookup) cannot disturb saves of the open one.
@@ -2038,10 +2114,204 @@ interface ReadLog {
   replayed: TranscriptRecord[];
   /** Next transcript ordinal of the log. */
   nextTx: number;
+  /** Present when older context segments or pins still need to finish loading across subsequent calls. */
+  hydration?: PendingHydration;
   /** The log position this read describes; none for a legacy log (the next save starts a new log). */
   cursor?: LogCursor;
   /** The session's write count when the read began: a write since then may be missing from the read. */
   writes: number;
+}
+
+function estimatedSegmentReads(sizes: Map<number, number> | undefined, seg: number): number {
+  const bytes = sizes?.get(seg);
+  return bytes !== undefined && bytes > 0 ? Math.max(1, Math.ceil(bytes / READ_CHUNK_BYTES)) : 1;
+}
+
+function finalizeWindow(
+  ctx: ContextWindowSpec,
+  turnsMap: Map<number, ChatTurn>,
+  turnBytesMap: Map<number, number>,
+  metersMap: Map<number, string | null>,
+  priorByteCut: boolean,
+): {
+  turns: ChatTurn[];
+  pins: number[];
+  kept: number[];
+  byteBudgetCut: boolean;
+  warning?: string;
+} {
+  const inWindow = (tx: number) => tx >= ctx.from;
+  const window = [...turnsMap.keys()].filter(inWindow).sort((a, b) => a - b);
+  let bytes = 0;
+  let cut = 0;
+  let byteBudgetCut = priorByteCut;
+  for (let i = window.length - 1; i >= 0; i--) {
+    bytes += turnBytesMap.get(window[i]) ?? 0;
+    if (bytes > HISTORY_CONTEXT_LOAD_BYTES) {
+      cut = i + 1;
+      byteBudgetCut = true;
+      break;
+    }
+  }
+  let kept = window.slice(cut);
+  if (byteBudgetCut) {
+    // Never open the window on a tool result whose call was left behind.
+    while (kept.length && turnsMap.get(kept[0])!.role === "tool") kept = kept.slice(1);
+  }
+  const pins = ctx.pin.filter((tx) => tx < ctx.from && turnsMap.has(tx));
+  const turns = [...pins, ...kept].map((tx) => {
+    const turn = turnsMap.get(tx)!;
+    const meter = metersMap.get(tx);
+    if (meter === null) delete turn.meter;
+    else if (meter !== undefined) turn.meter = meter;
+    return turn;
+  });
+  const warning = byteBudgetCut
+    ? `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.`
+    : undefined;
+  return { turns, pins, kept, byteBudgetCut, warning };
+}
+
+/**
+ * Advances a resumable context/pin hydration by at most `HISTORY_LOAD_IO_BUDGET` host I/O steps. Never half-reads
+ * a segment and never narrows `ctx.from` unless the 4 MiB byte budget (`HISTORY_CONTEXT_LOAD_BYTES`) is exceeded.
+ */
+export function* advanceHydration(pending: PendingHydration): HostIoSteps<HydrationStepResult> {
+  const budget = new IoBudget(HISTORY_LOAD_IO_BUDGET, "context");
+  const inWindow = (tx: number) => tx >= pending.ctx.from;
+  let progress = false;
+
+  const replayView = (): Replay => ({
+    h: { version: HISTORY_VERSION, id: pending.id, turns: [], ledger: {}, callFingerprints: [], run: 0 } as unknown as History,
+    ctx: pending.ctx,
+    nextTx: pending.initialNextTx,
+    usage: [],
+    events: [],
+    fpIndex: new Map(),
+    turns: pending.turns,
+    turnBytes: pending.turnBytes,
+    meters: pending.meters,
+    records: [],
+  });
+
+  // 1. Continue walking older context segments until `ctx.from` or the 4 MiB byte budget is reached.
+  while (pending.low > 0 && !pending.byteBudgetCut) {
+    const lowTx = pending.loc.headers.get(pending.low)?.tx ?? 0;
+    if (lowTx <= pending.ctx.from) break;
+    if (pending.windowBytes >= HISTORY_CONTEXT_LOAD_BYTES) {
+      pending.byteBudgetCut = true;
+      break;
+    }
+    const nextSeg = pending.low - 1;
+    const needed = estimatedSegmentReads(pending.loc.diskSegSizes, nextSeg);
+    if (budget.left() < needed) {
+      if (!progress) throw new HistoryIoBudgetError("context", budget.limit, budget.used);
+      return { done: false };
+    }
+    let parsed: ParsedSegment | null;
+    try {
+      parsed = yield* readSegment(pending.base, pending.id, pending.gen, nextSeg, true, budget);
+    } catch (error) {
+      if (error instanceof HistoryIoBudgetError) {
+        if (!progress) throw error;
+        return { done: false };
+      }
+      throw error;
+    }
+    pending.low = nextSeg;
+    progress = true;
+    if (!parsed) continue;
+    pending.loc.headers.set(nextSeg, parsed.header);
+    const prevTurnCount = pending.turnBytes.size;
+    const seenTurns = prevTurnCount > 0 ? new Set(pending.turnBytes.keys()) : null;
+    replaySegment(replayView(), parsed, { state: false, rows: false });
+    if (pending.turnBytes.size > prevTurnCount) {
+      for (const [tx, bytes] of pending.turnBytes) {
+        if ((!seenTurns || !seenTurns.has(tx)) && inWindow(tx)) pending.windowBytes += bytes;
+      }
+    }
+  }
+
+  const lowTxNow = pending.loc.headers.get(pending.low)?.tx ?? 0;
+  if (pending.low > 0 && lowTxNow > pending.ctx.from && !pending.byteBudgetCut) {
+    return { done: false };
+  }
+
+  // 2. Continue loading any pinned turns older than `ctx.from`.
+  while (pending.pinsRemaining.length > 0) {
+    const pin = pending.pinsRemaining[0];
+    if (pending.turns.has(pin)) {
+      pending.pinsRemaining.shift();
+      continue;
+    }
+    if (budget.left() < 2) {
+      if (!progress) throw new HistoryIoBudgetError("pins", budget.limit, budget.used);
+      return { done: false };
+    }
+    const headersBefore = pending.loc.headers.size;
+    let seg: number | null;
+    let parsed: ParsedSegment | null = null;
+    try {
+      seg = yield* segmentOfTx(pending.base, pending.id, pending.loc, pin, Math.max(0, pending.low - 1), budget);
+      if (seg !== null) {
+        const needed = estimatedSegmentReads(pending.loc.diskSegSizes, seg);
+        if (budget.left() < needed) {
+          if (!progress && pending.loc.headers.size === headersBefore) {
+            throw new HistoryIoBudgetError("pins", budget.limit, budget.used);
+          }
+          return { done: false };
+        }
+        parsed = yield* readSegment(pending.base, pending.id, pending.gen, seg, true, budget);
+      }
+    } catch (error) {
+      if (error instanceof HistoryIoBudgetError) {
+        if (!progress && pending.loc.headers.size === headersBefore) throw error;
+        return { done: false };
+      }
+      throw error;
+    }
+    progress = true;
+    if (seg !== null && parsed) {
+      pending.loc.headers.set(seg, parsed.header);
+      replaySegment(replayView(), parsed, { state: false, rows: false, want: (tx) => tx === pin });
+    }
+    pending.pinsRemaining.shift();
+  }
+
+  // 3. Complete! Finalize window (applying ONLY the 4 MiB byte budget if exceeded) and update live cursor state.
+  const finalized = finalizeWindow(
+    pending.ctx,
+    pending.turns,
+    pending.turnBytes,
+    pending.meters,
+    pending.byteBudgetCut,
+  );
+  const cursor = cursors.get(pending.id);
+  if (cursor && cursor.gen === pending.gen) {
+    const expectedPins = pending.ctx.pin.filter((tx) => tx < pending.ctx.from).length;
+    const nextCtxTurns = new Map<number, ChatTurn>();
+    for (const turn of finalized.turns) {
+      if (typeof turn.tx === "number") {
+        nextCtxTurns.set(turn.tx, cursor.state.ctxTurns.get(turn.tx) ?? turn);
+      }
+    }
+    // Keep any turns appended since reopen (tx >= initialNextTx) already tracked in cursor.state.ctxTurns.
+    for (const [tx, turn] of cursor.state.ctxTurns) {
+      if (tx >= pending.initialNextTx && !nextCtxTurns.has(tx)) nextCtxTurns.set(tx, turn);
+    }
+    cursor.state = {
+      ...cursor.state,
+      ctxTurns: nextCtxTurns,
+      hydrating: false,
+      complete: !finalized.byteBudgetCut && finalized.pins.length === expectedPins,
+      loadedFrom: finalized.byteBudgetCut ? (finalized.kept[0] ?? pending.initialNextTx) : pending.ctx.from,
+    };
+  }
+  return {
+    done: true,
+    turns: finalized.turns,
+    ...(finalized.warning ? { warning: finalized.warning } : {}),
+  };
 }
 
 export function* load(id: string): HostIoSteps<History | null> {
@@ -2049,16 +2319,18 @@ export function* load(id: string): HostIoSteps<History | null> {
 }
 
 /** The persisted state of an open session; `adopt` makes it the save base when the caller switches to it. */
-export function* peek(id: string): HostIoSteps<{ history: History; adopt: () => void } | null> {
+export function* peek(
+  id: string,
+): HostIoSteps<{ history: History; hydration?: PendingHydration; adopt: () => void } | null> {
   const loaded = yield* loadSession(id, 0);
-  return loaded ? { history: loaded.history, adopt: loaded.adopt } : null;
+  return loaded ? { history: loaded.history, hydration: loaded.hydration, adopt: loaded.adopt } : null;
 }
 
 /**
- * Loads a session from the tail of its log: the state from the newest checkpoint plus the records after it,
- * the model context (pinned turns and the window from `ctx.from`, newest first within the byte and host-I/O load
- * budgets) and up to `maxRows` newest rows of transcript. A pre-0.2.10 log loads within the same I/O budget and
- * migrates into a new log on the next save.
+ * Loads a session from the tail of its log within `HISTORY_LOAD_IO_BUDGET`: the state from the newest checkpoint
+ * plus the records after it, the newest `maxRows` rows of transcript, and as much of the model context (`ctx.from`
+ * + `ctx.pin`) as fits the per-call I/O budget. If older context segments or pins remain, returns a resumable
+ * `hydration` cursor to continue across `poll`/`pump` calls without narrowing `ctx`.
  */
 export function* loadSession(id: string, maxRows = HISTORY_FIRST_PAGE_ROWS): HostIoSteps<LoadedHistory | null> {
   const read = yield* readLog(id, maxRows, true);
@@ -2067,6 +2339,7 @@ export function* loadSession(id: string, maxRows = HISTORY_FIRST_PAGE_ROWS): Hos
     history: read.history,
     records: read.records,
     nextTx: read.nextTx,
+    ...(read.hydration ? { hydration: read.hydration } : {}),
     adopt: () => {
       unconfirmed.delete(id);
       if (!read.cursor) {
@@ -2089,7 +2362,7 @@ function* readLog(
   const base = yield* basePath(id, false);
   if (wait) yield* awaitSaves(id, base);
   const writes = writeCounts.get(id) ?? 0;
-  const budget = new IoBudget(HISTORY_LOAD_IO_BUDGET);
+  const budget = new IoBudget(HISTORY_LOAD_IO_BUDGET, "locate");
   const loc = yield* locateLog(id, base, budget);
   if (!loc) return yield* loadLegacy(id, base, maxRows, writes, budget);
 
@@ -2106,6 +2379,8 @@ function* readLog(
   };
 
   // State: the newest valid checkpoint at or before the tail, then every record after it.
+  // Any I/O budget exhaustion during state replay fails closed (`HistoryIoBudgetError`).
+  budget.setStage("state");
   let start = loc.last;
   let ckpt: Record<string, unknown> | null = null;
   let ckptScanned = 0;
@@ -2118,8 +2393,8 @@ function* readLog(
       ckpt = yield* readCheckpoint(base, id, loc.gen, start, budget);
       if (ckpt) break;
     }
-    if (ckptScanned >= MAX_CKPT_SCAN_SEGMENTS || budget.left() <= 2) {
-      throw new Error(`history checkpoint unavailable within ${ckptScanned} segments of tail (segment ${loc.last})`);
+    if (ckptScanned >= MAX_CKPT_SCAN_SEGMENTS) {
+      throw new HistoryIoBudgetError("checkpoint", budget.limit, budget.used);
     }
     start--;
   }
@@ -2130,16 +2405,16 @@ function* readLog(
     if (parsed) replaySegment(r, parsed, { state: true, rows: true });
   }
 
-  // Context window and first page: read back from the tail while either still needs older segments and I/O budget remains.
+  // Context window and first page: read back from the tail while I/O budget remains; stop cleanly before any
+  // half-read segment and hand off remaining older segments/pins via `PendingHydration`.
+  budget.setStage("context");
   const inWindow = (tx: number) => tx >= r.ctx.from;
   let windowBytes = 0;
   for (const [tx, bytes] of r.turnBytes) if (inWindow(tx)) windowBytes += bytes;
   let rowsLoaded = r.records.reduce((n, record) => n + transcriptRowCount(record), 0);
-  const unloadedPins = r.ctx.pin.filter((pin) => pin < r.ctx.from && !r.turns.has(pin));
-  const pinReserve = !opts?.stateOnly && unloadedPins.length > 0 ? PIN_IO_RESERVE : 0;
+  const pinsRemaining = opts?.stateOnly ? [] : r.ctx.pin.filter((pin) => pin < r.ctx.from && !r.turns.has(pin));
   let low = start;
   let byteBudgetCut = false;
-  let ioBudgetCut = false;
   if (!opts?.stateOnly) {
     while (low > 0) {
       const lowTx = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
@@ -2148,12 +2423,17 @@ function* readLog(
       const wantMoreWindow = needWindow && !byteBudgetCut;
       const wantMoreRows = rowsLoaded < maxRows;
       if (!wantMoreWindow && !wantMoreRows) break;
-      if (budget.left() <= pinReserve + 1) {
-        if (wantMoreWindow) ioBudgetCut = true;
-        break;
+      const nextSeg = low - 1;
+      const needed = estimatedSegmentReads(loc.diskSegSizes, nextSeg);
+      if (budget.left() < needed) break;
+      let parsed: ParsedSegment | null;
+      try {
+        parsed = yield* read(nextSeg);
+      } catch (error) {
+        if (error instanceof HistoryIoBudgetError) break;
+        throw error;
       }
-      low--;
-      const parsed = yield* read(low);
+      low = nextSeg;
       if (!parsed) continue;
       const beforeRecords = r.records.length;
       const prevTurnCount = r.turnBytes.size;
@@ -2169,37 +2449,62 @@ function* readLog(
       }
     }
 
-    // Pinned turns older than everything read: located by header within remaining I/O budget.
-    for (const pin of r.ctx.pin) {
-      if (r.turns.has(pin) || pin >= r.ctx.from) continue;
-      if (budget.left() < 2) break;
-      const seg = yield* segmentOfTx(base, id, loc, pin, Math.max(0, low - 1), budget);
-      if (seg === null || budget.left() < 1) continue;
-      const parsed = yield* read(seg);
-      if (parsed) replaySegment(r, parsed, { state: false, rows: false, want: (tx) => tx === pin });
+    // Only begin loading pinned turns once the contiguous window itself is complete (or byte-cut).
+    const lowTxAfter = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
+    const windowDone = low === 0 || lowTxAfter <= r.ctx.from || byteBudgetCut;
+    if (windowDone) {
+      while (pinsRemaining.length > 0) {
+        const pin = pinsRemaining[0];
+        if (r.turns.has(pin)) {
+          pinsRemaining.shift();
+          continue;
+        }
+        if (budget.left() < 2) break;
+        let seg: number | null;
+        let parsed: ParsedSegment | null = null;
+        try {
+          seg = yield* segmentOfTx(base, id, loc, pin, Math.max(0, low - 1), budget);
+          if (seg !== null) {
+            const needed = estimatedSegmentReads(loc.diskSegSizes, seg);
+            if (budget.left() < needed) break;
+            parsed = yield* read(seg);
+          }
+        } catch (error) {
+          if (error instanceof HistoryIoBudgetError) break;
+          throw error;
+        }
+        if (seg !== null && parsed) {
+          replaySegment(r, parsed, { state: false, rows: false, want: (tx) => tx === pin });
+        }
+        pinsRemaining.shift();
+      }
     }
   }
-  const budgetCut = byteBudgetCut || ioBudgetCut;
 
-  const window = [...r.turns.keys()].filter(inWindow).sort((a, b) => a - b);
-  let bytes = 0;
-  let cut = 0;
-  for (let i = window.length - 1; i >= 0; i--) {
-    bytes += r.turnBytes.get(window[i]) ?? 0;
-    if (bytes > HISTORY_CONTEXT_LOAD_BYTES) {
-      cut = i + 1;
-      byteBudgetCut = true;
-      break;
-    }
+  const lowTxFinal = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
+  const moreWindowNeeded = !opts?.stateOnly && low > 0 && lowTxFinal > r.ctx.from && !byteBudgetCut;
+  const morePinsNeeded = !opts?.stateOnly && pinsRemaining.length > 0;
+  const hydrating = moreWindowNeeded || morePinsNeeded;
+
+  let turns: ChatTurn[];
+  let byteWarning: string | undefined;
+  let finalByteCut = false;
+  let loadedFrom = r.ctx.from;
+  let complete = false;
+  if (hydrating) {
+    // Still hydrating across calls: hold the loaded tail turns without narrowing `ctx.from` or emitting a warning.
+    const partialWindow = [...r.turns.keys()].filter(inWindow).sort((a, b) => a - b);
+    const loadedPins = r.ctx.pin.filter((tx) => tx < r.ctx.from && r.turns.has(tx));
+    turns = contextTurns(r, [...loadedPins, ...partialWindow]);
+  } else {
+    const finalized = finalizeWindow(r.ctx, r.turns, r.turnBytes, r.meters, byteBudgetCut);
+    turns = finalized.turns;
+    finalByteCut = finalized.byteBudgetCut;
+    byteWarning = finalized.warning;
+    loadedFrom = finalByteCut ? (finalized.kept[0] ?? r.nextTx) : r.ctx.from;
+    complete = !finalByteCut && finalized.pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length;
   }
-  const effectiveBudgetCut = budgetCut || byteBudgetCut;
-  let kept = window.slice(cut);
-  if (effectiveBudgetCut) {
-    // Never open the window on a tool result whose call was left behind.
-    while (kept.length && r.turns.get(kept[0])!.role === "tool") kept = kept.slice(1);
-  }
-  const pins = r.ctx.pin.filter((tx) => tx < r.ctx.from && r.turns.has(tx));
-  const turns = contextTurns(r, [...pins, ...kept]);
+
   finishReplay(r);
   const h = r.h;
   h.turns = turns;
@@ -2228,8 +2533,9 @@ function* readLog(
     ...inboundSnap,
     ctx: r.ctx,
     ctxTurns: new Map(turns.map((turn) => [turn.tx!, turn])),
-    complete: !effectiveBudgetCut && pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length,
-    loadedFrom: effectiveBudgetCut ? (kept[0] ?? r.nextTx) : r.ctx.from,
+    complete,
+    ...(hydrating ? { hydrating: true } : {}),
+    loadedFrom,
     usage: (h.usage ?? []).slice(),
     events: (h.events ?? []).slice(),
     ledger: new Map(Object.keys(h.ledger).map((key) => [key, h.ledger[key]])),
@@ -2247,6 +2553,7 @@ function* readLog(
     // After a torn, partly read or unread tail a save opens a new segment: never append to or rewrite it.
     rotate: !tail || tail.torn,
     headers: loc.headers,
+    diskSegSizes: loc.diskSegSizes,
     state,
   };
   const replayed = r.records.slice();
@@ -2255,16 +2562,13 @@ function* readLog(
   recover(h);
   // Results recovered for unanswered calls are new transcript entries: they show as the newest rows.
   for (const turn of h.turns.slice(answered)) r.records.push({ turn });
-  if (effectiveBudgetCut) {
+  if (byteWarning) {
     const seq = h.nextRow ?? 0;
     h.nextRow = seq + 1;
-    const reason = byteBudgetCut
-      ? `exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget`
-      : "exceeds the reopen load budget";
     const event: PersistedTimelineEvent = {
       id: `row_${id}_${seq}`,
       type: "system",
-      content: `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context ${reason} and stays in the transcript.`,
+      content: byteWarning,
       systemSubtype: "warning",
       seq,
     };
@@ -2272,10 +2576,35 @@ function* readLog(
     r.records.push({ event });
   }
   r.records.sort((a, b) => recordTx(a) - recordTx(b));
-  return { history: h, records: newestRecords(r.records, maxRows), replayed, nextTx: r.nextTx, cursor, writes };
+  const hydration: PendingHydration | undefined = hydrating
+    ? {
+        id,
+        base,
+        gen: loc.gen,
+        loc,
+        ctx: r.ctx,
+        initialNextTx: r.nextTx,
+        low,
+        windowBytes,
+        turns: r.turns,
+        turnBytes: r.turnBytes,
+        meters: r.meters,
+        pinsRemaining,
+        byteBudgetCut,
+      }
+    : undefined;
+  return {
+    history: h,
+    records: newestRecords(r.records, maxRows),
+    replayed,
+    nextTx: r.nextTx,
+    ...(hydration ? { hydration } : {}),
+    cursor,
+    writes,
+  };
 }
 
-/** Pre-0.2.10 (version 3) log: replayed within the load I/O budget, tolerantly; the next save writes it into a new log. */
+/** Pre-0.2.10 (version 3) log: replayed within the load I/O budget (fails closed on budget exhaustion). */
 function* loadLegacy(
   id: string,
   base: string,
@@ -2283,6 +2612,7 @@ function* loadLegacy(
   writes: number,
   budget?: IoBudget,
 ): HostIoSteps<ReadLog | null> {
+  budget?.setStage("legacy");
   const legacyPath = legacySegmentPath(base, 0);
   const first = yield* readExisting(legacyPath, () => readWhole(legacyPath, budget), budget);
   if (first === null) return null;
@@ -2297,10 +2627,6 @@ function* loadLegacy(
   const maxListed = listedSegs.length ? listedSegs[listedSegs.length - 1] : undefined;
   for (let seg = 1; ; seg++) {
     if (maxListed !== undefined && seg > maxListed) break;
-    if (budget && budget.left() < 2) {
-      logWarning(`legacy log for session ${id} exceeded the reopen load budget at segment ${seg}; loaded segments 0..${seg - 1}`);
-      break;
-    }
     const raw = yield* readWhole(legacySegmentPath(base, seg), budget);
     const next = raw === null ? null : parseHeader(raw.text);
     if (!next || next.v !== LEGACY_HISTORY_VERSION || next.id !== id || next.gen !== header.gen || next.seg !== seg) break;
@@ -2488,8 +2814,13 @@ export function* readTranscriptPage(
     throw new Error("invalid cursor");
   }
   if (!isOrdinal(beforeTx) || beforeTx === 0) return { records: [], cursor: null, gen: cursor.gen };
-  const budget = new IoBudget(HISTORY_PAGE_IO_BUDGET);
-  const loc: LogLocation = { gen: cursor.gen, last: cursor.seg, headers: cursor.headers };
+  const budget = new IoBudget(HISTORY_PAGE_IO_BUDGET, "page");
+  const loc: LogLocation = {
+    gen: cursor.gen,
+    last: cursor.seg,
+    headers: cursor.headers,
+    diskSegSizes: cursor.diskSegSizes,
+  };
   let seg = yield* segmentOfTx(cursor.base, id, loc, beforeTx - 1, cursor.seg, budget);
   const collected: TranscriptRecord[] = [];
   let rows = 0;
@@ -2497,6 +2828,7 @@ export function* readTranscriptPage(
   let retry: number | null = null;
   let emptyStreak = 0;
   let earliestSeenTx = beforeTx;
+  let progress = false;
   while (seg !== null && seg >= 0 && !full) {
     let records: TranscriptRecord[];
     let segStartTx: number | undefined;
@@ -2504,11 +2836,23 @@ export function* readTranscriptPage(
       records = cursor.page.records;
       segStartTx = cursor.headers.get(seg)?.tx;
     } else {
-      if (budget.left() < 2) {
+      const needed = estimatedSegmentReads(cursor.diskSegSizes, seg);
+      if (budget.left() < needed) {
+        if (!progress && collected.length === 0) throw new HistoryIoBudgetError("page", budget.limit, budget.used);
         retry = collected.length ? recordTx(collected[collected.length - 1]) : earliestSeenTx;
         break;
       }
-      const parsed = yield* readSegment(cursor.base, id, cursor.gen, seg, false, budget);
+      let parsed: ParsedSegment | null;
+      try {
+        parsed = yield* readSegment(cursor.base, id, cursor.gen, seg, false, budget);
+      } catch (error) {
+        if (error instanceof HistoryIoBudgetError) {
+          if (!progress && collected.length === 0) throw error;
+          retry = collected.length ? recordTx(collected[collected.length - 1]) : earliestSeenTx;
+          break;
+        }
+        throw error;
+      }
       if (!parsed) {
         // Unreadable now (a host error or a missing file): what was read so far, and a cursor that retries here.
         retry = collected.length ? recordTx(collected[collected.length - 1]) : earliestSeenTx;
@@ -2521,6 +2865,7 @@ export function* readTranscriptPage(
       records = r.records.sort((a, b) => recordTx(a) - recordTx(b));
       if (seg !== cursor.seg) cursor.page = { seg, records };
     }
+    progress = true;
     let addedHere = 0;
     for (let i = records.length - 1; i >= 0; i--) {
       const record = records[i];
@@ -2540,8 +2885,16 @@ export function* readTranscriptPage(
       // Skip arbitrarily long runs of zero-turn segments via header binary search.
       emptyStreak++;
       if (emptyStreak >= 2 && budget.left() >= 2) {
-        const jumpTo = yield* segmentOfTx(cursor.base, id, loc, segStartTx - 1, seg - 1, budget);
-        seg = jumpTo !== null && jumpTo < seg ? jumpTo : seg - 1;
+        try {
+          const jumpTo = yield* segmentOfTx(cursor.base, id, loc, segStartTx - 1, seg - 1, budget);
+          seg = jumpTo !== null && jumpTo < seg ? jumpTo : seg - 1;
+        } catch (error) {
+          if (error instanceof HistoryIoBudgetError) {
+            retry = collected.length ? recordTx(collected[collected.length - 1]) : earliestSeenTx;
+            break;
+          }
+          throw error;
+        }
         emptyStreak = 0;
         continue;
       }

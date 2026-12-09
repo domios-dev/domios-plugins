@@ -1,6 +1,6 @@
 import type { HostIoSteps } from "@codeterm/plugin-sdk";
 import type { ChatTurn, IncomingImageAttachment } from "./types";
-import { appendPersistedEvent, peek, save, type History, type PersistedTimelineEvent } from "./history";
+import { appendPersistedEvent, peek, save, type History, type PendingHydration, type PersistedTimelineEvent } from "./history";
 import { MAX_IMAGE_ATTACHMENTS_PER_TURN, MAX_INBOUND_ATTACHMENT_BYTES } from "./images";
 import { utf8Length } from "./textCut";
 export interface BoundaryIdentity {
@@ -21,7 +21,7 @@ export interface InboundState {
 }
 export interface BoundarySession {
   history: History; done: boolean; rounds: number; tokens: number; deadline: number;
-  boundary?: ReadyBoundary; frozen?: BoundaryReceipt;
+  boundary?: ReadyBoundary; frozen?: BoundaryReceipt; hydration?: PendingHydration;
 }
 export type PrepareClaimTurns = (
   claims: readonly InboundClaim[],
@@ -312,7 +312,7 @@ export function* inboundBoundaryStatus(s:BoundarySession,boundaryId:string):Host
       // A receipt whose user turns did not land (a write cut short) never settles as consumed: the outcome stays unknown.
       if (held.state === "consumed" && held.sendIds.some(id=>!persisted!.turns.some(turn=>turn.role === "user" && turn.sourceId === id))) return s.frozen;
       peeked!.adopt();
-      s.history=persisted!;s.frozen=undefined;s.boundary=undefined;s.done=false;
+      s.history=persisted!;s.hydration=peeked!.hydration;s.frozen=undefined;s.boundary=undefined;s.done=false;
       if (held.kind === "idle") { s.rounds=0;s.tokens=0;s.deadline=host.unixNowMs()+s.history.profile.budgets.deadlineMs; }
     }
     return held;

@@ -278,22 +278,49 @@ export function resolveImageUrlForWire(
   return null;
 }
 
+const loggedImageCap = new WeakSet<ImageDataCache>();
+
+/** Counts uncached image attachment paths across user turns (optionally skipping already-attempted paths). */
+export function countUncachedImagePaths(
+  turns: readonly ChatTurn[],
+  imageCache: ImageDataCache,
+  attempted?: ReadonlySet<string>,
+): number {
+  const seen = new Set<string>();
+  for (const turn of turns) {
+    if (turn.role !== "user" || !turn.attachments?.length) continue;
+    for (const ref of turn.attachments) {
+      if (resolveImageUrlForWire(ref, true, imageCache)) continue;
+      if (!ref.path || attempted?.has(ref.path)) continue;
+      seen.add(ref.path);
+    }
+  }
+  return seen.size;
+}
+
 /** Hydrates cached data-URI files saved in the working area back into `imageCache` when needed (e.g., after session reload). */
 export function* hydrateCachedImages(
   turns: readonly ChatTurn[],
   vision: boolean,
   imageCache: ImageDataCache,
-): HostIoSteps<void> {
-  if (!vision) return;
+  attempted?: Set<string>,
+): HostIoSteps<{ hydrated: number; remaining: number }> {
+  if (!vision) return { hydrated: 0, remaining: 0 };
   let reads = 0;
-  for (let i = turns.length - 1; i >= 0 && reads < MAX_HYDRATE_IMAGES_PER_CALL; i--) {
+  let hydrated = 0;
+  const remainingPaths = new Set<string>();
+  for (let i = turns.length - 1; i >= 0; i--) {
     const turn = turns[i];
     if (turn.role !== "user" || !turn.attachments?.length) continue;
     for (const ref of turn.attachments) {
-      if (reads >= MAX_HYDRATE_IMAGES_PER_CALL) break;
       if (resolveImageUrlForWire(ref, true, imageCache)) continue;
-      if (!ref.path) continue;
+      if (!ref.path || attempted?.has(ref.path)) continue;
+      if (reads >= MAX_HYDRATE_IMAGES_PER_CALL) {
+        remainingPaths.add(ref.path);
+        continue;
+      }
       reads++;
+      attempted?.add(ref.path);
       try {
         const text = yield* host.io.fs.readFile(ref.path);
         if (!text) continue;
@@ -302,10 +329,24 @@ export function* hydrateCachedImages(
           imageCache.set(imageRefCacheKey(ref), parsed);
           imageCache.set(ref.path, parsed);
           if (ref.sha256) imageCache.set(ref.sha256, parsed);
+          hydrated++;
         }
       } catch {
         // Best-effort hydration: unavailable files degrade cleanly to `[image: <path>]`.
       }
     }
   }
+  const remaining = remainingPaths.size;
+  if (remaining > 0 && !attempted && !loggedImageCap.has(imageCache)) {
+    loggedImageCap.add(imageCache);
+    try {
+      host.log(
+        "warn",
+        `[rotterdom.images] ${remaining} older image attachment(s) exceeded per-call hydration cap (${MAX_HYDRATE_IMAGES_PER_CALL}); sending as [image: <path>] placeholders`,
+      );
+    } catch {
+      /* logging is best effort */
+    }
+  }
+  return { hydrated, remaining };
 }

@@ -1782,7 +1782,6 @@ var HISTORY_CONTEXT_LOAD_BYTES = 4 * 1024 * 1024;
 var HISTORY_FIRST_PAGE_ROWS = 300;
 var HISTORY_LOAD_IO_BUDGET = 96;
 var HISTORY_PAGE_IO_BUDGET = 96;
-var PIN_IO_RESERVE = 20;
 var MAX_CKPT_SCAN_SEGMENTS = 16;
 var MAX_START_LOG_SEGMENTS = 32;
 var MAX_LOCATE_GAP_RESTARTS = 2;
@@ -1791,17 +1790,33 @@ var TAIL_READ_LIMIT = 4 * 1024 * 1024;
 var HEAD_READ_LIMIT = 1024 * 1024;
 var HEADER_PROBE_BYTES = 4096;
 var PERSISTED_USAGE_LIMIT = 1024;
-var IoBudget = class {
-  constructor(limit) {
+var HistoryIoBudgetError = class extends Error {
+  constructor(stage, limit, used) {
+    super(`history ${stage} exceeded the ${limit}-step host I/O budget (${used} steps used); retry the operation`);
+    this.stage = stage;
     this.limit = limit;
+    this.used = used;
+    this.name = "HistoryIoBudgetError";
+  }
+};
+var IoBudget = class {
+  constructor(limit, stage = "load") {
+    this.limit = limit;
+    this.stage = stage;
     this.used = 0;
   }
+  setStage(stage) {
+    this.stage = stage;
+  }
   left() {
-    return this.limit - this.used;
+    return Math.max(0, this.limit - this.used);
   }
   *run(steps) {
     let next = steps.next();
     while (!next.done) {
+      if (this.used >= this.limit) {
+        throw new HistoryIoBudgetError(this.stage, this.limit, this.used);
+      }
       this.used++;
       let reply;
       try {
@@ -1864,6 +1879,7 @@ function* readExisting(path, read2, budget) {
     if (attempt >= UNREADABLE_ATTEMPTS || elapsed >= UNREADABLE_WINDOW_MS) throw unreadable(path, attempt, elapsed);
     const next = started + attempt * UNREADABLE_WINDOW_MS / UNREADABLE_ATTEMPTS;
     for (let step = 0; step < UNREADABLE_GAP_MAX_STEPS && host.unixNowMs() < next; step++) {
+      if (budget && budget.left() <= 2) throw new HistoryIoBudgetError("read", budget.limit, budget.used);
       if (!(yield* io(budget, logFs().fileExists(path)))) break;
     }
   }
@@ -2054,6 +2070,7 @@ function diffFingerprints(prev, cur, out) {
   return changed ? () => cur.map(({ id, argsDigest, state }) => ({ id, argsDigest, state })) : () => prev;
 }
 function nextContext(prev, ctxTx, kept, foreign) {
+  if (prev.hydrating) return prev.ctx;
   if (prev.complete && foreign === 0 && kept === prev.ctxTurns.size) return prev.ctx;
   let excludedMax = Math.max(prev.ctx.from, prev.loadedFrom) - 1;
   const current = new Set(ctxTx);
@@ -2189,7 +2206,8 @@ function diff(prev, h) {
         inboundClaims: inboundSame ? prev.inboundClaims : inboundSnap?.inboundClaims,
         ctx,
         ctxTurns,
-        complete: true,
+        complete: prev.hydrating ? false : true,
+        ...prev.hydrating ? { hydrating: true } : {},
         loadedFrom: ctx.from,
         usage: (h.usage ?? []).slice(-PERSISTED_USAGE_LIMIT),
         events: events.slice(-MAX_PERSISTED_EVENTS),
@@ -2302,7 +2320,9 @@ function sameRecord(target, found) {
 }
 function* resync(history) {
   const id = history.id;
-  const failed = cursors.get(id)?.broken === true;
+  const prevCursor = cursors.get(id);
+  const failed = prevCursor?.broken === true;
+  const wasHydrating = prevCursor?.state.hydrating === true;
   const pending = unconfirmed.get(id);
   unconfirmed.delete(id);
   cursors.delete(id);
@@ -2332,7 +2352,13 @@ function* resync(history) {
   for (const turn of history.turns) {
     if (typeof turn.tx === "number" && turn.tx < nextTx && (turn.tx >= ctx.from || pins.has(turn.tx))) ctxTurns.set(turn.tx, turn);
   }
-  cursor.state = { ...cursor.state, ctxTurns, complete: false, loadedFrom: ctx.from };
+  cursor.state = {
+    ...cursor.state,
+    ctxTurns,
+    complete: false,
+    ...wasHydrating ? { hydrating: true } : {},
+    loadedFrom: ctx.from
+  };
   if (failed) cursor.rotate = true;
   return cursor;
 }
@@ -2432,7 +2458,6 @@ function* readWhole(path, budget) {
     const parts = [];
     let offset = 0;
     for (; ; ) {
-      if (budget && budget.left() <= 0) return offset === 0 ? null : { text: parts.join(""), complete: false };
       const range = yield* io(budget, fs.readFileRange(path, offset, READ_CHUNK_BYTES));
       if (!range) return offset === 0 ? null : { text: parts.join(""), complete: false };
       parts.push(range.text);
@@ -2442,11 +2467,9 @@ function* readWhole(path, budget) {
     }
     return { text: parts.join(""), complete: true };
   }
-  if (budget && budget.left() <= 0) return null;
   const tail = yield* io(budget, fs.readFileTail(path, TAIL_READ_LIMIT));
   if (tail === null) return null;
   if (utf8Length2(tail) < TAIL_READ_LIMIT - 4) return { text: tail, complete: true };
-  if (budget && budget.left() <= 0) return { text: tail, complete: false };
   const head = yield* io(budget, fs.readFileHead(path, HEAD_READ_LIMIT));
   logWarning(`${path} exceeds the ${TAIL_READ_LIMIT}-byte read window; its middle is unread (host readFileRange unavailable)`);
   return { text: `${head ?? ""}
@@ -2746,16 +2769,18 @@ function* listSessionFiles(base, budget) {
   const dir = slash > 0 ? base.slice(0, slash) : "";
   const prefix = `${base.slice(slash + 1)}.`;
   const segs = [];
+  const segSizes = /* @__PURE__ */ new Map();
   const ckpts = /* @__PURE__ */ new Set();
   const legacy = [];
-  if (!dir || typeof logFs().readDir !== "function") return { segs, ckpts, legacy };
+  if (!dir || typeof logFs().readDir !== "function") return { segs, segSizes, ckpts, legacy };
   let entries;
   try {
     entries = yield* io(budget, logFs().readDir(dir));
-  } catch {
-    return { segs, ckpts, legacy };
+  } catch (error) {
+    if (error instanceof HistoryIoBudgetError) throw error;
+    return { segs, segSizes, ckpts, legacy };
   }
-  if (!Array.isArray(entries)) return { segs, ckpts, legacy };
+  if (!Array.isArray(entries)) return { segs, segSizes, ckpts, legacy };
   for (const entry of entries) {
     const name = entry && typeof entry === "object" && typeof entry.name === "string" ? entry.name : "";
     if (!name.startsWith(prefix)) continue;
@@ -2766,7 +2791,10 @@ function* listSessionFiles(base, budget) {
     }
     const tSeg = /^t([0-9]+)\.jsonl$/.exec(rest);
     if (tSeg) {
-      segs.push(Number(tSeg[1]));
+      const seg = Number(tSeg[1]);
+      segs.push(seg);
+      const size = entry.size;
+      if (typeof size === "number" && Number.isFinite(size) && size > 0) segSizes.set(seg, size);
       continue;
     }
     const ckpt = /^t([0-9]+)\.ckpt\.json$/.exec(rest);
@@ -2779,7 +2807,7 @@ function* listSessionFiles(base, budget) {
   }
   segs.sort((a, b) => a - b);
   legacy.sort((a, b) => a - b);
-  return { segs, ckpts, legacy };
+  return { segs, segSizes, ckpts, legacy };
 }
 function* probeHeader(base, id, gen, seg, headers, blocked, budget) {
   const known = headers.get(seg);
@@ -2792,6 +2820,7 @@ function* probeHeader(base, id, gen, seg, headers, blocked, budget) {
     try {
       raw = yield* readExisting(path, head, budget);
     } catch (error) {
+      if (error instanceof HistoryIoBudgetError) throw error;
       blocked.set(seg, error);
     }
   }
@@ -2804,6 +2833,7 @@ function* probeHeader(base, id, gen, seg, headers, blocked, budget) {
   return found;
 }
 function* locateLog(id, base, budget) {
+  budget?.setStage("locate");
   const first = segmentPath(base, 0);
   const raw = yield* readExisting(first, () => io(budget, logFs().readFileHead(first, HEADER_PROBE_BYTES)), budget);
   if (raw === null) return null;
@@ -2822,17 +2852,19 @@ function* locateLog(id, base, budget) {
   const segs = listing.segs;
   const hasListing = segs.length > 0 && segs[0] === 0;
   if (hasListing) {
-    if (segs.length === 1) return { gen, last: 0, headers, diskSegs: segs, diskCkpts: listing.ckpts };
+    if (segs.length === 1) {
+      return { gen, last: 0, headers, diskSegs: segs, diskSegSizes: listing.segSizes, diskCkpts: listing.ckpts };
+    }
     const top = segs[segs.length - 1];
     if (yield* probeHeader(base, id, gen, top, headers, blocked, budget)) {
-      return { gen, last: top, headers, diskSegs: segs, diskCkpts: listing.ckpts };
+      return { gen, last: top, headers, diskSegs: segs, diskSegSizes: listing.segSizes, diskCkpts: listing.ckpts };
     }
     let loIdx = 0;
     let hiIdx = segs.length - 1;
     if (hiIdx >= 2 && (yield* probeHeader(base, id, gen, segs[hiIdx - 1], headers, blocked, budget))) {
       loIdx = hiIdx - 1;
     } else {
-      while (hiIdx - loIdx > 1 && (!budget || budget.left() > 4)) {
+      while (hiIdx - loIdx > 1) {
         const midIdx = loIdx + hiIdx >> 1;
         if (yield* probeHeader(base, id, gen, segs[midIdx], headers, blocked, budget)) loIdx = midIdx;
         else hiIdx = midIdx;
@@ -2842,23 +2874,26 @@ function* locateLog(id, base, budget) {
     for (; ; ) {
       const lastSeg = segs[loIdx];
       let nextIdx = -1;
-      for (let i = loIdx + 1; i < segs.length && segs[i] <= lastSeg + LOCATE_GAP_PROBES && (!budget || budget.left() > 4); i++) {
+      for (let i = loIdx + 1; i < segs.length && segs[i] <= lastSeg + LOCATE_GAP_PROBES; i++) {
         if (yield* probeHeader(base, id, gen, segs[i], headers, blocked, budget)) {
           nextIdx = i;
           break;
         }
       }
-      if (nextIdx < 0 || restarts2 >= MAX_LOCATE_GAP_RESTARTS) {
+      if (nextIdx < 0) {
         for (let seg = lastSeg + 1; seg <= lastSeg + LOCATE_GAP_PROBES; seg++) {
           if (blocked.has(seg)) throw blocked.get(seg);
         }
-        return { gen, last: lastSeg, headers, diskSegs: segs, diskCkpts: listing.ckpts };
+        return { gen, last: lastSeg, headers, diskSegs: segs, diskSegSizes: listing.segSizes, diskCkpts: listing.ckpts };
+      }
+      if (restarts2 >= MAX_LOCATE_GAP_RESTARTS) {
+        throw new HistoryIoBudgetError("locate", budget?.limit ?? HISTORY_LOAD_IO_BUDGET, budget?.used ?? 0);
       }
       logWarning(`segment ${lastSeg + 1} of session ${id} is missing or unreadable; continuing from segment ${segs[nextIdx]}`);
       loIdx = nextIdx;
       restarts2++;
       let hi = segs.length - 1;
-      while (hi - loIdx > 1 && (!budget || budget.left() > 4)) {
+      while (hi - loIdx > 1) {
         const mid = loIdx + hi >> 1;
         if (yield* probeHeader(base, id, gen, segs[mid], headers, blocked, budget)) loIdx = mid;
         else hi = mid;
@@ -2869,26 +2904,29 @@ function* locateLog(id, base, budget) {
   let restarts = 0;
   for (; ; ) {
     let step = 1;
-    while ((!budget || budget.left() > 6) && (yield* probeHeader(base, id, gen, lo + step, headers, blocked, budget))) {
+    while (yield* probeHeader(base, id, gen, lo + step, headers, blocked, budget)) {
       lo += step;
       step *= 2;
     }
     let hi = lo + step;
-    while (hi - lo > 1 && (!budget || budget.left() > 6)) {
+    while (hi - lo > 1) {
       const mid = lo + hi >> 1;
       if (yield* probeHeader(base, id, gen, mid, headers, blocked, budget)) lo = mid;
       else hi = mid;
     }
     let next = -1;
-    for (let seg = lo + 2; seg <= lo + LOCATE_GAP_PROBES && (!budget || budget.left() > 4); seg++) {
+    for (let seg = lo + 2; seg <= lo + LOCATE_GAP_PROBES; seg++) {
       if (yield* probeHeader(base, id, gen, seg, headers, blocked, budget)) {
         next = seg;
         break;
       }
     }
-    if (next < 0 || restarts >= MAX_LOCATE_GAP_RESTARTS) {
+    if (next < 0) {
       for (let seg = lo + 1; seg <= lo + LOCATE_GAP_PROBES; seg++) if (blocked.has(seg)) throw blocked.get(seg);
       return { gen, last: lo, headers };
+    }
+    if (restarts >= MAX_LOCATE_GAP_RESTARTS) {
+      throw new HistoryIoBudgetError("locate", budget?.limit ?? HISTORY_LOAD_IO_BUDGET, budget?.used ?? 0);
     }
     logWarning(`segment ${lo + 1} of session ${id} is missing or unreadable; continuing from segment ${next}`);
     lo = next;
@@ -2909,7 +2947,6 @@ function* segmentOfTx(base, id, loc, tx, hi, budget) {
     }
   }
   while (lo <= upper) {
-    if (budget && budget.left() <= 0) return found;
     const mid = lo + upper >> 1;
     const header = yield* probeHeader(base, id, loc.gen, mid, loc.headers, void 0, budget);
     if (!header) return found;
@@ -2920,12 +2957,173 @@ function* segmentOfTx(base, id, loc, tx, hi, budget) {
   }
   return found;
 }
+function estimatedSegmentReads(sizes, seg) {
+  const bytes = sizes?.get(seg);
+  return bytes !== void 0 && bytes > 0 ? Math.max(1, Math.ceil(bytes / READ_CHUNK_BYTES)) : 1;
+}
+function finalizeWindow(ctx, turnsMap, turnBytesMap, metersMap, priorByteCut) {
+  const inWindow = (tx) => tx >= ctx.from;
+  const window = [...turnsMap.keys()].filter(inWindow).sort((a, b) => a - b);
+  let bytes = 0;
+  let cut = 0;
+  let byteBudgetCut = priorByteCut;
+  for (let i = window.length - 1; i >= 0; i--) {
+    bytes += turnBytesMap.get(window[i]) ?? 0;
+    if (bytes > HISTORY_CONTEXT_LOAD_BYTES) {
+      cut = i + 1;
+      byteBudgetCut = true;
+      break;
+    }
+  }
+  let kept = window.slice(cut);
+  if (byteBudgetCut) {
+    while (kept.length && turnsMap.get(kept[0]).role === "tool") kept = kept.slice(1);
+  }
+  const pins = ctx.pin.filter((tx) => tx < ctx.from && turnsMap.has(tx));
+  const turns = [...pins, ...kept].map((tx) => {
+    const turn = turnsMap.get(tx);
+    const meter = metersMap.get(tx);
+    if (meter === null) delete turn.meter;
+    else if (meter !== void 0) turn.meter = meter;
+    return turn;
+  });
+  const warning = byteBudgetCut ? `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.` : void 0;
+  return { turns, pins, kept, byteBudgetCut, warning };
+}
+function* advanceHydration(pending) {
+  const budget = new IoBudget(HISTORY_LOAD_IO_BUDGET, "context");
+  const inWindow = (tx) => tx >= pending.ctx.from;
+  let progress = false;
+  const replayView = () => ({
+    h: { version: HISTORY_VERSION, id: pending.id, turns: [], ledger: {}, callFingerprints: [], run: 0 },
+    ctx: pending.ctx,
+    nextTx: pending.initialNextTx,
+    usage: [],
+    events: [],
+    fpIndex: /* @__PURE__ */ new Map(),
+    turns: pending.turns,
+    turnBytes: pending.turnBytes,
+    meters: pending.meters,
+    records: []
+  });
+  while (pending.low > 0 && !pending.byteBudgetCut) {
+    const lowTx = pending.loc.headers.get(pending.low)?.tx ?? 0;
+    if (lowTx <= pending.ctx.from) break;
+    if (pending.windowBytes >= HISTORY_CONTEXT_LOAD_BYTES) {
+      pending.byteBudgetCut = true;
+      break;
+    }
+    const nextSeg = pending.low - 1;
+    const needed = estimatedSegmentReads(pending.loc.diskSegSizes, nextSeg);
+    if (budget.left() < needed) {
+      if (!progress) throw new HistoryIoBudgetError("context", budget.limit, budget.used);
+      return { done: false };
+    }
+    let parsed;
+    try {
+      parsed = yield* readSegment(pending.base, pending.id, pending.gen, nextSeg, true, budget);
+    } catch (error) {
+      if (error instanceof HistoryIoBudgetError) {
+        if (!progress) throw error;
+        return { done: false };
+      }
+      throw error;
+    }
+    pending.low = nextSeg;
+    progress = true;
+    if (!parsed) continue;
+    pending.loc.headers.set(nextSeg, parsed.header);
+    const prevTurnCount = pending.turnBytes.size;
+    const seenTurns = prevTurnCount > 0 ? new Set(pending.turnBytes.keys()) : null;
+    replaySegment(replayView(), parsed, { state: false, rows: false });
+    if (pending.turnBytes.size > prevTurnCount) {
+      for (const [tx, bytes] of pending.turnBytes) {
+        if ((!seenTurns || !seenTurns.has(tx)) && inWindow(tx)) pending.windowBytes += bytes;
+      }
+    }
+  }
+  const lowTxNow = pending.loc.headers.get(pending.low)?.tx ?? 0;
+  if (pending.low > 0 && lowTxNow > pending.ctx.from && !pending.byteBudgetCut) {
+    return { done: false };
+  }
+  while (pending.pinsRemaining.length > 0) {
+    const pin = pending.pinsRemaining[0];
+    if (pending.turns.has(pin)) {
+      pending.pinsRemaining.shift();
+      continue;
+    }
+    if (budget.left() < 2) {
+      if (!progress) throw new HistoryIoBudgetError("pins", budget.limit, budget.used);
+      return { done: false };
+    }
+    const headersBefore = pending.loc.headers.size;
+    let seg;
+    let parsed = null;
+    try {
+      seg = yield* segmentOfTx(pending.base, pending.id, pending.loc, pin, Math.max(0, pending.low - 1), budget);
+      if (seg !== null) {
+        const needed = estimatedSegmentReads(pending.loc.diskSegSizes, seg);
+        if (budget.left() < needed) {
+          if (!progress && pending.loc.headers.size === headersBefore) {
+            throw new HistoryIoBudgetError("pins", budget.limit, budget.used);
+          }
+          return { done: false };
+        }
+        parsed = yield* readSegment(pending.base, pending.id, pending.gen, seg, true, budget);
+      }
+    } catch (error) {
+      if (error instanceof HistoryIoBudgetError) {
+        if (!progress && pending.loc.headers.size === headersBefore) throw error;
+        return { done: false };
+      }
+      throw error;
+    }
+    progress = true;
+    if (seg !== null && parsed) {
+      pending.loc.headers.set(seg, parsed.header);
+      replaySegment(replayView(), parsed, { state: false, rows: false, want: (tx) => tx === pin });
+    }
+    pending.pinsRemaining.shift();
+  }
+  const finalized = finalizeWindow(
+    pending.ctx,
+    pending.turns,
+    pending.turnBytes,
+    pending.meters,
+    pending.byteBudgetCut
+  );
+  const cursor = cursors.get(pending.id);
+  if (cursor && cursor.gen === pending.gen) {
+    const expectedPins = pending.ctx.pin.filter((tx) => tx < pending.ctx.from).length;
+    const nextCtxTurns = /* @__PURE__ */ new Map();
+    for (const turn of finalized.turns) {
+      if (typeof turn.tx === "number") {
+        nextCtxTurns.set(turn.tx, cursor.state.ctxTurns.get(turn.tx) ?? turn);
+      }
+    }
+    for (const [tx, turn] of cursor.state.ctxTurns) {
+      if (tx >= pending.initialNextTx && !nextCtxTurns.has(tx)) nextCtxTurns.set(tx, turn);
+    }
+    cursor.state = {
+      ...cursor.state,
+      ctxTurns: nextCtxTurns,
+      hydrating: false,
+      complete: !finalized.byteBudgetCut && finalized.pins.length === expectedPins,
+      loadedFrom: finalized.byteBudgetCut ? finalized.kept[0] ?? pending.initialNextTx : pending.ctx.from
+    };
+  }
+  return {
+    done: true,
+    turns: finalized.turns,
+    ...finalized.warning ? { warning: finalized.warning } : {}
+  };
+}
 function* load(id) {
   return (yield* loadSession(id, 0))?.history ?? null;
 }
 function* peek(id) {
   const loaded = yield* loadSession(id, 0);
-  return loaded ? { history: loaded.history, adopt: loaded.adopt } : null;
+  return loaded ? { history: loaded.history, hydration: loaded.hydration, adopt: loaded.adopt } : null;
 }
 function* loadSession(id, maxRows = HISTORY_FIRST_PAGE_ROWS) {
   const read2 = yield* readLog(id, maxRows, true);
@@ -2934,6 +3132,7 @@ function* loadSession(id, maxRows = HISTORY_FIRST_PAGE_ROWS) {
     history: read2.history,
     records: read2.records,
     nextTx: read2.nextTx,
+    ...read2.hydration ? { hydration: read2.hydration } : {},
     adopt: () => {
       unconfirmed.delete(id);
       if (!read2.cursor) {
@@ -2949,7 +3148,7 @@ function* readLog(id, maxRows, wait, opts) {
   const base = yield* basePath(id, false);
   if (wait) yield* awaitSaves(id, base);
   const writes = writeCounts.get(id) ?? 0;
-  const budget = new IoBudget(HISTORY_LOAD_IO_BUDGET);
+  const budget = new IoBudget(HISTORY_LOAD_IO_BUDGET, "locate");
   const loc = yield* locateLog(id, base, budget);
   if (!loc) return yield* loadLegacy(id, base, maxRows, writes, budget);
   const segments = /* @__PURE__ */ new Map();
@@ -2961,6 +3160,7 @@ function* readLog(id, maxRows, wait, opts) {
     }
     return segments.get(seg) ?? null;
   };
+  budget.setStage("state");
   let start = loc.last;
   let ckpt = null;
   let ckptScanned = 0;
@@ -2973,8 +3173,8 @@ function* readLog(id, maxRows, wait, opts) {
       ckpt = yield* readCheckpoint(base, id, loc.gen, start, budget);
       if (ckpt) break;
     }
-    if (ckptScanned >= MAX_CKPT_SCAN_SEGMENTS || budget.left() <= 2) {
-      throw new Error(`history checkpoint unavailable within ${ckptScanned} segments of tail (segment ${loc.last})`);
+    if (ckptScanned >= MAX_CKPT_SCAN_SEGMENTS) {
+      throw new HistoryIoBudgetError("checkpoint", budget.limit, budget.used);
     }
     start--;
   }
@@ -2984,15 +3184,14 @@ function* readLog(id, maxRows, wait, opts) {
     const parsed = segments.get(seg);
     if (parsed) replaySegment(r, parsed, { state: true, rows: true });
   }
+  budget.setStage("context");
   const inWindow = (tx) => tx >= r.ctx.from;
   let windowBytes = 0;
-  for (const [tx, bytes2] of r.turnBytes) if (inWindow(tx)) windowBytes += bytes2;
+  for (const [tx, bytes] of r.turnBytes) if (inWindow(tx)) windowBytes += bytes;
   let rowsLoaded = r.records.reduce((n, record) => n + transcriptRowCount(record), 0);
-  const unloadedPins = r.ctx.pin.filter((pin) => pin < r.ctx.from && !r.turns.has(pin));
-  const pinReserve = !opts?.stateOnly && unloadedPins.length > 0 ? PIN_IO_RESERVE : 0;
+  const pinsRemaining = opts?.stateOnly ? [] : r.ctx.pin.filter((pin) => pin < r.ctx.from && !r.turns.has(pin));
   let low = start;
   let byteBudgetCut = false;
-  let ioBudgetCut = false;
   if (!opts?.stateOnly) {
     while (low > 0) {
       const lowTx = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
@@ -3001,54 +3200,82 @@ function* readLog(id, maxRows, wait, opts) {
       const wantMoreWindow = needWindow && !byteBudgetCut;
       const wantMoreRows = rowsLoaded < maxRows;
       if (!wantMoreWindow && !wantMoreRows) break;
-      if (budget.left() <= pinReserve + 1) {
-        if (wantMoreWindow) ioBudgetCut = true;
-        break;
+      const nextSeg = low - 1;
+      const needed = estimatedSegmentReads(loc.diskSegSizes, nextSeg);
+      if (budget.left() < needed) break;
+      let parsed;
+      try {
+        parsed = yield* read2(nextSeg);
+      } catch (error) {
+        if (error instanceof HistoryIoBudgetError) break;
+        throw error;
       }
-      low--;
-      const parsed = yield* read2(low);
+      low = nextSeg;
       if (!parsed) continue;
       const beforeRecords = r.records.length;
       const prevTurnCount = r.turnBytes.size;
       const seenTurns = prevTurnCount > 0 ? new Set(r.turnBytes.keys()) : null;
       replaySegment(r, parsed, { state: false, rows: true });
       if (r.turnBytes.size > prevTurnCount) {
-        for (const [tx, bytes2] of r.turnBytes) {
-          if ((!seenTurns || !seenTurns.has(tx)) && inWindow(tx)) windowBytes += bytes2;
+        for (const [tx, bytes] of r.turnBytes) {
+          if ((!seenTurns || !seenTurns.has(tx)) && inWindow(tx)) windowBytes += bytes;
         }
       }
       for (let i = beforeRecords; i < r.records.length; i++) {
         rowsLoaded += transcriptRowCount(r.records[i]);
       }
     }
-    for (const pin of r.ctx.pin) {
-      if (r.turns.has(pin) || pin >= r.ctx.from) continue;
-      if (budget.left() < 2) break;
-      const seg = yield* segmentOfTx(base, id, loc, pin, Math.max(0, low - 1), budget);
-      if (seg === null || budget.left() < 1) continue;
-      const parsed = yield* read2(seg);
-      if (parsed) replaySegment(r, parsed, { state: false, rows: false, want: (tx) => tx === pin });
+    const lowTxAfter = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
+    const windowDone = low === 0 || lowTxAfter <= r.ctx.from || byteBudgetCut;
+    if (windowDone) {
+      while (pinsRemaining.length > 0) {
+        const pin = pinsRemaining[0];
+        if (r.turns.has(pin)) {
+          pinsRemaining.shift();
+          continue;
+        }
+        if (budget.left() < 2) break;
+        let seg;
+        let parsed = null;
+        try {
+          seg = yield* segmentOfTx(base, id, loc, pin, Math.max(0, low - 1), budget);
+          if (seg !== null) {
+            const needed = estimatedSegmentReads(loc.diskSegSizes, seg);
+            if (budget.left() < needed) break;
+            parsed = yield* read2(seg);
+          }
+        } catch (error) {
+          if (error instanceof HistoryIoBudgetError) break;
+          throw error;
+        }
+        if (seg !== null && parsed) {
+          replaySegment(r, parsed, { state: false, rows: false, want: (tx) => tx === pin });
+        }
+        pinsRemaining.shift();
+      }
     }
   }
-  const budgetCut = byteBudgetCut || ioBudgetCut;
-  const window = [...r.turns.keys()].filter(inWindow).sort((a, b) => a - b);
-  let bytes = 0;
-  let cut = 0;
-  for (let i = window.length - 1; i >= 0; i--) {
-    bytes += r.turnBytes.get(window[i]) ?? 0;
-    if (bytes > HISTORY_CONTEXT_LOAD_BYTES) {
-      cut = i + 1;
-      byteBudgetCut = true;
-      break;
-    }
+  const lowTxFinal = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
+  const moreWindowNeeded = !opts?.stateOnly && low > 0 && lowTxFinal > r.ctx.from && !byteBudgetCut;
+  const morePinsNeeded = !opts?.stateOnly && pinsRemaining.length > 0;
+  const hydrating = moreWindowNeeded || morePinsNeeded;
+  let turns;
+  let byteWarning;
+  let finalByteCut = false;
+  let loadedFrom = r.ctx.from;
+  let complete2 = false;
+  if (hydrating) {
+    const partialWindow = [...r.turns.keys()].filter(inWindow).sort((a, b) => a - b);
+    const loadedPins = r.ctx.pin.filter((tx) => tx < r.ctx.from && r.turns.has(tx));
+    turns = contextTurns(r, [...loadedPins, ...partialWindow]);
+  } else {
+    const finalized = finalizeWindow(r.ctx, r.turns, r.turnBytes, r.meters, byteBudgetCut);
+    turns = finalized.turns;
+    finalByteCut = finalized.byteBudgetCut;
+    byteWarning = finalized.warning;
+    loadedFrom = finalByteCut ? finalized.kept[0] ?? r.nextTx : r.ctx.from;
+    complete2 = !finalByteCut && finalized.pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length;
   }
-  const effectiveBudgetCut = budgetCut || byteBudgetCut;
-  let kept = window.slice(cut);
-  if (effectiveBudgetCut) {
-    while (kept.length && r.turns.get(kept[0]).role === "tool") kept = kept.slice(1);
-  }
-  const pins = r.ctx.pin.filter((tx) => tx < r.ctx.from && r.turns.has(tx));
-  const turns = contextTurns(r, [...pins, ...kept]);
   finishReplay(r);
   const h = r.h;
   h.turns = turns;
@@ -3074,8 +3301,9 @@ function* readLog(id, maxRows, wait, opts) {
     ...inboundSnap,
     ctx: r.ctx,
     ctxTurns: new Map(turns.map((turn) => [turn.tx, turn])),
-    complete: !effectiveBudgetCut && pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length,
-    loadedFrom: effectiveBudgetCut ? kept[0] ?? r.nextTx : r.ctx.from,
+    complete: complete2,
+    ...hydrating ? { hydrating: true } : {},
+    loadedFrom,
     usage: (h.usage ?? []).slice(),
     events: (h.events ?? []).slice(),
     ledger: new Map(Object.keys(h.ledger).map((key) => [key, h.ledger[key]])),
@@ -3093,20 +3321,20 @@ function* readLog(id, maxRows, wait, opts) {
     // After a torn, partly read or unread tail a save opens a new segment: never append to or rewrite it.
     rotate: !tail || tail.torn,
     headers: loc.headers,
+    diskSegSizes: loc.diskSegSizes,
     state
   };
   const replayed = r.records.slice();
   const answered = h.turns.length;
   recover(h);
   for (const turn of h.turns.slice(answered)) r.records.push({ turn });
-  if (effectiveBudgetCut) {
+  if (byteWarning) {
     const seq = h.nextRow ?? 0;
     h.nextRow = seq + 1;
-    const reason = byteBudgetCut ? `exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget` : "exceeds the reopen load budget";
     const event = {
       id: `row_${id}_${seq}`,
       type: "system",
-      content: `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context ${reason} and stays in the transcript.`,
+      content: byteWarning,
       systemSubtype: "warning",
       seq
     };
@@ -3114,9 +3342,33 @@ function* readLog(id, maxRows, wait, opts) {
     r.records.push({ event });
   }
   r.records.sort((a, b) => recordTx(a) - recordTx(b));
-  return { history: h, records: newestRecords(r.records, maxRows), replayed, nextTx: r.nextTx, cursor, writes };
+  const hydration = hydrating ? {
+    id,
+    base,
+    gen: loc.gen,
+    loc,
+    ctx: r.ctx,
+    initialNextTx: r.nextTx,
+    low,
+    windowBytes,
+    turns: r.turns,
+    turnBytes: r.turnBytes,
+    meters: r.meters,
+    pinsRemaining,
+    byteBudgetCut
+  } : void 0;
+  return {
+    history: h,
+    records: newestRecords(r.records, maxRows),
+    replayed,
+    nextTx: r.nextTx,
+    ...hydration ? { hydration } : {},
+    cursor,
+    writes
+  };
 }
 function* loadLegacy(id, base, maxRows, writes, budget) {
+  budget?.setStage("legacy");
   const legacyPath = legacySegmentPath(base, 0);
   const first = yield* readExisting(legacyPath, () => readWhole(legacyPath, budget), budget);
   if (first === null) return null;
@@ -3131,10 +3383,6 @@ function* loadLegacy(id, base, maxRows, writes, budget) {
   const maxListed = listedSegs.length ? listedSegs[listedSegs.length - 1] : void 0;
   for (let seg = 1; ; seg++) {
     if (maxListed !== void 0 && seg > maxListed) break;
-    if (budget && budget.left() < 2) {
-      logWarning(`legacy log for session ${id} exceeded the reopen load budget at segment ${seg}; loaded segments 0..${seg - 1}`);
-      break;
-    }
     const raw = yield* readWhole(legacySegmentPath(base, seg), budget);
     const next = raw === null ? null : parseHeader(raw.text);
     if (!next || next.v !== LEGACY_HISTORY_VERSION || next.id !== id || next.gen !== header.gen || next.seg !== seg) break;
@@ -3303,8 +3551,13 @@ function* readTranscriptPage(id, beforeTx, maxRows, gen) {
     throw new Error("invalid cursor");
   }
   if (!isOrdinal(beforeTx) || beforeTx === 0) return { records: [], cursor: null, gen: cursor.gen };
-  const budget = new IoBudget(HISTORY_PAGE_IO_BUDGET);
-  const loc = { gen: cursor.gen, last: cursor.seg, headers: cursor.headers };
+  const budget = new IoBudget(HISTORY_PAGE_IO_BUDGET, "page");
+  const loc = {
+    gen: cursor.gen,
+    last: cursor.seg,
+    headers: cursor.headers,
+    diskSegSizes: cursor.diskSegSizes
+  };
   let seg = yield* segmentOfTx(cursor.base, id, loc, beforeTx - 1, cursor.seg, budget);
   const collected = [];
   let rows = 0;
@@ -3312,6 +3565,7 @@ function* readTranscriptPage(id, beforeTx, maxRows, gen) {
   let retry = null;
   let emptyStreak = 0;
   let earliestSeenTx = beforeTx;
+  let progress = false;
   while (seg !== null && seg >= 0 && !full) {
     let records;
     let segStartTx;
@@ -3319,11 +3573,23 @@ function* readTranscriptPage(id, beforeTx, maxRows, gen) {
       records = cursor.page.records;
       segStartTx = cursor.headers.get(seg)?.tx;
     } else {
-      if (budget.left() < 2) {
+      const needed = estimatedSegmentReads(cursor.diskSegSizes, seg);
+      if (budget.left() < needed) {
+        if (!progress && collected.length === 0) throw new HistoryIoBudgetError("page", budget.limit, budget.used);
         retry = collected.length ? recordTx(collected[collected.length - 1]) : earliestSeenTx;
         break;
       }
-      const parsed = yield* readSegment(cursor.base, id, cursor.gen, seg, false, budget);
+      let parsed;
+      try {
+        parsed = yield* readSegment(cursor.base, id, cursor.gen, seg, false, budget);
+      } catch (error) {
+        if (error instanceof HistoryIoBudgetError) {
+          if (!progress && collected.length === 0) throw error;
+          retry = collected.length ? recordTx(collected[collected.length - 1]) : earliestSeenTx;
+          break;
+        }
+        throw error;
+      }
       if (!parsed) {
         retry = collected.length ? recordTx(collected[collected.length - 1]) : earliestSeenTx;
         break;
@@ -3335,6 +3601,7 @@ function* readTranscriptPage(id, beforeTx, maxRows, gen) {
       records = r.records.sort((a, b) => recordTx(a) - recordTx(b));
       if (seg !== cursor.seg) cursor.page = { seg, records };
     }
+    progress = true;
     let addedHere = 0;
     for (let i = records.length - 1; i >= 0; i--) {
       const record = records[i];
@@ -3353,8 +3620,16 @@ function* readTranscriptPage(id, beforeTx, maxRows, gen) {
     if (addedHere === 0 && segStartTx !== void 0 && segStartTx > 0) {
       emptyStreak++;
       if (emptyStreak >= 2 && budget.left() >= 2) {
-        const jumpTo = yield* segmentOfTx(cursor.base, id, loc, segStartTx - 1, seg - 1, budget);
-        seg = jumpTo !== null && jumpTo < seg ? jumpTo : seg - 1;
+        try {
+          const jumpTo = yield* segmentOfTx(cursor.base, id, loc, segStartTx - 1, seg - 1, budget);
+          seg = jumpTo !== null && jumpTo < seg ? jumpTo : seg - 1;
+        } catch (error) {
+          if (error instanceof HistoryIoBudgetError) {
+            retry = collected.length ? recordTx(collected[collected.length - 1]) : earliestSeenTx;
+            break;
+          }
+          throw error;
+        }
         emptyStreak = 0;
         continue;
       }
@@ -4256,17 +4531,36 @@ function resolveImageUrlForWire(ref, vision, imageCache) {
   }
   return null;
 }
-function* hydrateCachedImages(turns, vision, imageCache) {
-  if (!vision) return;
+var loggedImageCap = /* @__PURE__ */ new WeakSet();
+function countUncachedImagePaths(turns, imageCache, attempted) {
+  const seen = /* @__PURE__ */ new Set();
+  for (const turn of turns) {
+    if (turn.role !== "user" || !turn.attachments?.length) continue;
+    for (const ref of turn.attachments) {
+      if (resolveImageUrlForWire(ref, true, imageCache)) continue;
+      if (!ref.path || attempted?.has(ref.path)) continue;
+      seen.add(ref.path);
+    }
+  }
+  return seen.size;
+}
+function* hydrateCachedImages(turns, vision, imageCache, attempted) {
+  if (!vision) return { hydrated: 0, remaining: 0 };
   let reads = 0;
-  for (let i = turns.length - 1; i >= 0 && reads < MAX_HYDRATE_IMAGES_PER_CALL; i--) {
+  let hydrated = 0;
+  const remainingPaths = /* @__PURE__ */ new Set();
+  for (let i = turns.length - 1; i >= 0; i--) {
     const turn = turns[i];
     if (turn.role !== "user" || !turn.attachments?.length) continue;
     for (const ref of turn.attachments) {
-      if (reads >= MAX_HYDRATE_IMAGES_PER_CALL) break;
       if (resolveImageUrlForWire(ref, true, imageCache)) continue;
-      if (!ref.path) continue;
+      if (!ref.path || attempted?.has(ref.path)) continue;
+      if (reads >= MAX_HYDRATE_IMAGES_PER_CALL) {
+        remainingPaths.add(ref.path);
+        continue;
+      }
       reads++;
+      attempted?.add(ref.path);
       try {
         const text = yield* host.io.fs.readFile(ref.path);
         if (!text) continue;
@@ -4275,11 +4569,24 @@ function* hydrateCachedImages(turns, vision, imageCache) {
           imageCache.set(imageRefCacheKey(ref), parsed);
           imageCache.set(ref.path, parsed);
           if (ref.sha256) imageCache.set(ref.sha256, parsed);
+          hydrated++;
         }
       } catch {
       }
     }
   }
+  const remaining = remainingPaths.size;
+  if (remaining > 0 && !attempted && !loggedImageCap.has(imageCache)) {
+    loggedImageCap.add(imageCache);
+    try {
+      host.log(
+        "warn",
+        `[rotterdom.images] ${remaining} older image attachment(s) exceeded per-call hydration cap (${MAX_HYDRATE_IMAGES_PER_CALL}); sending as [image: <path>] placeholders`
+      );
+    } catch {
+    }
+  }
+  return { hydrated, remaining };
 }
 
 // rotterdom/src/toolwire.ts
@@ -7866,6 +8173,7 @@ function* inboundBoundaryStatus(s, boundaryId) {
       if (held.state === "consumed" && held.sendIds.some((id) => !persisted.turns.some((turn) => turn.role === "user" && turn.sourceId === id))) return s.frozen;
       peeked.adopt();
       s.history = persisted;
+      s.hydration = peeked.hydration;
       s.frozen = void 0;
       s.boundary = void 0;
       s.done = false;
@@ -8315,6 +8623,8 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
     history,
     allEndpoints,
     imageCache: /* @__PURE__ */ new Map(),
+    hydration: loaded?.hydration,
+    imageHydrationAttempted: /* @__PURE__ */ new Set(),
     rows: [],
     revisions: [],
     revision: 0,
@@ -8333,6 +8643,9 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
       emitCommittedEvents(s, events);
     }
   };
+  if (!s.hydration && countUncachedImagePaths(s.history.turns, s.imageCache) > MAX_HYDRATE_IMAGES_PER_CALL) {
+    s.imageHydrationNeeded = true;
+  }
   restoredRows(s, loaded?.records ?? [], loaded?.nextTx);
   if (ownTab && history.inbound?.ready) {
     const ready = { ...history.inbound.ready, bindingNonce: ownTab.bindingNonce };
@@ -8507,9 +8820,51 @@ function* startRequest(s, repair = false) {
     ...repair ? { repaired: true } : {}
   };
 }
+function* advanceSessionHydration(s) {
+  if (s.hydration) {
+    const step = yield* advanceHydration(s.hydration);
+    if (!step.done) return;
+    const pending = s.hydration;
+    s.hydration = void 0;
+    const restored = step.turns ?? [];
+    const restoredTxs = new Set(restored.map((t) => t.tx));
+    const existingByTx = /* @__PURE__ */ new Map();
+    const appendedSinceOpen = [];
+    for (const turn of s.history.turns) {
+      if (typeof turn.tx === "number" && restoredTxs.has(turn.tx)) existingByTx.set(turn.tx, turn);
+      else if (turn.tx === void 0 || turn.tx >= pending.initialNextTx) appendedSinceOpen.push(turn);
+    }
+    const merged = restored.map((turn) => existingByTx.get(turn.tx) ?? turn);
+    s.history.turns = [...merged, ...appendedSinceOpen];
+    let nextRow = s.history.nextRow ?? 0;
+    for (const turn of merged) if (turn.rowSeq !== void 0 && turn.rowSeq >= nextRow) nextRow = turn.rowSeq + 1;
+    if (nextRow > (s.history.nextRow ?? 0)) s.history.nextRow = nextRow;
+    if (step.warning) {
+      emitWarningEvent(s, step.warning);
+      yield* save(s.history);
+    }
+    if (countUncachedImagePaths(s.history.turns, s.imageCache, s.imageHydrationAttempted) > MAX_HYDRATE_IMAGES_PER_CALL) {
+      s.imageHydrationNeeded = true;
+    }
+    return;
+  }
+  if (s.imageHydrationNeeded) {
+    const vision = yield* resolveModelVision(s.endpoint, s.history.profile.model, s.allEndpoints);
+    if (!vision) {
+      s.imageHydrationNeeded = false;
+      return;
+    }
+    const res = yield* hydrateCachedImages(s.history.turns, true, s.imageCache, s.imageHydrationAttempted);
+    if (res.remaining === 0) s.imageHydrationNeeded = false;
+  }
+}
 function* compact(id, instructions) {
   const s = session(id);
   if (s.frozen) throw new Error("session has an unresolved inbound boundary");
+  if (s.hydration) {
+    yield* advanceSessionHydration(s);
+    if (s.hydration) throw new Error("session history is still loading; retry compaction once loaded");
+  }
   const normalizedInstructions = typeof instructions === "string" && instructions.trim() ? instructions.trim() : void 0;
   if (!s.done || s.boundary) {
     s.forceCompact = normalizedInstructions ? { instructions: normalizedInstructions } : {};
@@ -8633,6 +8988,7 @@ function* send(id, textOrInput, attachmentsArg) {
   s.consecutiveTruncations = 0;
   s.done = false;
   yield* save(s.history);
+  if (s.hydration || s.imageHydrationNeeded) return;
   try {
     yield* startRequest(s);
   } catch (e) {
@@ -8694,6 +9050,10 @@ function* pump(id) {
   }
   try {
     if (host.unixNowMs() >= s.deadline) throw new Error("deadline budget exhausted");
+    if (s.hydration || s.imageHydrationNeeded) {
+      yield* advanceSessionHydration(s);
+      if (s.hydration || s.imageHydrationNeeded) return;
+    }
     if (s.retryAt !== void 0) {
       if (host.unixNowMs() < s.retryAt) return;
       s.retryAt = void 0;
@@ -9103,11 +9463,18 @@ function* pump(id) {
     }
   }
 }
-function poll(id, cursor) {
-  const s = session(id);
+function pollSync(s, cursor) {
   const index = cursor == null ? 0 : Number(cursor);
   if (!Number.isInteger(index) || index < 0 || index > s.revision) throw new Error("invalid cursor");
   return { messages: s.rows.filter((_, i) => s.revisions[i] > index), cursor: String(s.revision), done: s.done };
+}
+function poll(id, cursor) {
+  const s = session(id);
+  if (!s.hydration && !s.imageHydrationNeeded) return pollSync(s, cursor);
+  return (function* () {
+    yield* advanceSessionHydration(s);
+    return pollSync(s, cursor);
+  })();
 }
 function* cancelTurn(id) {
   const s = session(id);
@@ -10006,6 +10373,7 @@ var plugin_default = defineProviderIo({
       HISTORY_FIRST_PAGE_ROWS,
       HISTORY_LOAD_IO_BUDGET,
       HISTORY_PAGE_IO_BUDGET,
+      HistoryIoBudgetError,
       partialJsonObject,
       LEDGER_RECENT_LIMIT,
       CALL_FINGERPRINT_LIMIT,

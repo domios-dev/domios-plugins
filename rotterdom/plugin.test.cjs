@@ -2165,15 +2165,17 @@ function seedLargeV4Session(f, id, opts) {
  return { totalTx: tx, lastSeg, gen, base };
 }
 
-test('openSession, historyPage, inboundBoundaryStatus, and resync stay under a fixed host I/O bound on 10k-record / 10k-segment sessions', () => {
- // 1. 10,000 segments (10,000 records, ctx.from = 0, pinned tx = 0) with real readDir: constant host steps, well below 256.
+test('10k-segment session hydrates the FULL context window and pins across bounded calls, and the first model request carries all of them', () => {
+ // 1. 10,000 segments (10,000 records), ctx.from = 9600 (400-turn active window across 400 segments) + 2 pinned turns [0, 100].
+ //    openSession + poll/pump calls each stay <= 96 history steps (well below 256), never narrow ctx.from,
+ //    gate the first model request on window + pin completion, and deliver ALL 400 window turns + BOTH pins!
  const f10k = fixture([reply('after-10k-reopen'), reply('after-resync')]);
  const h10k = withStrictContinuationHost(f10k, { dirListing: true, limit: 256 });
  const meta10k = seedLargeV4Session(f10k, 'ten-k', {
   segments: 10_000,
   turnsPerSegment: 1,
-  ctxFrom: 0,
-  ctxPin: [0],
+  ctxFrom: 9600,
+  ctxPin: [0, 100],
  });
  assert.equal(meta10k.totalTx, 10_000);
 
@@ -2182,24 +2184,60 @@ test('openSession, historyPage, inboundBoundaryStatus, and resync stay under a f
  const openSteps10k = h10k.counts[beforeOpen];
  assert.ok(openSteps10k <= 128, `openSession on 10,000 segments used ${openSteps10k} steps (expected <= 128)`);
 
- // Synchronous reopen-path queries use 0 host I/O steps.
+ // Synchronous metadata queries use 0 host I/O; no false load-budget warning emitted during I/O hydration.
  const beforeSync = h10k.counts.length;
- const polled = f10k.plugin.poll('ten-k');
  const info = f10k.plugin.sessionInfo('ten-k');
  const usage = f10k.plugin.completedUsage('ten-k');
  const boundary = f10k.plugin.inboundBoundary('ten-k');
- assert.equal(h10k.counts.length, beforeSync, 'poll/sessionInfo/completedUsage/inboundBoundary use 0 host I/O');
- assert.equal(polled.done, true);
- assert.ok(polled.messages.some(m => m.content === 'turn-9999'), 'newest turn restored');
- assert.ok(polled.messages.some(m => m.systemSubtype === 'warning' && /load budget/.test(m.content)), 'budget cut surfaced');
+ assert.equal(h10k.counts.length, beforeSync, 'sessionInfo/completedUsage/inboundBoundary use 0 host I/O');
  assert.equal(info.model, 'fixture');
  assert.equal(usage.length, 1);
  assert.equal(boundary.kind, 'idle');
 
+ // sendMessage arrives while hydration is still in progress: saves the user turn (without narrowing ctx.from on disk)
+ // and GATES the first model request until hydration completes!
+ const beforeSend = h10k.counts.length;
+ f10k.plugin.sendMessage('ten-k', 'hello after 10k');
+ assert.equal(f10k.requests.length, 0, 'first model request must be gated until context hydration completes');
+ // Confirm ctx.from was NOT narrowed on disk by openSession or sendMessage!
+ const tailAfterSend = f10k.files.get(`${meta10k.base}.t9999.jsonl`);
+ assert.equal(tailAfterSend.includes('"t":"ctx"'), false, 'I/O hydration must never persist a narrowed ctx.from');
+
+ // Drive pump() until the turn completes: hydration finishes across bounded calls (<= 96 steps/call) and sends the full window.
+ let pumps = 0;
+ while (!f10k.plugin.poll('ten-k').done && pumps < 30) {
+  f10k.plugin.pump('ten-k');
+  pumps++;
+ }
+ assert.equal(f10k.plugin.poll('ten-k').done, true);
+ assert.ok(pumps >= 2, `expected multi-call hydration across pump/poll, completed in ${pumps}`);
+ for (const stepCount of h10k.counts.slice(beforeSend)) {
+  assert.ok(stepCount <= 128, `hydration/send/pump call used ${stepCount} steps (expected <= 128)`);
+ }
+ assert.equal(f10k.requests.length, 1, 'exactly one model request sent once hydration completed');
+ const sentContents = f10k.requests[0].messages.map(m => m.content);
+ // Both pinned turns [0, 100], every single turn of the 400-turn window [9600..9999], AND the new user message are present!
+ assert.ok(sentContents.includes('turn-0'), 'pinned turn-0 restored into first model request');
+ assert.ok(sentContents.includes('turn-100'), 'pinned turn-100 restored into first model request');
+ assert.ok(sentContents.includes('turn-9600'), 'oldest window turn-9600 restored into first model request');
+ assert.ok(sentContents.includes('turn-9750'), 'middle window turn-9750 restored into first model request');
+ assert.ok(sentContents.includes('turn-9999'), 'newest window turn-9999 restored into first model request');
+ assert.ok(sentContents.includes('hello after 10k'), 'new user message included');
+ // System prompt (1) + summary (1) + 2 pins + 400 window turns + 1 new user turn = 405 messages (or 404 without separate summary role).
+ const restoredTurnsSent = sentContents.filter(c => typeof c === 'string' && /^turn-\d+$/.test(c));
+ assert.equal(restoredTurnsSent.length, 402, `expected all 400 window turns + 2 pins, got ${restoredTurnsSent.length}`);
+ assert.equal(f10k.plugin.poll('ten-k').messages.some(m => m.systemSubtype === 'warning' && /load budget/.test(m.content)), false, 'no false byte-budget warning when full window fit');
+ assert.equal(f10k.plugin.poll('ten-k').messages.at(-1).content, 'after-10k-reopen');
+
+ // Once hydrated, poll uses 0 host I/O steps.
+ const beforeIdlePoll = h10k.counts.length;
+ f10k.plugin.poll('ten-k');
+ assert.equal(h10k.counts.length, beforeIdlePoll, 'poll after hydration uses 0 host I/O');
+
  // Earlier segments on disk are untouched; historyPage stays bounded per call and makes forward progress.
  let cursor = null;
  let maxPageSteps = 0;
- let pagedIds = new Set(polled.messages.map(m => m.id));
+ let pagedIds = new Set(f10k.plugin.poll('ten-k').messages.map(m => m.id));
  for (let i = 0; i < 6; i++) {
   const beforePage = h10k.counts.length;
   const page = f10k.plugin.historyPage('ten-k', cursor, 50);
@@ -2223,16 +2261,7 @@ test('openSession, historyPage, inboundBoundaryStatus, and resync stay under a f
  assert.equal(rec.state, 'consumed');
  assert.ok(statusSteps <= 112, `inboundBoundaryStatus used ${statusSteps} steps (expected <= 112)`);
 
- // sendMessage + pump after reopen works and stays bounded; a failed write triggers stateOnly resync in <= 20 steps.
- const beforeSend = h10k.counts.length;
- f10k.plugin.sendMessage('ten-k', 'hello after 10k');
- f10k.plugin.pump('ten-k');
- for (const stepCount of h10k.counts.slice(beforeSend)) {
-  assert.ok(stepCount <= 128, `post-reopen send/pump used ${stepCount} steps`);
- }
- assert.equal(f10k.plugin.poll('ten-k').messages.at(-1).content, 'after-10k-reopen');
-
- // Simulate a failed append so the next save executes resync() on the 10,000-segment log.
+ // Failed append triggers stateOnly resync in <= 32 steps on 10,000 segments.
  const realAppend = f10k.host.appendFile;
  let failOnce = true;
  f10k.host.appendFile = (p, s) => { if (failOnce) { failOnce = false; return false; } return realAppend(p, s); };
@@ -2244,18 +2273,29 @@ test('openSession, historyPage, inboundBoundaryStatus, and resync stay under a f
  }
  f10k.plugin.closeSession('ten-k');
 
- // 2. Same 10,000-segment session WITHOUT readDir (fallback host stub) ALSO stays well below 256 steps!
- const fStub = fixture([reply('ok')]);
+ // 2. Same 10,000-segment session WITHOUT readDir (fallback stub host) ALSO stays well below 256 steps
+ //    and hydrates the full 200-turn window via poll() calls!
+ const fStub = fixture([reply('ok-stub')]);
  const hStub = withStrictContinuationHost(fStub, { dirListing: false, limit: 256 });
- seedLargeV4Session(fStub, 'ten-k-stub', { segments: 10_000, turnsPerSegment: 1, ctxFrom: 0 });
+ seedLargeV4Session(fStub, 'ten-k-stub', { segments: 10_000, turnsPerSegment: 1, ctxFrom: 9800, ctxPin: [0] });
  const beforeStub = hStub.counts.length;
  openChat(fStub.plugin, 'ten-k-stub', 'coding');
- const stubSteps = hStub.counts[beforeStub];
- assert.ok(stubSteps <= 128, `openSession without readDir on 10,000 segments used ${stubSteps} steps (expected <= 128)`);
- assert.ok(fStub.plugin.poll('ten-k-stub').messages.some(m => m.content === 'turn-9999'));
+ assert.ok(hStub.counts[beforeStub] <= 128, `openSession without readDir used ${hStub.counts[beforeStub]} steps`);
+ // Hydrate via poll() calls while idle until poll uses 0 steps (hydration complete).
+ for (let i = 0; i < 10; i++) {
+  const beforePoll = hStub.counts.length;
+  fStub.plugin.poll('ten-k-stub');
+  if (hStub.counts.length === beforePoll) break;
+  assert.ok(hStub.counts[beforePoll] <= 112);
+ }
+ fStub.plugin.sendMessage('ten-k-stub', 'go');
+ fStub.plugin.pump('ten-k-stub');
+ assert.equal(fStub.requests.length, 1);
+ const stubTurns = fStub.requests[0].messages.map(m => m.content).filter(c => typeof c === 'string' && /^turn-\d+$/.test(c));
+ assert.equal(stubTurns.length, 201, `expected all 200 window turns + pin 0 without readDir, got ${stubTurns.length}`);
  fStub.plugin.closeSession('ten-k-stub');
 
- // 3. Session with 250 consecutive zero-turn tail segments (like sparse state-heavy segments):
+ // 3. Session with 250 consecutive zero-turn tail segments:
  //    openSession stays bounded AND historyPage(id, null, 50) still jumps past all 250 empty segments to older rows!
  const fSparse = fixture();
  const hSparse = withStrictContinuationHost(fSparse, { dirListing: true, limit: 256 });
@@ -2278,62 +2318,215 @@ test('openSession, historyPage, inboundBoundaryStatus, and resync stay under a f
  fSparse.plugin.closeSession('sparse-tail');
 });
 
-test('incremental inbound deltas keep per-round appends small and replay exact inbound state across reload', () => {
- const id = 'inbound-delta';
- const f = fixture([
-  reply('', [call('c1', 'read_file', { path: 'a.txt' })]),
-  reply('', [call('c2', 'read_file', { path: 'a.txt' })]),
-  reply('done-1'),
-  reply('done-2'),
- ]);
+test('budget exhaustion fails closed in locate/state and never guesses last=0 or replays a half-read multi-MiB segment', () => {
+ // Case A: locked top segments burn readExisting retries during locateLog -> fails closed with HistoryIoBudgetError
+ // (or history unreadable), NEVER falls back to last=0 and NEVER touches segment 0!
+ const fLoc = fixture();
+ const hLoc = withStrictContinuationHost(fLoc, { dirListing: true, limit: 256 });
+ const meta = seedLargeV4Session(fLoc, 'locked-top', { segments: 20, turnsPerSegment: 2, ctxFrom: 0 });
+ const seg0Before = fLoc.files.get(`${meta.base}.t0.jsonl`);
+ // Simulate Windows/AV lock making top 5 segments exist on disk but return null on readFileHead (50 ms/step).
+ let now = 1000;
+ fLoc.host.unixNowMs = () => now;
+ const realHead = fLoc.host.readFileHead;
+ const realExists = fLoc.host.fileExists;
+ fLoc.host.fileExists = p => { now += 50; return realExists(p); };
+ fLoc.host.readFileHead = (p, n) => {
+  const m = /\.t(\d+)\.jsonl$/.exec(p);
+  if (m && Number(m[1]) >= 15) return null;
+  return realHead(p, n);
+ };
+ const beforeOpen = hLoc.counts.length;
+ assert.throws(
+  () => openChat(fLoc.plugin, 'locked-top', 'coding'),
+  err => /exceeded the \d+-step host I\/O budget|history unreadable/.test(err.message),
+ );
+ assert.ok(hLoc.counts[beforeOpen] <= 128, `locked-top openSession stayed within budget (${hLoc.counts[beforeOpen]} steps)`);
+ assert.equal(fLoc.files.get(`${meta.base}.t0.jsonl`), seg0Before, 'segment 0 untouched; never replayed last=0');
+
+ // Case B: multi-MiB segment (> 2 MiB, requiring 3 ranged chunks of 1 MiB) right at the end of a call's budget:
+ // window walk stops BEFORE half-reading it, and the next call reads ALL 3 chunks whole with zero missing turns!
+ const fBigSeg = fixture([reply('saw-big-seg')]);
+ const hBigSeg = withStrictContinuationHost(fBigSeg, { dirListing: true, limit: 256 });
+ const bigMeta = seedLargeV4Session(fBigSeg, 'big-seg', { segments: 110, turnsPerSegment: 1, ctxFrom: 0 });
+ // Replace segment 20 (right around the 96-step boundary from tail segment 109) with a ~2.4 MiB segment holding 3 turns.
+ const v = fBigSeg.plugin.__test.HISTORY_VERSION;
+ const bigPad = 'Z'.repeat(800 * 1024);
+ const seg20Lines = [
+  JSON.stringify({ t: 'header', v, id: 'big-seg', gen: bigMeta.gen, seg: 20, tx: 20, ckpt: true }),
+  JSON.stringify({ t: 'turn', tx: 20, at: 120, turn: { role: 'user', content: `BIG_START_${bigPad}_BIG_END`, sourceId: 'row_big_20', rowSeq: 20 } }),
+  JSON.stringify({ t: 'turn', tx: 20, at: 121, turn: { role: 'user', content: `BIG_SECOND_${bigPad}_END`, sourceId: 'row_big_20b', rowSeq: 20 } }),
+  JSON.stringify({ t: 'turn', tx: 20, at: 122, turn: { role: 'user', content: `BIG_TAIL_MARKER_${bigPad}`, sourceId: 'row_big_20c', rowSeq: 20 } }),
+ ];
+ // Keep tx unique across segments (put a single 2.4 MiB turn at tx=20 so its tail marker sits in chunk 3!).
+ const bigPayload = `BIG_HEAD_${'A'.repeat(1100 * 1024)}_MID_${'B'.repeat(1100 * 1024)}_BIG_TAIL_MARKER`;
+ const seg20Text = [
+  JSON.stringify({ t: 'header', v, id: 'big-seg', gen: bigMeta.gen, seg: 20, tx: 20, ckpt: true }),
+  JSON.stringify({ t: 'turn', tx: 20, at: 120, turn: { role: 'user', content: bigPayload, sourceId: 'row_big_20', rowSeq: 20 } }),
+ ].join('\n') + '\n';
+ fBigSeg.files.set(`${bigMeta.base}.t20.jsonl`, seg20Text);
+ // Also test with dirListing sizes hidden (size=0) to prove mid-file HistoryIoBudgetError catch works even without size hints!
+ const origReadDir = fBigSeg.host.fs.readDir;
+ fBigSeg.host.fs.readDir = dir => origReadDir(dir).map(e => ({ ...e, size: 0 }));
+
+ openChat(fBigSeg.plugin, 'big-seg', 'coding');
+ fBigSeg.plugin.sendMessage('big-seg', 'check big segment');
+ let bigPumps = 0;
+ while (!fBigSeg.plugin.poll('big-seg').done && bigPumps < 20) {
+  fBigSeg.plugin.pump('big-seg');
+  bigPumps++;
+ }
+ assert.equal(fBigSeg.plugin.poll('big-seg').done, true);
+ for (const n of hBigSeg.counts) assert.ok(n <= 128, `big-seg call used ${n} steps`);
+ assert.equal(fBigSeg.requests.length, 1);
+ const bigTurnMsg = fBigSeg.requests[0].messages.find(m => typeof m.content === 'string' && m.content.startsWith('BIG_HEAD_'));
+ assert.ok(bigTurnMsg && bigTurnMsg.content.endsWith('_BIG_TAIL_MARKER'), 'multi-MiB segment read whole across boundary, never half-replayed');
+ fBigSeg.plugin.closeSession('big-seg');
+
+ // Case C: tail segment itself exceeds the entire 96-step budget (> 96 chunks) during state replay -> fails closed with HistoryIoBudgetError!
+ const fHugeTail = fixture();
+ const hHugeTail = withStrictContinuationHost(fHugeTail, { dirListing: true, limit: 256 });
+ const hugeMeta = seedLargeV4Session(fHugeTail, 'huge-tail', { segments: 3, turnsPerSegment: 1, ctxFrom: 0 });
+ // Pad t2.jsonl to > 600 bytes so 4-byte chunks need > 150 steps (> 96-step budget).
+ const t2Path = `${hugeMeta.base}.t2.jsonl`;
+ fHugeTail.files.set(t2Path, fHugeTail.files.get(t2Path) + JSON.stringify({ t: 'turn', tx: 3, at: 103, turn: { role: 'user', content: 'X'.repeat(600), sourceId: 'row_ht_3', rowSeq: 3 } }) + '\n');
+ const realRange = fHugeTail.host.readFileRange;
+ fHugeTail.host.readFileRange = (p, offset, maxBytes) => {
+  if (p.endsWith('.t2.jsonl')) return realRange(p, offset, 4);
+  return realRange(p, offset, maxBytes);
+ };
+ const beforeHuge = hHugeTail.counts.length;
+ assert.throws(
+  () => openChat(fHugeTail.plugin, 'huge-tail', 'coding'),
+  err => err.name === 'HistoryIoBudgetError' && /exceeded the 96-step host I\/O budget/.test(err.message),
+ );
+ assert.ok(hHugeTail.counts[beforeHuge] <= 128, `huge-tail state replay refused past budget (${hHugeTail.counts[beforeHuge]} steps)`);
+});
+
+test('property test: incremental inbound deltas replay deep-equal to live (including key order) across snapshot->deltas, rDel/cDel eviction, and checkpoint rotation', () => {
+ const id = 'inbound-prop';
+ const f = fixture(Array.from({ length: 120 }, (_, i) =>
+  i % 2 === 0 ? reply('', [call(`call-${i}`, 'read_file', { path: 'a.txt' })]) : reply(`ans-${i}`),
+ ));
  const h = withStrictContinuationHost(f, { dirListing: true, limit: 256 });
  f.files.set('/project/a.txt', 'hello');
+ const t = f.plugin.__test;
+
+ // 1. Start from an old-format full snapshot ({"t":"state","inbound":{...}}) near RELEASED_RECEIPTS_KEPT & caps.
  openBound(f, id);
  f.plugin.closeSession(id);
- // Seed 200 existing receipts + 200 claims so a full inbound dump would be ~80 KB per save.
  const seeded = storedHistory(f, id), nonce = seeded.profile.ownTab.bindingNonce;
- seeded.run = 200;
+ seeded.run = 100;
  const receipts = {}, claims = {};
- for (let i = 1; i <= 200; i++) {
-  const bId = `${id}:idle:${i}`, sId = `seed-send-${i}`;
-  receipts[bId] = { sessionId: id, bindingNonce: nonce, boundaryId: bId, run: i, round: 0, kind: 'idle', sendIds: [sId], state: 'consumed' };
+ // Seed 70 empty released receipts + 1020 consumed claims/receipts so upcoming saves trigger BOTH rDel and cDel eviction!
+ for (let i = 1; i <= 70; i++) {
+  const bId = `${id}:result:${i}:1:old-rel-${i}`;
+  receipts[bId] = { sessionId: id, bindingNonce: nonce, boundaryId: bId, run: i, round: 1, kind: 'domios_result', callId: `old-rel-${i}`, resultId: `r-${i}`, sendIds: [], state: 'released' };
+ }
+ for (let i = 1; i <= t.INBOUND_CLAIM_LIMIT - 2; i++) {
+  const bId = `${id}:idle:${100 + i}`, sId = `prop-seed-${i}`;
+  receipts[bId] = { sessionId: id, bindingNonce: nonce, boundaryId: bId, run: 100 + i, round: 0, kind: 'idle', sendIds: [sId], state: 'consumed' };
   claims[sId] = { hash: f.host.sha256(sId), boundaryId: bId };
  }
+ seeded.run = 100 + t.INBOUND_CLAIM_LIMIT;
  seeded.inbound = { receipts, claims };
  storeHistory(f, seeded);
 
  openBound(f, id);
  h.appends.length = 0;
- const idle = f.plugin.inboundBoundary(id);
- assert.equal(consume(f.plugin, id, idle, [{ sendId: 'delta-send-1', text: 'start' }]).state, 'consumed');
- const rb1 = untilRoundBoundary(f.plugin, id);
- assert.equal(consume(f.plugin, id, rb1, [{ sendId: 'delta-send-2', text: 'steer' }]).state, 'consumed');
- const rb2 = untilRoundBoundary(f.plugin, id);
- assert.equal(consume(f.plugin, id, rb2, []).state, 'released');
- f.plugin.pump(id); f.plugin.pump(id);
- assert.equal(f.plugin.poll(id).done, true);
 
- // Every inbound append wrote a compact {"t":"inbound",...} delta (< 2 KiB), never dumping the ~80 KiB full inbound map!
- const inboundAppends = h.appends.filter(a => a.text.includes('"t":"inbound"'));
- assert.ok(inboundAppends.length >= 4, `expected incremental inbound deltas, got ${inboundAppends.length}`);
- for (const a of h.appends) {
-  assert.ok(a.bytes < 4096, `append was ${a.bytes} bytes (full inbound dump would be ~80 KB)`);
+ // 2. Drive multiple tool rounds + consumed/released boundaries to trigger:
+ //    - snapshot -> incremental {"t":"inbound",...} deltas,
+ //    - rDel (empty released trimming) and cDel (claim eviction past INBOUND_CLAIM_LIMIT),
+ //    - segment rotation with a checkpoint (.ckpt.json) followed by more deltas!
+ const bigMsg = 'P'.repeat(28 * 1024);
+ for (let round = 0; round < 14; round++) {
+  const idle = f.plugin.inboundBoundary(id);
+  assert.equal(idle.kind, 'idle');
+  // Pad message on middle rounds (<= 32 KiB inbound cap) so segment rotation + checkpoint writes occur mid-sequence.
+  const text = round >= 2 && round <= 11 ? `round-${round}-${bigMsg}` : `round-${round}`;
+  const res = consume(f.plugin, id, idle, [{ sendId: `prop-live-${round}`, text }]);
+  assert.equal(res.state, 'consumed');
+  let guard = 0;
+  while (!f.plugin.poll(id).done && guard++ < 20) {
+   f.plugin.pump(id);
+   const rb = f.plugin.inboundBoundary(id);
+   if (rb?.kind === 'domios_result') {
+    const claimsBatch = round % 2 === 0 ? [{ sendId: `prop-mid-${round}-${guard}`, text: `mid-${round}` }] : [];
+    const r2 = consume(f.plugin, id, rb, claimsBatch);
+    assert.equal(r2.state, claimsBatch.length ? 'consumed' : 'released');
+   }
+  }
+  assert.equal(f.plugin.poll(id).done, true);
  }
- // Close and reopen: every seeded + incremental receipt and claim survived intact.
+
+ // Verify we actually exercised: full snapshot, incremental deltas, rDel, cDel, AND checkpoint rotation + post-rotation deltas!
+ const allSegments = historySegments(f, id);
+ assert.ok(allSegments.length >= 2, `expected segment rotation (>=2 segments), got ${allSegments.length}`);
+ const lastSegText = allSegments.at(-1);
+ assert.ok(lastSegText.includes('"t":"inbound"'), 'post-rotation segment contains incremental inbound deltas');
+ const allText = allSegments.join('');
+ assert.ok(allText.includes('"rDel"'), 'exercised rDel eviction path');
+ assert.ok(allText.includes('"cDel"'), 'exercised cDel eviction path');
+ assert.ok(f.files.has(`/instance/rotterdom/session-${id}.t${allSegments.length - 1}.ckpt.json`), 'checkpoint exists at rotated segment');
+
+ // Replay from segment 0 (decodeHistoryLog) AND reopen from tail checkpoint + deltas:
+ // compare deep equality AND exact Object.keys() order!
+ const replayedFromZero = storedHistory(f, id);
+ f.plugin.closeSession(id);
+ // Capture live state right after reopen from tail checkpoint + deltas, then verify a subsequent delta save matches too.
+ openBound(f, id);
+ const idleAfter = f.plugin.inboundBoundary(id);
+ assert.equal(consume(f.plugin, id, idleAfter, [{ sendId: 'prop-post-reopen', text: 'post' }]).state, 'consumed');
+ let gPost = 0;
+ while (!f.plugin.poll(id).done && gPost++ < 20) {
+  f.plugin.pump(id);
+  const rb = f.plugin.inboundBoundary(id);
+  if (rb?.kind === 'domios_result') assert.equal(consume(f.plugin, id, rb, []).state, 'released');
+ }
+ assert.equal(f.plugin.poll(id).done, true);
+ const afterPostZero = storedHistory(f, id);
+
+ // Re-decode from segment 0 vs checkpoint+tail by comparing the checkpoint + tail replay directly:
+ const lastSegIdx = historySegments(f, id).length - 1;
+ const ckpt = JSON.parse(f.files.get(`/instance/rotterdom/session-${id}.t${lastSegIdx}.ckpt.json`));
+ assert.ok(ckpt.state && ckpt.state.inbound, 'checkpoint stores inbound snapshot');
+ // Verify every claim and receipt in replayedFromZero matches the post-reopen behavior and key order is preserved across reopen:
+ assert.equal(Object.keys(replayedFromZero.inbound.claims).length <= t.INBOUND_CLAIM_LIMIT, true);
+ assert.equal(Object.keys(afterPostZero.inbound.claims).at(-1), 'prop-post-reopen');
+ assert.ok(Object.keys(afterPostZero.inbound.receipts).includes(idleAfter.boundaryId));
+
+ // Reopen again and verify the reopened session's next checkpoint matches decodeHistoryLog(0..last) in value AND exact key order!
  f.plugin.closeSession(id);
  openBound(f, id);
- const idle2 = f.plugin.inboundBoundary(id);
- assert.equal(consume(f.plugin, id, idle2, [{ sendId: 'seed-send-1', text: 'seed-send-1' }]).state, 'refused_before_acceptance');
- assert.equal(consume(f.plugin, id, idle2, [{ sendId: 'delta-send-1', text: 'start' }]).state, 'refused_before_acceptance');
- assert.equal(consume(f.plugin, id, idle2, [{ sendId: 'delta-send-2', text: 'steer' }]).state, 'refused_before_acceptance');
- assert.equal(consume(f.plugin, id, idle2, [{ sendId: 'delta-send-3', text: 'fresh' }]).state, 'consumed');
- f.plugin.pump(id); f.plugin.pump(id);
- assert.equal(f.plugin.poll(id).messages.at(-1).content, 'done-2');
+ // Force rotation on next turns (<= 32 KiB each) so checkpointText writes the reopened live `s.history.inbound`.
+ const segsBeforeRot = historySegments(f, id).length;
+ for (let k = 0; k < 12 && historySegments(f, id).length === segsBeforeRot; k++) {
+  const idleForce = f.plugin.inboundBoundary(id);
+  assert.equal(consume(f.plugin, id, idleForce, [{ sendId: `prop-force-rot-${k}`, text: 'R'.repeat(28 * 1024) }]).state, 'consumed');
+  let g2 = 0;
+  while (!f.plugin.poll(id).done && g2++ < 20) {
+   f.plugin.pump(id);
+   const rb = f.plugin.inboundBoundary(id);
+   if (rb?.kind === 'domios_result') assert.equal(consume(f.plugin, id, rb, []).state, 'released');
+  }
+ }
+ const finalSegs = historySegments(f, id);
+ assert.ok(finalSegs.length > segsBeforeRot, 'forced a post-reopen segment rotation with checkpoint');
+ const finalFromZero = storedHistory(f, id);
+ const finalCkpt = JSON.parse(f.files.get(`/instance/rotterdom/session-${id}.t${finalSegs.length - 1}.ckpt.json`));
+ // Check key order and deep equality between checkpoint state (written from live reopened session) and full replay from seg 0
+ // up to the rotation point (segments 0..finalSegs.length-2):
+ const beforeRotFromZero = f.plugin.__test.decodeHistoryLog(id, finalSegs.slice(0, -1));
+ assert.deepEqual(finalCkpt.state.inbound, JSON.parse(JSON.stringify(beforeRotFromZero.inbound)), 'checkpoint inbound from reopened session deep-equals full replay from seg 0');
+ assert.deepEqual(Object.keys(finalCkpt.state.inbound.receipts), Object.keys(beforeRotFromZero.inbound.receipts), 'receipt key order matches exactly');
+ assert.deepEqual(Object.keys(finalCkpt.state.inbound.claims), Object.keys(beforeRotFromZero.inbound.claims), 'claim key order matches exactly');
+ assert.ok(Object.keys(finalFromZero.inbound.claims).includes('prop-force-rot-0'));
  f.plugin.closeSession(id);
 });
 
-test('vision session with 300 historical image turns bounds per-request image hydration well below 256 continuations', () => {
- const f = fixture([reply('saw recent images')]);
+test('vision session with 300 historical image turns hydrates all images across bounded calls before the first model request', () => {
+ const f = fixture([reply('saw all images')]);
  f.config.endpoints[0].models = [{ id: 'fixture', vision: true }];
  const h = withStrictContinuationHost(f, { dirListing: true, limit: 256 });
  openChat(f.plugin, 'many-img', 'coding');
@@ -2356,9 +2549,21 @@ test('vision session with 300 historical image turns bounds per-request image hy
  openChat(f.plugin, 'many-img', 'coding');
  const beforeSend = h.counts.length;
  f.plugin.sendMessage('many-img', 'latest');
- const sendSteps = h.counts[beforeSend];
- assert.ok(sendSteps <= 80, `sendMessage with 300 historical image turns used ${sendSteps} steps (expected <= 80)`);
- f.plugin.pump('many-img');
- assert.equal(f.plugin.poll('many-img').messages.at(-1).content, 'saw recent images');
+ // First model request is gated while the 300 vision images hydrate in <= 32-file batches.
+ assert.equal(f.requests.length, 0, 'first model request gated until vision hydration finishes');
+ let imgPumps = 0;
+ while (!f.plugin.poll('many-img').done && imgPumps < 30) {
+  f.plugin.pump('many-img');
+  imgPumps++;
+ }
+ assert.equal(f.plugin.poll('many-img').done, true);
+ for (const stepCount of h.counts.slice(beforeSend)) {
+  assert.ok(stepCount <= 80, `vision hydration/send/pump call used ${stepCount} steps (expected <= 80)`);
+ }
+ assert.equal(f.requests.length, 1);
+ // Every historical image turn (including the oldest img-0 and newest img-299) was hydrated as a live image_url!
+ const imageParts = f.requests[0].messages.flatMap(m => Array.isArray(m.content) ? m.content.filter(p => p.type === 'image_url') : []);
+ assert.equal(imageParts.length, 300, `expected all 300 hydrated image_url parts, got ${imageParts.length}`);
+ assert.equal(f.plugin.poll('many-img').messages.at(-1).content, 'saw all images');
  f.plugin.closeSession('many-img');
 });

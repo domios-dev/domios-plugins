@@ -7,13 +7,17 @@ import { headUnits, malformedBodyRejection, repairJsonBody, tailUnits } from "./
 const REJECTION_BODY_CHARS = 4096;
 import { newPartialJsonScan, partialJsonObject, scanPartialJson, type PartialJsonScan } from "./toolwire";
 import {
+  MAX_HYDRATE_IMAGES_PER_CALL,
+  countUncachedImagePaths,
   formatImagePlaceholder,
+  hydrateCachedImages,
   isImageAttachment,
   prepareIncomingImages,
   type ImageDataCache,
 } from "./images";
 import {
   CallLedgerLimitError,
+  advanceHydration,
   appendPersistedEvent,
   createHistory,
   forget,
@@ -22,6 +26,7 @@ import {
   readTranscriptPage,
   save,
   type History,
+  type PendingHydration,
   type PersistedTimelineEvent,
   type TranscriptRecord,
 } from "./history";
@@ -69,6 +74,12 @@ import * as inbound from "./inbound";
 interface Session extends LoopState, inbound.BoundarySession {
   allEndpoints?: Endpoint[];
   imageCache: ImageDataCache;
+  /** Resumable older-segment/pin hydration cursor when `openSession` hit its per-call I/O budget. */
+  hydration?: PendingHydration;
+  /** True when > `MAX_HYDRATE_IMAGES_PER_CALL` uncached vision image paths remain to hydrate across calls. */
+  imageHydrationNeeded?: boolean;
+  /** Image paths already attempted during multi-call vision hydration (prevents re-reading missing files). */
+  imageHydrationAttempted: Set<string>;
   rows: NormalizedChatMessage[];
   revisions: number[];
   revision: number;
@@ -698,6 +709,8 @@ export function* open(
     history,
     allEndpoints,
     imageCache: new Map(),
+    hydration: loaded?.hydration,
+    imageHydrationAttempted: new Set(),
     rows: [],
     revisions: [],
     revision: 0,
@@ -716,6 +729,9 @@ export function* open(
       emitCommittedEvents(s, events);
     },
   };
+  if (!s.hydration && countUncachedImagePaths(s.history.turns, s.imageCache) > MAX_HYDRATE_IMAGES_PER_CALL) {
+    s.imageHydrationNeeded = true;
+  }
   restoredRows(s, loaded?.records ?? [], loaded?.nextTx);
   if (ownTab && history.inbound?.ready) {
     const ready = { ...history.inbound.ready, bindingNonce: ownTab.bindingNonce };
@@ -941,9 +957,57 @@ function* startRequest(s: Session, repair = false): HostIoSteps<void> {
   };
 }
 
+/**
+ * Advances resumable context-window / pin / vision-image hydration by at most one bounded step (`<= 96` host I/O
+ * continuations). When context hydration completes, merges the full older window + pins ahead of any turns
+ * appended since reopen without losing turns or prematurely narrowing `ctx.from`.
+ */
+function* advanceSessionHydration(s: Session): HostIoSteps<void> {
+  if (s.hydration) {
+    const step = yield* advanceHydration(s.hydration);
+    if (!step.done) return;
+    const pending = s.hydration;
+    s.hydration = undefined;
+    const restored = step.turns ?? [];
+    const restoredTxs = new Set(restored.map((t) => t.tx!));
+    const existingByTx = new Map<number, ChatTurn>();
+    const appendedSinceOpen: ChatTurn[] = [];
+    for (const turn of s.history.turns) {
+      if (typeof turn.tx === "number" && restoredTxs.has(turn.tx)) existingByTx.set(turn.tx, turn);
+      else if (turn.tx === undefined || turn.tx >= pending.initialNextTx) appendedSinceOpen.push(turn);
+    }
+    const merged = restored.map((turn) => existingByTx.get(turn.tx!) ?? turn);
+    s.history.turns = [...merged, ...appendedSinceOpen];
+    let nextRow = s.history.nextRow ?? 0;
+    for (const turn of merged) if (turn.rowSeq !== undefined && turn.rowSeq >= nextRow) nextRow = turn.rowSeq + 1;
+    if (nextRow > (s.history.nextRow ?? 0)) s.history.nextRow = nextRow;
+    if (step.warning) {
+      emitWarningEvent(s, step.warning);
+      yield* save(s.history);
+    }
+    if (countUncachedImagePaths(s.history.turns, s.imageCache, s.imageHydrationAttempted) > MAX_HYDRATE_IMAGES_PER_CALL) {
+      s.imageHydrationNeeded = true;
+    }
+    return;
+  }
+  if (s.imageHydrationNeeded) {
+    const vision = yield* resolveModelVision(s.endpoint, s.history.profile.model, s.allEndpoints);
+    if (!vision) {
+      s.imageHydrationNeeded = false;
+      return;
+    }
+    const res = yield* hydrateCachedImages(s.history.turns, true, s.imageCache, s.imageHydrationAttempted);
+    if (res.remaining === 0) s.imageHydrationNeeded = false;
+  }
+}
+
 export function* compact(id: string, instructions?: string): HostIoSteps<ChatBackendCompactReceipt> {
   const s = session(id);
   if (s.frozen) throw new Error("session has an unresolved inbound boundary");
+  if (s.hydration) {
+    yield* advanceSessionHydration(s);
+    if (s.hydration) throw new Error("session history is still loading; retry compaction once loaded");
+  }
   const normalizedInstructions = typeof instructions === "string" && instructions.trim() ? instructions.trim() : undefined;
   if (!s.done || s.boundary) {
     s.forceCompact = normalizedInstructions ? { instructions: normalizedInstructions } : {};
@@ -1097,6 +1161,8 @@ export function* send(
   s.consecutiveTruncations = 0;
   s.done = false;
   yield* save(s.history);
+  // Gate the first model request until resumable history / vision hydration completes.
+  if (s.hydration || s.imageHydrationNeeded) return;
   try {
     yield* startRequest(s);
   } catch (e) {
@@ -1171,6 +1237,10 @@ export function* pump(id: string): HostIoSteps<void> {
   }
   try {
     if (host.unixNowMs() >= s.deadline) throw new Error("deadline budget exhausted");
+    if (s.hydration || s.imageHydrationNeeded) {
+      yield* advanceSessionHydration(s);
+      if (s.hydration || s.imageHydrationNeeded) return;
+    }
     if (s.retryAt !== undefined) {
       if (host.unixNowMs() < s.retryAt) return;
       s.retryAt = undefined;
@@ -1600,11 +1670,22 @@ export function* pump(id: string): HostIoSteps<void> {
   }
 }
 
-export function poll(id: string, cursor?: string | null) {
-  const s = session(id);
+function pollSync(s: Session, cursor?: string | null) {
   const index = cursor == null ? 0 : Number(cursor);
   if (!Number.isInteger(index) || index < 0 || index > s.revision) throw new Error("invalid cursor");
   return { messages: s.rows.filter((_, i) => s.revisions[i] > index), cursor: String(s.revision), done: s.done };
+}
+
+export function poll(
+  id: string,
+  cursor?: string | null,
+): ReturnType<typeof pollSync> | HostIoSteps<ReturnType<typeof pollSync>> {
+  const s = session(id);
+  if (!s.hydration && !s.imageHydrationNeeded) return pollSync(s, cursor);
+  return (function* (): HostIoSteps<ReturnType<typeof pollSync>> {
+    yield* advanceSessionHydration(s);
+    return pollSync(s, cursor);
+  })();
 }
 
 /**
