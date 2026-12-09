@@ -562,6 +562,81 @@ test('native result boundary waits for sibling results and consumes one original
  assert.equal(f.requests.length,3);assert.equal(p.poll('boundary').done,true);
 });
 
+/** Pumps until the session opens an inbound boundary other than idle (or gives up). */
+function untilRoundBoundary(p,id,steps=8){for(let i=0;i<steps;i++){const b=p.inboundBoundary(id);if(b&&b.kind!=='idle')return b;p.pump(id)}return p.inboundBoundary(id)}
+
+test('every tool round ends at an inbound boundary: a send queued during a multi-tool turn joins the next model request',()=>{
+ const f=fixture([reply('',[call('w1','write_file',{path:'once.txt',content:'one',expected:''}),call('r2','read_file',{path:'b.txt'})]),reply('',[call('r3','read_file',{path:'b.txt'})]),reply('finished')]);
+ f.files.set('/project/b.txt','B');let writes=0;const write=f.host.writeFileAtomic;
+ f.host.writeFileAtomic=(path,body)=>{if(path==='/project/once.txt')writes++;return write(path,body)};
+ const p=f.plugin,id='round-steer';openBound(f,id);p.sendMessage(id,'go');
+ const ready=untilRoundBoundary(p,id);
+ assert.equal(ready.kind,'domios_result');assert.equal(ready.callId,'r2','the last result of the round');assert.equal(ready.run,1);assert.equal(ready.round,1);
+ const rows=p.poll(id).messages;
+ assert.equal(rows.find(row=>row.id===ready.resultId).toolId,'r2');assert.equal(rows.filter(row=>row.type==='tool_result').length,2);
+ for(let i=0;i<3;i++)p.pump(id);
+ assert.equal(f.requests.length,1,'no model request while the boundary is open');assert.equal(p.poll(id).done,false);
+ const consumed=consume(p,id,ready,[{sendId:'steer-1',text:'STEER NOW'}]);assert.equal(consumed.state,'consumed');
+ assert.equal(p.poll(id).messages.at(-1).id,'steer-1');
+ p.pump(id);
+ const second=f.requests[1].messages;
+ assert.deepEqual(second.slice(-3).map(turn=>turn.role),['tool','tool','user']);assert.equal(second.at(-1).content,'STEER NOW');
+ const next=untilRoundBoundary(p,id);
+ assert.equal(next.callId,'r3');assert.equal(next.round,2);assert.notEqual(next.boundaryId,ready.boundaryId);
+ assert.equal(consume(p,id,next).state,'released');
+ p.pump(id);p.pump(id);
+ assert.equal(f.requests.length,3);assert.equal(f.requests[2].messages.at(-1).role,'tool');
+ assert.equal(p.poll(id).done,true);assert.equal(p.poll(id).messages.at(-1).content,'finished');
+ assert.equal(p.inboundBoundary(id).kind,'idle');
+ assert.equal(writes,1,'no tool effect replays across a boundary');
+ assert.equal(p.inboundBoundaryStatus(id,ready.boundaryId).state,'consumed');
+});
+
+test('a round boundary with nothing queued releases and the turn goes on unchanged',()=>{
+ const script=()=>[reply('',[call('r1','read_file',{path:'b.txt'})]),reply('',[call('r2','read_file',{path:'b.txt'})]),reply('done')];
+ const plain=fixture(script());plain.files.set('/project/b.txt','B');
+ openChat(plain.plugin,'plain','coding');plain.plugin.sendMessage('plain','go');for(let i=0;i<8&&!plain.plugin.poll('plain').done;i++)plain.plugin.pump('plain');
+ const f=fixture(script());f.files.set('/project/b.txt','B');const p=f.plugin,id='round-release';
+ openBound(f,id);p.sendMessage(id,'go');
+ let released=0;
+ for(let i=0;i<12&&!p.poll(id).done;i++){const b=p.inboundBoundary(id);if(b&&b.kind!=='idle'){assert.equal(consume(p,id,b).state,'released');released++}p.pump(id)}
+ assert.equal(released,2);assert.equal(p.poll(id).messages.at(-1).content,'done');
+ assert.equal(f.requests.length,3);assert.equal(plain.requests.length,3);
+ for(let i=0;i<3;i++)assert.deepEqual(f.requests[i].messages.slice(1),plain.requests[i].messages.slice(1),`request ${i} matches a session without boundaries`);
+});
+
+test('a round boundary keeps Stop, the deadline, frozen receipts and the receipt cap',()=>{
+ const rounds=n=>[...Array.from({length:n},(_,i)=>reply('',[call(`r${i}`,'read_file',{path:'b.txt'})])),reply('done')];
+ // Owner Stop while waiting at a round boundary.
+ let f=fixture(rounds(2));f.files.set('/project/b.txt','B');let p=f.plugin;openBound(f,'round-stop');p.sendMessage('round-stop','go');
+ let ready=untilRoundBoundary(p,'round-stop');assert.equal(ready.kind,'domios_result');
+ assert.equal(p.cancelTurn('round-stop').cancelled,true);assert.equal(p.poll('round-stop').done,true);
+ assert.equal(p.inboundBoundary('round-stop').kind,'idle');assert.equal(consume(p,'round-stop',ready).state,'refused_before_acceptance');
+ p.pump('round-stop');assert.equal(f.requests.length,1);
+ // The deadline still ends a turn waiting at a round boundary.
+ f=fixture(rounds(2));f.files.set('/project/b.txt','B');p=f.plugin;openBound(f,'round-deadline');p.sendMessage('round-deadline','go');
+ ready=untilRoundBoundary(p,'round-deadline');assert.equal(ready.kind,'domios_result');
+ f.advance();p.pump('round-deadline');
+ assert.equal(p.poll('round-deadline').done,true);assert.equal(p.poll('round-deadline').messages.at(-1).content,'turn deadline exceeded');assert.equal(f.requests.length,1);
+ // A consume whose persistence is unknown freezes the session: no request, no new boundary.
+ f=fixture(rounds(2));f.files.set('/project/b.txt','B');p=f.plugin;openBound(f,'round-frozen');p.sendMessage('round-frozen','go');
+ ready=untilRoundBoundary(p,'round-frozen');const write=f.host.writeFileAtomic;f.host.writeFileAtomic=()=>false;
+ assert.equal(consume(p,'round-frozen',ready,[{sendId:'frozen-1',text:'opaque'}]).state,'unknown');
+ for(let i=0;i<3;i++)p.pump('round-frozen');
+ assert.equal(f.requests.length,1);assert.equal(p.inboundBoundary('round-frozen'),null);assert.throws(()=>p.sendMessage('round-frozen','x'),/busy/);
+ f.host.writeFileAtomic=write;
+ // Released round boundaries do not fill the receipt cap of a long session: only the newest empty releases stay.
+ const n=80;f=fixture(rounds(n));f.files.set('/project/b.txt','B');p=f.plugin;
+ f.config.profiles[0]={...profile,budgets:{tokens:1_000_000,turns:n+5,deadlineMs:3_600_000}};
+ openBound(f,'round-many');p.sendMessage('round-many','go');
+ let released=0;
+ for(let i=0;i<6*n&&!p.poll('round-many').done;i++){const b=p.inboundBoundary('round-many');if(b&&b.kind!=='idle'){assert.equal(consume(p,'round-many',b).state,'released');released++}p.pump('round-many')}
+ assert.equal(released,n);assert.equal(p.poll('round-many').messages.at(-1).content,'done');
+ const receipts=Object.values(storedHistory(f,'round-many').inbound.receipts);
+ assert.equal(receipts.length,64);assert.ok(receipts.every(r=>r.state==='released'&&r.sendIds.length===0));
+ assert.equal(receipts.at(-1).callId,`r${n-1}`);
+});
+
 test('uncertain context persistence freezes then reconciles without replaying payload',()=>{
  for(const persisted of [false,true]) {
   const f=fixture([reply('answer')]);const p=f.plugin,id=persisted?'uncertain-written':'uncertain-absent';openBound(f,id);

@@ -91,6 +91,11 @@ interface Session extends LoopState, inbound.BoundarySession {
   retryAt?: number;
   execution?: { job: string; call: NativeToolCall; domios: boolean; live?: string };
   candidate?: { callId: string; resultId: string };
+  /**
+   * The latest tool result of the round in progress whose outcome is known (its row is not interrupted, so the
+   * host can witness it): where the round's inbound boundary opens when no confirmed Domios result claims it.
+   */
+  roundResult?: { callId: string; resultId: string };
 }
 
 /**
@@ -763,6 +768,7 @@ function* stop(s: Session, reason: string, systemRow = false): HostIoSteps<void>
   recoverLoopHistory(s.history);
   s.boundary = undefined;
   s.candidate = undefined;
+  s.roundResult = undefined;
   s.consecutiveTruncations = 0;
   s.transientRetries = 0;
   s.retryAt = undefined;
@@ -1084,6 +1090,7 @@ export function* send(
   }
   s.deadline = host.unixNowMs() + s.history.profile.budgets.deadlineMs;
   s.candidate = undefined;
+  s.roundResult = undefined;
   s.rounds = 0;
   s.tokens = 0;
   s.consecutiveTruncations = 0;
@@ -1108,6 +1115,7 @@ function* recordResult(
 ): HostIoSteps<void> {
   const observed = value && typeof value === "object" ? (value as { code?: number; error?: unknown }) : {};
   let resultRowId = "";
+  let interrupted = false;
   const finalized = yield* finalizeToolOutcome(s, call, value, {
     domios,
     effectUnconfirmed,
@@ -1131,10 +1139,12 @@ function* recordResult(
         toolStatus: finalStatus,
       });
       resultRowId = meta.id;
+      interrupted = actuallyInterrupted;
       return meta;
     },
   });
   if (finalized.confirmedNative) s.candidate = { callId: call.id, resultId: resultRowId };
+  else if (resultRowId && !interrupted) s.roundResult = { callId: call.id, resultId: resultRowId };
 }
 
 function recordRefusedCalls(s: Session, calls: NativeToolCall[], reason: string): void {
@@ -1531,6 +1541,7 @@ export function* pump(id: string): HostIoSteps<void> {
           toolStatus: finalStatus,
         });
         s.history.turns.push({ role: "tool", toolCallId: call.id, content: step.raw, sourceId: meta.id, rowSeq: meta.seq });
+        s.roundResult = { callId: call.id, resultId: meta.id };
         yield* save(s.history);
       } else if (step.kind === "pending") {
         host.log("debug", "[rotterdom.executor] process_started=1");
@@ -1543,13 +1554,21 @@ export function* pump(id: string): HostIoSteps<void> {
       return;
     }
 
-    if (!s.execution && s.candidate && s.history.profile.ownTab) {
-      yield* inbound.pauseForResult(s, s.candidate.callId, s.candidate.resultId);
+    // Every tool round ends at an inbound boundary before the next model request, so a message sent to the busy
+    // tab joins the turn there instead of after it. It opens only once the round's calls have all finished (never
+    // mid-stream or mid-tool), on a confirmed Domios result when there is one, else on the round's last result
+    // the host can witness. The host consumes queued sends into user turns (the next request sees them) or
+    // releases it, and the turn goes on; while it waits the deadline and the owner's Stop still apply.
+    const boundaryAt = s.candidate ?? s.roundResult;
+    if (!s.execution && boundaryAt && s.history.profile.ownTab) {
+      yield* inbound.pauseForResult(s, boundaryAt.callId, boundaryAt.resultId);
       s.candidate = undefined;
+      s.roundResult = undefined;
       return;
     }
     if (!s.execution) {
       s.candidate = undefined;
+      s.roundResult = undefined;
       yield* startRequest(s);
     }
   } catch (e) {

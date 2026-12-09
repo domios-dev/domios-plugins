@@ -7257,6 +7257,14 @@ function receipt(identity, sendIds, state) {
   const { sessionId, bindingNonce, boundaryId, run, round, kind, callId, resultId } = identity;
   return { sessionId, bindingNonce, boundaryId, run, round, kind, ...callId ? { callId } : {}, ...resultId ? { resultId } : {}, sendIds, state };
 }
+var RELEASED_RECEIPTS_KEPT = 64;
+function withReceipt(receipts, boundaryId, accepted) {
+  const next = { ...receipts, [boundaryId]: accepted };
+  if (accepted.sendIds.length) return next;
+  const empty = Object.keys(next).filter((id) => next[id].state === "released" && next[id].sendIds.length === 0);
+  for (const id of empty.slice(0, Math.max(0, empty.length - RELEASED_RECEIPTS_KEPT))) delete next[id];
+  return next;
+}
 function inboundBoundary(s) {
   const caller = s.history.profile.ownTab;
   if (!caller || s.frozen) return null;
@@ -7354,7 +7362,7 @@ function* consumeInboundBoundary(s, request2, prepareTurns) {
   if (sendIds.some((id) => own(inbound.claims, id) || s.history.turns.some((turn) => turn.sourceId === id || turn.toolCalls?.some((call) => call.sourceId === id)))) return reject();
   if (ready.kind === "idle" && !sendIds.length) return receipt(ready, [], "released");
   const accepted = receipt(ready, sendIds, sendIds.length ? "consumed" : "released");
-  const nextInbound = { ...inbound, ready: void 0, claims: { ...inbound.claims }, receipts: { ...inbound.receipts, [ready.boundaryId]: accepted } };
+  const nextInbound = { ...inbound, ready: void 0, claims: { ...inbound.claims }, receipts: withReceipt(inbound.receipts, ready.boundaryId, accepted) };
   for (const [id, hash] of digests) Object.defineProperty(nextInbound.claims, id, { value: { hash, boundaryId: ready.boundaryId }, enumerable: true, writable: true, configurable: true });
   const nextRun = ready.kind === "idle" ? ready.run : s.history.run;
   let nextRowSeq = s.history.nextRow ?? 0;
@@ -7915,6 +7923,7 @@ function* stop(s, reason, systemRow = false) {
   recoverLoopHistory(s.history);
   s.boundary = void 0;
   s.candidate = void 0;
+  s.roundResult = void 0;
   s.consecutiveTruncations = 0;
   s.transientRetries = 0;
   s.retryAt = void 0;
@@ -8161,6 +8170,7 @@ function* send(id, textOrInput, attachmentsArg) {
   }
   s.deadline = host.unixNowMs() + s.history.profile.budgets.deadlineMs;
   s.candidate = void 0;
+  s.roundResult = void 0;
   s.rounds = 0;
   s.tokens = 0;
   s.consecutiveTruncations = 0;
@@ -8176,6 +8186,7 @@ function* send(id, textOrInput, attachmentsArg) {
 function* recordResult(s, call, value, domios = false, effectUnconfirmed = false, process = false) {
   const observed = value && typeof value === "object" ? value : {};
   let resultRowId = "";
+  let interrupted = false;
   const finalized = yield* finalizeToolOutcome(s, call, value, {
     domios,
     effectUnconfirmed,
@@ -8197,10 +8208,12 @@ function* recordResult(s, call, value, domios = false, effectUnconfirmed = false
         toolStatus: finalStatus
       });
       resultRowId = meta.id;
+      interrupted = actuallyInterrupted;
       return meta;
     }
   });
   if (finalized.confirmedNative) s.candidate = { callId: call.id, resultId: resultRowId };
+  else if (resultRowId && !interrupted) s.roundResult = { callId: call.id, resultId: resultRowId };
 }
 function recordRefusedCalls(s, calls, reason) {
   const raw = JSON.stringify({ error: reason });
@@ -8583,6 +8596,7 @@ function* pump(id) {
           toolStatus: finalStatus
         });
         s.history.turns.push({ role: "tool", toolCallId: call.id, content: step.raw, sourceId: meta.id, rowSeq: meta.seq });
+        s.roundResult = { callId: call.id, resultId: meta.id };
         yield* save(s.history);
       } else if (step.kind === "pending") {
         host.log("debug", "[rotterdom.executor] process_started=1");
@@ -8593,13 +8607,16 @@ function* pump(id) {
       }
       return;
     }
-    if (!s.execution && s.candidate && s.history.profile.ownTab) {
-      yield* pauseForResult(s, s.candidate.callId, s.candidate.resultId);
+    const boundaryAt = s.candidate ?? s.roundResult;
+    if (!s.execution && boundaryAt && s.history.profile.ownTab) {
+      yield* pauseForResult(s, boundaryAt.callId, boundaryAt.resultId);
       s.candidate = void 0;
+      s.roundResult = void 0;
       return;
     }
     if (!s.execution) {
       s.candidate = void 0;
+      s.roundResult = void 0;
       yield* startRequest(s);
     }
   } catch (e) {
