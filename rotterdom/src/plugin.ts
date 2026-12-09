@@ -40,6 +40,7 @@ import {
   resolveMaxOutputTokens,
 } from "./context";
 import { MAX_CONSECUTIVE_TRUNCATIONS } from "./loop";
+import { INBOUND_CLAIM_LIMIT, INBOUND_RECEIPT_LIMIT, RELEASED_RECEIPTS_KEPT } from "./inbound";
 import { finishToolCalls, openAiMessage, partialJsonObject, toolCallScope } from "./toolwire";
 import { dropTurnImageParts } from "./images";
 import { parseEndpointPropsVision, propsUrlForEndpoint } from "./providers";
@@ -261,6 +262,9 @@ export default defineProviderIo({
       partialJsonObject,
       LEDGER_RECENT_LIMIT,
       CALL_FINGERPRINT_LIMIT,
+      INBOUND_CLAIM_LIMIT,
+      INBOUND_RECEIPT_LIMIT,
+      RELEASED_RECEIPTS_KEPT,
       DEFAULT_MAX_OUTPUT_TOKENS,
       ELIDED_TOOL_MARKER_PREFIX,
       MAX_COMPACTION_INPUT_TOKENS,

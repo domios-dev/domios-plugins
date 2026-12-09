@@ -1977,3 +1977,55 @@ test('a summary request whose host job was lost ("job not found") is tried once 
  assert.equal(rows.some(m=>m.systemSubtype==='warning'&&/compaction failed/i.test(m.content)),false);
  p.closeSession(id);
 });
+
+test('inbound caps evict oldest settled claims and receipts while preserving frozen receipts, recent duplicate refusal, and 0.2.11 cap fixtures',()=>{
+ // 1. Persisted 0.2.11 session at exact old caps (1024 claims, 2048 receipts, with an oldest unknown/frozen receipt)
+ //    loads, accepts a new message, opens a tool-round boundary without throwing, and survives reload.
+ const id='inbound-cap-0211';
+ const f=fixture([reply('',[call('r1','read_file',{path:'b.txt'})]),reply('continued'),reply('after-reload')]);
+ withLogPrimitives(f);f.files.set('/project/b.txt','B');
+ const t=f.plugin.__test;
+ assert.equal(t.INBOUND_CLAIM_LIMIT,1024);assert.equal(t.INBOUND_RECEIPT_LIMIT,2048);
+ openBound(f,id);f.plugin.closeSession(id);
+ const seeded=storedHistory(f,id),nonce=seeded.profile.ownTab.bindingNonce;
+ seeded.run=2048;
+ const receipts={},claims={};
+ const frozenId=`${id}:idle:1`;
+ receipts[frozenId]={sessionId:id,bindingNonce:nonce,boundaryId:frozenId,run:1,round:0,kind:'idle',sendIds:['frozen-0'],state:'unknown'};
+ claims['frozen-0']={hash:f.host.sha256('frozen-0'),boundaryId:frozenId};
+ for(let i=1;i<t.INBOUND_RECEIPT_LIMIT;i++){
+  const bId=`${id}:idle:${i+1}`;
+  const inClaims=i>=t.INBOUND_RECEIPT_LIMIT-(t.INBOUND_CLAIM_LIMIT-1);
+  const sendId=inClaims?`cap-send-${i-(t.INBOUND_RECEIPT_LIMIT-t.INBOUND_CLAIM_LIMIT)}`:`older-send-${i}`;
+  receipts[bId]={sessionId:id,bindingNonce:nonce,boundaryId:bId,run:i+1,round:0,kind:'idle',sendIds:[sendId],state:'consumed'};
+  if(inClaims)claims[sendId]={hash:f.host.sha256(sendId),boundaryId:bId};
+ }
+ seeded.inbound={receipts,claims};
+ storeHistory(f,seeded);
+
+ openBound(f,id);
+ const idle1=f.plugin.inboundBoundary(id);assert.equal(idle1.kind,'idle');assert.equal(idle1.run,2049);
+ assert.equal(consume(f.plugin,id,idle1,[{sendId:'fresh-2049',text:'continue'}]).state,'consumed');
+ // Tool round opens a domios_result boundary via pauseForResult (does not throw at 2048 receipts).
+ const roundB=untilRoundBoundary(f.plugin,id);assert.equal(roundB.kind,'domios_result');assert.equal(roundB.callId,'r1');
+ assert.equal(consume(f.plugin,id,roundB,[{sendId:'fresh-round-1',text:'steer'}]).state,'consumed');
+ f.plugin.pump(id);f.plugin.pump(id);
+ assert.equal(f.plugin.poll(id).done,true);assert.equal(f.plugin.poll(id).messages.at(-1).content,'continued');
+
+ const after=storedHistory(f,id);
+ assert.ok(Object.keys(after.inbound.claims).length<=t.INBOUND_CLAIM_LIMIT);
+ assert.ok(Object.keys(after.inbound.receipts).length<=t.INBOUND_RECEIPT_LIMIT);
+ // The oldest frozen receipt and its claim survived both evictions!
+ assert.equal(after.inbound.receipts[frozenId]?.state,'unknown');
+ assert.equal(after.inbound.claims['frozen-0']?.boundaryId,frozenId);
+ // Reload and verify recent sendIds and the frozen sendId are still refused, while a new send succeeds.
+ f.plugin.closeSession(id);openBound(f,id);
+ const idle2=f.plugin.inboundBoundary(id);
+ assert.equal(consume(f.plugin,id,idle2,[{sendId:'frozen-0',text:'frozen-0'}]).state,'refused_before_acceptance');
+ assert.equal(consume(f.plugin,id,idle2,[{sendId:'fresh-2049',text:'continue'}]).state,'refused_before_acceptance');
+ assert.equal(consume(f.plugin,id,idle2,[{sendId:'cap-send-1023',text:'cap-send-1023'}]).state,'refused_before_acceptance');
+ assert.equal(consume(f.plugin,id,idle2,[{sendId:'fresh-after-reload',text:'ok'}]).state,'consumed');
+ f.plugin.pump(id);f.plugin.pump(id);
+ assert.equal(f.plugin.poll(id).messages.at(-1).content,'after-reload');
+ f.plugin.closeSession(id);
+});
