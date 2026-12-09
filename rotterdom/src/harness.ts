@@ -134,7 +134,22 @@ interface CallPreview {
   name?: string;
   /** Argument length the row's parsed fields were settled from (undefined while the row is streaming). */
   settled?: number;
+  /** Title and locations named by the first identifying argument that streamed whole (set once). */
+  header?: StreamingHeader;
 }
+
+type StreamingHeader = { toolTitle: string; toolDescription?: string; toolLocations?: { path: string }[] };
+
+/** Top-level string arguments that name what a call works on, in preference order: once one has streamed
+ *  whole, the streaming row shows its title and locations before the rest of the arguments arrive. */
+const IDENTIFYING_ARGS: Record<string, readonly string[]> = {
+  shell: ["description", "command"],
+  read_file: ["path"],
+  edit_file: ["path"],
+  write_file: ["path"],
+  glob: ["pattern"],
+  search: ["text"],
+};
 
 /** Row fields a call preview derives from its arguments: set only at stable points, never per growth step. */
 const PREVIEW_DERIVED_KEYS = ["toolArgs", "toolInput", "toolKind", "toolTitle", "toolDescription", "toolLocations", "fileDiffs"] as const;
@@ -885,19 +900,38 @@ function closedJsonObject(args: string, scan: PartialJsonScan): Record<string, u
  * `content`, the field the host extends by append, beside a header fixed by the tool name; a settled one also
  * carries `toolArgs`, the parsed `toolInput` and its presentation, exactly as the finished call row does.
  */
-function callPreviewFields(name: string, args: string, input: Record<string, unknown> | undefined | null) {
+function callPreviewFields(name: string, args: string, input: Record<string, unknown> | undefined | null, header?: StreamingHeader) {
   return input === null
-    ? { toolName: name, ...toolPresentation(name, undefined) }
+    ? { toolName: name, ...toolPresentation(name, undefined), ...header }
     : { toolName: name, toolArgs: args, ...(input ? { toolInput: input, ...toolPresentation(name, input) } : {}) };
 }
 
-function showCallPreview(entry: NormalizedChatMessage, name: string, args: string, input: Record<string, unknown> | undefined | null): void {
+/**
+ * The header a streaming call can show once one of its identifying arguments has streamed whole: a top-level
+ * string is whole when a later key follows it, or when it is the last key and the text is outside any string.
+ */
+function streamingHeader(name: string, args: string, scan: PartialJsonScan): StreamingHeader | undefined {
+  const keys = IDENTIFYING_ARGS[name];
+  if (!keys) return undefined;
+  const sofar = partialJsonObject(args, scan);
+  if (!sofar) return undefined;
+  const keysSoFar = Object.keys(sofar);
+  const last = keysSoFar[keysSoFar.length - 1];
+  for (const key of keys) {
+    if (typeof sofar[key] !== "string" || (key === last && scan.inString)) continue;
+    const { toolTitle, toolDescription, toolLocations } = toolPresentation(name, { [key]: sofar[key] });
+    if (toolTitle !== undefined) return { toolTitle, ...(toolDescription ? { toolDescription } : {}), ...(toolLocations ? { toolLocations } : {}) };
+  }
+  return undefined;
+}
+
+function showCallPreview(entry: NormalizedChatMessage, name: string, args: string, input: Record<string, unknown> | undefined | null, header?: StreamingHeader): void {
   // Rebuilt in the key order `addRow` gives a call row, so the settled row serializes byte for byte as before.
   const row = entry as unknown as Record<string, unknown>;
   const { id, type, timestamp, toolId, ...rest } = row;
   for (const key of [...PREVIEW_DERIVED_KEYS, "toolName", "content"]) delete rest[key];
   for (const key of Object.keys(row)) delete row[key];
-  Object.assign(row, { id, type, content: args, timestamp, toolId, ...callPreviewFields(name, args, input), ...rest });
+  Object.assign(row, { id, type, content: args, timestamp, toolId, ...callPreviewFields(name, args, input, header), ...rest });
 }
 
 /**
@@ -974,21 +1008,25 @@ function partial(s: Session, current: NonNullable<Session["request"]>, final = f
     }
     const at = rowId ? s.rows.findIndex((entry) => entry.id === rowId) : -1;
     if (rowId && at < 0) continue;
-    preview.name = part.name;
+    if (preview.name !== part.name) {
+      preview.name = part.name;
+      preview.header = undefined;
+    }
     preview.shownLen = preview.len;
     preview.shownAt = now;
     const input = stable ? (preview.complete ?? partialJsonObject(part.args, preview.scan)) : null;
     preview.settled = stable ? preview.len : undefined;
+    if (!stable) preview.header ??= streamingHeader(part.name, part.args, preview.scan);
     if (!rowId) {
       const meta = addRow(s, "tool_call", part.args, {
         toolId: part.id || `rotterdom_pending_${part.index}`,
-        ...callPreviewFields(part.name, part.args, input),
+        ...callPreviewFields(part.name, part.args, input, preview.header),
         toolStatus: "running",
       });
       (current.provisional ??= {})[part.index] = meta.id;
       continue;
     }
-    showCallPreview(s.rows[at], part.name, part.args, input);
+    showCallPreview(s.rows[at], part.name, part.args, input, preview.header);
     s.revisions[at] = ++s.revision;
   }
 }

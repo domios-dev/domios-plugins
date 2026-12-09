@@ -8245,6 +8245,14 @@ function* inboundBoundaryStatus(s, boundaryId) {
 
 // rotterdom/src/harness.ts
 var REJECTION_BODY_CHARS = 4096;
+var IDENTIFYING_ARGS = {
+  shell: ["description", "command"],
+  read_file: ["path"],
+  edit_file: ["path"],
+  write_file: ["path"],
+  glob: ["pattern"],
+  search: ["text"]
+};
 var PREVIEW_DERIVED_KEYS = ["toolArgs", "toolInput", "toolKind", "toolTitle", "toolDescription", "toolLocations", "fileDiffs"];
 var PREVIEW_EVERY_POLL_CHARS = 4096;
 var PREVIEW_GROWTH = 1.125;
@@ -8803,15 +8811,29 @@ function closedJsonObject(args, scan) {
     return void 0;
   }
 }
-function callPreviewFields(name, args, input) {
-  return input === null ? { toolName: name, ...toolPresentation(name, void 0) } : { toolName: name, toolArgs: args, ...input ? { toolInput: input, ...toolPresentation(name, input) } : {} };
+function callPreviewFields(name, args, input, header) {
+  return input === null ? { toolName: name, ...toolPresentation(name, void 0), ...header } : { toolName: name, toolArgs: args, ...input ? { toolInput: input, ...toolPresentation(name, input) } : {} };
 }
-function showCallPreview(entry, name, args, input) {
+function streamingHeader(name, args, scan) {
+  const keys = IDENTIFYING_ARGS[name];
+  if (!keys) return void 0;
+  const sofar = partialJsonObject(args, scan);
+  if (!sofar) return void 0;
+  const keysSoFar = Object.keys(sofar);
+  const last = keysSoFar[keysSoFar.length - 1];
+  for (const key of keys) {
+    if (typeof sofar[key] !== "string" || key === last && scan.inString) continue;
+    const { toolTitle, toolDescription, toolLocations } = toolPresentation(name, { [key]: sofar[key] });
+    if (toolTitle !== void 0) return { toolTitle, ...toolDescription ? { toolDescription } : {}, ...toolLocations ? { toolLocations } : {} };
+  }
+  return void 0;
+}
+function showCallPreview(entry, name, args, input, header) {
   const row2 = entry;
   const { id, type, timestamp, toolId, ...rest } = row2;
   for (const key of [...PREVIEW_DERIVED_KEYS, "toolName", "content"]) delete rest[key];
   for (const key of Object.keys(row2)) delete row2[key];
-  Object.assign(row2, { id, type, content: args, timestamp, toolId, ...callPreviewFields(name, args, input), ...rest });
+  Object.assign(row2, { id, type, content: args, timestamp, toolId, ...callPreviewFields(name, args, input, header), ...rest });
 }
 function partial(s, current, final = false) {
   var _a;
@@ -8871,21 +8893,25 @@ function partial(s, current, final = false) {
     }
     const at = rowId ? s.rows.findIndex((entry) => entry.id === rowId) : -1;
     if (rowId && at < 0) continue;
-    preview.name = part.name;
+    if (preview.name !== part.name) {
+      preview.name = part.name;
+      preview.header = void 0;
+    }
     preview.shownLen = preview.len;
     preview.shownAt = now;
     const input = stable ? preview.complete ?? partialJsonObject(part.args, preview.scan) : null;
     preview.settled = stable ? preview.len : void 0;
+    if (!stable) preview.header ?? (preview.header = streamingHeader(part.name, part.args, preview.scan));
     if (!rowId) {
       const meta = addRow(s, "tool_call", part.args, {
         toolId: part.id || `rotterdom_pending_${part.index}`,
-        ...callPreviewFields(part.name, part.args, input),
+        ...callPreviewFields(part.name, part.args, input, preview.header),
         toolStatus: "running"
       });
       (current.provisional ?? (current.provisional = {}))[part.index] = meta.id;
       continue;
     }
-    showCallPreview(s.rows[at], part.name, part.args, input);
+    showCallPreview(s.rows[at], part.name, part.args, input, preview.header);
     s.revisions[at] = ++s.revision;
   }
 }
