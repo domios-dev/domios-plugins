@@ -47,17 +47,20 @@ import {
 import {
   COMPLETED_USAGE_LIMIT,
   MAX_CONSECUTIVE_TRUNCATIONS,
+  TRANSIENT_RETRY_DELAYS_MS,
   TRUNCATED_TEXT_CONTINUE_PROMPT,
   buildSyntheticTruncatedCalls,
   claimAndExecuteTool,
   collectKnownCallIds,
   effectiveOutputLimit,
   finalizeToolOutcome,
+  modelServerFailureText,
   prepareModelRequest,
   recordAssistantCompletion,
   recoverLoopHistory,
   truncatedReasoningRetryPrompt,
   truncatedToolErrorText,
+  transientModelFailure,
   type LoopState,
   type ToolStepOutcome,
 } from "./loop";
@@ -82,8 +85,17 @@ interface Session extends LoopState, inbound.BoundarySession {
   genTokens?: number;
   genMs?: number;
   calls: NativeToolCall[];
+  /** Automatic retries of a model request that failed in transport, since the last response that completed. */
+  transientRetries?: number;
+  /** When the next of those retries is sent; the turn stays busy until then. */
+  retryAt?: number;
   execution?: { job: string; call: NativeToolCall; domios: boolean; live?: string };
   candidate?: { callId: string; resultId: string };
+  /**
+   * The latest tool result of the round in progress whose outcome is known (its row is not interrupted, so the
+   * host can witness it): where the round's inbound boundary opens when no confirmed Domios result claims it.
+   */
+  roundResult?: { callId: string; resultId: string };
 }
 
 /**
@@ -756,7 +768,10 @@ function* stop(s: Session, reason: string, systemRow = false): HostIoSteps<void>
   recoverLoopHistory(s.history);
   s.boundary = undefined;
   s.candidate = undefined;
+  s.roundResult = undefined;
   s.consecutiveTruncations = 0;
+  s.transientRetries = 0;
+  s.retryAt = undefined;
   if (s.history.inbound) s.history.inbound = { ...s.history.inbound, ready: undefined, continuation: undefined };
   row(s, systemRow ? "system" : "assistant", reason, systemRow ? { systemSubtype: "turn_stop_reason" } : {});
   s.done = true;
@@ -764,9 +779,51 @@ function* stop(s: Session, reason: string, systemRow = false): HostIoSteps<void>
 }
 
 class StreamInterrupted extends Error {
-  constructor(readonly classification: string, message = "Response interrupted") {
+  constructor(
+    readonly classification: string,
+    message = "Response interrupted",
+    /** The host's transport error text: only its kind (refused, reset, timed out) is ever shown. */
+    readonly hostError?: string,
+    /** Sending the same request again cannot help (the server already refused its repaired text). */
+    readonly final = false,
+  ) {
     super(message);
   }
+}
+
+/**
+ * Schedules the next automatic retry of a model request that failed with a transient `cause`, or returns false
+ * when the retries are used up or the next one would start past the turn deadline. Only the model request is sent
+ * again: it failed before its response completed, so none of its tool calls ran. While it waits the turn stays
+ * busy and the owner's Stop ends it at once.
+ */
+function* scheduleModelRetry(s: Session, cause: string): HostIoSteps<boolean> {
+  const attempt = (s.transientRetries ?? 0) + 1;
+  const delay = TRANSIENT_RETRY_DELAYS_MS[attempt - 1];
+  const now = host.unixNowMs();
+  if (delay === undefined || now + delay >= s.deadline) return false;
+  const current = s.request;
+  if (current) {
+    // Throttled rows still show what the failed stream received before the retry starts a new answer.
+    try {
+      partial(s, current, true);
+    } catch (error) {
+      host.log("debug", `[rotterdom.stream] final render failed: ${String(error)}`);
+    }
+    abandonProvisional(s, current.provisional);
+    yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
+    s.request = undefined;
+  }
+  // The failed request is not a round of the turn: the retry reuses its number and budget.
+  s.rounds = Math.max(0, s.rounds - 1);
+  s.transientRetries = attempt;
+  s.retryAt = now + delay;
+  emitWarningEvent(
+    s,
+    `${modelServerFailureText(s.endpoint.baseUrl, s.history.profile.model, cause)}; retrying ${attempt}/${TRANSIENT_RETRY_DELAYS_MS.length} in ${Math.round(delay / 1000)} s`,
+  );
+  yield* save(s.history);
+  return true;
 }
 
 /** Whether a streamed text row (answer or thinking) re-renders now: the same steps as a large tool preview. */
@@ -1033,6 +1090,7 @@ export function* send(
   }
   s.deadline = host.unixNowMs() + s.history.profile.budgets.deadlineMs;
   s.candidate = undefined;
+  s.roundResult = undefined;
   s.rounds = 0;
   s.tokens = 0;
   s.consecutiveTruncations = 0;
@@ -1057,6 +1115,7 @@ function* recordResult(
 ): HostIoSteps<void> {
   const observed = value && typeof value === "object" ? (value as { code?: number; error?: unknown }) : {};
   let resultRowId = "";
+  let interrupted = false;
   const finalized = yield* finalizeToolOutcome(s, call, value, {
     domios,
     effectUnconfirmed,
@@ -1080,10 +1139,12 @@ function* recordResult(
         toolStatus: finalStatus,
       });
       resultRowId = meta.id;
+      interrupted = actuallyInterrupted;
       return meta;
     },
   });
   if (finalized.confirmedNative) s.candidate = { callId: call.id, resultId: resultRowId };
+  else if (resultRowId && !interrupted) s.roundResult = { callId: call.id, resultId: resultRowId };
 }
 
 function recordRefusedCalls(s: Session, calls: NativeToolCall[], reason: string): void {
@@ -1109,6 +1170,12 @@ export function* pump(id: string): HostIoSteps<void> {
   }
   try {
     if (host.unixNowMs() >= s.deadline) throw new Error("deadline budget exhausted");
+    if (s.retryAt !== undefined) {
+      if (host.unixNowMs() < s.retryAt) return;
+      s.retryAt = undefined;
+      yield* startRequest(s);
+      return;
+    }
     if (s.request) {
       const current = s.request;
       const pollResult = yield* ioValue<HostIoResult<"fetchStreamPoll">>({ op: "fetchStreamPoll", job: current.job });
@@ -1136,6 +1203,8 @@ export function* pump(id: string): HostIoSteps<void> {
           malformed
             ? `The model server could not parse the request (HTTP ${rejected.status}), even after one retry with its text repaired.`
             : undefined,
+          undefined,
+          malformed,
         );
       }
       try {
@@ -1148,6 +1217,8 @@ export function* pump(id: string): HostIoSteps<void> {
       if (pollResult.error) {
         throw new StreamInterrupted(
           pollResult.error.startsWith("stream failed") ? "body_read_failed" : "transport_failed",
+          undefined,
+          pollResult.error,
         );
       }
       if (!pollResult.done) return;
@@ -1163,6 +1234,7 @@ export function* pump(id: string): HostIoSteps<void> {
         host.log("debug", `[rotterdom.response] parser=truncated finish=length calls=${truncated.calls.length}`);
         yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
         s.request = undefined;
+        s.transientRetries = 0;
 
         try {
           yield* recordAssistantCompletion(s, {
@@ -1350,6 +1422,7 @@ export function* pump(id: string): HostIoSteps<void> {
       yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
       s.request = undefined;
       s.consecutiveTruncations = 0;
+      s.transientRetries = 0;
 
       yield* recordAssistantCompletion(s, completed);
       const outTokens = completed.usage?.output ?? 0;
@@ -1468,6 +1541,7 @@ export function* pump(id: string): HostIoSteps<void> {
           toolStatus: finalStatus,
         });
         s.history.turns.push({ role: "tool", toolCallId: call.id, content: step.raw, sourceId: meta.id, rowSeq: meta.seq });
+        s.roundResult = { callId: call.id, resultId: meta.id };
         yield* save(s.history);
       } else if (step.kind === "pending") {
         host.log("debug", "[rotterdom.executor] process_started=1");
@@ -1480,20 +1554,43 @@ export function* pump(id: string): HostIoSteps<void> {
       return;
     }
 
-    if (!s.execution && s.candidate && s.history.profile.ownTab) {
-      yield* inbound.pauseForResult(s, s.candidate.callId, s.candidate.resultId);
+    // Every tool round ends at an inbound boundary before the next model request, so a message sent to the busy
+    // tab joins the turn there instead of after it. It opens only once the round's calls have all finished (never
+    // mid-stream or mid-tool), on a confirmed Domios result when there is one, else on the round's last result
+    // the host can witness. The host consumes queued sends into user turns (the next request sees them) or
+    // releases it, and the turn goes on; while it waits the deadline and the owner's Stop still apply.
+    const boundaryAt = s.candidate ?? s.roundResult;
+    if (!s.execution && boundaryAt && s.history.profile.ownTab) {
+      yield* inbound.pauseForResult(s, boundaryAt.callId, boundaryAt.resultId);
       s.candidate = undefined;
+      s.roundResult = undefined;
       return;
     }
     if (!s.execution) {
       s.candidate = undefined;
+      s.roundResult = undefined;
       yield* startRequest(s);
     }
   } catch (e) {
     if (e instanceof StreamInterrupted) {
       if (e.classification === "invalid_sse") host.log("debug", "[rotterdom.response] parser=error");
       host.log("debug", `[rotterdom.stream] ${e.classification}`);
-      yield* stop(s, e.message, true);
+      const cause = e.final ? null : transientModelFailure(e.classification, e.hostError);
+      if (!cause) {
+        yield* stop(s, e.message, true);
+        return;
+      }
+      try {
+        if (yield* scheduleModelRetry(s, cause)) return;
+      } catch (retryError) {
+        host.log("debug", `[rotterdom.stream] retry failed: ${String(retryError)}`);
+      }
+      const tried = s.transientRetries ?? 0;
+      yield* stop(
+        s,
+        `${modelServerFailureText(s.endpoint.baseUrl, s.history.profile.model, cause)}${tried ? `; gave up after ${tried} automatic ${tried === 1 ? "retry" : "retries"}` : ""}.`,
+        true,
+      );
     } else if (e instanceof CompactionError || e instanceof ContextWindowError || e instanceof CallLedgerLimitError) {
       yield* stop(s, e.message, true);
     } else {
