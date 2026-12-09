@@ -410,12 +410,18 @@ test('a tool call shows as a running row while its arguments stream and becomes 
  ];
  f.host.fetch.streamPoll=()=>polls.shift()||{done:true,status:200,chunks:['data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n']};
  const p=f.plugin;openChat(p,'live','coding');p.sendMessage('live','write');
- p.pump('live');const first=p.poll('live');const call=first.messages.find(m=>m.type==='tool_call');
- assert.ok(call);assert.equal(call.toolStatus,'running');assert.equal(call.toolKind,'edit');assert.equal(call.toolInput.path,'a.txt');assert.equal(call.toolInput.content,'one\n');
- p.pump('live');const second=p.poll('live',first.cursor);const grown=second.messages.find(m=>m.id===call.id);
- assert.ok(grown);assert.equal(grown.toolInput.content,'one\ntwo\n');
+ const snap=m=>m&&JSON.parse(JSON.stringify(m));
+ p.pump('live');const first=p.poll('live');const call=snap(first.messages.find(m=>m.type==='tool_call'));
+ assert.ok(call);assert.equal(call.toolStatus,'running');assert.equal(call.toolKind,'edit');assert.equal(call.content,'{"path":"a.txt","content":"one\\n');
+ p.pump('live');const second=p.poll('live',first.cursor);const grown=snap(second.messages.find(m=>m.id===call.id));
+ assert.ok(grown);assert.equal(grown.content,'{"path":"a.txt","content":"one\\ntwo\\n');
+ // Only the growable `content` changed: the arguments are not repeated in toolArgs, toolInput or a diff.
+ const {content:_a,...shape}=call,{content:_b,...grownShape}=grown;
+ assert.deepEqual(grownShape,shape);
+ for(const key of ['toolArgs','toolInput','toolTitle','toolDescription','toolLocations','fileDiffs'])assert.equal(key in grown,false,key);
  p.pump('live');const all=p.poll('live').messages.filter(m=>m.type==='tool_call');
  assert.equal(all.length,1);assert.equal(all[0].id,call.id);assert.equal(all[0].toolId,'w1');assert.equal(all[0].toolInput.content,'one\ntwo\nthree');
+ assert.equal(all[0].toolArgs,'{"path":"a.txt","content":"one\\ntwo\\nthree"}');assert.equal(all[0].toolTitle,'Edited a.txt');
 });
 
 test('a provisional call row is marked abandoned when the response breaks before it completes',()=>{
@@ -1144,10 +1150,15 @@ function streamWriteCall(repeat) {
  let streaming=true;
  f.host.fetch.streamPoll=()=>{if(!streaming)return {done:true,status:200,chunks:[sseReply(reply('written'))]};const chunk=events.shift();streaming=events.length>0;return {done:!streaming,status:200,chunks:[chunk]}};
  openChat(p,id,'coding');p.sendMessage(id,'write it');
- const shown=[];let polls=0,lastInput;
- while(streaming){p.pump(id);polls++;const row=p.poll(id).messages.find(m=>m.type==='tool_call');if(row&&row.toolArgs.length!==shown.at(-1)){shown.push(row.toolArgs.length);lastInput=row.toolInput}}
+ // Every revision of the call row the host would receive, as the host receives it (a serialized copy).
+ const updates=[];let polls=0,cursor=null;
+ while(streaming){
+  p.pump(id);polls++;const page=p.poll(id,cursor);cursor=page.cursor;
+  const row=page.messages.find(m=>m.type==='tool_call');if(row)updates.push(JSON.parse(JSON.stringify(row)));
+ }
  for(let i=0;i<4&&!p.poll(id).done;i++)p.pump(id);
- return {f,p,id,content,args,polls,shown,lastInput,work:shown.reduce((n,len)=>n+len,0)};
+ const shown=updates.map(row=>row.content.length),lastInput=updates.findLast(row=>row.toolInput)?.toolInput;
+ return {f,p,id,content,args,polls,updates,shown,lastInput,work:shown.reduce((n,len)=>n+len,0)};
 }
 
 test('a streaming tool call re-renders its preview on growth steps, so preview work stays linear in its size',()=>{
@@ -1165,6 +1176,33 @@ test('a streaming tool call re-renders its preview on growth steps, so preview w
  assert.equal(call.toolArgs,large.args);
  const result=large.p.poll(large.id).messages.find(m=>m.type==='tool_result');
  assert.ok(large.f.files.get('/project/big.txt')===large.content,`write_file result: ${String(result?.toolResult).slice(0,300)}`);
+});
+
+test('a streaming tool call grows only its content in one stable shape, then settles into the finished call row',()=>{
+ const streamed=streamWriteCall(400);
+ const shape=({content,...rest})=>rest;
+ const streaming=streamed.updates.filter(row=>!('toolArgs' in row)),settled=streamed.updates.filter(row=>'toolArgs' in row);
+ assert.ok(streaming.length>20,`${streaming.length} streaming updates`);
+ // Every streaming update has the same shape: only `content` changes, growing by an append, and no other field
+ // repeats the arguments.
+ assert.deepEqual(Object.keys(shape(streaming[0])).sort(),['id','timestamp','toolId','toolKind','toolName','toolStatus','type']);
+ streaming.forEach((row,i)=>{
+  assert.deepEqual(shape(row),shape(streaming[0]),`update ${i}`);
+  assert.ok(streamed.args.startsWith(row.content),`update ${i} is a prefix of the arguments`);
+  if(i)assert.ok(row.content.length>streaming[i-1].content.length,`update ${i} grows`);
+ });
+ assert.equal(streamed.updates.indexOf(settled[0]),streaming.length,'the arguments settle after every growth step');
+ // The parsed fields are set once, when the arguments close; the final render of the response adds no update.
+ assert.equal(settled.filter(row=>row.toolStatus==='running').length,1);
+ assert.equal(settled[0].content,streamed.args);assert.equal(settled[0].toolArgs,streamed.args);assert.equal(settled[0].toolTitle,'Edited big.txt');
+ // The finished row equals the row of the same call delivered whole.
+ const f=fixture([reply('',[call('w','write_file',{path:'big.txt',content:streamed.content})]),reply('written')]),p=f.plugin;
+ openChat(p,'whole','coding');p.sendMessage('whole','write it');
+ for(let i=0;i<8&&!p.poll('whole').done;i++)p.pump('whole');
+ const identity=({id,replyId,timestamp,...rest})=>rest,callRow=q=>JSON.parse(JSON.stringify(q.messages.find(m=>m.type==='tool_call')));
+ const final=callRow(streamed.p.poll(streamed.id)),whole=callRow(p.poll('whole'));
+ assert.equal(final.toolStatus,'completed');
+ assert.deepEqual(identity(final),identity(whole));
 });
 function countContinuations(f) {
  const io=f.host.io,run=io.run,counts=[];

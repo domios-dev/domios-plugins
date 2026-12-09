@@ -128,11 +128,21 @@ interface CallPreview {
   scan: PartialJsonScan;
   shownLen: number;
   shownAt: number;
+  /** The arguments parsed whole once they close as one JSON object (undefined while still open). */
+  complete?: Record<string, unknown>;
+  /** Tool name the row shows. */
+  name?: string;
+  /** Argument length the row's parsed fields were settled from (undefined while the row is streaming). */
+  settled?: number;
 }
 
-/** Arguments up to this size refresh their preview on every poll. */
+/** Row fields a call preview derives from its arguments: set only at stable points, never per growth step. */
+const PREVIEW_DERIVED_KEYS = ["toolArgs", "toolInput", "toolKind", "toolTitle", "toolDescription", "toolLocations", "fileDiffs"] as const;
+
+/** Arguments up to this size refresh their preview on every poll. Each refresh hands the host the whole row (it
+ *  forwards only the growth as an append, but still serializes and hashes the row), so larger ones refresh... */
 const PREVIEW_EVERY_POLL_CHARS = 4096;
-/** Larger arguments refresh once they grew by this factor (total preview work stays linear in their size)... */
+/** ...once they grew by this factor (total preview work stays linear in their size)... */
 const PREVIEW_GROWTH = 1.125;
 /** ...or after this many milliseconds per character (64 KiB of arguments: at least every 2 s). */
 const PREVIEW_MS_PER_CHAR = 1 / 32;
@@ -859,9 +869,40 @@ function textDue(shown: { len: number; at: number }, len: number, now: number, f
   );
 }
 
+/** The arguments as one complete JSON object, once the incremental scan sees them closed. */
+function closedJsonObject(args: string, scan: PartialJsonScan): Record<string, unknown> | undefined {
+  if (scan.inString || scan.closers.length > 0 || !args.trimEnd().endsWith("}")) return undefined;
+  try {
+    const value: unknown = JSON.parse(args);
+    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Sets a call row's argument-derived fields. A streaming row (`input` null) carries its arguments only in
+ * `content`, the field the host extends by append, beside a header fixed by the tool name; a settled one also
+ * carries `toolArgs`, the parsed `toolInput` and its presentation, exactly as the finished call row does.
+ */
+function callPreviewFields(name: string, args: string, input: Record<string, unknown> | undefined | null) {
+  return input === null
+    ? { toolName: name, ...toolPresentation(name, undefined) }
+    : { toolName: name, toolArgs: args, ...(input ? { toolInput: input, ...toolPresentation(name, input) } : {}) };
+}
+
+function showCallPreview(entry: NormalizedChatMessage, name: string, args: string, input: Record<string, unknown> | undefined | null): void {
+  // Rebuilt in the key order `addRow` gives a call row, so the settled row serializes byte for byte as before.
+  const row = entry as unknown as Record<string, unknown>;
+  const { id, type, timestamp, toolId, ...rest } = row;
+  for (const key of [...PREVIEW_DERIVED_KEYS, "toolName", "content"]) delete rest[key];
+  for (const key of Object.keys(row)) delete row[key];
+  Object.assign(row, { id, type, content: args, timestamp, toolId, ...callPreviewFields(name, args, input), ...rest });
+}
+
 /**
  * Projects the stream so far onto rows. Rows re-render on every poll while small; larger ones on a growth or time
- * step (a revision bump re-sends the whole row, so per-poll bumps would cost O(L^2) over a long answer), and
+ * step (a revision bump hands the host the whole row, so per-poll bumps would cost O(L^2) over a long answer), and
  * always on the `final` poll of the response.
  */
 function partial(s: Session, current: NonNullable<Session["request"]>, final = false): void {
@@ -905,40 +946,50 @@ function partial(s: Session, current: NonNullable<Session["request"]>, final = f
     }
     shown.content = { len: content.length, at: now };
   }
-  // Tool calls show up while the model is still writing their arguments: a provisional row per call that grows
-  // with the arguments (an edit's diff is visible before the response ends) and becomes the real call row.
-  // A poll that brought nothing new for a call costs nothing; a large call re-renders on a growth or time step,
-  // so a stalled stream still catches up with what it already received.
+  // Tool calls show up while the model is still writing their arguments: a provisional row per call that becomes
+  // the real call row. While the arguments stream, only the row's `content` grows (the host sends that as an
+  // append); `toolArgs`, the parsed input and its title, description and diff are set at stable points only:
+  // once the arguments close as one JSON object, and on the response's final render. A poll that brought nothing
+  // new for a call costs nothing; a large call grows on a growth or time step, so a stalled stream still catches up.
   for (const part of current.stream.inflightCalls()) {
     const rowId = current.provisional?.[part.index];
     const previews = (current.presented ??= {});
     const preview = (previews[part.index] ??= { len: -1, scan: newPartialJsonScan(), shownLen: 0, shownAt: now });
-    if (rowId && part.args.length === preview.shownLen) continue;
     if (part.args.length !== preview.len) {
       preview.len = part.args.length;
       scanPartialJson(preview.scan, part.args);
+      preview.complete = closedJsonObject(part.args, preview.scan);
     }
-    const due =
-      !rowId ||
-      final ||
-      preview.len <= PREVIEW_EVERY_POLL_CHARS ||
-      preview.len >= preview.shownLen * PREVIEW_GROWTH ||
-      now - preview.shownAt >= preview.len * PREVIEW_MS_PER_CHAR;
-    if (!due) continue;
+    const stable = final || preview.complete !== undefined;
+    if (rowId && part.name === preview.name) {
+      if (stable && preview.settled === preview.len) continue;
+      if (!stable && preview.settled === undefined) {
+        if (preview.len === preview.shownLen) continue;
+        const due =
+          preview.len <= PREVIEW_EVERY_POLL_CHARS ||
+          preview.len >= preview.shownLen * PREVIEW_GROWTH ||
+          now - preview.shownAt >= preview.len * PREVIEW_MS_PER_CHAR;
+        if (!due) continue;
+      }
+    }
+    const at = rowId ? s.rows.findIndex((entry) => entry.id === rowId) : -1;
+    if (rowId && at < 0) continue;
+    preview.name = part.name;
     preview.shownLen = preview.len;
     preview.shownAt = now;
-    const input = partialJsonObject(part.args, preview.scan);
-    const fields = { toolName: part.name, toolArgs: part.args, ...(input ? { toolInput: input, ...toolPresentation(part.name, input) } : {}) };
+    const input = stable ? (preview.complete ?? partialJsonObject(part.args, preview.scan)) : null;
+    preview.settled = stable ? preview.len : undefined;
     if (!rowId) {
-      const meta = addRow(s, "tool_call", part.args, { toolId: part.id || `rotterdom_pending_${part.index}`, ...fields, toolStatus: "running" });
+      const meta = addRow(s, "tool_call", part.args, {
+        toolId: part.id || `rotterdom_pending_${part.index}`,
+        ...callPreviewFields(part.name, part.args, input),
+        toolStatus: "running",
+      });
       (current.provisional ??= {})[part.index] = meta.id;
       continue;
     }
-    const at = s.rows.findIndex((entry) => entry.id === rowId);
-    if (at >= 0 && s.rows[at].toolArgs !== part.args) {
-      Object.assign(s.rows[at], { content: part.args, ...fields });
-      s.revisions[at] = ++s.revision;
-    }
+    showCallPreview(s.rows[at], part.name, part.args, input);
+    s.revisions[at] = ++s.revision;
   }
 }
 
