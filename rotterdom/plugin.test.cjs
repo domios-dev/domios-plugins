@@ -401,6 +401,79 @@ test('reasoning streams as a live thinking row ahead of the answer and grows in 
  assert.equal(last.messages.at(-1).type,'assistant');assert.equal(last.messages.at(-1).content,'Done.');
 });
 
+// Recorded llama-server (Qwen, reasoning on) SSE shape: no bytes at all while the server reads a long prompt, then
+// `reasoning_content` deltas, the answer, usage in a trailing chunk, and [DONE].
+const LLAMA_PREFILL_SSE={
+ reasoning:'data: {"choices":[{"finish_reason":null,"index":0,"delta":{"role":"assistant","content":null,"reasoning_content":"The user greets me."}}],"created":1796882000,"id":"chatcmpl-x","model":"qwen4-35b-a3b","object":"chat.completion.chunk"}\n\n',
+ answer:'data: {"choices":[{"finish_reason":null,"index":0,"delta":{"content":"Hi!"}}],"created":1796882004,"id":"chatcmpl-x","model":"qwen4-35b-a3b","object":"chat.completion.chunk"}\n\n'+
+  'data: {"choices":[{"finish_reason":"stop","index":0,"delta":{}}],"created":1796882004,"id":"chatcmpl-x","model":"qwen4-35b-a3b","object":"chat.completion.chunk"}\n\n'+
+  'data: {"choices":[],"created":1796882004,"id":"chatcmpl-x","model":"qwen4-35b-a3b","object":"chat.completion.chunk","usage":{"completion_tokens":205,"prompt_tokens":318339,"total_tokens":318544,"prompt_tokens_details":{"cached_tokens":106739}}}\n\n'+
+  'data: [DONE]\n\n',
+};
+const isStatus=m=>m.type==='status';
+/** Plugin values come from the vm realm; compare them as plain JSON. */
+const plain=v=>JSON.parse(JSON.stringify(v));
+
+test('a request with no output yet shows a waiting status that refreshes and empties at the first token',()=>{
+ const f=fixture();const polls=[];
+ // The bundled profiles' one-hour turn deadline, so a five-minute prefill stays inside the turn.
+ f.config.profiles[0]={...profile,budgets:{...profile.budgets,tokens:1000000,deadlineMs:3600000}};
+ f.host.fetch.streamPoll=()=>polls.shift()??{done:false,status:200,chunks:[]};
+ const p=f.plugin;openChat(p,'prefill','coding');p.sendMessage('prefill','yo');
+ f.advance(1000);p.pump('prefill');let page=p.poll('prefill');
+ assert.equal(page.messages.filter(isStatus).length,0,'no status before the notice delay');
+ f.advance(2500);p.pump('prefill');page=p.poll('prefill',page.cursor);
+ const wait=page.messages.find(isStatus);
+ assert.ok(wait,'status row after 3.5 s with no output');
+ assert.match(wait.content,/^Waiting for the model's first token · 3s · prompt ~\d+k? tokens$/);
+ f.advance(2000);p.pump('prefill');page=p.poll('prefill',page.cursor);
+ assert.equal(page.messages.length,0,'refresh is throttled to the 5 s step');
+ f.advance(3500);p.pump('prefill');page=p.poll('prefill',page.cursor);
+ assert.deepEqual(plain(page.messages.map(m=>[m.id,m.content.split(' · ')[1]])),[[wait.id,'9s']]);
+ f.advance(300000);p.pump('prefill');page=p.poll('prefill',page.cursor);
+ assert.equal(page.messages[0].content.split(' · ')[1],'5m 09s');
+ polls.push({done:false,status:200,chunks:[LLAMA_PREFILL_SSE.reasoning]});
+ p.pump('prefill');page=p.poll('prefill',page.cursor);
+ assert.equal(page.messages.find(m=>m.id===wait.id).content,'','the status empties (not rendered) once output arrives');
+ assert.equal(page.messages.find(m=>m.type==='thinking').content,'The user greets me.');
+ f.advance(10000);p.pump('prefill');page=p.poll('prefill',page.cursor);
+ assert.equal(page.messages.length,0,'no status comes back while output streams');
+ polls.push({done:true,status:200,chunks:[LLAMA_PREFILL_SSE.answer]});
+ p.pump('prefill');page=p.poll('prefill',page.cursor);
+ assert.equal(page.done,true);
+ const rows=p.poll('prefill').messages;
+ assert.deepEqual(plain(rows.filter(isStatus).map(m=>m.content)),['']);
+ assert.equal(rows.filter(m=>m.type==='assistant').length,1);
+ const h=storedHistory(f,'prefill');
+ assert.deepEqual(plain(h.turns.filter(t=>t.role==='assistant').map(t=>t.content)),['Hi!']);
+ assert.equal(JSON.stringify(h).includes('Waiting for the model'),false,'the status is live only, never persisted');
+ // A restored session replays no status row and no duplicate turn.
+ p.closeSession('prefill');openChat(p,'prefill','coding');
+ const restored=p.poll('prefill').messages;
+ assert.equal(restored.filter(isStatus).length,0);
+ assert.deepEqual(plain(restored.filter(m=>m.type==='assistant').map(m=>m.content)),['Hi!']);
+});
+
+test('a waiting status empties when the request is cancelled, fails or retries',()=>{
+ for(const end of ['cancel','error']) {
+  const f=fixture();let closed=0;
+  f.host.fetch.streamClose=()=>{closed++};
+  f.host.fetch.streamPoll=()=>({done:false,status:200,chunks:[]});
+  const p=f.plugin;openChat(p,'quiet','coding');p.sendMessage('quiet','yo');
+  f.advance(4000);p.pump('quiet');
+  const wait=p.poll('quiet').messages.find(isStatus);
+  assert.ok(wait,end);assert.notEqual(wait.content,'');
+  if(end==='cancel') p.cancelTurn('quiet');
+  else {f.host.fetch.streamPoll=()=>({done:true,status:200,chunks:[],error:'connection lost'});p.pump('quiet');}
+  const rows=p.poll('quiet').messages;
+  assert.equal(rows.find(m=>m.id===wait.id).content,'',end);
+  assert.equal(closed,1,end);
+  if(end==='error') assert.match(rows.at(-1).content,/retrying 1\/4/);
+  else assert.equal(p.poll('quiet').done,true);
+  assert.equal(storedHistory(f,'quiet').turns.filter(t=>t.role==='assistant').length,0,end);
+ }
+});
+
 test('a tool call shows as a running row while its arguments stream and becomes the real call in place',()=>{
  const f=fixture(); const d=(args,extra='')=>'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0'+extra+',"function":{'+(extra?'"name":"write_file",':'')+'"arguments":'+JSON.stringify(args)+'}}]},"finish_reason":null}]}\n\n';
  const polls=[

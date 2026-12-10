@@ -92,7 +92,11 @@ interface Session extends LoopState, inbound.BoundarySession {
     /** The error answer read so far (status, bounded body) when the server refused the request. */
     rejected?: { status: number; body: string };
     /** Whether this request is the repaired retry of one the server could not parse. */
-    repaired?: boolean };
+    repaired?: boolean;
+    /** The prompt's estimated size in tokens. */
+    promptTokens?: number;
+    /** The live status row shown while no output has arrived yet, and when it last re-rendered. */
+    wait?: { row: string; at: number } };
   /** Rows older than this transcript ordinal are not in `rows` (restored or trimmed); `historyPage` serves them. */
   pageFloor?: number;
   /** Transcript ordinal of the record behind each persisted row in `rows`, by row id (set as records commit). */
@@ -161,6 +165,12 @@ const PREVIEW_EVERY_POLL_CHARS = 4096;
 const PREVIEW_GROWTH = 1.125;
 /** ...or after this many milliseconds per character (64 KiB of arguments: at least every 2 s). */
 const PREVIEW_MS_PER_CHAR = 1 / 32;
+
+/** A request with no output after this long shows a status row: a long prompt can take the server minutes to read
+ *  (a cold cache at 300k tokens, or another session holding the server's only slot) before the first token. */
+const WAIT_NOTICE_MS = 3000;
+/** The status row's elapsed time refreshes at this step (each refresh re-sends the short row in full). */
+const WAIT_STEP_MS = 5000;
 
 const sessions = new Map<string, Session>();
 
@@ -785,7 +795,7 @@ export function* open(
 function* cancel(s: Session): HostIoSteps<void> {
   if (s.request) yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: s.request.job });
   if (s.execution) yield* ioValue<HostIoResult<"execClose">>({ op: "execClose", job: s.execution.job });
-  s.request = undefined;
+  dropRequest(s);
   s.execution = undefined;
   s.calls = [];
 }
@@ -859,7 +869,7 @@ function* scheduleModelRetry(s: Session, cause: string): HostIoSteps<boolean> {
     }
     abandonProvisional(s, current.provisional);
     yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
-    s.request = undefined;
+    dropRequest(s);
   }
   // The failed request is not a round of the turn: the retry reuses its number and budget.
   s.rounds = Math.max(0, s.rounds - 1);
@@ -871,6 +881,58 @@ function* scheduleModelRetry(s: Session, cause: string): HostIoSteps<boolean> {
   );
   yield* save(s.history);
   return true;
+}
+
+function waitText(waitedMs: number, promptTokens: number | undefined): string {
+  const total = Math.floor(waitedMs / 1000);
+  const minutes = Math.floor(total / 60);
+  const elapsed = minutes ? `${minutes}m ${String(total % 60).padStart(2, "0")}s` : `${total}s`;
+  const size =
+    promptTokens !== undefined && Number.isFinite(promptTokens) && promptTokens > 0
+      ? ` · prompt ~${promptTokens >= 1000 ? `${Math.round(promptTokens / 1000)}k` : Math.round(promptTokens)} tokens`
+      : "";
+  return `Waiting for the model's first token · ${elapsed}${size}`;
+}
+
+/**
+ * While a request has produced no output, a status row says how long the server has been reading the prompt, so a
+ * turn never sits silent for minutes; it refreshes every `WAIT_STEP_MS` and empties once output arrives.
+ */
+function showWait(s: Session, current: NonNullable<Session["request"]>, now: number): void {
+  if (current.firstTokenAt !== undefined) {
+    clearWait(s, current);
+    return;
+  }
+  const waited = now - current.startedAt;
+  if (waited < WAIT_NOTICE_MS || (current.wait && now - current.wait.at < WAIT_STEP_MS)) return;
+  const text = waitText(waited, current.promptTokens);
+  if (!current.wait) {
+    current.wait = { row: addRow(s, "status", text).id, at: now };
+    return;
+  }
+  const at = s.rows.findIndex((entry) => entry.id === current.wait!.row);
+  if (at >= 0 && s.rows[at].content !== text) {
+    s.rows[at].content = text;
+    s.revisions[at] = ++s.revision;
+  }
+  current.wait.at = now;
+}
+
+/** An empty status row is not rendered, so the wait leaves nothing behind in the chat, live or restored. */
+function clearWait(s: Session, current: NonNullable<Session["request"]>): void {
+  if (!current.wait) return;
+  const at = s.rows.findIndex((entry) => entry.id === current.wait!.row);
+  if (at >= 0 && s.rows[at].content) {
+    s.rows[at].content = "";
+    s.revisions[at] = ++s.revision;
+  }
+  current.wait = undefined;
+}
+
+/** Forgets the in-flight request (its stream is already closed or never opened), settling its wait status. */
+function dropRequest(s: Session): void {
+  if (s.request) clearWait(s, s.request);
+  s.request = undefined;
 }
 
 /** Whether a streamed text row (answer or thinking) re-renders now: the same steps as a large tool preview. */
@@ -947,6 +1009,8 @@ function partial(s: Session, current: NonNullable<Session["request"]>, final = f
     current.firstTokenAt = host.unixNowMs();
   }
   const now = host.unixNowMs();
+  if (final) clearWait(s, current);
+  else showWait(s, current, now);
   const shown = (current.shown ??= { reasoning: { len: 0, at: now }, content: { len: 0, at: now } });
   // The model's reasoning shows as a live thinking row ahead of its answer, growing in place.
   const reasoning = current.stream.reasoning;
@@ -1037,7 +1101,7 @@ function partial(s: Session, current: NonNullable<Session["request"]>, final = f
  */
 function* startRequest(s: Session, repair = false): HostIoSteps<void> {
   const prepared = yield* prepareModelRequest(s, true);
-  const { scope, maxOutputTokens } = prepared;
+  const { scope, maxOutputTokens, promptTokens } = prepared;
   const opts = repair ? { ...prepared.opts, body: repairJsonBody(prepared.opts.body) } : prepared.opts;
   const job = yield* ioValue<HostIoResult<"fetchStreamStart">>({ op: "fetchStreamStart", options: opts });
   if (!job.jobId) throw new Error(job.error || "request start failed");
@@ -1046,6 +1110,7 @@ function* startRequest(s: Session, repair = false): HostIoSteps<void> {
     stream: new CompletionStream(scope),
     scope,
     maxOutputTokens,
+    promptTokens,
     startedAt: host.unixNowMs(),
     ...(repair ? { repaired: true } : {}),
   };
@@ -1372,7 +1437,7 @@ export function* pump(id: string): HostIoSteps<void> {
         host.log("debug", `[rotterdom.stream] http_${rejected.status}${malformed ? " malformed_request" : ""}`);
         if (malformed && !current.repaired) {
           yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
-          s.request = undefined;
+          dropRequest(s);
           abandonProvisional(s, current.provisional);
           emitWarningEvent(
             s,
@@ -1416,7 +1481,7 @@ export function* pump(id: string): HostIoSteps<void> {
         }
         host.log("debug", `[rotterdom.response] parser=truncated finish=length calls=${truncated.calls.length}`);
         yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
-        s.request = undefined;
+        dropRequest(s);
         s.transientRetries = 0;
 
         try {
@@ -1603,7 +1668,7 @@ export function* pump(id: string): HostIoSteps<void> {
       }
       host.log("debug", `[rotterdom.response] parser=accepted finish=${summary.finish} calls=${summary.calls}`);
       yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
-      s.request = undefined;
+      dropRequest(s);
       s.consecutiveTruncations = 0;
       s.transientRetries = 0;
 

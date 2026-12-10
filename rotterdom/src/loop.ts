@@ -142,6 +142,8 @@ export interface PreparedRequest {
   };
   scope: string;
   maxOutputTokens: number;
+  /** The prompt's estimated size in tokens, for the status shown while the server reads it. */
+  promptTokens: number;
 }
 
 export type ToolStepOutcome =
@@ -248,7 +250,7 @@ export function* prepareModelRequest(
   );
   opts.timeoutMs = Math.max(1, Math.min(opts.timeoutMs, state.deadline - host.unixNowMs()));
   const scope = toolCallScope(state.history.id, state.history.run, state.rounds);
-  return { opts, scope, maxOutputTokens: prepared.maxOutputTokens };
+  return { opts, scope, maxOutputTokens: prepared.maxOutputTokens, promptTokens: prepared.estimatedPromptTokens };
 }
 
 export function* recordAssistantCompletion(

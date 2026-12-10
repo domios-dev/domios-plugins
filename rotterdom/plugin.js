@@ -7885,7 +7885,7 @@ function* prepareModelRequest(state, stream) {
   );
   opts.timeoutMs = Math.max(1, Math.min(opts.timeoutMs, state.deadline - host.unixNowMs()));
   const scope = toolCallScope(state.history.id, state.history.run, state.rounds);
-  return { opts, scope, maxOutputTokens: prepared.maxOutputTokens };
+  return { opts, scope, maxOutputTokens: prepared.maxOutputTokens, promptTokens: prepared.estimatedPromptTokens };
 }
 function* recordAssistantCompletion(state, completed) {
   var _a;
@@ -8257,6 +8257,8 @@ var PREVIEW_DERIVED_KEYS = ["toolArgs", "toolInput", "toolKind", "toolTitle", "t
 var PREVIEW_EVERY_POLL_CHARS = 4096;
 var PREVIEW_GROWTH = 1.125;
 var PREVIEW_MS_PER_CHAR = 1 / 32;
+var WAIT_NOTICE_MS = 3e3;
+var WAIT_STEP_MS = 5e3;
 var sessions = /* @__PURE__ */ new Map();
 function makeEditFileDiff(path, pairs, isAdd = false) {
   const hunks = [];
@@ -8729,7 +8731,7 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
 function* cancel(s) {
   if (s.request) yield* ioValue({ op: "fetchStreamClose", job: s.request.job });
   if (s.execution) yield* ioValue({ op: "execClose", job: s.execution.job });
-  s.request = void 0;
+  dropRequest(s);
   s.execution = void 0;
   s.calls = [];
 }
@@ -8786,7 +8788,7 @@ function* scheduleModelRetry(s, cause) {
     }
     abandonProvisional(s, current.provisional);
     yield* ioValue({ op: "fetchStreamClose", job: current.job });
-    s.request = void 0;
+    dropRequest(s);
   }
   s.rounds = Math.max(0, s.rounds - 1);
   s.transientRetries = attempt;
@@ -8797,6 +8799,45 @@ function* scheduleModelRetry(s, cause) {
   );
   yield* save(s.history);
   return true;
+}
+function waitText(waitedMs, promptTokens) {
+  const total = Math.floor(waitedMs / 1e3);
+  const minutes = Math.floor(total / 60);
+  const elapsed = minutes ? `${minutes}m ${String(total % 60).padStart(2, "0")}s` : `${total}s`;
+  const size = promptTokens !== void 0 && Number.isFinite(promptTokens) && promptTokens > 0 ? ` \xB7 prompt ~${promptTokens >= 1e3 ? `${Math.round(promptTokens / 1e3)}k` : Math.round(promptTokens)} tokens` : "";
+  return `Waiting for the model's first token \xB7 ${elapsed}${size}`;
+}
+function showWait(s, current, now) {
+  if (current.firstTokenAt !== void 0) {
+    clearWait(s, current);
+    return;
+  }
+  const waited = now - current.startedAt;
+  if (waited < WAIT_NOTICE_MS || current.wait && now - current.wait.at < WAIT_STEP_MS) return;
+  const text = waitText(waited, current.promptTokens);
+  if (!current.wait) {
+    current.wait = { row: addRow(s, "status", text).id, at: now };
+    return;
+  }
+  const at = s.rows.findIndex((entry) => entry.id === current.wait.row);
+  if (at >= 0 && s.rows[at].content !== text) {
+    s.rows[at].content = text;
+    s.revisions[at] = ++s.revision;
+  }
+  current.wait.at = now;
+}
+function clearWait(s, current) {
+  if (!current.wait) return;
+  const at = s.rows.findIndex((entry) => entry.id === current.wait.row);
+  if (at >= 0 && s.rows[at].content) {
+    s.rows[at].content = "";
+    s.revisions[at] = ++s.revision;
+  }
+  current.wait = void 0;
+}
+function dropRequest(s) {
+  if (s.request) clearWait(s, s.request);
+  s.request = void 0;
 }
 function textDue(shown, len, now, final) {
   if (len === shown.len) return false;
@@ -8841,6 +8882,8 @@ function partial(s, current, final = false) {
     current.firstTokenAt = host.unixNowMs();
   }
   const now = host.unixNowMs();
+  if (final) clearWait(s, current);
+  else showWait(s, current, now);
   const shown = current.shown ?? (current.shown = { reasoning: { len: 0, at: now }, content: { len: 0, at: now } });
   const reasoning = current.stream.reasoning;
   if (reasoning.length !== shown.reasoning.len) {
@@ -8917,7 +8960,7 @@ function partial(s, current, final = false) {
 }
 function* startRequest(s, repair = false) {
   const prepared = yield* prepareModelRequest(s, true);
-  const { scope, maxOutputTokens } = prepared;
+  const { scope, maxOutputTokens, promptTokens } = prepared;
   const opts = repair ? { ...prepared.opts, body: repairJsonBody(prepared.opts.body) } : prepared.opts;
   const job = yield* ioValue({ op: "fetchStreamStart", options: opts });
   if (!job.jobId) throw new Error(job.error || "request start failed");
@@ -8926,6 +8969,7 @@ function* startRequest(s, repair = false) {
     stream: new CompletionStream(scope),
     scope,
     maxOutputTokens,
+    promptTokens,
     startedAt: host.unixNowMs(),
     ...repair ? { repaired: true } : {}
   };
@@ -9196,7 +9240,7 @@ function* pump(id) {
         host.log("debug", `[rotterdom.stream] http_${rejected.status}${malformed ? " malformed_request" : ""}`);
         if (malformed && !current.repaired) {
           yield* ioValue({ op: "fetchStreamClose", job: current.job });
-          s.request = void 0;
+          dropRequest(s);
           abandonProvisional(s, current.provisional);
           emitWarningEvent(
             s,
@@ -9237,7 +9281,7 @@ function* pump(id) {
         }
         host.log("debug", `[rotterdom.response] parser=truncated finish=length calls=${truncated.calls.length}`);
         yield* ioValue({ op: "fetchStreamClose", job: current.job });
-        s.request = void 0;
+        dropRequest(s);
         s.transientRetries = 0;
         try {
           yield* recordAssistantCompletion(s, {
@@ -9420,7 +9464,7 @@ function* pump(id) {
       }
       host.log("debug", `[rotterdom.response] parser=accepted finish=${summary.finish} calls=${summary.calls}`);
       yield* ioValue({ op: "fetchStreamClose", job: current.job });
-      s.request = void 0;
+      dropRequest(s);
       s.consecutiveTruncations = 0;
       s.transientRetries = 0;
       yield* recordAssistantCompletion(s, completed);
