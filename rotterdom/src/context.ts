@@ -10,7 +10,13 @@ import {
   type History,
   type PersistedTimelineEvent,
 } from "./history";
-import { findDeclaredModel, resolveCatalogContextWindow, resolveModelMaxOutputTokens } from "./catalog";
+import {
+  MAX_REPORTED_TOKENS,
+  findDeclaredModel,
+  resolveCappedContextWindow,
+  resolveDiscoveredContextWindow,
+  resolveModelMaxOutputTokens,
+} from "./catalog";
 import { assertChatCapableEndpoint } from "./providers";
 import { composedPrompt } from "./prompt";
 import { offeredTools } from "./policy";
@@ -38,7 +44,6 @@ const COMPACTION_ARGS_EXCERPT_CHARS = 400;
 const COMPACTION_TEXT_EXCERPT_CHARS = 2_400;
 const MIN_COMPACTION_ENTRY_CHARS = 120;
 const MIN_ELIDE_TOOL_CHARS = 160;
-const MAX_REPORTED_TOKENS = 10_000_000;
 
 export class ContextWindowError extends Error {
   constructor(message: string) {
@@ -174,21 +179,12 @@ export function resolveContextWindow(
   discoveredContextWindow: number | null = null,
 ): number | null {
   const cfg = extractContextConfig(profile);
-  if (cfg?.windowTokens !== undefined && Number.isSafeInteger(cfg.windowTokens) && cfg.windowTokens > 0) {
-    return clampReportedTokens(cfg.windowTokens);
-  }
   const declared = findDeclaredModel(endpoint, profile.model);
-  if (declared && declared.contextWindow !== undefined) {
-    return declared.contextWindow === null ? null : clampReportedTokens(declared.contextWindow);
-  }
-  if (
-    discoveredContextWindow !== null &&
-    Number.isSafeInteger(discoveredContextWindow) &&
-    discoveredContextWindow > 0
-  ) {
-    return clampReportedTokens(discoveredContextWindow);
-  }
-  return null;
+  return resolveCappedContextWindow({
+    profileWindowTokens: cfg?.windowTokens,
+    declaredContextWindow: declared?.contextWindow,
+    discoveredContextWindow: endpoint.discoverModels === false ? null : discoveredContextWindow,
+  });
 }
 
 export function* resolveEffectiveContextWindow(
@@ -197,11 +193,16 @@ export function* resolveEffectiveContextWindow(
   allEndpoints?: readonly Endpoint[],
 ): HostIoSteps<number | null> {
   const cfg = extractContextConfig(profile);
-  if (cfg?.windowTokens !== undefined && Number.isSafeInteger(cfg.windowTokens) && cfg.windowTokens > 0) {
-    return clampReportedTokens(cfg.windowTokens);
+  const declared = findDeclaredModel(endpoint, profile.model);
+  const hasProfileCap =
+    cfg?.windowTokens !== undefined &&
+    Number.isSafeInteger(cfg.windowTokens) &&
+    cfg.windowTokens > 0;
+  if (!hasProfileCap && declared?.contextWindow === null) {
+    return null;
   }
-  const found = yield* resolveCatalogContextWindow(endpoint, profile.model, allEndpoints);
-  return found === null ? null : clampReportedTokens(found);
+  const discovered = yield* resolveDiscoveredContextWindow(endpoint, profile.model, allEndpoints);
+  return resolveContextWindow(profile, endpoint, discovered);
 }
 
 export function resolveContextSettings(

@@ -170,15 +170,15 @@ function positiveInt(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
-/** Extracts a reported context window without ever fabricating an estimate. */
+/** Extracts a reported operational context window without fabricating estimates or using training length. */
 export function extractContextWindow(raw: Record<string, unknown>): number | null {
-  for (const field of ["context_length", "max_context_length", "max_model_len", "n_ctx"]) {
-    const parsed = positiveInt(raw[field]);
-    if (parsed !== null) return parsed;
-  }
   const meta = raw.meta;
   if (meta && typeof meta === "object" && !Array.isArray(meta)) {
-    const parsed = positiveInt((meta as Record<string, unknown>).n_ctx_train);
+    const parsed = positiveInt((meta as Record<string, unknown>).n_ctx);
+    if (parsed !== null) return parsed;
+  }
+  for (const field of ["n_ctx", "context_length", "max_context_length", "max_model_len"]) {
+    const parsed = positiveInt(raw[field]);
     if (parsed !== null) return parsed;
   }
   return null;

@@ -1630,6 +1630,7 @@ test('built bundle compacts proactively at tool boundary, bounds compaction inpu
  f.config.endpoints[0].models=[{id:'fixture',contextWindow:262144}];
  const compReqs=[];
  f.host.fetch.async=(req,then)=>{
+  if(!req.url.endsWith('/chat/completions')) return then({status:404,body:'{}'});
   compReqs.push(JSON.parse(req.body));
   return then({status:0,error:'request failed: error sending request for url (http://127.0.0.1:18084/v1/chat/completions)',body:''});
  };

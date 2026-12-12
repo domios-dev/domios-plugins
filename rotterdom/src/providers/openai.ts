@@ -201,6 +201,7 @@ export const openaiChatAdapter: ProviderAdapter = {
     key: string | null,
     timeoutMs: number,
   ): HostIoSteps<DiscoveredModel[] | null> {
+    if (endpoint.discoverModels === false) return null;
     try {
       const req = buildEndpointRequest(endpoint, "/models", key);
       return yield* ioThen(

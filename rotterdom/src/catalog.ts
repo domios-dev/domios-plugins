@@ -16,7 +16,11 @@ import {
 const CACHE_TTL_MS = 60_000;
 const CACHE_MAX_ENTRIES = 16;
 
+export const CATALOG_CACHE_TTL_MS = CACHE_TTL_MS;
+export const MAX_REPORTED_TOKENS = 10_000_000;
+
 interface EndpointDiscoveryEntry {
+  baseUrl: string;
   discoveredAtMs: number;
   models: DiscoveredModel[];
 }
@@ -186,6 +190,37 @@ function mergeCapabilities(
   return merged;
 }
 
+function clampPositiveContextTokens(value: number | null | undefined): number | null {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) return null;
+  return Math.min(MAX_REPORTED_TOKENS, value);
+}
+
+/**
+ * Combines explicit context caps (profile `windowTokens`, declared model `contextWindow`) with a live
+ * discovered operational window using cap (`Math.min`) semantics.
+ *
+ * Explicit `declaredContextWindow === null` without a positive profile cap stays `null` (unknown).
+ */
+export function resolveCappedContextWindow(params: {
+  profileWindowTokens?: number | null;
+  declaredContextWindow?: number | null;
+  discoveredContextWindow?: number | null;
+}): number | null {
+  const profileCap = clampPositiveContextTokens(params.profileWindowTokens);
+  if (profileCap === null && params.declaredContextWindow === null) {
+    return null;
+  }
+  const declaredCap = clampPositiveContextTokens(params.declaredContextWindow);
+  const discoveredCap = clampPositiveContextTokens(params.discoveredContextWindow);
+  let effective: number | null = null;
+  for (const candidate of [profileCap, declaredCap, discoveredCap]) {
+    if (candidate !== null) {
+      effective = effective === null ? candidate : Math.min(effective, candidate);
+    }
+  }
+  return effective;
+}
+
 function buildEndpointSpecs(
   endpoint: ProviderEndpoint,
   discovered: readonly DiscoveredModel[] | null,
@@ -194,10 +229,11 @@ function buildEndpointSpecs(
   const adapter = resolveProviderAdapter(endpoint);
   const providerKind = adapter.kind;
   const defaults = adapter.defaultCapabilities();
+  const effectiveDiscovered = endpoint.discoverModels === false ? null : discovered;
 
   const discoveredById = new Map<string, DiscoveredModel>();
-  if (discovered) {
-    for (const item of discovered) discoveredById.set(item.id, item);
+  if (effectiveDiscovered) {
+    for (const item of effectiveDiscovered) discoveredById.set(item.id, item);
   }
 
   const specs: ModelSpec[] = [];
@@ -208,8 +244,10 @@ function buildEndpointSpecs(
     if (seen.has(decl.id)) continue;
     seen.add(decl.id);
     const live = discoveredById.get(decl.id);
-    const contextWindow =
-      decl.contextWindow !== undefined ? decl.contextWindow : (live?.contextWindow ?? null);
+    const contextWindow = resolveCappedContextWindow({
+      declaredContextWindow: decl.contextWindow,
+      discoveredContextWindow: live?.contextWindow ?? null,
+    });
     const maxOutputTokens =
       decl.maxOutputTokens !== undefined ? decl.maxOutputTokens : (live?.maxOutputTokens ?? null);
     const capabilities = mergeCapabilities(defaults, providerKind, live?.capabilities, decl.capabilities, decl.vision);
@@ -229,8 +267,8 @@ function buildEndpointSpecs(
     });
   }
 
-  if (discovered) {
-    for (const live of discovered) {
+  if (effectiveDiscovered) {
+    for (const live of effectiveDiscovered) {
       if (seen.has(live.id)) continue;
       seen.add(live.id);
       const capabilities = mergeCapabilities(defaults, providerKind, live.capabilities, undefined);
@@ -240,7 +278,9 @@ function buildEndpointSpecs(
         displayName: live.displayName ?? live.id,
         endpointId: endpoint.id,
         providerKind,
-        contextWindow: live.contextWindow ?? null,
+        contextWindow: resolveCappedContextWindow({
+          discoveredContextWindow: live.contextWindow ?? null,
+        }),
         ...(live.maxOutputTokens !== undefined && live.maxOutputTokens !== null ? { maxOutputTokens: live.maxOutputTokens } : {}),
         capabilities,
         available: secretAvailable,
@@ -286,15 +326,24 @@ export function* listCatalog(
     }
 
     let discovered: DiscoveredModel[] | null = null;
-    if (secretAvailable && !options.skipDiscovery) {
+    if (secretAvailable && !options.skipDiscovery && endpoint.discoverModels !== false) {
       const cached = bucket.byEndpoint.get(endpoint.id);
-      if (cached && now - cached.discoveredAtMs >= 0 && now - cached.discoveredAtMs < CACHE_TTL_MS) {
+      if (
+        cached &&
+        cached.baseUrl === endpoint.baseUrl &&
+        now - cached.discoveredAtMs >= 0 &&
+        now - cached.discoveredAtMs < CACHE_TTL_MS
+      ) {
         discovered = cached.models;
       } else {
         const fresh = yield* adapter.discoverModels(endpoint, key, timeoutMs);
         // Only cache successful discovery; failed probes never poison config or cache stale errors.
         if (fresh !== null) {
-          bucket.byEndpoint.set(endpoint.id, { discoveredAtMs: now, models: fresh });
+          bucket.byEndpoint.set(endpoint.id, {
+            baseUrl: endpoint.baseUrl,
+            discoveredAtMs: host.unixNowMs(),
+            models: fresh,
+          });
           discovered = fresh;
         }
       }
@@ -399,22 +448,39 @@ export function assertModelChatCapable(endpoint: ProviderEndpoint, modelId: stri
   }
 }
 
+function findFreshEndpointDiscovery(
+  endpoint: ProviderEndpoint,
+  allEndpoints?: readonly ProviderEndpoint[],
+): EndpointDiscoveryEntry | undefined {
+  if (endpoint.discoverModels === false) return undefined;
+  const now = host.unixNowMs();
+  const buckets = allEndpoints?.length
+    ? ([discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) as CatalogCacheBucket[])
+    : [...discoveryCache.values()].reverse();
+  for (const bucket of buckets) {
+    const cached = bucket.byEndpoint.get(endpoint.id);
+    if (
+      !cached ||
+      cached.baseUrl !== endpoint.baseUrl ||
+      now - cached.discoveredAtMs < 0 ||
+      now - cached.discoveredAtMs >= CACHE_TTL_MS
+    ) {
+      continue;
+    }
+    return cached;
+  }
+  return undefined;
+}
+
 export function cachedDiscoveredContextWindow(
   endpoint: ProviderEndpoint,
   modelId: string,
   allEndpoints?: readonly ProviderEndpoint[],
 ): number | null | undefined {
-  const now = host.unixNowMs();
-  const buckets = allEndpoints
-    ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) as CatalogCacheBucket[]
-    : [...discoveryCache.values()];
-  for (const bucket of buckets) {
-    const cached = bucket.byEndpoint.get(endpoint.id);
-    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
-    const found = cached.models.find((m) => m.id === modelId);
-    if (found) return found.contextWindow;
-  }
-  return undefined;
+  const cached = findFreshEndpointDiscovery(endpoint, allEndpoints);
+  if (!cached) return undefined;
+  const found = cached.models.find((m) => m.id === modelId);
+  return found ? found.contextWindow : null;
 }
 
 export function cachedDiscoveredMaxOutputTokens(
@@ -422,16 +488,10 @@ export function cachedDiscoveredMaxOutputTokens(
   modelId: string,
   allEndpoints?: readonly ProviderEndpoint[],
 ): number | null | undefined {
-  const now = host.unixNowMs();
-  const buckets = allEndpoints
-    ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) as CatalogCacheBucket[]
-    : [...discoveryCache.values()];
-  for (const bucket of buckets) {
-    const cached = bucket.byEndpoint.get(endpoint.id);
-    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
-    const found = cached.models.find((m) => m.id === modelId);
-    if (found && found.maxOutputTokens !== undefined) return found.maxOutputTokens;
-  }
+  const cached = findFreshEndpointDiscovery(endpoint, allEndpoints);
+  if (!cached) return undefined;
+  const found = cached.models.find((m) => m.id === modelId);
+  if (found && found.maxOutputTokens !== undefined) return found.maxOutputTokens;
   return undefined;
 }
 
@@ -453,16 +513,10 @@ export function cachedDiscoveredVision(
   modelId: string,
   allEndpoints?: readonly ProviderEndpoint[],
 ): boolean | undefined {
-  const now = host.unixNowMs();
-  const buckets = allEndpoints
-    ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) as CatalogCacheBucket[]
-    : [...discoveryCache.values()];
-  for (const bucket of buckets) {
-    const cached = bucket.byEndpoint.get(endpoint.id);
-    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
-    const found = cached.models.find((m) => m.id === modelId);
-    if (found && typeof found.capabilities?.vision === "boolean") return found.capabilities.vision;
-  }
+  const cached = findFreshEndpointDiscovery(endpoint, allEndpoints);
+  if (!cached) return undefined;
+  const found = cached.models.find((m) => m.id === modelId);
+  if (found && typeof found.capabilities?.vision === "boolean") return found.capabilities.vision;
   return undefined;
 }
 
@@ -520,21 +574,33 @@ export function* resolveModelVision(
   return false;
 }
 
+export function* resolveDiscoveredContextWindow(
+  endpoint: ProviderEndpoint,
+  modelId: string,
+  allEndpoints?: readonly ProviderEndpoint[],
+): HostIoSteps<number | null> {
+  if (endpoint.discoverModels === false) return null;
+  const cached = cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints);
+  if (cached !== undefined) return cached;
+
+  const endpoints = allEndpoints && allEndpoints.length ? allEndpoints : [endpoint];
+  yield* listCatalog(endpoints, { endpointId: endpoint.id, timeoutMs: 3000 });
+  const afterProbe = cachedDiscoveredContextWindow(endpoint, modelId, endpoints);
+  return afterProbe ?? null;
+}
+
 export function* resolveCatalogContextWindow(
   endpoint: ProviderEndpoint,
   modelId: string,
   allEndpoints?: readonly ProviderEndpoint[],
 ): HostIoSteps<number | null> {
   const declared = findDeclaredModel(endpoint, modelId);
-  if (declared && declared.contextWindow !== undefined) {
-    return declared.contextWindow;
+  if (declared && declared.contextWindow === null) {
+    return null;
   }
-  const cached = cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints);
-  if (cached !== undefined) return cached;
-  if (endpoint.discoverModels === false) return null;
-
-  const endpoints = allEndpoints && allEndpoints.length ? allEndpoints : [endpoint];
-  const specs = yield* listCatalog(endpoints, { endpointId: endpoint.id, timeoutMs: 3000 });
-  const spec = specs.find((item) => item.id === modelId);
-  return spec?.contextWindow ?? null;
+  const discovered = yield* resolveDiscoveredContextWindow(endpoint, modelId, allEndpoints);
+  return resolveCappedContextWindow({
+    declaredContextWindow: declared?.contextWindow,
+    discoveredContextWindow: discovered,
+  });
 }
