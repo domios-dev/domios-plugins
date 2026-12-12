@@ -1,7 +1,14 @@
 import { ioValue, type ChatAttachment, type ChatBackendCloseReceipt, type ChatSessionInfo, type ChatTimelineMarker, type HostIoResult, type HostIoSteps, type NormalizedChatMessage, type ToolEventKind } from "@codeterm/plugin-sdk";
 import type { ChatTurn, Endpoint, ImageAttachmentRef, IncomingImageAttachment, NativeToolCall, Profile } from "./types";
 import { CompletionStream } from "./stream";
-import { headUnits, malformedBodyRejection, repairJsonBody, tailUnits } from "./textCut";
+import {
+  contextOverflowRejection,
+  formatContextOverflowReason,
+  headUnits,
+  malformedBodyRejection,
+  repairJsonBody,
+  tailUnits,
+} from "./textCut";
 
 /** How much of an error answer's body is read to classify it. */
 const REJECTION_BODY_CHARS = 4096;
@@ -31,7 +38,12 @@ import {
   type TranscriptRecord,
 } from "./history";
 import { withPromptSettings, type PromptSettings } from "./prompt";
-import { assertModelChatCapable, isModelDeclaredOnEndpoint, resolveModelVision } from "./catalog";
+import {
+  assertModelChatCapable,
+  cachedDiscoveredContextWindow,
+  isModelDeclaredOnEndpoint,
+  resolveModelVision,
+} from "./catalog";
 import {
   indexPluginVerbs,
   parseExternalToolRef,
@@ -63,6 +75,8 @@ import {
   prepareModelRequest,
   recordAssistantCompletion,
   recoverLoopHistory,
+  refreshSessionContextWindow,
+  syncOccupancyContextWindow,
   truncatedReasoningRetryPrompt,
   truncatedToolErrorText,
   transientModelFailure,
@@ -737,12 +751,14 @@ export function* open(
     promptOverrides,
   );
   const contextWindow = yield* resolveEffectiveContextWindow(effectiveProfile, endpoint, allEndpoints);
+  const contextResolvedAtMs = host.unixNowMs();
   const resolved = resolveContextSettings(effectiveProfile, endpoint, contextWindow);
   assertContextConfiguration(resolved);
 
   const history: History = old || createHistory(id, effectiveProfile);
   history.profile = effectiveProfile;
   if (history.usage) history.usage = history.usage.slice(-COMPLETED_USAGE_LIMIT);
+  syncOccupancyContextWindow(history, resolved);
 
   const s: Session = {
     history,
@@ -756,6 +772,7 @@ export function* open(
     rowTx: new Map(),
     endpoint,
     contextWindow,
+    contextResolvedAtMs,
     deadline: 0,
     tokens: 0,
     rounds: 0,
@@ -1209,6 +1226,7 @@ export function* compact(id: string, instructions?: string): HostIoSteps<ChatBac
   }
   assertChatCapableEndpoint(s.endpoint, s.history.profile.model);
   assertModelChatCapable(s.endpoint, s.history.profile.model);
+  yield* refreshSessionContextWindow(s);
   const key = yield* endpointKey(s.endpoint);
   const result = yield* compactContextNow({
     history: s.history,
@@ -1438,13 +1456,17 @@ export function* pump(id: string): HostIoSteps<void> {
       const current = s.request;
       const pollResult = yield* ioValue<HostIoResult<"fetchStreamPoll">>({ op: "fetchStreamPoll", job: current.job });
       if (pollResult.status && (pollResult.status < 200 || pollResult.status >= 300)) {
-        // An error answer: its body (bounded, read to its end) only decides whether the server could not parse
-        // the request; it is never shown or logged (it may quote the prompt).
+        // An error answer: its body (bounded, read to its end) only classifies malformed JSON or
+        // context overflow; it is never shown or logged (it may quote the prompt).
         const rejected = (current.rejected ??= { status: pollResult.status, body: "" });
         rejected.body = headUnits(rejected.body + (pollResult.chunks ?? []).join(""), REJECTION_BODY_CHARS);
         if (!pollResult.done && !pollResult.error && rejected.body.length < REJECTION_BODY_CHARS) return;
         const malformed = malformedBodyRejection(rejected.status, rejected.body);
-        host.log("debug", `[rotterdom.stream] http_${rejected.status}${malformed ? " malformed_request" : ""}`);
+        const overflow = malformed ? null : contextOverflowRejection(rejected.status, rejected.body);
+        host.log(
+          "debug",
+          `[rotterdom.stream] http_${rejected.status}${malformed ? " malformed_request" : overflow ? " context_overflow" : ""}`,
+        );
         if (malformed && !current.repaired) {
           yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
           dropRequest(s);
@@ -1460,9 +1482,11 @@ export function* pump(id: string): HostIoSteps<void> {
           `http_${rejected.status}`,
           malformed
             ? `The model server could not parse the request (HTTP ${rejected.status}), even after one retry with its text repaired.`
-            : undefined,
+            : overflow
+              ? formatContextOverflowReason(overflow)
+              : undefined,
           undefined,
-          malformed,
+          malformed || overflow !== null,
         );
       }
       try {
@@ -1729,6 +1753,7 @@ export function* pump(id: string): HostIoSteps<void> {
         if (s.forceCompact) {
           const queued = s.forceCompact;
           s.forceCompact = undefined;
+          yield* refreshSessionContextWindow(s);
           const key = yield* endpointKey(s.endpoint);
           yield* compactContextNow({
             history: s.history,
@@ -1922,7 +1947,9 @@ function sessionEndpoints(s: Session): readonly Endpoint[] {
 
 export function info(id: string): ChatSessionInfo {
   const s = session(id);
-  const resolved = resolveContextSettings(s.history.profile, s.endpoint, s.contextWindow);
+  const cached = cachedDiscoveredContextWindow(s.endpoint, s.history.profile.model, s.allEndpoints);
+  const effectiveDiscovered = cached !== undefined ? cached : s.contextWindow;
+  const resolved = resolveContextSettings(s.history.profile, s.endpoint, effectiveDiscovered);
   const tokensPerSec =
     s.genTokens && s.genMs && s.genMs >= 20 ? s.genTokens / (s.genMs / 1000) : undefined;
   const context = buildTurnContext(s.history.occupancy, resolved, tokensPerSec);
@@ -1978,20 +2005,15 @@ export function* setModel(id: string, rawModel: string): HostIoSteps<void> {
   assertModelChatCapable(targetEndpoint, model);
   const nextProfile: Profile = { ...s.history.profile, model, endpoint: targetEndpoint.id };
   const nextWindow = yield* resolveEffectiveContextWindow(nextProfile, targetEndpoint, s.allEndpoints);
+  const contextResolvedAtMs = host.unixNowMs();
   const nextResolved = resolveContextSettings(nextProfile, targetEndpoint, nextWindow);
   assertContextConfiguration(nextResolved);
 
   s.endpoint = targetEndpoint;
   s.history.profile = nextProfile;
   s.contextWindow = nextWindow;
-  if (s.history.occupancy) {
-    s.history.occupancy = {
-      ...s.history.occupancy,
-      windowTokens: nextResolved.contextWindow,
-      compactionThresholdTokens: nextResolved.compactionThresholdTokens,
-      mode: nextResolved.mode,
-    };
-  }
+  s.contextResolvedAtMs = contextResolvedAtMs;
+  syncOccupancyContextWindow(s.history, nextResolved);
   yield* save(s.history);
 }
 

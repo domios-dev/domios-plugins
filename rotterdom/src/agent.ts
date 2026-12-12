@@ -3,6 +3,7 @@ import type { AgentTaskInput, AgentTaskResult, FetchResult } from "@codeterm/plu
 import { resolve, settings } from "./config";
 import { response, truncatedResponse } from "./adapters";
 import { CallLedgerLimitError, createHistory, forget, load, save, type History } from "./history";
+import { contextOverflowRejection, formatContextOverflowReason } from "./textCut";
 import { assertModelChatCapable } from "./catalog";
 import { assertChatCapableEndpoint } from "./providers";
 import { loadProfileRevisions, type StoredProfileRevision } from "./specializations";
@@ -94,6 +95,7 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
 
   const allEndpoints = settings().endpoints;
   const contextWindow = yield* resolveEffectiveContextWindow(profile, selected.endpoint, allEndpoints);
+  const contextResolvedAtMs = host.unixNowMs();
   const resolved = resolveContextSettings(profile, selected.endpoint, contextWindow);
   assertContextConfiguration(resolved);
 
@@ -121,7 +123,9 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
   const run: Run = {
     history,
     endpoint: selected.endpoint,
+    allEndpoints,
     contextWindow,
+    contextResolvedAtMs,
     deadline: host.unixNowMs() + profile.budgets.deadlineMs,
     jobs: new Set(),
     tokens: 0,
@@ -213,6 +217,10 @@ export function* runAgentTask(input: AgentTaskInput): HostIoSteps<AgentTaskResul
               });
             }
             if (value.error || !value.status || value.status < 200 || value.status >= 300) {
+              if (!value.error) {
+                const overflow = contextOverflowRejection(value.status, value.body);
+                if (overflow) throw new Error(formatContextOverflowReason(overflow));
+              }
               throw new Error(value.error || `endpoint HTTP ${value.status}`);
             }
             const truncated = truncatedResponse(value.body || "");
