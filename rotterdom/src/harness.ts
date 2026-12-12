@@ -1,4 +1,4 @@
-import { ioValue, type ChatAttachment, type ChatBackendCloseReceipt, type ChatSessionInfo, type ChatTimelineMarker, type HostIoResult, type HostIoSteps, type NormalizedChatMessage } from "@codeterm/plugin-sdk";
+import { ioValue, type ChatAttachment, type ChatBackendCloseReceipt, type ChatSessionInfo, type ChatTimelineMarker, type HostIoResult, type HostIoSteps, type NormalizedChatMessage, type ToolEventKind } from "@codeterm/plugin-sdk";
 import type { ChatTurn, Endpoint, ImageAttachmentRef, IncomingImageAttachment, NativeToolCall, Profile } from "./types";
 import { CompletionStream } from "./stream";
 import { headUnits, malformedBodyRejection, repairJsonBody, tailUnits } from "./textCut";
@@ -221,7 +221,7 @@ function toolPresentation(
   name: string,
   input: unknown,
 ): {
-  toolKind?: string;
+  toolKind?: ToolEventKind;
   toolTitle?: string;
   toolDescription?: string;
   toolLocations?: { path: string }[];
@@ -398,7 +398,7 @@ function addRow(
     toolId?: string;
     replyId?: string;
     toolName?: string;
-    toolKind?: string;
+    toolKind?: ToolEventKind;
     toolTitle?: string;
     toolDescription?: string;
     toolLocations?: { path: string }[];
@@ -883,14 +883,22 @@ function* scheduleModelRetry(s: Session, cause: string): HostIoSteps<boolean> {
   return true;
 }
 
+function formatPromptTokens(promptTokens: number | undefined): string {
+  if (promptTokens === undefined || !Number.isFinite(promptTokens) || promptTokens <= 0) return "";
+  const rounded = Math.round(promptTokens);
+  if (rounded <= 0) return "";
+  if (rounded < 1000) return ` · prompt ~${rounded} tokens`;
+  const tenths = Math.round(rounded / 100);
+  const whole = Math.floor(tenths / 10);
+  const frac = tenths % 10;
+  return ` · prompt ~${frac ? `${whole}.${frac}` : whole}k tokens`;
+}
+
 function waitText(waitedMs: number, promptTokens: number | undefined): string {
-  const total = Math.floor(waitedMs / 1000);
+  const total = Math.max(0, Math.floor(waitedMs / 1000));
   const minutes = Math.floor(total / 60);
   const elapsed = minutes ? `${minutes}m ${String(total % 60).padStart(2, "0")}s` : `${total}s`;
-  const size =
-    promptTokens !== undefined && Number.isFinite(promptTokens) && promptTokens > 0
-      ? ` · prompt ~${promptTokens >= 1000 ? `${Math.round(promptTokens / 1000)}k` : Math.round(promptTokens)} tokens`
-      : "";
+  const size = formatPromptTokens(promptTokens);
   return `Waiting for the model's first token · ${elapsed}${size}`;
 }
 
@@ -904,24 +912,26 @@ function showWait(s: Session, current: NonNullable<Session["request"]>, now: num
     return;
   }
   const waited = now - current.startedAt;
-  if (waited < WAIT_NOTICE_MS || (current.wait && now - current.wait.at < WAIT_STEP_MS)) return;
+  const wait = current.wait;
+  if (waited < WAIT_NOTICE_MS || (wait && now - wait.at < WAIT_STEP_MS)) return;
   const text = waitText(waited, current.promptTokens);
-  if (!current.wait) {
+  if (!wait) {
     current.wait = { row: addRow(s, "status", text).id, at: now };
     return;
   }
-  const at = s.rows.findIndex((entry) => entry.id === current.wait!.row);
+  const at = s.rows.findIndex((entry) => entry.id === wait.row);
   if (at >= 0 && s.rows[at].content !== text) {
     s.rows[at].content = text;
     s.revisions[at] = ++s.revision;
   }
-  current.wait.at = now;
+  wait.at = now;
 }
 
 /** An empty status row is not rendered, so the wait leaves nothing behind in the chat, live or restored. */
 function clearWait(s: Session, current: NonNullable<Session["request"]>): void {
-  if (!current.wait) return;
-  const at = s.rows.findIndex((entry) => entry.id === current.wait!.row);
+  const wait = current.wait;
+  if (!wait) return;
+  const at = s.rows.findIndex((entry) => entry.id === wait.row);
   if (at >= 0 && s.rows[at].content) {
     s.rows[at].content = "";
     s.revisions[at] = ++s.revision;
@@ -1906,13 +1916,18 @@ export function* close(id: string): HostIoSteps<ChatBackendCloseReceipt> {
   return { sessionId: id, processExited: true };
 }
 
+function sessionEndpoints(s: Session): readonly Endpoint[] {
+  return s.allEndpoints?.length ? s.allEndpoints : [s.endpoint];
+}
+
 export function info(id: string): ChatSessionInfo {
   const s = session(id);
   const resolved = resolveContextSettings(s.history.profile, s.endpoint, s.contextWindow);
   const tokensPerSec =
     s.genTokens && s.genMs && s.genMs >= 20 ? s.genTokens / (s.genMs / 1000) : undefined;
   const context = buildTurnContext(s.history.occupancy, resolved, tokensPerSec);
-  const sharedCount = s.allEndpoints.filter(
+  const endpoints = sessionEndpoints(s);
+  const sharedCount = endpoints.filter(
     (e) => e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, s.history.profile.model),
   ).length;
   const reportedModel = sharedCount > 1
@@ -1931,6 +1946,7 @@ export function completedUsage(id: string) {
 export function* setModel(id: string, rawModel: string): HostIoSteps<void> {
   const s = session(id);
   if (!s.done || s.boundary || s.frozen) throw new Error("session is busy");
+  const endpoints = sessionEndpoints(s);
   let model = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
   let targetEndpoint = s.endpoint;
   if (typeof model === "string") {
@@ -1938,7 +1954,7 @@ export function* setModel(id: string, rawModel: string): HostIoSteps<void> {
     if (slash > 0) {
       const candidateEndpoint = model.slice(0, slash);
       const restModel = model.slice(slash + 1);
-      const matched = restModel ? s.allEndpoints.find((e) => e.id === candidateEndpoint) : undefined;
+      const matched = restModel ? endpoints.find((e) => e.id === candidateEndpoint) : undefined;
       if (matched) {
         targetEndpoint = matched;
         model = restModel;
@@ -1946,7 +1962,7 @@ export function* setModel(id: string, rawModel: string): HostIoSteps<void> {
     }
   }
   if (!isModelDeclaredOnEndpoint(targetEndpoint, model)) {
-    const owner = s.allEndpoints.find(
+    const owner = endpoints.find(
       (e) =>
         typeof e.baseUrl === "string" &&
         Array.isArray(e.models) &&

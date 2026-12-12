@@ -19,7 +19,7 @@ function fixture(replies = []) {
  const context={host,module:{exports:{}},exports:{}};
  require('../scripts/host-io-fixture.cjs').attachHostIo(context.host);
  vm.runInNewContext(fs.readFileSync(__dirname+'/plugin.js','utf8'),context);
- return {host,plugin:context.module.exports.default,files,requests,writes,config,advance:(ms=20000)=>clock+=ms};
+ return {host,context,plugin:context.module.exports.default,files,requests,writes,config,advance:(ms=20000)=>clock+=ms};
 }
 function sseReply(value) {
  const m=value.choices[0].message;
@@ -425,7 +425,7 @@ test('a request with no output yet shows a waiting status that refreshes and emp
  f.advance(2500);p.pump('prefill');page=p.poll('prefill',page.cursor);
  const wait=page.messages.find(isStatus);
  assert.ok(wait,'status row after 3.5 s with no output');
- assert.match(wait.content,/^Waiting for the model's first token · 3s · prompt ~\d+k? tokens$/);
+ assert.match(wait.content,/^Waiting for the model's first token · 3s · prompt ~(?:\d+|\d+(?:\.\d)?k) tokens$/);
  f.advance(2000);p.pump('prefill');page=p.poll('prefill',page.cursor);
  assert.equal(page.messages.length,0,'refresh is throttled to the 5 s step');
  f.advance(3500);p.pump('prefill');page=p.poll('prefill',page.cursor);
@@ -2953,4 +2953,274 @@ test('abandoned save generator mid-yield does not strand saving lease or block h
  const tailText = f.files.get(`${meta.base}.t${historySegments(f, id).length - 1}.jsonl`);
  assert.ok(tailText.includes('"t":"ctx"'), 'compaction persisted ctx after reclaimed save lease');
  f.plugin.closeSession(id);
+});
+
+test('waiting status formats 1499 as ~1.5k, 2000 as ~2k, omits unknown sizes, and clears immediately on first output',()=>{
+ const direct=fixture().context.waitText;
+ assert.equal(direct(3000,1499),"Waiting for the model's first token · 3s · prompt ~1.5k tokens");
+ assert.equal(direct(3000,2000),"Waiting for the model's first token · 3s · prompt ~2k tokens");
+ assert.equal(direct(3000,999),"Waiting for the model's first token · 3s · prompt ~999 tokens");
+ assert.equal(direct(3000,1000),"Waiting for the model's first token · 3s · prompt ~1k tokens");
+ assert.equal(direct(3000,1050),"Waiting for the model's first token · 3s · prompt ~1.1k tokens");
+ assert.equal(direct(3000,1950),"Waiting for the model's first token · 3s · prompt ~2k tokens");
+ for(const unknown of [undefined,NaN,Infinity,-Infinity,0,-5,0.4]){
+  assert.equal(direct(3000,unknown),"Waiting for the model's first token · 3s",`omit ${String(unknown)}`);
+ }
+ // End-to-end live session prompt sizing: Turn 1 records measured prompt_tokens; Turn 2 adds +14 estimated tokens
+ // (assistant 'ok' = 6 + ceil(2/3) = 7, user 'a' = 6 + ceil(1/3) = 7) with unchanged system prompt and tools.
+ for(const [target,expectedLabel] of [[1499,'~1.5k'],[2000,'~2k']]){
+  const f=fixture();
+  f.config.endpoints[0].models=[{id:'fixture',contextWindow:64000}];
+  f.config.profiles[0]={...profile,budgets:{...profile.budgets,tokens:1000000,deadlineMs:60000}};
+  const seedPrompt=target-14;
+  const polls=[
+   {done:true,status:200,chunks:[sseReply({...reply('ok'),usage:{total_tokens:seedPrompt+1,prompt_tokens:seedPrompt,completion_tokens:1}})]},
+  ];
+  f.host.fetch.streamPoll=()=>polls.shift()??{done:false,status:200,chunks:[]};
+  const p=f.plugin,sid=`size-${target}`;
+  openChat(p,sid,'coding');
+  p.sendMessage(sid,'seed');p.pump(sid);
+  assert.equal(p.poll(sid).done,true);
+  const before=p.poll(sid).cursor;
+  p.sendMessage(sid,'a');
+  f.advance(3500);p.pump(sid);
+  const page=p.poll(sid,before);
+  const wait=page.messages.find(isStatus);
+  assert.ok(wait,`status shown for ${target}`);
+  assert.equal(wait.content,`Waiting for the model's first token · 3s · prompt ${expectedLabel} tokens`);
+  p.cancelTurn(sid);p.closeSession(sid);
+ }
+ // First reasoning, content, or tool stream output clears waiting on the exact same poll update before the 5 s refresh interval, and stays cleared.
+ const outputs=[
+  {
+   kind:'reasoning',
+   chunk:'data: {"choices":[{"index":0,"delta":{"reasoning_content":"Think first."},"finish_reason":null}]}\n\n',
+   check:m=>m.type==='thinking'&&m.content==='Think first.',
+  },
+  {
+   kind:'content',
+   chunk:'data: {"choices":[{"index":0,"delta":{"content":"Answer."},"finish_reason":null}]}\n\n',
+   check:m=>m.type==='assistant'&&m.content==='Answer.',
+  },
+  {
+   kind:'tool',
+   chunk:'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"t1","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":\\"a.txt\\"}"}}]},"finish_reason":null}]}\n\n',
+   check:m=>m.type==='tool_call'&&m.toolName==='read_file'&&m.toolKind==='read',
+  },
+ ];
+ for(const {kind,chunk,check} of outputs){
+  const f=fixture();const polls=[];
+  f.config.endpoints[0].models=[{id:'fixture',contextWindow:64000}];
+  f.config.profiles[0]={...profile,budgets:{...profile.budgets,tokens:1000000,deadlineMs:60000}};
+  f.host.fetch.streamPoll=()=>polls.shift()??{done:false,status:200,chunks:[]};
+  const p=f.plugin,sid=`clear-${kind}`;
+  openChat(p,sid,'coding');p.sendMessage(sid,'go');
+  f.advance(3500);p.pump(sid);
+  let page=p.poll(sid);
+  const wait=page.messages.find(isStatus);
+  assert.ok(wait&&wait.content.startsWith("Waiting for the model's first token · 3s"),kind);
+  // Only 1 s elapsed since wait rendered (< 5 s WAIT_STEP_MS), yet first output clears waiting immediately on this pump.
+  polls.push({done:false,status:200,chunks:[chunk]});
+  f.advance(1000);p.pump(sid);
+  page=p.poll(sid,page.cursor);
+  const cleared=page.messages.find(m=>m.id===wait.id);
+  assert.ok(cleared,`${kind}: waiting row included in same update`);
+  assert.equal(cleared.content,'',`${kind}: waiting row cleared on first output`);
+  assert.ok(page.messages.some(check),`${kind}: first output present on same update`);
+  f.advance(10000);p.pump(sid);
+  page=p.poll(sid,page.cursor);
+  assert.equal(page.messages.filter(isStatus).length,0,`${kind}: waiting stays cleared`);
+  assert.equal(p.poll(sid).messages.find(m=>m.id===wait.id).content,'',`${kind}: status remains empty`);
+  p.cancelTurn(sid);p.closeSession(sid);
+ }
+});
+
+test('DeepSeek balance stays unknown on failed/malformed/non-USD payloads, honors TTL expiry, rejects stale in-flight cache writes, and skips non-DeepSeek fetches',()=>{
+ const f=fixture();
+ const parse=f.plugin.__test.parseDeepseekBalanceCents;
+ for(const bad of [
+  null,undefined,{},{status:200},{status:401,body:JSON.stringify({balance_infos:[{currency:'USD',total_balance:'5.00'}]})},
+  {status:200,body:'not-json'},{status:200,body:'null'},{status:200,body:'[]'},{status:200,body:'"USD"'},{status:200,body:'42'},
+  {status:200,body:'{}'},{status:200,body:JSON.stringify({balance_infos:'bad'})},
+  {status:200,body:JSON.stringify({balance_infos:[null,42,'USD',[],{currency:'CNY',total_balance:'100.00'}]})},
+  {status:200,body:JSON.stringify({balance_infos:[{currency:'USD',total_balance:14.82}]})},
+  {status:200,body:JSON.stringify({balance_infos:[{currency:'USD',total_balance:'NaN'}]})},
+  {status:200,body:JSON.stringify({balance_infos:[{currency:'USD',total_balance:'1e10'}]})},
+  {status:200,body:JSON.stringify({balance_infos:[{currency:'USD',total_balance:'$14.82'}]})},
+  {status:200,body:JSON.stringify({balance_infos:[{currency:'USD',total_balance:'99999999999999999999'}]})},
+ ]){
+  assert.equal(parse(bad),null,`malformed/non-USD stays unknown: ${JSON.stringify(bad)}`);
+ }
+ assert.equal(parse({status:200,body:JSON.stringify({balance_infos:[null,7,[],{currency:'CNY',total_balance:'99.00'},{currency:'USD',total_balance:'0.00'}]})}),0);
+ assert.equal(parse({status:200,body:JSON.stringify({balance_infos:[{currency:'USD',total_balance:'12.345'}]})}),1235);
+ assert.equal(f.plugin.__test.isDeepseekEndpoint({id:'a',baseUrl:'https://api.deepseek.com.evil.test/v1',models:[]}),false);
+ assert.equal(f.plugin.__test.isDeepseekEndpoint({id:'b',baseUrl:'',models:[]}),false);
+ f.config.endpoints=[
+  {id:'local',baseUrl:'http://127.0.0.1:8080/v1',models:['m']},
+  {id:'lookalike',baseUrl:'https://api.deepseek.com.evil.test/v1',secret:'k',models:['x']},
+  {id:'other',baseUrl:'https://api.openai.com/v1',secret:'k',models:['y']},
+ ];
+ f.host.secretGet=()=>'secret-val';
+ let fetches=0;
+ f.host.fetch.async=(opts,then)=>{fetches++;return then({status:200,body:'{}'})};
+ f.plugin.__test.clearBalanceCache();
+ assert.deepEqual(plain(f.plugin.modelGroupUsage()),[]);
+ assert.equal(fetches,0,'zero fetches for non-DeepSeek endpoints');
+ f.config.endpoints=[{id:'deepseek',baseUrl:'https://api.deepseek.com/v1',secret:'ds_key',models:['deepseek-chat']}];
+ f.host.secretGet=name=>name==='ds_key'?'ds-token':null;
+ const failures=[
+  {status:0,error:'network down',body:''},
+  {status:503,body:'unavailable'},
+  {status:200,body:'{broken'},
+  {status:200,body:JSON.stringify({balance_infos:[{currency:'CNY',total_balance:'50.00'}]})},
+ ];
+ f.host.fetch.async=(opts,then)=>{fetches++;return then(failures.shift())};
+ for(let i=0;i<4;i++){
+  f.plugin.__test.clearBalanceCache();
+  assert.deepEqual(plain(f.plugin.modelGroupUsage()),[],`failure case ${i}`);
+ }
+ assert.equal(fetches,4);
+ let amount='10.00';
+ f.host.fetch.async=(opts,then)=>{fetches++;return then({status:200,body:JSON.stringify({balance_infos:[{currency:'USD',total_balance:amount}]})})};
+ f.plugin.__test.clearBalanceCache();
+ const first=plain(f.plugin.modelGroupUsage());
+ assert.equal(fetches,5);
+ assert.equal(first[0].spend_remaining_cents,1000);
+ amount='8.50';
+ f.advance(59999);
+ assert.equal(plain(f.plugin.modelGroupUsage())[0].spend_remaining_cents,1000,'reused before 60000 ms TTL');
+ assert.equal(fetches,5);
+ f.advance(1);
+ assert.equal(plain(f.plugin.modelGroupUsage())[0].spend_remaining_cents,850,'refetched at 60000 ms TTL expiry');
+ assert.equal(fetches,6);
+ let finishStale=null;
+ f.plugin.__test.clearBalanceCache();
+ f.host.fetch.async=(opts,then)=>{
+  fetches++;
+  if(!finishStale){
+   finishStale=res=>then(res);
+   return 'pending';
+  }
+  return then({status:200,body:JSON.stringify({balance_infos:[{currency:'USD',total_balance:'9.99'}]})});
+ };
+ assert.equal(f.plugin.modelGroupUsage(),'pending');
+ assert.equal(fetches,7);
+ f.plugin.__test.clearBalanceCache();
+ const stale=plain(finishStale({status:200,body:JSON.stringify({balance_infos:[{currency:'USD',total_balance:'1.11'}]})}));
+ assert.equal(stale[0].spend_remaining_cents,111);
+ const fresh=plain(f.plugin.modelGroupUsage());
+ assert.equal(fetches,8,'stale in-flight reply did not populate cleared cache');
+ assert.equal(fresh[0].spend_remaining_cents,999);
+ assert.equal(plain(f.plugin.modelGroupUsage())[0].spend_remaining_cents,999);
+ assert.equal(fetches,8,'fresh reply cached within TTL');
+ f.plugin.__test.clearBalanceCache();
+ assert.equal(plain(f.plugin.modelGroupUsage())[0].spend_remaining_cents,999);
+ assert.equal(fetches,9,'explicit cache clear triggers refetch');
+});
+
+test('sessionInfo and setModel enforce single-endpoint fallback when allEndpoints is absent and multi-endpoint disambiguation when present',()=>{
+ const singleEp={id:'local',baseUrl:'http://localhost:1234/v1',discoverModels:false,models:[{id:'fixture',contextWindow:16384},{id:'other',contextWindow:16384}]};
+ const omitted=fixture();
+ omitted.host.io.run(omitted.context.open('no-all-eps',{...profile},singleEp));
+ assert.equal(omitted.plugin.sessionInfo('no-all-eps').model,'fixture');
+ omitted.plugin.setModel('no-all-eps','other');
+ assert.equal(omitted.plugin.sessionInfo('no-all-eps').model,'other');
+ omitted.plugin.setModel('no-all-eps','local/fixture');
+ assert.equal(omitted.plugin.sessionInfo('no-all-eps').model,'fixture');
+ omitted.plugin.setModel('no-all-eps','rotterdom:other');
+ assert.equal(omitted.plugin.sessionInfo('no-all-eps').model,'other');
+ assert.throws(()=>omitted.plugin.setModel('no-all-eps','foreign/fixture'),/configured/);
+ assert.throws(()=>omitted.plugin.setModel('no-all-eps','missing'),/configured/);
+ omitted.plugin.closeSession('no-all-eps');
+
+ const empty=fixture();
+ empty.config.endpoints=[singleEp];
+ let settingsReads=0;
+ empty.host.settingsJson=()=>++settingsReads===2?JSON.stringify({endpoints:[],profiles:[]}):JSON.stringify(empty.config);
+ openChat(empty.plugin,'empty-all-eps','coding');
+ assert.equal(empty.plugin.sessionInfo('empty-all-eps').model,'fixture');
+ empty.plugin.setModel('empty-all-eps','other');
+ assert.equal(empty.plugin.sessionInfo('empty-all-eps').model,'other');
+ empty.plugin.setModel('empty-all-eps','local/fixture');
+ assert.equal(empty.plugin.sessionInfo('empty-all-eps').model,'fixture');
+ empty.plugin.closeSession('empty-all-eps');
+
+ const multi=fixture();
+ multi.config.endpoints=[
+  {id:'ep_a',baseUrl:'http://localhost:1234/v1',models:[{id:'shared',contextWindow:16384},{id:'only-a',contextWindow:16384}]},
+  {id:'ep_b',baseUrl:'http://localhost:1235/v1',models:[{id:'shared',contextWindow:16384},{id:'only-b',contextWindow:16384}]},
+  {id:'ep_dec',kind:'decision_only',adapter:'jev',baseUrl:'https://api.typesafe.ai/v1/systemone',models:['shared','only-a','dec-only']},
+ ];
+ multi.config.profiles=[{...profile,endpoint:'ep_a',model:'shared'}];
+ const p=multi.plugin;
+ openChat(p,'multi-ep','coding');
+ assert.equal(p.sessionInfo('multi-ep').model,'ep_a/shared','shared across chat endpoints is qualified');
+ p.setModel('multi-ep','only-a');
+ assert.equal(p.sessionInfo('multi-ep').model,'only-a','decision_only endpoint does not cause disambiguation');
+ p.setModel('multi-ep','ep_b/shared');
+ assert.equal(p.sessionInfo('multi-ep').model,'ep_b/shared','qualified selection switches endpoint');
+ p.setModel('multi-ep','only-b');
+ assert.equal(p.sessionInfo('multi-ep').model,'only-b','unique model on ep_b stays bare');
+ p.setModel('multi-ep','only-a');
+ assert.equal(p.sessionInfo('multi-ep').model,'only-a','unqualified model switches to owning chat endpoint');
+ assert.throws(()=>p.setModel('multi-ep','dec-only'),/configured/,'decision_only endpoint excluded from owner lookup');
+ assert.throws(()=>p.setModel('multi-ep','ep_dec/dec-only'),/decision_only/,'qualified decision_only endpoint refused');
+ p.setModel('multi-ep','rotterdom:ep_b/shared');
+ assert.equal(p.sessionInfo('multi-ep').model,'ep_b/shared','rotterdom: prefix stripped before endpoint selection');
+ p.closeSession('multi-ep');
+});
+
+test('tool presentation emits SDK ToolEventKind metadata for command, read, edit, and search tools across live and restored rows',()=>{
+ const f=fixture([
+  reply('',[
+   call('c-shell','shell',{command:'echo hi',description:'Echo greeting'}),
+   call('c-read','read_file',{path:'a.txt',offset:1,limit:5}),
+   call('c-edit','edit_file',{path:'a.txt',expected:'one\n',old:'one',new:'two'}),
+   call('c-write','write_file',{path:'b.txt',expected:'',content:'fresh\n'}),
+   call('c-glob','glob',{pattern:'**/*.txt'}),
+   call('c-search','search',{text:'two'}),
+  ]),
+  reply('all tools done'),
+ ]);
+ f.files.set('/project/a.txt','one\n');
+ withExec(f,opts=>opts.bin==='rg'
+  ? {code:0,stdout:'/project/a.txt\u00001:1:two\n',stderr:''}
+  : {code:0,stdout:'a.txt\n',stderr:''});
+ const p=f.plugin;
+ openChat(p,'tool-kinds','coding');
+ p.sendMessage('tool-kinds','run all tools');
+ for(let i=0;i<25&&!p.poll('tool-kinds').done;i++)p.pump('tool-kinds');
+ assert.equal(p.poll('tool-kinds').done,true);
+ const allowedKinds=new Set(['command','edit','read','search','task','fetch','codeterm','web','image','agent','generic']);
+ const checkRows=rows=>{
+  const byId=new Map(rows.filter(m=>m.type==='tool_call').map(m=>[m.toolId,plain(m)]));
+  assert.equal(byId.size,6);
+  for(const row of byId.values()) assert.ok(allowedKinds.has(row.toolKind),`${row.toolName}: ${row.toolKind}`);
+  assert.equal(byId.get('c-shell').toolKind,'command');
+  assert.equal(byId.get('c-shell').toolTitle,'Echo greeting');
+  assert.equal(byId.get('c-shell').toolDescription,'Echo greeting');
+  assert.equal(byId.get('c-read').toolKind,'read');
+  assert.equal(byId.get('c-read').toolTitle,'Read a.txt:1-5');
+  assert.deepEqual(byId.get('c-read').toolLocations,[{path:'a.txt'}]);
+  assert.equal(byId.get('c-edit').toolKind,'edit');
+  assert.equal(byId.get('c-edit').toolTitle,'Edited a.txt');
+  assert.deepEqual(byId.get('c-edit').toolLocations,[{path:'a.txt'}]);
+  assert.equal(byId.get('c-edit').fileDiffs[0].kind,'modify');
+  assert.equal(byId.get('c-write').toolKind,'edit');
+  assert.equal(byId.get('c-write').toolTitle,'Edited b.txt');
+  assert.deepEqual(byId.get('c-write').toolLocations,[{path:'b.txt'}]);
+  assert.equal(byId.get('c-write').fileDiffs[0].kind,'add');
+  assert.equal(byId.get('c-glob').toolKind,'search');
+  assert.equal(byId.get('c-glob').toolTitle,'**/*.txt');
+  assert.equal(byId.get('c-glob').toolDescription,'**/*.txt');
+  assert.equal(byId.get('c-search').toolKind,'search');
+  assert.equal(byId.get('c-search').toolTitle,'two');
+  assert.equal(byId.get('c-search').toolDescription,'two');
+ };
+ checkRows(p.poll('tool-kinds').messages);
+ p.closeSession('tool-kinds');
+ openChat(p,'tool-kinds','coding');
+ checkRows(p.poll('tool-kinds').messages);
+ assert.deepEqual(plain(f.context.toolPresentation('custom_tool',{path:'a.txt'})),{});
+ p.closeSession('tool-kinds');
 });

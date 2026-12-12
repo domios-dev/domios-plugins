@@ -26,19 +26,32 @@ export function isDeepseekEndpoint(endpoint: ProviderEndpoint): boolean {
   return match ? match[1].toLowerCase() === DEEPSEEK_HOST : false;
 }
 
+interface DeepseekBalanceInfo {
+  currency?: unknown;
+  total_balance?: unknown;
+}
+
+function isBalanceRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 export function parseDeepseekBalanceCents(
   response: { status?: number; body?: string } | null | undefined,
 ): number | null {
   if (!response || response.status !== 200 || typeof response.body !== "string") return null;
-  let parsed: { balance_infos?: Array<{ currency?: unknown; total_balance?: unknown }> } | null = null;
+  let parsed: unknown;
   try {
-    parsed = JSON.parse(response.body) as typeof parsed;
+    parsed = JSON.parse(response.body);
   } catch {
     return null;
   }
-  const infos = parsed && Array.isArray(parsed.balance_infos) ? parsed.balance_infos : [];
+  if (!isBalanceRecord(parsed) || !Array.isArray(parsed.balance_infos)) return null;
+  const infos: readonly unknown[] = parsed.balance_infos;
   // The spend snapshot renders USD amounts.
-  const total = infos.find((info) => info?.currency === "USD")?.total_balance;
+  const usd = infos.find(
+    (info: unknown): info is DeepseekBalanceInfo => isBalanceRecord(info) && info.currency === "USD",
+  );
+  const total = usd?.total_balance;
   if (typeof total !== "string" || !/^-?\d+(?:\.\d+)?$/.test(total)) return null;
   const cents = Math.round(Number(total) * 100);
   return Number.isSafeInteger(cents) ? cents : null;
