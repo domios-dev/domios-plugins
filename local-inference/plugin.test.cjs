@@ -235,7 +235,11 @@ test("trayStatus reports VRAM badge, Ollama models, and running llama-server wit
 
   assert.equal(tray.actions.some((a) => a.id === "refresh"), false);
   assert.equal(tray.actions.some((a) => a.id === "check-updates"), false);
-  assert.ok(tray.actions.some((a) => a.id === "ask-general" && a.label === "Help pick a model"));
+  const askGeneral = tray.actions.find((a) => a.id === "ask-general");
+  assert.equal(askGeneral?.label, "Help pick a model");
+  assert.deepEqual(plain(askGeneral.args), {
+    prompt: "What local LLM models can I install and run well on this machine (NVIDIA GeForce RTX 4090, 14.2 / 24.0 GB (59%)) with llama.cpp or Ollama? Suggest concrete options and help me install one.",
+  });
   assert.ok(tray.actions.some((a) => a.id === "unload-all"));
 });
 
