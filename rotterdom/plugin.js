@@ -24,7 +24,7 @@ __export(plugin_exports, {
 });
 module.exports = __toCommonJS(plugin_exports);
 
-// ../../codeterm/codeterm/packages/plugin-sdk/src/ioPrograms.ts
+// ../codeterm/packages/plugin-sdk/src/ioPrograms.ts
 function* ioValue(request2) {
   return yield request2;
 }
@@ -333,6 +333,57 @@ function malformedBodyRejection(status, body) {
   return /parse[_ ]error|json\.exception|surrogate|malformed|utf-?8|invalid (?:json|string|unicode|character|escape)|unexpected (?:token|character|end of)|(?:failed to|cannot|could not|unable to) parse/i.test(
     body ?? ""
   );
+}
+var CONTEXT_OVERFLOW_BODY_LIMIT = 4096;
+var CONTEXT_OVERFLOW_PATTERN = /exceed_context_size_error|context_length_exceeded|exceeds (?:the )?(?:available )?context (?:size|length|window|limit)|max(?:imum)? context (?:length|size|window)|prompt is too long|input is too long|too many tokens|context (?:window|length|size|limit) exceeded/i;
+function positiveSafeInt(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : void 0;
+}
+function contextOverflowRejection(status, body) {
+  if (status !== 400 && status !== 413 && status !== 422) return null;
+  const sample = headUnits(body ?? "", CONTEXT_OVERFLOW_BODY_LIMIT);
+  if (!sample) return null;
+  let matched = false;
+  let promptTokens;
+  let contextTokens;
+  try {
+    const parsed = JSON.parse(sample);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const errObj = parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error) ? parsed.error : null;
+      const source = errObj ?? parsed;
+      const fields = [
+        source.type,
+        source.code,
+        source.message,
+        typeof parsed.error === "string" ? parsed.error : void 0
+      ];
+      for (const field of fields) {
+        if (typeof field === "string" && CONTEXT_OVERFLOW_PATTERN.test(field)) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched) {
+        promptTokens = positiveSafeInt(source.n_prompt_tokens);
+        contextTokens = positiveSafeInt(source.n_ctx);
+      }
+    }
+  } catch {
+  }
+  if (!matched && CONTEXT_OVERFLOW_PATTERN.test(sample)) {
+    matched = true;
+  }
+  if (!matched) return null;
+  return {
+    status,
+    ...promptTokens !== void 0 && contextTokens !== void 0 ? { promptTokens, contextTokens } : {}
+  };
+}
+function formatContextOverflowReason(rejection) {
+  if (rejection.promptTokens !== void 0 && rejection.contextTokens !== void 0) {
+    return `Model server refused the request: prompt exceeds the server context limit (${rejection.promptTokens} > ${rejection.contextTokens} tokens, HTTP ${rejection.status}).`;
+  }
+  return `Model server refused the request: prompt exceeds the server context limit (HTTP ${rejection.status}).`;
 }
 var UNSAFE_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
 function repairJsonBody(body) {
@@ -1210,13 +1261,13 @@ function positiveInt(value) {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 function extractContextWindow(raw) {
-  for (const field of ["context_length", "max_context_length", "max_model_len", "n_ctx"]) {
-    const parsed = positiveInt(raw[field]);
-    if (parsed !== null) return parsed;
-  }
   const meta = raw.meta;
   if (meta && typeof meta === "object" && !Array.isArray(meta)) {
-    const parsed = positiveInt(meta.n_ctx_train);
+    const parsed = positiveInt(meta.n_ctx);
+    if (parsed !== null) return parsed;
+  }
+  for (const field of ["n_ctx", "context_length", "max_context_length", "max_model_len"]) {
+    const parsed = positiveInt(raw[field]);
     if (parsed !== null) return parsed;
   }
   return null;
@@ -5061,6 +5112,7 @@ var openaiChatAdapter = {
     return resolveEndpointKey(endpoint);
   },
   *discoverModels(endpoint, key, timeoutMs) {
+    if (endpoint.discoverModels === false) return null;
     try {
       const req = buildEndpointRequest(endpoint, "/models", key);
       return yield* ioThen(
@@ -5323,6 +5375,8 @@ function assertChatCapableEndpoint(endpoint, modelId) {
 // rotterdom/src/catalog.ts
 var CACHE_TTL_MS = 6e4;
 var CACHE_MAX_ENTRIES = 16;
+var CATALOG_CACHE_TTL_MS = CACHE_TTL_MS;
+var MAX_REPORTED_TOKENS = 1e7;
 var discoveryCache = /* @__PURE__ */ new Map();
 var propsVisionCache = /* @__PURE__ */ new Map();
 function clearCatalogCache() {
@@ -5432,13 +5486,33 @@ function mergeCapabilities(defaults, providerKind, discovered, declared, declare
   if (decisionOnly !== void 0) merged.decisionOnly = decisionOnly;
   return merged;
 }
+function clampPositiveContextTokens(value) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) return null;
+  return Math.min(MAX_REPORTED_TOKENS, value);
+}
+function resolveCappedContextWindow(params) {
+  const profileCap = clampPositiveContextTokens(params.profileWindowTokens);
+  if (profileCap === null && params.declaredContextWindow === null) {
+    return null;
+  }
+  const declaredCap = clampPositiveContextTokens(params.declaredContextWindow);
+  const discoveredCap = clampPositiveContextTokens(params.discoveredContextWindow);
+  let effective = null;
+  for (const candidate of [profileCap, declaredCap, discoveredCap]) {
+    if (candidate !== null) {
+      effective = effective === null ? candidate : Math.min(effective, candidate);
+    }
+  }
+  return effective;
+}
 function buildEndpointSpecs(endpoint, discovered, secretAvailable) {
   const adapter = resolveProviderAdapter(endpoint);
   const providerKind = adapter.kind;
   const defaults = adapter.defaultCapabilities();
+  const effectiveDiscovered = endpoint.discoverModels === false ? null : discovered;
   const discoveredById = /* @__PURE__ */ new Map();
-  if (discovered) {
-    for (const item of discovered) discoveredById.set(item.id, item);
+  if (effectiveDiscovered) {
+    for (const item of effectiveDiscovered) discoveredById.set(item.id, item);
   }
   const specs = [];
   const seen = /* @__PURE__ */ new Set();
@@ -5447,7 +5521,10 @@ function buildEndpointSpecs(endpoint, discovered, secretAvailable) {
     if (seen.has(decl.id)) continue;
     seen.add(decl.id);
     const live = discoveredById.get(decl.id);
-    const contextWindow = decl.contextWindow !== void 0 ? decl.contextWindow : live?.contextWindow ?? null;
+    const contextWindow = resolveCappedContextWindow({
+      declaredContextWindow: decl.contextWindow,
+      discoveredContextWindow: live?.contextWindow ?? null
+    });
     const maxOutputTokens = decl.maxOutputTokens !== void 0 ? decl.maxOutputTokens : live?.maxOutputTokens ?? null;
     const capabilities = mergeCapabilities(defaults, providerKind, live?.capabilities, decl.capabilities, decl.vision);
     const group = decl.group ?? live?.group ?? endpoint.group ?? endpoint.id;
@@ -5465,8 +5542,8 @@ function buildEndpointSpecs(endpoint, discovered, secretAvailable) {
       ...description ? { description } : {}
     });
   }
-  if (discovered) {
-    for (const live of discovered) {
+  if (effectiveDiscovered) {
+    for (const live of effectiveDiscovered) {
       if (seen.has(live.id)) continue;
       seen.add(live.id);
       const capabilities = mergeCapabilities(defaults, providerKind, live.capabilities, void 0);
@@ -5476,7 +5553,9 @@ function buildEndpointSpecs(endpoint, discovered, secretAvailable) {
         displayName: live.displayName ?? live.id,
         endpointId: endpoint.id,
         providerKind,
-        contextWindow: live.contextWindow ?? null,
+        contextWindow: resolveCappedContextWindow({
+          discoveredContextWindow: live.contextWindow ?? null
+        }),
         ...live.maxOutputTokens !== void 0 && live.maxOutputTokens !== null ? { maxOutputTokens: live.maxOutputTokens } : {},
         capabilities,
         available: secretAvailable,
@@ -5505,14 +5584,18 @@ function* listCatalog(endpoints, options = {}) {
       secretAvailable = false;
     }
     let discovered = null;
-    if (secretAvailable && !options.skipDiscovery) {
+    if (secretAvailable && !options.skipDiscovery && endpoint.discoverModels !== false) {
       const cached = bucket.byEndpoint.get(endpoint.id);
-      if (cached && now - cached.discoveredAtMs >= 0 && now - cached.discoveredAtMs < CACHE_TTL_MS) {
+      if (cached && cached.baseUrl === endpoint.baseUrl && now - cached.discoveredAtMs >= 0 && now - cached.discoveredAtMs < CACHE_TTL_MS) {
         discovered = cached.models;
       } else {
         const fresh = yield* adapter.discoverModels(endpoint, key, timeoutMs);
         if (fresh !== null) {
-          bucket.byEndpoint.set(endpoint.id, { discoveredAtMs: now, models: fresh });
+          bucket.byEndpoint.set(endpoint.id, {
+            baseUrl: endpoint.baseUrl,
+            discoveredAtMs: host.unixNowMs(),
+            models: fresh
+          });
           discovered = fresh;
         }
       }
@@ -5600,26 +5683,30 @@ function assertModelChatCapable(endpoint, modelId) {
     throw new Error(`decision_only model (${endpoint.id}/${modelId}) cannot be used in chat or tool sessions`);
   }
 }
-function cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints) {
+function findFreshEndpointDiscovery(endpoint, allEndpoints) {
+  if (endpoint.discoverModels === false) return void 0;
   const now = host.unixNowMs();
-  const buckets = allEndpoints ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) : [...discoveryCache.values()];
+  const buckets = allEndpoints?.length ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) : [...discoveryCache.values()].reverse();
   for (const bucket of buckets) {
     const cached = bucket.byEndpoint.get(endpoint.id);
-    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
-    const found = cached.models.find((m) => m.id === modelId);
-    if (found) return found.contextWindow;
+    if (!cached || cached.baseUrl !== endpoint.baseUrl || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) {
+      continue;
+    }
+    return cached;
   }
   return void 0;
 }
+function cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints) {
+  const cached = findFreshEndpointDiscovery(endpoint, allEndpoints);
+  if (!cached) return void 0;
+  const found = cached.models.find((m) => m.id === modelId);
+  return found ? found.contextWindow : null;
+}
 function cachedDiscoveredMaxOutputTokens(endpoint, modelId, allEndpoints) {
-  const now = host.unixNowMs();
-  const buckets = allEndpoints ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) : [...discoveryCache.values()];
-  for (const bucket of buckets) {
-    const cached = bucket.byEndpoint.get(endpoint.id);
-    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
-    const found = cached.models.find((m) => m.id === modelId);
-    if (found && found.maxOutputTokens !== void 0) return found.maxOutputTokens;
-  }
+  const cached = findFreshEndpointDiscovery(endpoint, allEndpoints);
+  if (!cached) return void 0;
+  const found = cached.models.find((m) => m.id === modelId);
+  if (found && found.maxOutputTokens !== void 0) return found.maxOutputTokens;
   return void 0;
 }
 function resolveModelMaxOutputTokens(endpoint, modelId, allEndpoints) {
@@ -5631,14 +5718,10 @@ function resolveModelMaxOutputTokens(endpoint, modelId, allEndpoints) {
   return cached ?? null;
 }
 function cachedDiscoveredVision(endpoint, modelId, allEndpoints) {
-  const now = host.unixNowMs();
-  const buckets = allEndpoints ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) : [...discoveryCache.values()];
-  for (const bucket of buckets) {
-    const cached = bucket.byEndpoint.get(endpoint.id);
-    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
-    const found = cached.models.find((m) => m.id === modelId);
-    if (found && typeof found.capabilities?.vision === "boolean") return found.capabilities.vision;
-  }
+  const cached = findFreshEndpointDiscovery(endpoint, allEndpoints);
+  if (!cached) return void 0;
+  const found = cached.models.find((m) => m.id === modelId);
+  if (found && typeof found.capabilities?.vision === "boolean") return found.capabilities.vision;
   return void 0;
 }
 function* resolveModelVision(endpoint, modelId, allEndpoints) {
@@ -5681,18 +5764,14 @@ function* resolveModelVision(endpoint, modelId, allEndpoints) {
   }
   return false;
 }
-function* resolveCatalogContextWindow(endpoint, modelId, allEndpoints) {
-  const declared = findDeclaredModel(endpoint, modelId);
-  if (declared && declared.contextWindow !== void 0) {
-    return declared.contextWindow;
-  }
+function* resolveDiscoveredContextWindow(endpoint, modelId, allEndpoints) {
+  if (endpoint.discoverModels === false) return null;
   const cached = cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints);
   if (cached !== void 0) return cached;
-  if (endpoint.discoverModels === false) return null;
   const endpoints = allEndpoints && allEndpoints.length ? allEndpoints : [endpoint];
-  const specs = yield* listCatalog(endpoints, { endpointId: endpoint.id, timeoutMs: 3e3 });
-  const spec = specs.find((item) => item.id === modelId);
-  return spec?.contextWindow ?? null;
+  yield* listCatalog(endpoints, { endpointId: endpoint.id, timeoutMs: 3e3 });
+  const afterProbe = cachedDiscoveredContextWindow(endpoint, modelId, endpoints);
+  return afterProbe ?? null;
 }
 
 // rotterdom/src/config.ts
@@ -6183,7 +6262,6 @@ var COMPACTION_ARGS_EXCERPT_CHARS = 400;
 var COMPACTION_TEXT_EXCERPT_CHARS = 2400;
 var MIN_COMPACTION_ENTRY_CHARS = 120;
 var MIN_ELIDE_TOOL_CHARS = 160;
-var MAX_REPORTED_TOKENS = 1e7;
 var ContextWindowError = class extends Error {
   constructor(message) {
     super(message);
@@ -6220,25 +6298,22 @@ function resolveMaxOutputTokens(profile, endpoint) {
 }
 function resolveContextWindow(profile, endpoint, discoveredContextWindow = null) {
   const cfg = extractContextConfig(profile);
-  if (cfg?.windowTokens !== void 0 && Number.isSafeInteger(cfg.windowTokens) && cfg.windowTokens > 0) {
-    return clampReportedTokens(cfg.windowTokens);
-  }
   const declared = findDeclaredModel(endpoint, profile.model);
-  if (declared && declared.contextWindow !== void 0) {
-    return declared.contextWindow === null ? null : clampReportedTokens(declared.contextWindow);
-  }
-  if (discoveredContextWindow !== null && Number.isSafeInteger(discoveredContextWindow) && discoveredContextWindow > 0) {
-    return clampReportedTokens(discoveredContextWindow);
-  }
-  return null;
+  return resolveCappedContextWindow({
+    profileWindowTokens: cfg?.windowTokens,
+    declaredContextWindow: declared?.contextWindow,
+    discoveredContextWindow: endpoint.discoverModels === false ? null : discoveredContextWindow
+  });
 }
 function* resolveEffectiveContextWindow(profile, endpoint, allEndpoints) {
   const cfg = extractContextConfig(profile);
-  if (cfg?.windowTokens !== void 0 && Number.isSafeInteger(cfg.windowTokens) && cfg.windowTokens > 0) {
-    return clampReportedTokens(cfg.windowTokens);
+  const declared = findDeclaredModel(endpoint, profile.model);
+  const hasProfileCap = cfg?.windowTokens !== void 0 && Number.isSafeInteger(cfg.windowTokens) && cfg.windowTokens > 0;
+  if (!hasProfileCap && declared?.contextWindow === null) {
+    return null;
   }
-  const found = yield* resolveCatalogContextWindow(endpoint, profile.model, allEndpoints);
-  return found === null ? null : clampReportedTokens(found);
+  const discovered = yield* resolveDiscoveredContextWindow(endpoint, profile.model, allEndpoints);
+  return resolveContextWindow(profile, endpoint, discovered);
 }
 function resolveContextSettings(profile, endpoint, discoveredContextWindow = null) {
   const cfg = extractContextConfig(profile);
@@ -7806,6 +7881,42 @@ function buildSyntheticTruncatedCalls(calls, scope, existingIds) {
   }
   return out;
 }
+function syncOccupancyContextWindow(history, resolved) {
+  if (!history.occupancy) return;
+  history.occupancy = {
+    ...history.occupancy,
+    windowTokens: resolved.contextWindow,
+    compactionThresholdTokens: resolved.compactionThresholdTokens,
+    mode: resolved.mode
+  };
+}
+function* refreshSessionContextWindow(state) {
+  const now = host.unixNowMs();
+  const profile = state.history.profile;
+  const endpoint = state.endpoint;
+  const allEndpoints = state.allEndpoints;
+  const lastResolvedAt = state.contextResolvedAtMs;
+  const ttlExpired = lastResolvedAt === void 0 || now - lastResolvedAt < 0 || now - lastResolvedAt >= CATALOG_CACHE_TTL_MS;
+  if (!ttlExpired) {
+    const cached = cachedDiscoveredContextWindow(endpoint, profile.model, allEndpoints);
+    if (cached !== void 0) {
+      const nextWindow2 = resolveContextWindow(profile, endpoint, cached);
+      if (nextWindow2 !== state.contextWindow || state.history.occupancy && state.history.occupancy.windowTokens !== nextWindow2) {
+        const nextResolved2 = resolveContextSettings(profile, endpoint, cached);
+        assertContextConfiguration(nextResolved2);
+        state.contextWindow = nextWindow2;
+        syncOccupancyContextWindow(state.history, nextResolved2);
+      }
+    }
+    return;
+  }
+  const nextWindow = yield* resolveEffectiveContextWindow(profile, endpoint, allEndpoints);
+  const nextResolved = resolveContextSettings(profile, endpoint, nextWindow);
+  assertContextConfiguration(nextResolved);
+  state.contextWindow = nextWindow;
+  state.contextResolvedAtMs = host.unixNowMs();
+  syncOccupancyContextWindow(state.history, nextResolved);
+}
 function attachStatusLine(state, completedRound) {
   const history = state.history;
   if (history.profile.statusLine === false) return;
@@ -7837,6 +7948,7 @@ function* prepareModelRequest(state, stream) {
   }
   assertChatCapableEndpoint(state.endpoint, state.history.profile.model);
   assertModelChatCapable(state.endpoint, state.history.profile.model);
+  yield* refreshSessionContextWindow(state);
   attachStatusLine(state, completedRound);
   const forceCompact = state.forceCompact;
   state.forceCompact = void 0;
@@ -8677,11 +8789,13 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
     promptOverrides
   );
   const contextWindow = yield* resolveEffectiveContextWindow(effectiveProfile, endpoint, allEndpoints);
+  const contextResolvedAtMs = host.unixNowMs();
   const resolved = resolveContextSettings(effectiveProfile, endpoint, contextWindow);
   assertContextConfiguration(resolved);
   const history = old || createHistory(id, effectiveProfile);
   history.profile = effectiveProfile;
   if (history.usage) history.usage = history.usage.slice(-COMPLETED_USAGE_LIMIT);
+  syncOccupancyContextWindow(history, resolved);
   const s = {
     history,
     allEndpoints,
@@ -8694,6 +8808,7 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
     rowTx: /* @__PURE__ */ new Map(),
     endpoint,
     contextWindow,
+    contextResolvedAtMs,
     deadline: 0,
     tokens: 0,
     rounds: 0,
@@ -8800,11 +8915,21 @@ function* scheduleModelRetry(s, cause) {
   yield* save(s.history);
   return true;
 }
+function formatPromptTokens(promptTokens) {
+  if (promptTokens === void 0 || !Number.isFinite(promptTokens) || promptTokens <= 0) return "";
+  const rounded = Math.round(promptTokens);
+  if (rounded <= 0) return "";
+  if (rounded < 1e3) return ` \xB7 prompt ~${rounded} tokens`;
+  const tenths = Math.round(rounded / 100);
+  const whole = Math.floor(tenths / 10);
+  const frac = tenths % 10;
+  return ` \xB7 prompt ~${frac ? `${whole}.${frac}` : whole}k tokens`;
+}
 function waitText(waitedMs, promptTokens) {
-  const total = Math.floor(waitedMs / 1e3);
+  const total = Math.max(0, Math.floor(waitedMs / 1e3));
   const minutes = Math.floor(total / 60);
   const elapsed = minutes ? `${minutes}m ${String(total % 60).padStart(2, "0")}s` : `${total}s`;
-  const size = promptTokens !== void 0 && Number.isFinite(promptTokens) && promptTokens > 0 ? ` \xB7 prompt ~${promptTokens >= 1e3 ? `${Math.round(promptTokens / 1e3)}k` : Math.round(promptTokens)} tokens` : "";
+  const size = formatPromptTokens(promptTokens);
   return `Waiting for the model's first token \xB7 ${elapsed}${size}`;
 }
 function showWait(s, current, now) {
@@ -8813,22 +8938,24 @@ function showWait(s, current, now) {
     return;
   }
   const waited = now - current.startedAt;
-  if (waited < WAIT_NOTICE_MS || current.wait && now - current.wait.at < WAIT_STEP_MS) return;
+  const wait = current.wait;
+  if (waited < WAIT_NOTICE_MS || wait && now - wait.at < WAIT_STEP_MS) return;
   const text = waitText(waited, current.promptTokens);
-  if (!current.wait) {
+  if (!wait) {
     current.wait = { row: addRow(s, "status", text).id, at: now };
     return;
   }
-  const at = s.rows.findIndex((entry) => entry.id === current.wait.row);
+  const at = s.rows.findIndex((entry) => entry.id === wait.row);
   if (at >= 0 && s.rows[at].content !== text) {
     s.rows[at].content = text;
     s.revisions[at] = ++s.revision;
   }
-  current.wait.at = now;
+  wait.at = now;
 }
 function clearWait(s, current) {
-  if (!current.wait) return;
-  const at = s.rows.findIndex((entry) => entry.id === current.wait.row);
+  const wait = current.wait;
+  if (!wait) return;
+  const at = s.rows.findIndex((entry) => entry.id === wait.row);
   if (at >= 0 && s.rows[at].content) {
     s.rows[at].content = "";
     s.revisions[at] = ++s.revision;
@@ -9046,6 +9173,7 @@ function* compact(id, instructions) {
   }
   assertChatCapableEndpoint(s.endpoint, s.history.profile.model);
   assertModelChatCapable(s.endpoint, s.history.profile.model);
+  yield* refreshSessionContextWindow(s);
   const key = yield* endpointKey(s.endpoint);
   const result = yield* compactContextNow({
     history: s.history,
@@ -9237,7 +9365,11 @@ function* pump(id) {
         rejected.body = headUnits(rejected.body + (pollResult.chunks ?? []).join(""), REJECTION_BODY_CHARS);
         if (!pollResult.done && !pollResult.error && rejected.body.length < REJECTION_BODY_CHARS) return;
         const malformed = malformedBodyRejection(rejected.status, rejected.body);
-        host.log("debug", `[rotterdom.stream] http_${rejected.status}${malformed ? " malformed_request" : ""}`);
+        const overflow = malformed ? null : contextOverflowRejection(rejected.status, rejected.body);
+        host.log(
+          "debug",
+          `[rotterdom.stream] http_${rejected.status}${malformed ? " malformed_request" : overflow ? " context_overflow" : ""}`
+        );
         if (malformed && !current.repaired) {
           yield* ioValue({ op: "fetchStreamClose", job: current.job });
           dropRequest(s);
@@ -9251,9 +9383,9 @@ function* pump(id) {
         }
         throw new StreamInterrupted(
           `http_${rejected.status}`,
-          malformed ? `The model server could not parse the request (HTTP ${rejected.status}), even after one retry with its text repaired.` : void 0,
+          malformed ? `The model server could not parse the request (HTTP ${rejected.status}), even after one retry with its text repaired.` : overflow ? formatContextOverflowReason(overflow) : void 0,
           void 0,
-          malformed
+          malformed || overflow !== null
         );
       }
       try {
@@ -9514,6 +9646,7 @@ function* pump(id) {
         if (s.forceCompact) {
           const queued = s.forceCompact;
           s.forceCompact = void 0;
+          yield* refreshSessionContextWindow(s);
           const key = yield* endpointKey(s.endpoint);
           yield* compactContextNow({
             history: s.history,
@@ -9677,12 +9810,18 @@ function* close(id) {
   forget(id);
   return { sessionId: id, processExited: true };
 }
+function sessionEndpoints(s) {
+  return s.allEndpoints?.length ? s.allEndpoints : [s.endpoint];
+}
 function info(id) {
   const s = session(id);
-  const resolved = resolveContextSettings(s.history.profile, s.endpoint, s.contextWindow);
+  const cached = cachedDiscoveredContextWindow(s.endpoint, s.history.profile.model, s.allEndpoints);
+  const effectiveDiscovered = cached !== void 0 ? cached : s.contextWindow;
+  const resolved = resolveContextSettings(s.history.profile, s.endpoint, effectiveDiscovered);
   const tokensPerSec = s.genTokens && s.genMs && s.genMs >= 20 ? s.genTokens / (s.genMs / 1e3) : void 0;
   const context = buildTurnContext(s.history.occupancy, resolved, tokensPerSec);
-  const sharedCount = s.allEndpoints.filter(
+  const endpoints = sessionEndpoints(s);
+  const sharedCount = endpoints.filter(
     (e) => e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, s.history.profile.model)
   ).length;
   const reportedModel = sharedCount > 1 ? `${s.endpoint.id}/${s.history.profile.model}` : s.history.profile.model;
@@ -9697,6 +9836,7 @@ function completedUsage(id) {
 function* setModel(id, rawModel) {
   const s = session(id);
   if (!s.done || s.boundary || s.frozen) throw new Error("session is busy");
+  const endpoints = sessionEndpoints(s);
   let model = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
   let targetEndpoint = s.endpoint;
   if (typeof model === "string") {
@@ -9704,7 +9844,7 @@ function* setModel(id, rawModel) {
     if (slash > 0) {
       const candidateEndpoint = model.slice(0, slash);
       const restModel = model.slice(slash + 1);
-      const matched = restModel ? s.allEndpoints.find((e) => e.id === candidateEndpoint) : void 0;
+      const matched = restModel ? endpoints.find((e) => e.id === candidateEndpoint) : void 0;
       if (matched) {
         targetEndpoint = matched;
         model = restModel;
@@ -9712,7 +9852,7 @@ function* setModel(id, rawModel) {
     }
   }
   if (!isModelDeclaredOnEndpoint(targetEndpoint, model)) {
-    const owner = s.allEndpoints.find(
+    const owner = endpoints.find(
       (e) => typeof e.baseUrl === "string" && Array.isArray(e.models) && e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, model)
     );
     if (owner) targetEndpoint = owner;
@@ -9724,19 +9864,14 @@ function* setModel(id, rawModel) {
   assertModelChatCapable(targetEndpoint, model);
   const nextProfile = { ...s.history.profile, model, endpoint: targetEndpoint.id };
   const nextWindow = yield* resolveEffectiveContextWindow(nextProfile, targetEndpoint, s.allEndpoints);
+  const contextResolvedAtMs = host.unixNowMs();
   const nextResolved = resolveContextSettings(nextProfile, targetEndpoint, nextWindow);
   assertContextConfiguration(nextResolved);
   s.endpoint = targetEndpoint;
   s.history.profile = nextProfile;
   s.contextWindow = nextWindow;
-  if (s.history.occupancy) {
-    s.history.occupancy = {
-      ...s.history.occupancy,
-      windowTokens: nextResolved.contextWindow,
-      compactionThresholdTokens: nextResolved.compactionThresholdTokens,
-      mode: nextResolved.mode
-    };
-  }
+  s.contextResolvedAtMs = contextResolvedAtMs;
+  syncOccupancyContextWindow(s.history, nextResolved);
   yield* save(s.history);
 }
 function inboundBoundary2(id) {
@@ -9871,6 +10006,7 @@ function* runAgentTask(input) {
   }
   const allEndpoints = settings().endpoints;
   const contextWindow = yield* resolveEffectiveContextWindow(profile, selected.endpoint, allEndpoints);
+  const contextResolvedAtMs = host.unixNowMs();
   const resolved = resolveContextSettings(profile, selected.endpoint, contextWindow);
   assertContextConfiguration(resolved);
   const id = `task_${input.runId}`;
@@ -9894,7 +10030,9 @@ function* runAgentTask(input) {
   const run = {
     history,
     endpoint: selected.endpoint,
+    allEndpoints,
     contextWindow,
+    contextResolvedAtMs,
     deadline: host.unixNowMs() + profile.budgets.deadlineMs,
     jobs: /* @__PURE__ */ new Set(),
     tokens: 0,
@@ -9983,6 +10121,10 @@ function* runAgentTask(input) {
               });
             }
             if (value.error || !value.status || value.status < 200 || value.status >= 300) {
+              if (!value.error) {
+                const overflow = contextOverflowRejection(value.status, value.body);
+                if (overflow) throw new Error(formatContextOverflowReason(overflow));
+              }
               throw new Error(value.error || `endpoint HTTP ${value.status}`);
             }
             const truncated = truncatedResponse(value.body || "");
@@ -10072,16 +10214,23 @@ function isDeepseekEndpoint(endpoint) {
   const match = raw.match(/^https?:\/\/([^/:?#]+)/i);
   return match ? match[1].toLowerCase() === DEEPSEEK_HOST : false;
 }
+function isBalanceRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 function parseDeepseekBalanceCents(response2) {
   if (!response2 || response2.status !== 200 || typeof response2.body !== "string") return null;
-  let parsed = null;
+  let parsed;
   try {
     parsed = JSON.parse(response2.body);
   } catch {
     return null;
   }
-  const infos = parsed && Array.isArray(parsed.balance_infos) ? parsed.balance_infos : [];
-  const total = infos.find((info2) => info2?.currency === "USD")?.total_balance;
+  if (!isBalanceRecord(parsed) || !Array.isArray(parsed.balance_infos)) return null;
+  const infos = parsed.balance_infos;
+  const usd = infos.find(
+    (info2) => isBalanceRecord(info2) && info2.currency === "USD"
+  );
+  const total = usd?.total_balance;
   if (typeof total !== "string" || !/^-?\d+(?:\.\d+)?$/.test(total)) return null;
   const cents = Math.round(Number(total) * 100);
   return Number.isSafeInteger(cents) ? cents : null;
