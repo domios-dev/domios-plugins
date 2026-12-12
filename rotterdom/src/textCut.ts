@@ -81,6 +81,91 @@ export function malformedBodyRejection(status: number | undefined, body: string 
   );
 }
 
+export interface ContextOverflowRejection {
+  status: number;
+  promptTokens?: number;
+  contextTokens?: number;
+}
+
+const CONTEXT_OVERFLOW_BODY_LIMIT = 4096;
+
+const CONTEXT_OVERFLOW_PATTERN =
+  /exceed_context_size_error|context_length_exceeded|exceeds (?:the )?(?:available )?context (?:size|length|window|limit)|max(?:imum)? context (?:length|size|window)|prompt is too long|input is too long|too many tokens|context (?:window|length|size|limit) exceeded/i;
+
+function positiveSafeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * Classifies an HTTP 400/413/422 error answer indicating the prompt exceeded the server's context window.
+ * Inspects only a bounded prefix and never retains or returns raw upstream body text.
+ */
+export function contextOverflowRejection(
+  status: number | undefined,
+  body: string | undefined,
+): ContextOverflowRejection | null {
+  if (status !== 400 && status !== 413 && status !== 422) return null;
+  const sample = headUnits(body ?? "", CONTEXT_OVERFLOW_BODY_LIMIT);
+  if (!sample) return null;
+
+  let matched = false;
+  let promptTokens: number | undefined;
+  let contextTokens: number | undefined;
+
+  try {
+    const parsed = JSON.parse(sample) as {
+      error?: unknown;
+      code?: unknown;
+      type?: unknown;
+      message?: unknown;
+      n_prompt_tokens?: unknown;
+      n_ctx?: unknown;
+    };
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const errObj =
+        parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error)
+          ? (parsed.error as Record<string, unknown>)
+          : null;
+      const source = errObj ?? (parsed as Record<string, unknown>);
+      const fields = [
+        source.type,
+        source.code,
+        source.message,
+        typeof parsed.error === "string" ? parsed.error : undefined,
+      ];
+      for (const field of fields) {
+        if (typeof field === "string" && CONTEXT_OVERFLOW_PATTERN.test(field)) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched) {
+        promptTokens = positiveSafeInt(source.n_prompt_tokens);
+        contextTokens = positiveSafeInt(source.n_ctx);
+      }
+    }
+  } catch {
+    // Non-JSON or truncated body: fall back to bounded pattern check without extracting counts.
+  }
+
+  if (!matched && CONTEXT_OVERFLOW_PATTERN.test(sample)) {
+    matched = true;
+  }
+  if (!matched) return null;
+  return {
+    status,
+    ...(promptTokens !== undefined && contextTokens !== undefined ? { promptTokens, contextTokens } : {}),
+  };
+}
+
+/** Formats a fixed safe user-facing reason for an upstream context-overflow rejection (never echoing raw body text). */
+export function formatContextOverflowReason(rejection: ContextOverflowRejection): string {
+  if (rejection.promptTokens !== undefined && rejection.contextTokens !== undefined) {
+    return `Model server refused the request: prompt exceeds the server context limit (${rejection.promptTokens} > ${rejection.contextTokens} tokens, HTTP ${rejection.status}).`;
+  }
+  return `Model server refused the request: prompt exceeds the server context limit (HTTP ${rejection.status}).`;
+}
+
 /** C0 controls other than tab, newline and carriage return, and the noncharacters U+FFFE / U+FFFF. */
 const UNSAFE_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
 

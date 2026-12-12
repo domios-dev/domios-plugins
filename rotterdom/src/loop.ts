@@ -16,9 +16,21 @@ import { isValidToolCallId, isValidToolName, toolCallScope } from "./toolwire";
 import type { TruncatedToolCall } from "./stream";
 import { nativeOutcome } from "./domios";
 import { isEffectful } from "./toolspec";
-import { assertModelChatCapable, resolveModelVision } from "./catalog";
+import {
+  CATALOG_CACHE_TTL_MS,
+  assertModelChatCapable,
+  cachedDiscoveredContextWindow,
+  resolveModelVision,
+} from "./catalog";
 import { assertChatCapableEndpoint } from "./providers";
-import { prepareContextForRequest, resolveContextSettings } from "./context";
+import {
+  assertContextConfiguration,
+  prepareContextForRequest,
+  resolveContextSettings,
+  resolveContextWindow,
+  resolveEffectiveContextWindow,
+  type ResolvedContextSettings,
+} from "./context";
 import { hydrateCachedImages, resolveImageUrlForWire, type ImageDataCache } from "./images";
 import { TOOL_RESULT_CHARS, boundShellResult, formatStatusLine, statusLineParts } from "./meter";
 import { headUnits } from "./textCut";
@@ -121,6 +133,7 @@ export interface LoopState {
   endpoint: Endpoint;
   allEndpoints?: Endpoint[];
   contextWindow: number | null;
+  contextResolvedAtMs?: number;
   deadline: number;
   tokens: number;
   rounds: number;
@@ -142,6 +155,8 @@ export interface PreparedRequest {
   };
   scope: string;
   maxOutputTokens: number;
+  /** The prompt's estimated size in tokens, for the status shown while the server reads it. */
+  promptTokens: number;
 }
 
 export type ToolStepOutcome =
@@ -153,6 +168,61 @@ export interface FinalizedToolOutcome {
   raw: string;
   confirmedNative: boolean;
   unconfirmed: boolean;
+}
+
+export function syncOccupancyContextWindow(
+  history: History,
+  resolved: ResolvedContextSettings,
+): void {
+  if (!history.occupancy) return;
+  history.occupancy = {
+    ...history.occupancy,
+    windowTokens: resolved.contextWindow,
+    compactionThresholdTokens: resolved.compactionThresholdTokens,
+    mode: resolved.mode,
+  };
+}
+
+/**
+ * Keeps the session's effective context window aligned with live server capacity:
+ * - Within TTL: synchronously adopts any fresh discovery cache entry (zero network).
+ * - After TTL (or clock rollback): refreshes via `resolveEffectiveContextWindow` (uses the TTL cache).
+ */
+export function* refreshSessionContextWindow(state: LoopState): HostIoSteps<void> {
+  const now = host.unixNowMs();
+  const profile = state.history.profile;
+  const endpoint = state.endpoint;
+  const allEndpoints = state.allEndpoints;
+
+  const lastResolvedAt = state.contextResolvedAtMs;
+  const ttlExpired =
+    lastResolvedAt === undefined ||
+    now - lastResolvedAt < 0 ||
+    now - lastResolvedAt >= CATALOG_CACHE_TTL_MS;
+
+  if (!ttlExpired) {
+    const cached = cachedDiscoveredContextWindow(endpoint, profile.model, allEndpoints);
+    if (cached !== undefined) {
+      const nextWindow = resolveContextWindow(profile, endpoint, cached);
+      if (
+        nextWindow !== state.contextWindow ||
+        (state.history.occupancy && state.history.occupancy.windowTokens !== nextWindow)
+      ) {
+        const nextResolved = resolveContextSettings(profile, endpoint, cached);
+        assertContextConfiguration(nextResolved);
+        state.contextWindow = nextWindow;
+        syncOccupancyContextWindow(state.history, nextResolved);
+      }
+    }
+    return;
+  }
+
+  const nextWindow = yield* resolveEffectiveContextWindow(profile, endpoint, allEndpoints);
+  const nextResolved = resolveContextSettings(profile, endpoint, nextWindow);
+  assertContextConfiguration(nextResolved);
+  state.contextWindow = nextWindow;
+  state.contextResolvedAtMs = host.unixNowMs();
+  syncOccupancyContextWindow(state.history, nextResolved);
 }
 
 /**
@@ -196,6 +266,7 @@ export function* prepareModelRequest(
 
   assertChatCapableEndpoint(state.endpoint, state.history.profile.model);
   assertModelChatCapable(state.endpoint, state.history.profile.model);
+  yield* refreshSessionContextWindow(state);
   attachStatusLine(state, completedRound);
 
   const forceCompact = state.forceCompact;
@@ -248,7 +319,7 @@ export function* prepareModelRequest(
   );
   opts.timeoutMs = Math.max(1, Math.min(opts.timeoutMs, state.deadline - host.unixNowMs()));
   const scope = toolCallScope(state.history.id, state.history.run, state.rounds);
-  return { opts, scope, maxOutputTokens: prepared.maxOutputTokens };
+  return { opts, scope, maxOutputTokens: prepared.maxOutputTokens, promptTokens: prepared.estimatedPromptTokens };
 }
 
 export function* recordAssistantCompletion(

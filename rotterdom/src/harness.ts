@@ -1,19 +1,30 @@
-import { ioValue, type ChatAttachment, type ChatBackendCloseReceipt, type ChatSessionInfo, type ChatTimelineMarker, type HostIoResult, type HostIoSteps, type NormalizedChatMessage } from "@codeterm/plugin-sdk";
+import { ioValue, type ChatAttachment, type ChatBackendCloseReceipt, type ChatSessionInfo, type ChatTimelineMarker, type HostIoResult, type HostIoSteps, type NormalizedChatMessage, type ToolEventKind } from "@codeterm/plugin-sdk";
 import type { ChatTurn, Endpoint, ImageAttachmentRef, IncomingImageAttachment, NativeToolCall, Profile } from "./types";
 import { CompletionStream } from "./stream";
-import { headUnits, malformedBodyRejection, repairJsonBody, tailUnits } from "./textCut";
+import {
+  contextOverflowRejection,
+  formatContextOverflowReason,
+  headUnits,
+  malformedBodyRejection,
+  repairJsonBody,
+  tailUnits,
+} from "./textCut";
 
 /** How much of an error answer's body is read to classify it. */
 const REJECTION_BODY_CHARS = 4096;
 import { newPartialJsonScan, partialJsonObject, scanPartialJson, type PartialJsonScan } from "./toolwire";
 import {
+  MAX_HYDRATE_IMAGES_PER_CALL,
+  countUncachedImagePaths,
   formatImagePlaceholder,
+  hydrateCachedImages,
   isImageAttachment,
   prepareIncomingImages,
   type ImageDataCache,
 } from "./images";
 import {
   CallLedgerLimitError,
+  advanceHydration,
   appendPersistedEvent,
   createHistory,
   forget,
@@ -22,11 +33,17 @@ import {
   readTranscriptPage,
   save,
   type History,
+  type PendingHydration,
   type PersistedTimelineEvent,
   type TranscriptRecord,
 } from "./history";
 import { withPromptSettings, type PromptSettings } from "./prompt";
-import { assertModelChatCapable, isModelDeclaredOnEndpoint, resolveModelVision } from "./catalog";
+import {
+  assertModelChatCapable,
+  cachedDiscoveredContextWindow,
+  isModelDeclaredOnEndpoint,
+  resolveModelVision,
+} from "./catalog";
 import {
   indexPluginVerbs,
   parseExternalToolRef,
@@ -58,6 +75,8 @@ import {
   prepareModelRequest,
   recordAssistantCompletion,
   recoverLoopHistory,
+  refreshSessionContextWindow,
+  syncOccupancyContextWindow,
   truncatedReasoningRetryPrompt,
   truncatedToolErrorText,
   transientModelFailure,
@@ -69,6 +88,16 @@ import * as inbound from "./inbound";
 interface Session extends LoopState, inbound.BoundarySession {
   allEndpoints?: Endpoint[];
   imageCache: ImageDataCache;
+  /** Resumable older-segment/pin hydration cursor when `openSession` hit its per-call I/O budget. */
+  hydration?: PendingHydration;
+  /** Lease token + start timestamp while an `advanceSessionHydration` call is suspended at host I/O (serializes concurrent advancers and reclaims abandoned generators). */
+  hydratingInFlight?: { token: number; startedAt: number };
+  /** Last hydration error logged during `poll` so repeated polls do not spam logs. */
+  hydrationPollErrorLogged?: string;
+  /** True when > `MAX_HYDRATE_IMAGES_PER_CALL` uncached vision image paths remain to hydrate across calls. */
+  imageHydrationNeeded?: boolean;
+  /** Image paths already attempted during multi-call vision hydration (prevents re-reading missing files). */
+  imageHydrationAttempted: Set<string>;
   rows: NormalizedChatMessage[];
   revisions: number[];
   revision: number;
@@ -77,7 +106,11 @@ interface Session extends LoopState, inbound.BoundarySession {
     /** The error answer read so far (status, bounded body) when the server refused the request. */
     rejected?: { status: number; body: string };
     /** Whether this request is the repaired retry of one the server could not parse. */
-    repaired?: boolean };
+    repaired?: boolean;
+    /** The prompt's estimated size in tokens. */
+    promptTokens?: number;
+    /** The live status row shown while no output has arrived yet, and when it last re-rendered. */
+    wait?: { row: string; at: number } };
   /** Rows older than this transcript ordinal are not in `rows` (restored or trimmed); `historyPage` serves them. */
   pageFloor?: number;
   /** Transcript ordinal of the record behind each persisted row in `rows`, by row id (set as records commit). */
@@ -113,14 +146,45 @@ interface CallPreview {
   scan: PartialJsonScan;
   shownLen: number;
   shownAt: number;
+  /** The arguments parsed whole once they close as one JSON object (undefined while still open). */
+  complete?: Record<string, unknown>;
+  /** Tool name the row shows. */
+  name?: string;
+  /** Argument length the row's parsed fields were settled from (undefined while the row is streaming). */
+  settled?: number;
+  /** Title and locations named by the first identifying argument that streamed whole (set once). */
+  header?: StreamingHeader;
 }
 
-/** Arguments up to this size refresh their preview on every poll. */
+type StreamingHeader = { toolTitle: string; toolDescription?: string; toolLocations?: { path: string }[] };
+
+/** Top-level string arguments that name what a call works on, in preference order: once one has streamed
+ *  whole, the streaming row shows its title and locations before the rest of the arguments arrive. */
+const IDENTIFYING_ARGS: Record<string, readonly string[]> = {
+  shell: ["description", "command"],
+  read_file: ["path"],
+  edit_file: ["path"],
+  write_file: ["path"],
+  glob: ["pattern"],
+  search: ["text"],
+};
+
+/** Row fields a call preview derives from its arguments: set only at stable points, never per growth step. */
+const PREVIEW_DERIVED_KEYS = ["toolArgs", "toolInput", "toolKind", "toolTitle", "toolDescription", "toolLocations", "fileDiffs"] as const;
+
+/** Arguments up to this size refresh their preview on every poll. Each refresh hands the host the whole row (it
+ *  forwards only the growth as an append, but still serializes and hashes the row), so larger ones refresh... */
 const PREVIEW_EVERY_POLL_CHARS = 4096;
-/** Larger arguments refresh once they grew by this factor (total preview work stays linear in their size)... */
+/** ...once they grew by this factor (total preview work stays linear in their size)... */
 const PREVIEW_GROWTH = 1.125;
 /** ...or after this many milliseconds per character (64 KiB of arguments: at least every 2 s). */
 const PREVIEW_MS_PER_CHAR = 1 / 32;
+
+/** A request with no output after this long shows a status row: a long prompt can take the server minutes to read
+ *  (a cold cache at 300k tokens, or another session holding the server's only slot) before the first token. */
+const WAIT_NOTICE_MS = 3000;
+/** The status row's elapsed time refreshes at this step (each refresh re-sends the short row in full). */
+const WAIT_STEP_MS = 5000;
 
 const sessions = new Map<string, Session>();
 
@@ -171,7 +235,7 @@ function toolPresentation(
   name: string,
   input: unknown,
 ): {
-  toolKind?: string;
+  toolKind?: ToolEventKind;
   toolTitle?: string;
   toolDescription?: string;
   toolLocations?: { path: string }[];
@@ -348,7 +412,7 @@ function addRow(
     toolId?: string;
     replyId?: string;
     toolName?: string;
-    toolKind?: string;
+    toolKind?: ToolEventKind;
     toolTitle?: string;
     toolDescription?: string;
     toolLocations?: { path: string }[];
@@ -516,7 +580,7 @@ function recordTimes(records: readonly TranscriptRecord[]): Map<TranscriptRecord
 }
 
 /** The reopened session's rows: the newest transcript records, read from the log tail (the UI's first page). */
-function restoredRows(s: Session, records: readonly TranscriptRecord[]): void {
+function restoredRows(s: Session, records: readonly TranscriptRecord[], nextTx?: number): void {
   const seen = new Set<string>();
   const times = recordTimes(records);
   const maxSeq = emitRecordRows(records, (s.history.nextRow ?? 0) - 1, (type, content, extra, record, index) => {
@@ -535,6 +599,7 @@ function restoredRows(s: Session, records: readonly TranscriptRecord[]): void {
   });
   const oldest = records.length ? (records[0].turn ?? records[0].event)!.tx : undefined;
   if (oldest !== undefined) s.pageFloor = oldest;
+  else if (nextTx !== undefined && nextTx > 0) s.pageFloor = nextTx;
   s.history.nextRow = Math.max(s.history.nextRow ?? 0, maxSeq + 1);
 }
 
@@ -686,23 +751,28 @@ export function* open(
     promptOverrides,
   );
   const contextWindow = yield* resolveEffectiveContextWindow(effectiveProfile, endpoint, allEndpoints);
+  const contextResolvedAtMs = host.unixNowMs();
   const resolved = resolveContextSettings(effectiveProfile, endpoint, contextWindow);
   assertContextConfiguration(resolved);
 
   const history: History = old || createHistory(id, effectiveProfile);
   history.profile = effectiveProfile;
   if (history.usage) history.usage = history.usage.slice(-COMPLETED_USAGE_LIMIT);
+  syncOccupancyContextWindow(history, resolved);
 
   const s: Session = {
     history,
     allEndpoints,
     imageCache: new Map(),
+    hydration: loaded?.hydration,
+    imageHydrationAttempted: new Set(),
     rows: [],
     revisions: [],
     revision: 0,
     rowTx: new Map(),
     endpoint,
     contextWindow,
+    contextResolvedAtMs,
     deadline: 0,
     tokens: 0,
     rounds: 0,
@@ -715,7 +785,11 @@ export function* open(
       emitCommittedEvents(s, events);
     },
   };
-  restoredRows(s, loaded?.records ?? []);
+  if (!s.hydration && countUncachedImagePaths(s.history.turns, s.imageCache) > MAX_HYDRATE_IMAGES_PER_CALL) {
+    s.imageHydrationNeeded = true;
+  }
+  restoredRows(s, loaded?.records ?? [], loaded?.nextTx);
+  for (const warning of loaded?.warnings ?? []) emitWarningEvent(s, warning);
   if (ownTab && history.inbound?.ready) {
     const ready = { ...history.inbound.ready, bindingNonce: ownTab.bindingNonce };
     history.inbound.ready = ready;
@@ -738,7 +812,7 @@ export function* open(
 function* cancel(s: Session): HostIoSteps<void> {
   if (s.request) yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: s.request.job });
   if (s.execution) yield* ioValue<HostIoResult<"execClose">>({ op: "execClose", job: s.execution.job });
-  s.request = undefined;
+  dropRequest(s);
   s.execution = undefined;
   s.calls = [];
 }
@@ -812,7 +886,7 @@ function* scheduleModelRetry(s: Session, cause: string): HostIoSteps<boolean> {
     }
     abandonProvisional(s, current.provisional);
     yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
-    s.request = undefined;
+    dropRequest(s);
   }
   // The failed request is not a round of the turn: the retry reuses its number and budget.
   s.rounds = Math.max(0, s.rounds - 1);
@@ -826,6 +900,68 @@ function* scheduleModelRetry(s: Session, cause: string): HostIoSteps<boolean> {
   return true;
 }
 
+function formatPromptTokens(promptTokens: number | undefined): string {
+  if (promptTokens === undefined || !Number.isFinite(promptTokens) || promptTokens <= 0) return "";
+  const rounded = Math.round(promptTokens);
+  if (rounded <= 0) return "";
+  if (rounded < 1000) return ` · prompt ~${rounded} tokens`;
+  const tenths = Math.round(rounded / 100);
+  const whole = Math.floor(tenths / 10);
+  const frac = tenths % 10;
+  return ` · prompt ~${frac ? `${whole}.${frac}` : whole}k tokens`;
+}
+
+function waitText(waitedMs: number, promptTokens: number | undefined): string {
+  const total = Math.max(0, Math.floor(waitedMs / 1000));
+  const minutes = Math.floor(total / 60);
+  const elapsed = minutes ? `${minutes}m ${String(total % 60).padStart(2, "0")}s` : `${total}s`;
+  const size = formatPromptTokens(promptTokens);
+  return `Waiting for the model's first token · ${elapsed}${size}`;
+}
+
+/**
+ * While a request has produced no output, a status row says how long the server has been reading the prompt, so a
+ * turn never sits silent for minutes; it refreshes every `WAIT_STEP_MS` and empties once output arrives.
+ */
+function showWait(s: Session, current: NonNullable<Session["request"]>, now: number): void {
+  if (current.firstTokenAt !== undefined) {
+    clearWait(s, current);
+    return;
+  }
+  const waited = now - current.startedAt;
+  const wait = current.wait;
+  if (waited < WAIT_NOTICE_MS || (wait && now - wait.at < WAIT_STEP_MS)) return;
+  const text = waitText(waited, current.promptTokens);
+  if (!wait) {
+    current.wait = { row: addRow(s, "status", text).id, at: now };
+    return;
+  }
+  const at = s.rows.findIndex((entry) => entry.id === wait.row);
+  if (at >= 0 && s.rows[at].content !== text) {
+    s.rows[at].content = text;
+    s.revisions[at] = ++s.revision;
+  }
+  wait.at = now;
+}
+
+/** An empty status row is not rendered, so the wait leaves nothing behind in the chat, live or restored. */
+function clearWait(s: Session, current: NonNullable<Session["request"]>): void {
+  const wait = current.wait;
+  if (!wait) return;
+  const at = s.rows.findIndex((entry) => entry.id === wait.row);
+  if (at >= 0 && s.rows[at].content) {
+    s.rows[at].content = "";
+    s.revisions[at] = ++s.revision;
+  }
+  current.wait = undefined;
+}
+
+/** Forgets the in-flight request (its stream is already closed or never opened), settling its wait status. */
+function dropRequest(s: Session): void {
+  if (s.request) clearWait(s, s.request);
+  s.request = undefined;
+}
+
 /** Whether a streamed text row (answer or thinking) re-renders now: the same steps as a large tool preview. */
 function textDue(shown: { len: number; at: number }, len: number, now: number, final: boolean): boolean {
   if (len === shown.len) return false;
@@ -837,9 +973,59 @@ function textDue(shown: { len: number; at: number }, len: number, now: number, f
   );
 }
 
+/** The arguments as one complete JSON object, once the incremental scan sees them closed. */
+function closedJsonObject(args: string, scan: PartialJsonScan): Record<string, unknown> | undefined {
+  if (scan.inString || scan.closers.length > 0 || !args.trimEnd().endsWith("}")) return undefined;
+  try {
+    const value: unknown = JSON.parse(args);
+    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Sets a call row's argument-derived fields. A streaming row (`input` null) carries its arguments only in
+ * `content`, the field the host extends by append, beside a header fixed by the tool name; a settled one also
+ * carries `toolArgs`, the parsed `toolInput` and its presentation, exactly as the finished call row does.
+ */
+function callPreviewFields(name: string, args: string, input: Record<string, unknown> | undefined | null, header?: StreamingHeader) {
+  return input === null
+    ? { toolName: name, ...toolPresentation(name, undefined), ...header }
+    : { toolName: name, toolArgs: args, ...(input ? { toolInput: input, ...toolPresentation(name, input) } : {}) };
+}
+
+/**
+ * The header a streaming call can show once one of its identifying arguments has streamed whole: a top-level
+ * string is whole when a later key follows it, or when it is the last key and the text is outside any string.
+ */
+function streamingHeader(name: string, args: string, scan: PartialJsonScan): StreamingHeader | undefined {
+  const keys = IDENTIFYING_ARGS[name];
+  if (!keys) return undefined;
+  const sofar = partialJsonObject(args, scan);
+  if (!sofar) return undefined;
+  const keysSoFar = Object.keys(sofar);
+  const last = keysSoFar[keysSoFar.length - 1];
+  for (const key of keys) {
+    if (typeof sofar[key] !== "string" || (key === last && scan.inString)) continue;
+    const { toolTitle, toolDescription, toolLocations } = toolPresentation(name, { [key]: sofar[key] });
+    if (toolTitle !== undefined) return { toolTitle, ...(toolDescription ? { toolDescription } : {}), ...(toolLocations ? { toolLocations } : {}) };
+  }
+  return undefined;
+}
+
+function showCallPreview(entry: NormalizedChatMessage, name: string, args: string, input: Record<string, unknown> | undefined | null, header?: StreamingHeader): void {
+  // Rebuilt in the key order `addRow` gives a call row, so the settled row serializes byte for byte as before.
+  const row = entry as unknown as Record<string, unknown>;
+  const { id, type, timestamp, toolId, ...rest } = row;
+  for (const key of [...PREVIEW_DERIVED_KEYS, "toolName", "content"]) delete rest[key];
+  for (const key of Object.keys(row)) delete row[key];
+  Object.assign(row, { id, type, content: args, timestamp, toolId, ...callPreviewFields(name, args, input, header), ...rest });
+}
+
 /**
  * Projects the stream so far onto rows. Rows re-render on every poll while small; larger ones on a growth or time
- * step (a revision bump re-sends the whole row, so per-poll bumps would cost O(L^2) over a long answer), and
+ * step (a revision bump hands the host the whole row, so per-poll bumps would cost O(L^2) over a long answer), and
  * always on the `final` poll of the response.
  */
 function partial(s: Session, current: NonNullable<Session["request"]>, final = false): void {
@@ -850,6 +1036,8 @@ function partial(s: Session, current: NonNullable<Session["request"]>, final = f
     current.firstTokenAt = host.unixNowMs();
   }
   const now = host.unixNowMs();
+  if (final) clearWait(s, current);
+  else showWait(s, current, now);
   const shown = (current.shown ??= { reasoning: { len: 0, at: now }, content: { len: 0, at: now } });
   // The model's reasoning shows as a live thinking row ahead of its answer, growing in place.
   const reasoning = current.stream.reasoning;
@@ -883,40 +1071,54 @@ function partial(s: Session, current: NonNullable<Session["request"]>, final = f
     }
     shown.content = { len: content.length, at: now };
   }
-  // Tool calls show up while the model is still writing their arguments: a provisional row per call that grows
-  // with the arguments (an edit's diff is visible before the response ends) and becomes the real call row.
-  // A poll that brought nothing new for a call costs nothing; a large call re-renders on a growth or time step,
-  // so a stalled stream still catches up with what it already received.
+  // Tool calls show up while the model is still writing their arguments: a provisional row per call that becomes
+  // the real call row. While the arguments stream, only the row's `content` grows (the host sends that as an
+  // append); `toolArgs`, the parsed input and its title, description and diff are set at stable points only:
+  // once the arguments close as one JSON object, and on the response's final render. A poll that brought nothing
+  // new for a call costs nothing; a large call grows on a growth or time step, so a stalled stream still catches up.
   for (const part of current.stream.inflightCalls()) {
     const rowId = current.provisional?.[part.index];
     const previews = (current.presented ??= {});
     const preview = (previews[part.index] ??= { len: -1, scan: newPartialJsonScan(), shownLen: 0, shownAt: now });
-    if (rowId && part.args.length === preview.shownLen) continue;
     if (part.args.length !== preview.len) {
       preview.len = part.args.length;
       scanPartialJson(preview.scan, part.args);
+      preview.complete = closedJsonObject(part.args, preview.scan);
     }
-    const due =
-      !rowId ||
-      final ||
-      preview.len <= PREVIEW_EVERY_POLL_CHARS ||
-      preview.len >= preview.shownLen * PREVIEW_GROWTH ||
-      now - preview.shownAt >= preview.len * PREVIEW_MS_PER_CHAR;
-    if (!due) continue;
+    const stable = final || preview.complete !== undefined;
+    if (rowId && part.name === preview.name) {
+      if (stable && preview.settled === preview.len) continue;
+      if (!stable && preview.settled === undefined) {
+        if (preview.len === preview.shownLen) continue;
+        const due =
+          preview.len <= PREVIEW_EVERY_POLL_CHARS ||
+          preview.len >= preview.shownLen * PREVIEW_GROWTH ||
+          now - preview.shownAt >= preview.len * PREVIEW_MS_PER_CHAR;
+        if (!due) continue;
+      }
+    }
+    const at = rowId ? s.rows.findIndex((entry) => entry.id === rowId) : -1;
+    if (rowId && at < 0) continue;
+    if (preview.name !== part.name) {
+      preview.name = part.name;
+      preview.header = undefined;
+    }
     preview.shownLen = preview.len;
     preview.shownAt = now;
-    const input = partialJsonObject(part.args, preview.scan);
-    const fields = { toolName: part.name, toolArgs: part.args, ...(input ? { toolInput: input, ...toolPresentation(part.name, input) } : {}) };
+    const input = stable ? (preview.complete ?? partialJsonObject(part.args, preview.scan)) : null;
+    preview.settled = stable ? preview.len : undefined;
+    if (!stable) preview.header ??= streamingHeader(part.name, part.args, preview.scan);
     if (!rowId) {
-      const meta = addRow(s, "tool_call", part.args, { toolId: part.id || `rotterdom_pending_${part.index}`, ...fields, toolStatus: "running" });
+      const meta = addRow(s, "tool_call", part.args, {
+        toolId: part.id || `rotterdom_pending_${part.index}`,
+        ...callPreviewFields(part.name, part.args, input, preview.header),
+        toolStatus: "running",
+      });
       (current.provisional ??= {})[part.index] = meta.id;
       continue;
     }
-    const at = s.rows.findIndex((entry) => entry.id === rowId);
-    if (at >= 0 && s.rows[at].toolArgs !== part.args) {
-      Object.assign(s.rows[at], { content: part.args, ...fields });
-      s.revisions[at] = ++s.revision;
-    }
+    showCallPreview(s.rows[at], part.name, part.args, input, preview.header);
+    s.revisions[at] = ++s.revision;
   }
 }
 
@@ -926,7 +1128,7 @@ function partial(s: Session, current: NonNullable<Session["request"]>, final = f
  */
 function* startRequest(s: Session, repair = false): HostIoSteps<void> {
   const prepared = yield* prepareModelRequest(s, true);
-  const { scope, maxOutputTokens } = prepared;
+  const { scope, maxOutputTokens, promptTokens } = prepared;
   const opts = repair ? { ...prepared.opts, body: repairJsonBody(prepared.opts.body) } : prepared.opts;
   const job = yield* ioValue<HostIoResult<"fetchStreamStart">>({ op: "fetchStreamStart", options: opts });
   if (!job.jobId) throw new Error(job.error || "request start failed");
@@ -935,14 +1137,81 @@ function* startRequest(s: Session, repair = false): HostIoSteps<void> {
     stream: new CompletionStream(scope),
     scope,
     maxOutputTokens,
+    promptTokens,
     startedAt: host.unixNowMs(),
     ...(repair ? { repaired: true } : {}),
   };
 }
 
+/** Lease past which an in-flight hydration advance whose generator was abandoned mid-yield is reclaimed. */
+export const HYDRATION_IN_FLIGHT_LEASE_MS = 60_000;
+let hydrationAdvanceToken = 0;
+
+/**
+ * Advances resumable context-window / pin / vision-image hydration by at most one bounded step (`<= 96` host I/O
+ * continuations). When context hydration completes, merges the full older window + pins ahead of any turns
+ * appended since reopen without losing turns or prematurely narrowing `ctx.from`.
+ */
+function* advanceSessionHydration(s: Session): HostIoSteps<void> {
+  const now = host.unixNowMs();
+  if (s.hydratingInFlight && now - s.hydratingInFlight.startedAt < HYDRATION_IN_FLIGHT_LEASE_MS) return;
+  const token = ++hydrationAdvanceToken;
+  s.hydratingInFlight = { token, startedAt: now };
+  try {
+    const pending = s.hydration;
+    if (pending) {
+      const id = s.history.id;
+      const isCurrent = () =>
+        sessions.get(id) === s && s.hydration === pending && s.hydratingInFlight?.token === token;
+      const step = yield* advanceHydration(pending, isCurrent);
+      if (!step.done || !isCurrent()) return;
+      s.hydration = undefined;
+      const restored = step.turns ?? [];
+      const restoredTxs = new Set(restored.map((t) => t.tx!));
+      const existingByTx = new Map<number, ChatTurn>();
+      const appendedSinceOpen: ChatTurn[] = [];
+      for (const turn of s.history.turns) {
+        if (typeof turn.tx === "number" && restoredTxs.has(turn.tx)) existingByTx.set(turn.tx, turn);
+        else if (turn.tx === undefined || turn.tx >= pending.initialNextTx) appendedSinceOpen.push(turn);
+      }
+      const merged = restored.map((turn) => existingByTx.get(turn.tx!) ?? turn);
+      s.history.turns = [...merged, ...appendedSinceOpen];
+      let nextRow = s.history.nextRow ?? 0;
+      for (const turn of merged) if (turn.rowSeq !== undefined && turn.rowSeq >= nextRow) nextRow = turn.rowSeq + 1;
+      if (nextRow > (s.history.nextRow ?? 0)) s.history.nextRow = nextRow;
+      if (step.warnings?.length) {
+        for (const warning of step.warnings) emitWarningEvent(s, warning);
+        yield* save(s.history);
+      }
+      if (countUncachedImagePaths(s.history.turns, s.imageCache, s.imageHydrationAttempted) > MAX_HYDRATE_IMAGES_PER_CALL) {
+        s.imageHydrationNeeded = true;
+      }
+      return;
+    }
+    if (s.imageHydrationNeeded) {
+      const id = s.history.id;
+      const vision = yield* resolveModelVision(s.endpoint, s.history.profile.model, s.allEndpoints);
+      if (sessions.get(id) !== s || s.hydratingInFlight?.token !== token) return;
+      if (!vision) {
+        s.imageHydrationNeeded = false;
+        return;
+      }
+      const res = yield* hydrateCachedImages(s.history.turns, true, s.imageCache, s.imageHydrationAttempted);
+      if (sessions.get(id) !== s || s.hydratingInFlight?.token !== token) return;
+      if (res.remaining === 0) s.imageHydrationNeeded = false;
+    }
+  } finally {
+    if (s.hydratingInFlight?.token === token) s.hydratingInFlight = undefined;
+  }
+}
+
 export function* compact(id: string, instructions?: string): HostIoSteps<ChatBackendCompactReceipt> {
   const s = session(id);
   if (s.frozen) throw new Error("session has an unresolved inbound boundary");
+  if (s.hydration) {
+    yield* advanceSessionHydration(s);
+    if (s.hydration) throw new Error("session history is still loading; retry compaction once loaded");
+  }
   const normalizedInstructions = typeof instructions === "string" && instructions.trim() ? instructions.trim() : undefined;
   if (!s.done || s.boundary) {
     s.forceCompact = normalizedInstructions ? { instructions: normalizedInstructions } : {};
@@ -957,6 +1226,7 @@ export function* compact(id: string, instructions?: string): HostIoSteps<ChatBac
   }
   assertChatCapableEndpoint(s.endpoint, s.history.profile.model);
   assertModelChatCapable(s.endpoint, s.history.profile.model);
+  yield* refreshSessionContextWindow(s);
   const key = yield* endpointKey(s.endpoint);
   const result = yield* compactContextNow({
     history: s.history,
@@ -1096,6 +1366,8 @@ export function* send(
   s.consecutiveTruncations = 0;
   s.done = false;
   yield* save(s.history);
+  // Gate the first model request until resumable history / vision hydration completes.
+  if (s.hydration || s.imageHydrationNeeded) return;
   try {
     yield* startRequest(s);
   } catch (e) {
@@ -1170,6 +1442,10 @@ export function* pump(id: string): HostIoSteps<void> {
   }
   try {
     if (host.unixNowMs() >= s.deadline) throw new Error("deadline budget exhausted");
+    if (s.hydration || s.imageHydrationNeeded) {
+      yield* advanceSessionHydration(s);
+      if (s.hydration || s.imageHydrationNeeded) return;
+    }
     if (s.retryAt !== undefined) {
       if (host.unixNowMs() < s.retryAt) return;
       s.retryAt = undefined;
@@ -1180,16 +1456,20 @@ export function* pump(id: string): HostIoSteps<void> {
       const current = s.request;
       const pollResult = yield* ioValue<HostIoResult<"fetchStreamPoll">>({ op: "fetchStreamPoll", job: current.job });
       if (pollResult.status && (pollResult.status < 200 || pollResult.status >= 300)) {
-        // An error answer: its body (bounded, read to its end) only decides whether the server could not parse
-        // the request; it is never shown or logged (it may quote the prompt).
+        // An error answer: its body (bounded, read to its end) only classifies malformed JSON or
+        // context overflow; it is never shown or logged (it may quote the prompt).
         const rejected = (current.rejected ??= { status: pollResult.status, body: "" });
         rejected.body = headUnits(rejected.body + (pollResult.chunks ?? []).join(""), REJECTION_BODY_CHARS);
         if (!pollResult.done && !pollResult.error && rejected.body.length < REJECTION_BODY_CHARS) return;
         const malformed = malformedBodyRejection(rejected.status, rejected.body);
-        host.log("debug", `[rotterdom.stream] http_${rejected.status}${malformed ? " malformed_request" : ""}`);
+        const overflow = malformed ? null : contextOverflowRejection(rejected.status, rejected.body);
+        host.log(
+          "debug",
+          `[rotterdom.stream] http_${rejected.status}${malformed ? " malformed_request" : overflow ? " context_overflow" : ""}`,
+        );
         if (malformed && !current.repaired) {
           yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
-          s.request = undefined;
+          dropRequest(s);
           abandonProvisional(s, current.provisional);
           emitWarningEvent(
             s,
@@ -1202,9 +1482,11 @@ export function* pump(id: string): HostIoSteps<void> {
           `http_${rejected.status}`,
           malformed
             ? `The model server could not parse the request (HTTP ${rejected.status}), even after one retry with its text repaired.`
-            : undefined,
+            : overflow
+              ? formatContextOverflowReason(overflow)
+              : undefined,
           undefined,
-          malformed,
+          malformed || overflow !== null,
         );
       }
       try {
@@ -1233,7 +1515,7 @@ export function* pump(id: string): HostIoSteps<void> {
         }
         host.log("debug", `[rotterdom.response] parser=truncated finish=length calls=${truncated.calls.length}`);
         yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
-        s.request = undefined;
+        dropRequest(s);
         s.transientRetries = 0;
 
         try {
@@ -1420,7 +1702,7 @@ export function* pump(id: string): HostIoSteps<void> {
       }
       host.log("debug", `[rotterdom.response] parser=accepted finish=${summary.finish} calls=${summary.calls}`);
       yield* ioValue<HostIoResult<"fetchStreamClose">>({ op: "fetchStreamClose", job: current.job });
-      s.request = undefined;
+      dropRequest(s);
       s.consecutiveTruncations = 0;
       s.transientRetries = 0;
 
@@ -1471,6 +1753,7 @@ export function* pump(id: string): HostIoSteps<void> {
         if (s.forceCompact) {
           const queued = s.forceCompact;
           s.forceCompact = undefined;
+          yield* refreshSessionContextWindow(s);
           const key = yield* endpointKey(s.endpoint);
           yield* compactContextNow({
             history: s.history,
@@ -1599,11 +1882,35 @@ export function* pump(id: string): HostIoSteps<void> {
   }
 }
 
-export function poll(id: string, cursor?: string | null) {
-  const s = session(id);
+function pollSync(s: Session, cursor?: string | null) {
   const index = cursor == null ? 0 : Number(cursor);
   if (!Number.isInteger(index) || index < 0 || index > s.revision) throw new Error("invalid cursor");
   return { messages: s.rows.filter((_, i) => s.revisions[i] > index), cursor: String(s.revision), done: s.done };
+}
+
+export function poll(
+  id: string,
+  cursor?: string | null,
+): ReturnType<typeof pollSync> | HostIoSteps<ReturnType<typeof pollSync>> {
+  const s = session(id);
+  if (!s.hydration && !s.imageHydrationNeeded) return pollSync(s, cursor);
+  return (function* (): HostIoSteps<ReturnType<typeof pollSync>> {
+    try {
+      yield* advanceSessionHydration(s);
+      s.hydrationPollErrorLogged = undefined;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (s.hydrationPollErrorLogged !== msg) {
+        s.hydrationPollErrorLogged = msg;
+        try {
+          host.log("warn", `[rotterdom.history] background hydration failed during poll: ${msg}`);
+        } catch {
+          /* logging is best effort */
+        }
+      }
+    }
+    return pollSync(s, cursor);
+  })();
 }
 
 /**
@@ -1624,6 +1931,9 @@ export function* cancelTurn(id: string): HostIoSteps<{ cancelled: boolean }> {
 
 export function* close(id: string): HostIoSteps<ChatBackendCloseReceipt> {
   const s = session(id);
+  s.hydration = undefined;
+  s.hydratingInFlight = undefined;
+  s.imageHydrationNeeded = false;
   if (s.frozen) yield* cancel(s);
   else if (!s.done) yield* stop(s, "Turn cancelled; uncertain calls will not replay.");
   sessions.delete(id);
@@ -1631,13 +1941,20 @@ export function* close(id: string): HostIoSteps<ChatBackendCloseReceipt> {
   return { sessionId: id, processExited: true };
 }
 
+function sessionEndpoints(s: Session): readonly Endpoint[] {
+  return s.allEndpoints?.length ? s.allEndpoints : [s.endpoint];
+}
+
 export function info(id: string): ChatSessionInfo {
   const s = session(id);
-  const resolved = resolveContextSettings(s.history.profile, s.endpoint, s.contextWindow);
+  const cached = cachedDiscoveredContextWindow(s.endpoint, s.history.profile.model, s.allEndpoints);
+  const effectiveDiscovered = cached !== undefined ? cached : s.contextWindow;
+  const resolved = resolveContextSettings(s.history.profile, s.endpoint, effectiveDiscovered);
   const tokensPerSec =
     s.genTokens && s.genMs && s.genMs >= 20 ? s.genTokens / (s.genMs / 1000) : undefined;
   const context = buildTurnContext(s.history.occupancy, resolved, tokensPerSec);
-  const sharedCount = s.allEndpoints.filter(
+  const endpoints = sessionEndpoints(s);
+  const sharedCount = endpoints.filter(
     (e) => e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, s.history.profile.model),
   ).length;
   const reportedModel = sharedCount > 1
@@ -1656,6 +1973,7 @@ export function completedUsage(id: string) {
 export function* setModel(id: string, rawModel: string): HostIoSteps<void> {
   const s = session(id);
   if (!s.done || s.boundary || s.frozen) throw new Error("session is busy");
+  const endpoints = sessionEndpoints(s);
   let model = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
   let targetEndpoint = s.endpoint;
   if (typeof model === "string") {
@@ -1663,7 +1981,7 @@ export function* setModel(id: string, rawModel: string): HostIoSteps<void> {
     if (slash > 0) {
       const candidateEndpoint = model.slice(0, slash);
       const restModel = model.slice(slash + 1);
-      const matched = restModel ? s.allEndpoints.find((e) => e.id === candidateEndpoint) : undefined;
+      const matched = restModel ? endpoints.find((e) => e.id === candidateEndpoint) : undefined;
       if (matched) {
         targetEndpoint = matched;
         model = restModel;
@@ -1671,7 +1989,7 @@ export function* setModel(id: string, rawModel: string): HostIoSteps<void> {
     }
   }
   if (!isModelDeclaredOnEndpoint(targetEndpoint, model)) {
-    const owner = s.allEndpoints.find(
+    const owner = endpoints.find(
       (e) =>
         typeof e.baseUrl === "string" &&
         Array.isArray(e.models) &&
@@ -1687,20 +2005,15 @@ export function* setModel(id: string, rawModel: string): HostIoSteps<void> {
   assertModelChatCapable(targetEndpoint, model);
   const nextProfile: Profile = { ...s.history.profile, model, endpoint: targetEndpoint.id };
   const nextWindow = yield* resolveEffectiveContextWindow(nextProfile, targetEndpoint, s.allEndpoints);
+  const contextResolvedAtMs = host.unixNowMs();
   const nextResolved = resolveContextSettings(nextProfile, targetEndpoint, nextWindow);
   assertContextConfiguration(nextResolved);
 
   s.endpoint = targetEndpoint;
   s.history.profile = nextProfile;
   s.contextWindow = nextWindow;
-  if (s.history.occupancy) {
-    s.history.occupancy = {
-      ...s.history.occupancy,
-      windowTokens: nextResolved.contextWindow,
-      compactionThresholdTokens: nextResolved.compactionThresholdTokens,
-      mode: nextResolved.mode,
-    };
-  }
+  s.contextResolvedAtMs = contextResolvedAtMs;
+  syncOccupancyContextWindow(s.history, nextResolved);
   yield* save(s.history);
 }
 

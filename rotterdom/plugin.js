@@ -24,18 +24,18 @@ __export(plugin_exports, {
 });
 module.exports = __toCommonJS(plugin_exports);
 
-// ../../codeterm/codeterm/packages/plugin-sdk/src/ioPrograms.ts
+// ../codeterm/packages/plugin-sdk/src/ioPrograms.ts
 function* ioValue(request2) {
   return yield request2;
 }
-function defineProviderIo(source, io) {
+function defineProviderIo(source, io2) {
   const exports = { ...source };
   for (const key of Object.keys(source)) {
     const value = source[key];
     if (typeof value !== "function") continue;
     exports[key] = function(...args) {
       const result = value.apply(source, args);
-      return result && typeof result.next === "function" ? io().run(result) : result;
+      return result && typeof result.next === "function" ? io2().run(result) : result;
     };
   }
   return exports;
@@ -333,6 +333,57 @@ function malformedBodyRejection(status, body) {
   return /parse[_ ]error|json\.exception|surrogate|malformed|utf-?8|invalid (?:json|string|unicode|character|escape)|unexpected (?:token|character|end of)|(?:failed to|cannot|could not|unable to) parse/i.test(
     body ?? ""
   );
+}
+var CONTEXT_OVERFLOW_BODY_LIMIT = 4096;
+var CONTEXT_OVERFLOW_PATTERN = /exceed_context_size_error|context_length_exceeded|exceeds (?:the )?(?:available )?context (?:size|length|window|limit)|max(?:imum)? context (?:length|size|window)|prompt is too long|input is too long|too many tokens|context (?:window|length|size|limit) exceeded/i;
+function positiveSafeInt(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : void 0;
+}
+function contextOverflowRejection(status, body) {
+  if (status !== 400 && status !== 413 && status !== 422) return null;
+  const sample = headUnits(body ?? "", CONTEXT_OVERFLOW_BODY_LIMIT);
+  if (!sample) return null;
+  let matched = false;
+  let promptTokens;
+  let contextTokens;
+  try {
+    const parsed = JSON.parse(sample);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const errObj = parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error) ? parsed.error : null;
+      const source = errObj ?? parsed;
+      const fields = [
+        source.type,
+        source.code,
+        source.message,
+        typeof parsed.error === "string" ? parsed.error : void 0
+      ];
+      for (const field of fields) {
+        if (typeof field === "string" && CONTEXT_OVERFLOW_PATTERN.test(field)) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched) {
+        promptTokens = positiveSafeInt(source.n_prompt_tokens);
+        contextTokens = positiveSafeInt(source.n_ctx);
+      }
+    }
+  } catch {
+  }
+  if (!matched && CONTEXT_OVERFLOW_PATTERN.test(sample)) {
+    matched = true;
+  }
+  if (!matched) return null;
+  return {
+    status,
+    ...promptTokens !== void 0 && contextTokens !== void 0 ? { promptTokens, contextTokens } : {}
+  };
+}
+function formatContextOverflowReason(rejection) {
+  if (rejection.promptTokens !== void 0 && rejection.contextTokens !== void 0) {
+    return `Model server refused the request: prompt exceeds the server context limit (${rejection.promptTokens} > ${rejection.contextTokens} tokens, HTTP ${rejection.status}).`;
+  }
+  return `Model server refused the request: prompt exceeds the server context limit (HTTP ${rejection.status}).`;
 }
 var UNSAFE_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
 function repairJsonBody(body) {
@@ -1210,13 +1261,13 @@ function positiveInt(value) {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 function extractContextWindow(raw) {
-  for (const field of ["context_length", "max_context_length", "max_model_len", "n_ctx"]) {
-    const parsed = positiveInt(raw[field]);
-    if (parsed !== null) return parsed;
-  }
   const meta = raw.meta;
   if (meta && typeof meta === "object" && !Array.isArray(meta)) {
-    const parsed = positiveInt(meta.n_ctx_train);
+    const parsed = positiveInt(meta.n_ctx);
+    if (parsed !== null) return parsed;
+  }
+  for (const field of ["n_ctx", "context_length", "max_context_length", "max_model_len"]) {
+    const parsed = positiveInt(raw[field]);
     if (parsed !== null) return parsed;
   }
   return null;
@@ -1780,13 +1831,63 @@ function segmentCap() {
 }
 var HISTORY_CONTEXT_LOAD_BYTES = 4 * 1024 * 1024;
 var HISTORY_FIRST_PAGE_ROWS = 300;
+var HISTORY_LOAD_IO_BUDGET = 96;
+var HISTORY_PAGE_IO_BUDGET = 96;
+var MAX_CKPT_SCAN_SEGMENTS = 16;
+var MAX_START_LOG_SEGMENTS = 32;
+var MAX_LOCATE_GAP_RESTARTS = 2;
 var READ_CHUNK_BYTES = 1024 * 1024;
 var TAIL_READ_LIMIT = 4 * 1024 * 1024;
 var HEAD_READ_LIMIT = 1024 * 1024;
 var HEADER_PROBE_BYTES = 4096;
 var PERSISTED_USAGE_LIMIT = 1024;
+var HistoryIoBudgetError = class extends Error {
+  constructor(stage, limit, used) {
+    super(`history ${stage} exceeded the ${limit}-step host I/O budget (${used} steps used); retry the operation`);
+    this.stage = stage;
+    this.limit = limit;
+    this.used = used;
+    this.name = "HistoryIoBudgetError";
+  }
+};
+var IoBudget = class {
+  constructor(limit, stage = "load") {
+    this.limit = limit;
+    this.stage = stage;
+    this.used = 0;
+  }
+  setStage(stage) {
+    this.stage = stage;
+  }
+  left() {
+    return Math.max(0, this.limit - this.used);
+  }
+  *run(steps) {
+    let next = steps.next();
+    while (!next.done) {
+      if (this.used >= this.limit) {
+        throw new HistoryIoBudgetError(this.stage, this.limit, this.used);
+      }
+      this.used++;
+      let reply;
+      try {
+        reply = yield next.value;
+      } catch (error) {
+        next = steps.throw(error);
+        continue;
+      }
+      next = steps.next(reply);
+    }
+    return next.value;
+  }
+};
+function* io(budget, steps) {
+  return budget ? yield* budget.run(steps) : yield* steps;
+}
 var cursors = /* @__PURE__ */ new Map();
-var saving = /* @__PURE__ */ new Set();
+var saving = /* @__PURE__ */ new Map();
+var saveTokenSeq = 0;
+var SAVE_IN_FLIGHT_LEASE_MS = 12e4;
 var writeCounts = /* @__PURE__ */ new Map();
 var unconfirmed = /* @__PURE__ */ new Map();
 var commitObservers = /* @__PURE__ */ new Map();
@@ -1802,17 +1903,26 @@ function observeCommits(id, observer) {
 function bumpWrites(id) {
   writeCounts.set(id, (writeCounts.get(id) ?? 0) + 1);
 }
+function isSaving(id) {
+  const entry = saving.get(id);
+  if (!entry) return false;
+  if (host.unixNowMs() - entry.startedAt < SAVE_IN_FLIGHT_LEASE_MS) return true;
+  saving.delete(id);
+  const cursor = cursors.get(id);
+  if (cursor) cursor.broken = true;
+  return false;
+}
 function* awaitSaves(id, base) {
-  if (!saving.has(id)) return;
+  if (!isSaving(id)) return;
   const until = host.unixNowMs() + SAVE_WAIT_MS;
-  for (let step = 0; saving.has(id); step++) {
+  for (let step = 0; isSaving(id); step++) {
     if (host.unixNowMs() >= until || step >= SAVE_WAIT_MAX_STEPS) throw new Error("history persistence busy; execution stopped");
     yield* logFs().fileExists(segmentPath(base, 0));
   }
 }
 var UNREADABLE_ATTEMPTS = 3;
 var UNREADABLE_WINDOW_MS = 2e3;
-var UNREADABLE_GAP_MAX_STEPS = 1 << 16;
+var UNREADABLE_GAP_MAX_STEPS = 24;
 function unreadable(path, attempts, elapsed) {
   const elapsedMs = Math.round(elapsed);
   const name = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
@@ -1821,17 +1931,18 @@ function unreadable(path, attempts, elapsed) {
     `history unreadable: ${name} exists but could not be read (${attempts} attempts over ${elapsedMs} ms; another process, such as an antivirus scan, may be holding it). Nothing was written; retry once the file is readable; execution stopped`
   );
 }
-function* readExisting(path, read2) {
+function* readExisting(path, read2, budget) {
   const started = host.unixNowMs();
   for (let attempt = 1; ; attempt++) {
     const value = yield* read2();
     if (value !== null) return value;
-    if (!(yield* logFs().fileExists(path))) return null;
+    if (!(yield* io(budget, logFs().fileExists(path)))) return null;
     const elapsed = host.unixNowMs() - started;
     if (attempt >= UNREADABLE_ATTEMPTS || elapsed >= UNREADABLE_WINDOW_MS) throw unreadable(path, attempt, elapsed);
     const next = started + attempt * UNREADABLE_WINDOW_MS / UNREADABLE_ATTEMPTS;
     for (let step = 0; step < UNREADABLE_GAP_MAX_STEPS && host.unixNowMs() < next; step++) {
-      if (!(yield* logFs().fileExists(path))) break;
+      if (budget && budget.left() <= 2) throw new HistoryIoBudgetError("read", budget.limit, budget.used);
+      if (!(yield* io(budget, logFs().fileExists(path)))) break;
     }
   }
 }
@@ -1886,6 +1997,88 @@ function headerLine(id, gen, seg, tx, ckpt = false) {
 function recordJson(value) {
   return JSON.stringify(value.tx === void 0 ? value : { ...value, tx: void 0 });
 }
+function snapshotInbound(inbound) {
+  if (!inbound) return {};
+  const receipts = /* @__PURE__ */ new Map();
+  for (const key of Object.keys(inbound.receipts ?? {})) receipts.set(key, inbound.receipts[key]);
+  const claims = /* @__PURE__ */ new Map();
+  for (const key of Object.keys(inbound.claims ?? {})) claims.set(key, inbound.claims[key]);
+  return {
+    inboundReadyJson: JSON.stringify(inbound.ready),
+    inboundContJson: JSON.stringify(inbound.continuation),
+    inboundReceipts: receipts,
+    inboundClaims: claims
+  };
+}
+function diffInbound(prev, cur, out) {
+  const patch = { t: "inbound" };
+  let changed = false;
+  const readyJson = JSON.stringify(cur.ready);
+  if (readyJson !== prev.inboundReadyJson) {
+    patch.ready = cur.ready ?? null;
+    changed = true;
+  }
+  const contJson = JSON.stringify(cur.continuation);
+  if (contJson !== prev.inboundContJson) {
+    patch.continuation = cur.continuation ?? null;
+    changed = true;
+  }
+  const prevReceipts = prev.inboundReceipts ?? /* @__PURE__ */ new Map();
+  const nextReceipts = /* @__PURE__ */ new Map();
+  const rSet = {};
+  let hasRSet = false;
+  for (const key of Object.keys(cur.receipts ?? {})) {
+    const rec = cur.receipts[key];
+    nextReceipts.set(key, rec);
+    if (prevReceipts.get(key) !== rec) {
+      setOwn(rSet, key, rec);
+      hasRSet = true;
+    }
+  }
+  const rDel = [];
+  for (const key of prevReceipts.keys()) {
+    if (!nextReceipts.has(key)) rDel.push(key);
+  }
+  if (hasRSet) {
+    patch.rSet = rSet;
+    changed = true;
+  }
+  if (rDel.length) {
+    patch.rDel = rDel;
+    changed = true;
+  }
+  const prevClaims = prev.inboundClaims ?? /* @__PURE__ */ new Map();
+  const nextClaims = /* @__PURE__ */ new Map();
+  const cSet = {};
+  let hasCSet = false;
+  for (const key of Object.keys(cur.claims ?? {})) {
+    const entry = cur.claims[key];
+    nextClaims.set(key, entry);
+    if (prevClaims.get(key) !== entry) {
+      setOwn(cSet, key, entry);
+      hasCSet = true;
+    }
+  }
+  const cDel = [];
+  for (const key of prevClaims.keys()) {
+    if (!nextClaims.has(key)) cDel.push(key);
+  }
+  if (hasCSet) {
+    patch.cSet = cSet;
+    changed = true;
+  }
+  if (cDel.length) {
+    patch.cDel = cDel;
+    changed = true;
+  }
+  if (changed) out.push(line(patch));
+  return {
+    inboundReadyJson: readyJson,
+    inboundContJson: contJson,
+    inboundReceipts: nextReceipts,
+    inboundClaims: nextClaims
+  };
+}
 function shallowFields(value) {
   if (!value) return void 0;
   const record = value;
@@ -1939,6 +2132,7 @@ function diffFingerprints(prev, cur, out) {
   return changed ? () => cur.map(({ id, argsDigest, state }) => ({ id, argsDigest, state })) : () => prev;
 }
 function nextContext(prev, ctxTx, kept, foreign) {
+  if (prev.hydrating) return prev.ctx;
   if (prev.complete && foreign === 0 && kept === prev.ctxTurns.size) return prev.ctx;
   let excludedMax = Math.max(prev.ctx.from, prev.loadedFrom) - 1;
   const current = new Set(ctxTx);
@@ -1976,8 +2170,21 @@ function diff(prev, h) {
     if (taskResultJson !== prev.taskResultJson) assign("taskResult", h.taskResult);
   }
   const inboundSame = sameShallow(h.inbound, prev.inbound, prev.inboundFields);
-  if (!inboundSame) assign("inbound", h.inbound);
+  let inboundSnap;
+  const inboundDelta = [];
+  if (!inboundSame) {
+    if (!h.inbound) {
+      assign("inbound", void 0);
+      inboundSnap = {};
+    } else if (!prev.inbound || !prev.inboundReceipts || !prev.inboundClaims) {
+      assign("inbound", h.inbound);
+      inboundSnap = snapshotInbound(h.inbound);
+    } else {
+      inboundSnap = diffInbound(prev, h.inbound, inboundDelta);
+    }
+  }
   if (Object.keys(set).length || unset.length) head.push(line({ t: "state", ...set, ...unset.length ? { unset } : {} }));
+  if (inboundDelta.length) head.push(...inboundDelta);
   let compactionJson = prev.compactionJson;
   if (h.compaction !== prev.compactionRef) {
     compactionJson = JSON.stringify(h.compaction);
@@ -2043,6 +2250,8 @@ function diff(prev, h) {
       if (stamped.length) commitObservers.get(h.id)?.(stamped);
       const ctxTurns = /* @__PURE__ */ new Map();
       for (const turn of h.turns) if (typeof turn.tx === "number") ctxTurns.set(turn.tx, turn);
+      const live = cursors.get(h.id);
+      const stillHydrating = live ? live.state.hydrating === true : prev.hydrating === true;
       return {
         profileRef: h.profile,
         profileJson,
@@ -2055,9 +2264,14 @@ function diff(prev, h) {
         compactionJson,
         inbound: h.inbound,
         inboundFields: inboundSame ? prev.inboundFields : shallowFields(h.inbound),
+        inboundReadyJson: inboundSame ? prev.inboundReadyJson : inboundSnap?.inboundReadyJson,
+        inboundContJson: inboundSame ? prev.inboundContJson : inboundSnap?.inboundContJson,
+        inboundReceipts: inboundSame ? prev.inboundReceipts : inboundSnap?.inboundReceipts,
+        inboundClaims: inboundSame ? prev.inboundClaims : inboundSnap?.inboundClaims,
         ctx,
         ctxTurns,
-        complete: true,
+        complete: stillHydrating ? false : true,
+        ...stillHydrating ? { hydrating: true } : {},
         loadedFrom: ctx.from,
         usage: (h.usage ?? []).slice(-PERSISTED_USAGE_LIMIT),
         events: events.slice(-MAX_PERSISTED_EVENTS),
@@ -2116,10 +2330,13 @@ function* startLog(history, base) {
   const gen = newGeneration();
   const delta = diff(emptyState(), history);
   const first = delta.head.join("") + delta.tail.join("");
-  const segments = [{ tx: 0, lines: [first], bytes: utf8Length2(first) }];
-  const cap = segmentCap();
+  const firstBytes = utf8Length2(first);
+  const bodyBytes = delta.body.map((text) => utf8Length2(text));
+  const totalBytes = firstBytes + bodyBytes.reduce((sum, n) => sum + n, 0);
+  const segments = [{ tx: 0, lines: [first], bytes: firstBytes }];
+  const cap = Math.max(segmentCap(), Math.ceil(totalBytes / MAX_START_LOG_SEGMENTS));
   delta.body.forEach((text, tx) => {
-    const bytes = utf8Length2(text);
+    const bytes = bodyBytes[tx];
     let seg = segments[segments.length - 1];
     if (seg.bytes + bytes > cap && seg.bytes > 0 && (segments.length > 1 || seg.lines.length > 1)) {
       seg = { tx, lines: [], bytes: 0 };
@@ -2167,11 +2384,13 @@ function sameRecord(target, found) {
 }
 function* resync(history) {
   const id = history.id;
-  const failed = cursors.get(id)?.broken === true;
+  const prevCursor = cursors.get(id);
+  const failed = prevCursor?.broken === true;
+  const wasHydrating = prevCursor?.state.hydrating === true;
   const pending = unconfirmed.get(id);
   unconfirmed.delete(id);
   cursors.delete(id);
-  const loaded = yield* readLog(id, 0, false);
+  const loaded = yield* readLog(id, 0, false, { stateOnly: true });
   const cursor = loaded?.cursor;
   if (!cursor) return void 0;
   const { ctx, nextTx } = cursor.state;
@@ -2197,7 +2416,13 @@ function* resync(history) {
   for (const turn of history.turns) {
     if (typeof turn.tx === "number" && turn.tx < nextTx && (turn.tx >= ctx.from || pins.has(turn.tx))) ctxTurns.set(turn.tx, turn);
   }
-  cursor.state = { ...cursor.state, ctxTurns, complete: false, loadedFrom: ctx.from };
+  cursor.state = {
+    ...cursor.state,
+    ctxTurns,
+    complete: false,
+    ...wasHydrating ? { hydrating: true } : {},
+    loadedFrom: ctx.from
+  };
   if (failed) cursor.rotate = true;
   return cursor;
 }
@@ -2205,11 +2430,12 @@ function* save(history) {
   const id = history.id;
   const base = yield* basePath(id);
   yield* awaitSaves(id, base);
-  saving.add(id);
+  const token = ++saveTokenSeq;
+  saving.set(id, { token, startedAt: host.unixNowMs() });
   try {
     yield* saveLocked(history, base);
   } finally {
-    saving.delete(id);
+    if (saving.get(id)?.token === token) saving.delete(id);
   }
 }
 function* saveLocked(history, base) {
@@ -2291,13 +2517,13 @@ function parseHeader(raw) {
     return null;
   }
 }
-function* readWhole(path) {
+function* readWhole(path, budget) {
   const fs = logFs();
   if (typeof fs.readFileRange === "function") {
     const parts = [];
     let offset = 0;
     for (; ; ) {
-      const range = yield* fs.readFileRange(path, offset, READ_CHUNK_BYTES);
+      const range = yield* io(budget, fs.readFileRange(path, offset, READ_CHUNK_BYTES));
       if (!range) return offset === 0 ? null : { text: parts.join(""), complete: false };
       parts.push(range.text);
       if (range.eof) break;
@@ -2306,10 +2532,10 @@ function* readWhole(path) {
     }
     return { text: parts.join(""), complete: true };
   }
-  const tail = yield* fs.readFileTail(path, TAIL_READ_LIMIT);
+  const tail = yield* io(budget, fs.readFileTail(path, TAIL_READ_LIMIT));
   if (tail === null) return null;
   if (utf8Length2(tail) < TAIL_READ_LIMIT - 4) return { text: tail, complete: true };
-  const head = yield* fs.readFileHead(path, HEAD_READ_LIMIT);
+  const head = yield* io(budget, fs.readFileHead(path, HEAD_READ_LIMIT));
   logWarning(`${path} exceeds the ${TAIL_READ_LIMIT}-byte read window; its middle is unread (host readFileRange unavailable)`);
   return { text: `${head ?? ""}
 ${tail}`, complete: false };
@@ -2344,9 +2570,9 @@ function parseLines(raw, where) {
   }
   return { records, sizes, complete: torn ? raw.slice(0, raw.length - lines[last].length) : raw, torn };
 }
-function* readSegment(base, id, gen, seg, mustRead = false) {
+function* readSegment(base, id, gen, seg, mustRead = false, budget) {
   const path = segmentPath(base, seg);
-  const raw = mustRead ? yield* readExisting(path, () => readWhole(path)) : yield* readWhole(path);
+  const raw = mustRead ? yield* readExisting(path, () => readWhole(path, budget), budget) : yield* readWhole(path, budget);
   if (!raw) return null;
   const header = parseHeader(raw.text);
   if (!header || header.v !== HISTORY_VERSION || header.id !== id || header.gen !== gen || header.seg !== seg || !isOrdinal(header.tx)) {
@@ -2363,9 +2589,9 @@ function* readSegment(base, id, gen, seg, mustRead = false) {
     torn: parsed.torn || !raw.complete
   };
 }
-function* readCheckpoint(base, id, gen, seg) {
+function* readCheckpoint(base, id, gen, seg, budget) {
   const path = checkpointPath(base, seg);
-  const raw = yield* readWhole(path);
+  const raw = yield* readWhole(path, budget);
   if (!raw) return null;
   try {
     const ckpt = JSON.parse(raw.text);
@@ -2391,8 +2617,11 @@ function newReplay(id) {
     records: []
   };
 }
+function setOwn(obj, key, value) {
+  Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
+}
 function setLedger(h, key, rec) {
-  Object.defineProperty(h.ledger, key, { value: rec, enumerable: true, writable: true, configurable: true });
+  setOwn(h.ledger, key, rec);
 }
 function validContextSpec(value) {
   return isObject(value) && isOrdinal(value.from) && Array.isArray(value.pin) && value.pin.every(isOrdinal);
@@ -2472,6 +2701,50 @@ function replaySegment(r, seg, opts) {
           if (Object.prototype.hasOwnProperty.call(rec, key)) r.h[key] = rec[key];
         }
         for (const key of rec.unset ?? []) delete r.h[key];
+        return;
+      }
+      case "inbound": {
+        const cur = r.h.inbound ? {
+          ...r.h.inbound,
+          receipts: Object.assign(/* @__PURE__ */ Object.create(null), r.h.inbound.receipts),
+          claims: Object.assign(
+            /* @__PURE__ */ Object.create(null),
+            r.h.inbound.claims
+          )
+        } : { receipts: /* @__PURE__ */ Object.create(null), claims: /* @__PURE__ */ Object.create(null) };
+        if (Object.prototype.hasOwnProperty.call(rec, "ready")) {
+          if (rec.ready === null) delete cur.ready;
+          else if (isObject(rec.ready)) cur.ready = rec.ready;
+          else return skip(rec);
+        }
+        if (Object.prototype.hasOwnProperty.call(rec, "continuation")) {
+          if (rec.continuation === null) delete cur.continuation;
+          else if (isObject(rec.continuation)) cur.continuation = rec.continuation;
+          else return skip(rec);
+        }
+        if (rec.rSet !== void 0) {
+          if (!isObject(rec.rSet)) return skip(rec);
+          for (const key of Object.keys(rec.rSet)) {
+            const val = rec.rSet[key];
+            if (isObject(val)) setOwn(cur.receipts, key, val);
+          }
+        }
+        if (rec.rDel !== void 0) {
+          if (!Array.isArray(rec.rDel)) return skip(rec);
+          for (const key of rec.rDel) if (typeof key === "string") delete cur.receipts[key];
+        }
+        if (rec.cSet !== void 0) {
+          if (!isObject(rec.cSet)) return skip(rec);
+          for (const key of Object.keys(rec.cSet)) {
+            const val = rec.cSet[key];
+            if (isObject(val)) setOwn(cur.claims, key, val);
+          }
+        }
+        if (rec.cDel !== void 0) {
+          if (!Array.isArray(rec.cDel)) return skip(rec);
+          for (const key of rec.cDel) if (typeof key === "string") delete cur.claims[key];
+        }
+        r.h.inbound = cur;
         return;
       }
       case "compaction":
@@ -2556,17 +2829,63 @@ function mergeBySeq(turns, events) {
   while (e < pending.length) out.push({ event: pending[e++] });
   return out;
 }
-function* probeHeader(base, id, gen, seg, headers, blocked) {
+function* listSessionFiles(base, budget) {
+  const slash = Math.max(base.lastIndexOf("/"), base.lastIndexOf("\\"));
+  const dir = slash > 0 ? base.slice(0, slash) : "";
+  const prefix = `${base.slice(slash + 1)}.`;
+  const segs = [];
+  const segSizes = /* @__PURE__ */ new Map();
+  const ckpts = /* @__PURE__ */ new Set();
+  const legacy = [];
+  if (!dir || typeof logFs().readDir !== "function") return { segs, segSizes, ckpts, legacy };
+  let entries;
+  try {
+    entries = yield* io(budget, logFs().readDir(dir));
+  } catch (error) {
+    if (error instanceof HistoryIoBudgetError) throw error;
+    return { segs, segSizes, ckpts, legacy };
+  }
+  if (!Array.isArray(entries)) return { segs, segSizes, ckpts, legacy };
+  for (const entry of entries) {
+    const name = entry && typeof entry === "object" && typeof entry.name === "string" ? entry.name : "";
+    if (!name.startsWith(prefix)) continue;
+    const rest = name.slice(prefix.length);
+    if (rest === "jsonl") {
+      legacy.push(0);
+      continue;
+    }
+    const tSeg = /^t([0-9]+)\.jsonl$/.exec(rest);
+    if (tSeg) {
+      const seg = Number(tSeg[1]);
+      segs.push(seg);
+      const size = entry.size;
+      if (typeof size === "number" && Number.isFinite(size) && size > 0) segSizes.set(seg, size);
+      continue;
+    }
+    const ckpt = /^t([0-9]+)\.ckpt\.json$/.exec(rest);
+    if (ckpt) {
+      ckpts.add(Number(ckpt[1]));
+      continue;
+    }
+    const leg = /^([1-9][0-9]*)\.jsonl$/.exec(rest);
+    if (leg) legacy.push(Number(leg[1]));
+  }
+  segs.sort((a, b) => a - b);
+  legacy.sort((a, b) => a - b);
+  return { segs, segSizes, ckpts, legacy };
+}
+function* probeHeader(base, id, gen, seg, headers, blocked, budget) {
   const known = headers.get(seg);
   if (known) return known;
   const path = segmentPath(base, seg);
-  const head = () => logFs().readFileHead(path, HEADER_PROBE_BYTES);
+  const head = () => io(budget, logFs().readFileHead(path, HEADER_PROBE_BYTES));
   let raw = null;
   if (!blocked) raw = yield* head();
   else {
     try {
-      raw = yield* readExisting(path, head);
+      raw = yield* readExisting(path, head, budget);
     } catch (error) {
+      if (error instanceof HistoryIoBudgetError) throw error;
       blocked.set(seg, error);
     }
   }
@@ -2578,9 +2897,10 @@ function* probeHeader(base, id, gen, seg, headers, blocked) {
   headers.set(seg, found);
   return found;
 }
-function* locateLog(id, base) {
+function* locateLog(id, base, budget) {
+  budget?.setStage("locate");
   const first = segmentPath(base, 0);
-  const raw = yield* readExisting(first, () => logFs().readFileHead(first, HEADER_PROBE_BYTES));
+  const raw = yield* readExisting(first, () => io(budget, logFs().readFileHead(first, HEADER_PROBE_BYTES)), budget);
   if (raw === null) return null;
   const header = parseHeader(raw);
   if (!header) throw new Error("invalid persisted history");
@@ -2593,22 +2913,75 @@ function* locateLog(id, base) {
   const gen = header.gen;
   const headers = /* @__PURE__ */ new Map([[0, header]]);
   const blocked = /* @__PURE__ */ new Map();
+  const listing = yield* listSessionFiles(base, budget);
+  const segs = listing.segs;
+  const hasListing = segs.length > 0 && segs[0] === 0;
+  if (hasListing) {
+    if (segs.length === 1) {
+      return { gen, last: 0, headers, diskSegs: segs, diskSegSizes: listing.segSizes, diskCkpts: listing.ckpts };
+    }
+    const top = segs[segs.length - 1];
+    if (yield* probeHeader(base, id, gen, top, headers, blocked, budget)) {
+      return { gen, last: top, headers, diskSegs: segs, diskSegSizes: listing.segSizes, diskCkpts: listing.ckpts };
+    }
+    let loIdx = 0;
+    let hiIdx = segs.length - 1;
+    if (hiIdx >= 2 && (yield* probeHeader(base, id, gen, segs[hiIdx - 1], headers, blocked, budget))) {
+      loIdx = hiIdx - 1;
+    } else {
+      while (hiIdx - loIdx > 1) {
+        const midIdx = loIdx + hiIdx >> 1;
+        if (yield* probeHeader(base, id, gen, segs[midIdx], headers, blocked, budget)) loIdx = midIdx;
+        else hiIdx = midIdx;
+      }
+    }
+    let restarts2 = 0;
+    for (; ; ) {
+      const lastSeg = segs[loIdx];
+      let nextIdx = -1;
+      for (let i = loIdx + 1; i < segs.length && segs[i] <= lastSeg + LOCATE_GAP_PROBES; i++) {
+        if (yield* probeHeader(base, id, gen, segs[i], headers, blocked, budget)) {
+          nextIdx = i;
+          break;
+        }
+      }
+      if (nextIdx < 0) {
+        for (let seg = lastSeg + 1; seg <= lastSeg + LOCATE_GAP_PROBES; seg++) {
+          if (blocked.has(seg)) throw blocked.get(seg);
+        }
+        return { gen, last: lastSeg, headers, diskSegs: segs, diskSegSizes: listing.segSizes, diskCkpts: listing.ckpts };
+      }
+      if (restarts2 >= MAX_LOCATE_GAP_RESTARTS) {
+        throw new HistoryIoBudgetError("locate", budget?.limit ?? HISTORY_LOAD_IO_BUDGET, budget?.used ?? 0);
+      }
+      logWarning(`segment ${lastSeg + 1} of session ${id} is missing or unreadable; continuing from segment ${segs[nextIdx]}`);
+      loIdx = nextIdx;
+      restarts2++;
+      let hi = segs.length - 1;
+      while (hi - loIdx > 1) {
+        const mid = loIdx + hi >> 1;
+        if (yield* probeHeader(base, id, gen, segs[mid], headers, blocked, budget)) loIdx = mid;
+        else hi = mid;
+      }
+    }
+  }
   let lo = 0;
+  let restarts = 0;
   for (; ; ) {
     let step = 1;
-    while (yield* probeHeader(base, id, gen, lo + step, headers, blocked)) {
+    while (yield* probeHeader(base, id, gen, lo + step, headers, blocked, budget)) {
       lo += step;
       step *= 2;
     }
     let hi = lo + step;
     while (hi - lo > 1) {
       const mid = lo + hi >> 1;
-      if (yield* probeHeader(base, id, gen, mid, headers, blocked)) lo = mid;
+      if (yield* probeHeader(base, id, gen, mid, headers, blocked, budget)) lo = mid;
       else hi = mid;
     }
     let next = -1;
     for (let seg = lo + 2; seg <= lo + LOCATE_GAP_PROBES; seg++) {
-      if (yield* probeHeader(base, id, gen, seg, headers, blocked)) {
+      if (yield* probeHeader(base, id, gen, seg, headers, blocked, budget)) {
         next = seg;
         break;
       }
@@ -2617,30 +2990,231 @@ function* locateLog(id, base) {
       for (let seg = lo + 1; seg <= lo + LOCATE_GAP_PROBES; seg++) if (blocked.has(seg)) throw blocked.get(seg);
       return { gen, last: lo, headers };
     }
+    if (restarts >= MAX_LOCATE_GAP_RESTARTS) {
+      throw new HistoryIoBudgetError("locate", budget?.limit ?? HISTORY_LOAD_IO_BUDGET, budget?.used ?? 0);
+    }
     logWarning(`segment ${lo + 1} of session ${id} is missing or unreadable; continuing from segment ${next}`);
     lo = next;
+    restarts++;
   }
 }
-function* segmentOfTx(base, id, loc, tx, hi) {
+function* segmentOfTx(base, id, loc, tx, hi, budget) {
   let lo = 0;
+  let upper = hi;
   let found = null;
-  while (lo <= hi) {
-    const mid = lo + hi >> 1;
-    const header = yield* probeHeader(base, id, loc.gen, mid, loc.headers);
+  for (const [seg, header] of loc.headers) {
+    if (seg < 0 || seg > hi) continue;
+    if (header.tx <= tx) {
+      if (found === null || seg > found) found = seg;
+      if (seg + 1 > lo) lo = seg + 1;
+    } else if (seg - 1 < upper) {
+      upper = seg - 1;
+    }
+  }
+  while (lo <= upper) {
+    const mid = lo + upper >> 1;
+    const header = yield* probeHeader(base, id, loc.gen, mid, loc.headers, void 0, budget);
     if (!header) return found;
     if (header.tx <= tx) {
       found = mid;
       lo = mid + 1;
-    } else hi = mid - 1;
+    } else upper = mid - 1;
   }
   return found;
+}
+function estimatedSegmentReads(sizes, seg) {
+  const bytes = sizes?.get(seg);
+  return bytes !== void 0 && bytes > 0 ? Math.max(1, Math.ceil(bytes / READ_CHUNK_BYTES)) : 1;
+}
+function missingSegmentWarning(id, seg) {
+  return `History segment session-${id}.t${seg}.jsonl is missing or has an invalid header; older context could not be restored from it.`;
+}
+function finalizeWindow(id, ctx, turnsMap, turnBytesMap, metersMap, priorByteCut, missingSegments = []) {
+  const inWindow = (tx) => tx >= ctx.from;
+  const window = [...turnsMap.keys()].filter(inWindow).sort((a, b) => a - b);
+  let bytes = 0;
+  let cut = 0;
+  let byteBudgetCut = priorByteCut;
+  for (let i = window.length - 1; i >= 0; i--) {
+    bytes += turnBytesMap.get(window[i]) ?? 0;
+    if (bytes > HISTORY_CONTEXT_LOAD_BYTES) {
+      cut = i + 1;
+      byteBudgetCut = true;
+      break;
+    }
+  }
+  let kept = window.slice(cut);
+  if (byteBudgetCut || missingSegments.length > 0) {
+    while (kept.length && turnsMap.get(kept[0]).role === "tool") kept = kept.slice(1);
+  }
+  const pins = ctx.pin.filter((tx) => tx < ctx.from && turnsMap.has(tx));
+  const turns = [...pins, ...kept].map((tx) => {
+    const turn = turnsMap.get(tx);
+    const meter = metersMap.get(tx);
+    if (meter === null) delete turn.meter;
+    else if (meter !== void 0) turn.meter = meter;
+    return turn;
+  });
+  const warnings = [];
+  for (const seg of missingSegments) warnings.push(missingSegmentWarning(id, seg));
+  if (byteBudgetCut) {
+    warnings.push(
+      `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.`
+    );
+  }
+  return { turns, pins, kept, byteBudgetCut, warnings };
+}
+function* advanceHydration(pending, isCurrent) {
+  const budget = new IoBudget(HISTORY_LOAD_IO_BUDGET, "context");
+  const inWindow = (tx) => tx >= pending.ctx.from;
+  let progress = false;
+  const replayView = () => ({
+    h: { version: HISTORY_VERSION, id: pending.id, turns: [], ledger: {}, callFingerprints: [], run: 0 },
+    ctx: pending.ctx,
+    nextTx: pending.initialNextTx,
+    usage: [],
+    events: [],
+    fpIndex: /* @__PURE__ */ new Map(),
+    turns: pending.turns,
+    turnBytes: pending.turnBytes,
+    meters: pending.meters,
+    records: []
+  });
+  while (pending.low > 0 && !pending.byteBudgetCut && pending.missingSegments.length === 0) {
+    const lowTx = pending.loc.headers.get(pending.low)?.tx ?? 0;
+    if (lowTx <= pending.ctx.from) break;
+    if (pending.windowBytes >= HISTORY_CONTEXT_LOAD_BYTES) {
+      pending.byteBudgetCut = true;
+      break;
+    }
+    const nextSeg = pending.low - 1;
+    const needed = estimatedSegmentReads(pending.loc.diskSegSizes, nextSeg);
+    if (budget.left() < needed) {
+      if (!progress) {
+        pending.byteBudgetCut = true;
+        break;
+      }
+      return { done: false };
+    }
+    let parsed;
+    try {
+      parsed = yield* readSegment(pending.base, pending.id, pending.gen, nextSeg, true, budget);
+    } catch (error) {
+      if (error instanceof HistoryIoBudgetError) {
+        if (!progress) {
+          pending.byteBudgetCut = true;
+          break;
+        }
+        return { done: false };
+      }
+      throw error;
+    }
+    pending.low = nextSeg;
+    progress = true;
+    if (!parsed) {
+      pending.missingSegments.push(nextSeg);
+      break;
+    }
+    pending.loc.headers.set(nextSeg, parsed.header);
+    const prevTurnCount = pending.turnBytes.size;
+    const seenTurns = prevTurnCount > 0 ? new Set(pending.turnBytes.keys()) : null;
+    replaySegment(replayView(), parsed, { state: false, rows: false });
+    if (pending.turnBytes.size > prevTurnCount) {
+      for (const [tx, bytes] of pending.turnBytes) {
+        if ((!seenTurns || !seenTurns.has(tx)) && inWindow(tx)) pending.windowBytes += bytes;
+      }
+    }
+  }
+  const lowTxNow = pending.loc.headers.get(pending.low)?.tx ?? 0;
+  if (pending.low > 0 && lowTxNow > pending.ctx.from && !pending.byteBudgetCut && pending.missingSegments.length === 0) {
+    return { done: false };
+  }
+  while (pending.pinsRemaining.length > 0) {
+    const pin = pending.pinsRemaining[0];
+    if (pending.turns.has(pin)) {
+      pending.pinsRemaining.shift();
+      continue;
+    }
+    if (budget.left() < 2) {
+      if (!progress) throw new HistoryIoBudgetError("pins", budget.limit, budget.used);
+      return { done: false };
+    }
+    const headersBefore = pending.loc.headers.size;
+    let seg;
+    let parsed = null;
+    try {
+      seg = yield* segmentOfTx(pending.base, pending.id, pending.loc, pin, Math.max(0, pending.low - 1), budget);
+      if (seg !== null) {
+        const needed = estimatedSegmentReads(pending.loc.diskSegSizes, seg);
+        if (budget.left() < needed) {
+          if (!progress && pending.loc.headers.size === headersBefore) {
+            pending.pinsRemaining.shift();
+            continue;
+          }
+          return { done: false };
+        }
+        parsed = yield* readSegment(pending.base, pending.id, pending.gen, seg, true, budget);
+      }
+    } catch (error) {
+      if (error instanceof HistoryIoBudgetError) {
+        if (!progress && pending.loc.headers.size === headersBefore) {
+          pending.pinsRemaining.shift();
+          continue;
+        }
+        return { done: false };
+      }
+      throw error;
+    }
+    progress = true;
+    if (seg !== null && parsed) {
+      pending.loc.headers.set(seg, parsed.header);
+      replaySegment(replayView(), parsed, { state: false, rows: false, want: (tx) => tx === pin });
+    }
+    pending.pinsRemaining.shift();
+  }
+  if (isSaving(pending.id)) return { done: false };
+  if (isCurrent && !isCurrent()) return { done: false };
+  const finalized = finalizeWindow(
+    pending.id,
+    pending.ctx,
+    pending.turns,
+    pending.turnBytes,
+    pending.meters,
+    pending.byteBudgetCut,
+    pending.missingSegments
+  );
+  const cursor = cursors.get(pending.id);
+  if (cursor && cursor.gen === pending.gen) {
+    const expectedPins = pending.ctx.pin.filter((tx) => tx < pending.ctx.from).length;
+    const nextCtxTurns = /* @__PURE__ */ new Map();
+    for (const turn of finalized.turns) {
+      if (typeof turn.tx === "number") {
+        nextCtxTurns.set(turn.tx, cursor.state.ctxTurns.get(turn.tx) ?? turn);
+      }
+    }
+    for (const [tx, turn] of cursor.state.ctxTurns) {
+      if (tx >= pending.initialNextTx && !nextCtxTurns.has(tx)) nextCtxTurns.set(tx, turn);
+    }
+    cursor.state = {
+      ...cursor.state,
+      ctxTurns: nextCtxTurns,
+      hydrating: false,
+      complete: !finalized.byteBudgetCut && pending.missingSegments.length === 0 && finalized.pins.length === expectedPins,
+      loadedFrom: finalized.byteBudgetCut ? finalized.kept[0] ?? pending.initialNextTx : pending.ctx.from
+    };
+  }
+  return {
+    done: true,
+    turns: finalized.turns,
+    ...finalized.warnings.length ? { warnings: finalized.warnings } : {}
+  };
 }
 function* load(id) {
   return (yield* loadSession(id, 0))?.history ?? null;
 }
 function* peek(id) {
   const loaded = yield* loadSession(id, 0);
-  return loaded ? { history: loaded.history, adopt: loaded.adopt } : null;
+  return loaded ? { history: loaded.history, hydration: loaded.hydration, adopt: loaded.adopt } : null;
 }
 function* loadSession(id, maxRows = HISTORY_FIRST_PAGE_ROWS) {
   const read2 = yield* readLog(id, maxRows, true);
@@ -2648,6 +3222,9 @@ function* loadSession(id, maxRows = HISTORY_FIRST_PAGE_ROWS) {
   return {
     history: read2.history,
     records: read2.records,
+    nextTx: read2.nextTx,
+    ...read2.warnings?.length ? { warnings: read2.warnings } : {},
+    ...read2.hydration ? { hydration: read2.hydration } : {},
     adopt: () => {
       unconfirmed.delete(id);
       if (!read2.cursor) {
@@ -2659,25 +3236,37 @@ function* loadSession(id, maxRows = HISTORY_FIRST_PAGE_ROWS) {
     }
   };
 }
-function* readLog(id, maxRows, wait) {
+function* readLog(id, maxRows, wait, opts) {
   const base = yield* basePath(id, false);
   if (wait) yield* awaitSaves(id, base);
   const writes = writeCounts.get(id) ?? 0;
-  const loc = yield* locateLog(id, base);
-  if (!loc) return yield* loadLegacy(id, base, maxRows, writes);
+  const budget = new IoBudget(HISTORY_LOAD_IO_BUDGET, "locate");
+  const loc = yield* locateLog(id, base, budget);
+  if (!loc) return yield* loadLegacy(id, base, maxRows, writes, budget);
   const segments = /* @__PURE__ */ new Map();
   const read2 = function* (seg) {
-    if (!segments.has(seg)) segments.set(seg, yield* readSegment(base, id, loc.gen, seg, true));
+    if (!segments.has(seg)) {
+      const parsed = yield* readSegment(base, id, loc.gen, seg, true, budget);
+      if (parsed) loc.headers.set(seg, parsed.header);
+      segments.set(seg, parsed);
+    }
     return segments.get(seg) ?? null;
   };
+  budget.setStage("state");
   let start = loc.last;
   let ckpt = null;
+  let ckptScanned = 0;
   for (; ; ) {
     const seg = yield* read2(start);
+    ckptScanned++;
     if (start === 0) break;
-    if (seg?.header.ckpt) {
-      ckpt = yield* readCheckpoint(base, id, loc.gen, start);
+    const mayHaveCkpt = !loc.diskCkpts || loc.diskCkpts.size === 0 || loc.diskCkpts.has(start);
+    if (seg?.header.ckpt && mayHaveCkpt) {
+      ckpt = yield* readCheckpoint(base, id, loc.gen, start, budget);
       if (ckpt) break;
+    }
+    if (ckptScanned >= MAX_CKPT_SCAN_SEGMENTS) {
+      throw new HistoryIoBudgetError("checkpoint", budget.limit, budget.used);
     }
     start--;
   }
@@ -2687,48 +3276,107 @@ function* readLog(id, maxRows, wait) {
     const parsed = segments.get(seg);
     if (parsed) replaySegment(r, parsed, { state: true, rows: true });
   }
+  budget.setStage("context");
   const inWindow = (tx) => tx >= r.ctx.from;
   let windowBytes = 0;
-  for (const [tx, bytes2] of r.turnBytes) if (inWindow(tx)) windowBytes += bytes2;
-  const rowCount = () => r.records.reduce((n, record) => n + transcriptRowCount(record), 0);
+  for (const [tx, bytes] of r.turnBytes) if (inWindow(tx)) windowBytes += bytes;
+  let rowsLoaded = r.records.reduce((n, record) => n + transcriptRowCount(record), 0);
+  const pinsRemaining = opts?.stateOnly ? [] : r.ctx.pin.filter((pin) => pin < r.ctx.from && !r.turns.has(pin));
+  const missingSegments = [];
   let low = start;
-  let budgetCut = false;
-  while (low > 0) {
-    const lowTx = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
-    const needWindow = lowTx > r.ctx.from;
-    if (needWindow && windowBytes >= HISTORY_CONTEXT_LOAD_BYTES) budgetCut = true;
-    if (!(needWindow && !budgetCut) && rowCount() >= maxRows) break;
-    low--;
-    const parsed = yield* read2(low);
-    if (!parsed) continue;
-    const before = new Set(r.turnBytes.keys());
-    replaySegment(r, parsed, { state: false, rows: true });
-    for (const [tx, bytes2] of r.turnBytes) if (!before.has(tx) && inWindow(tx)) windowBytes += bytes2;
-  }
-  for (const pin of r.ctx.pin) {
-    if (r.turns.has(pin) || pin >= r.ctx.from) continue;
-    const seg = yield* segmentOfTx(base, id, loc, pin, Math.max(0, low - 1));
-    if (seg === null) continue;
-    const parsed = yield* read2(seg);
-    if (parsed) replaySegment(r, parsed, { state: false, rows: false, want: (tx) => tx === pin });
-  }
-  const window = [...r.turns.keys()].filter(inWindow).sort((a, b) => a - b);
-  let bytes = 0;
-  let cut = 0;
-  for (let i = window.length - 1; i >= 0; i--) {
-    bytes += r.turnBytes.get(window[i]) ?? 0;
-    if (bytes > HISTORY_CONTEXT_LOAD_BYTES) {
-      cut = i + 1;
-      budgetCut = true;
-      break;
+  let byteBudgetCut = false;
+  if (!opts?.stateOnly) {
+    while (low > 0) {
+      const lowTx = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
+      const needWindow = lowTx > r.ctx.from;
+      if (needWindow && windowBytes >= HISTORY_CONTEXT_LOAD_BYTES) byteBudgetCut = true;
+      const wantMoreWindow = needWindow && !byteBudgetCut;
+      const wantMoreRows = rowsLoaded < maxRows;
+      if (!wantMoreWindow && !wantMoreRows) break;
+      const nextSeg = low - 1;
+      const needed = estimatedSegmentReads(loc.diskSegSizes, nextSeg);
+      if (budget.left() < needed) break;
+      let parsed;
+      try {
+        parsed = yield* read2(nextSeg);
+      } catch (error) {
+        if (error instanceof HistoryIoBudgetError) break;
+        throw error;
+      }
+      low = nextSeg;
+      if (!parsed) {
+        if (wantMoreWindow) {
+          missingSegments.push(nextSeg);
+          break;
+        }
+        continue;
+      }
+      const beforeRecords = r.records.length;
+      const prevTurnCount = r.turnBytes.size;
+      const seenTurns = prevTurnCount > 0 ? new Set(r.turnBytes.keys()) : null;
+      replaySegment(r, parsed, { state: false, rows: true });
+      if (r.turnBytes.size > prevTurnCount) {
+        for (const [tx, bytes] of r.turnBytes) {
+          if ((!seenTurns || !seenTurns.has(tx)) && inWindow(tx)) windowBytes += bytes;
+        }
+      }
+      for (let i = beforeRecords; i < r.records.length; i++) {
+        rowsLoaded += transcriptRowCount(r.records[i]);
+      }
+    }
+    const lowTxAfter = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
+    const windowDone = low === 0 || lowTxAfter <= r.ctx.from || byteBudgetCut || missingSegments.length > 0;
+    if (windowDone) {
+      while (pinsRemaining.length > 0) {
+        const pin = pinsRemaining[0];
+        if (r.turns.has(pin)) {
+          pinsRemaining.shift();
+          continue;
+        }
+        if (budget.left() < 2) break;
+        let seg;
+        let parsed = null;
+        try {
+          seg = yield* segmentOfTx(base, id, loc, pin, Math.max(0, low - 1), budget);
+          if (seg !== null) {
+            const needed = estimatedSegmentReads(loc.diskSegSizes, seg);
+            if (budget.left() < needed) break;
+            parsed = yield* read2(seg);
+          }
+        } catch (error) {
+          if (error instanceof HistoryIoBudgetError) break;
+          throw error;
+        }
+        if (seg !== null && parsed) {
+          replaySegment(r, parsed, { state: false, rows: false, want: (tx) => tx === pin });
+        }
+        pinsRemaining.shift();
+      }
     }
   }
-  let kept = window.slice(cut);
-  if (budgetCut) {
-    while (kept.length && r.turns.get(kept[0]).role === "tool") kept = kept.slice(1);
+  const lowTxFinal = segments.get(low)?.header.tx ?? loc.headers.get(low)?.tx ?? 0;
+  const moreWindowNeeded = !opts?.stateOnly && low > 0 && lowTxFinal > r.ctx.from && !byteBudgetCut && missingSegments.length === 0;
+  const morePinsNeeded = !opts?.stateOnly && pinsRemaining.length > 0;
+  const hydrating = moreWindowNeeded || morePinsNeeded;
+  let turns;
+  let byteWarning;
+  let missingWarnings = [];
+  let finalByteCut = false;
+  let loadedFrom = r.ctx.from;
+  let complete2 = false;
+  if (hydrating) {
+    const partialWindow = [...r.turns.keys()].filter(inWindow).sort((a, b) => a - b);
+    const loadedPins = r.ctx.pin.filter((tx) => tx < r.ctx.from && r.turns.has(tx));
+    turns = contextTurns(r, [...loadedPins, ...partialWindow]);
+  } else {
+    const finalized = finalizeWindow(id, r.ctx, r.turns, r.turnBytes, r.meters, byteBudgetCut, missingSegments);
+    turns = finalized.turns;
+    finalByteCut = finalized.byteBudgetCut;
+    missingWarnings = missingSegments.map((seg) => missingSegmentWarning(id, seg));
+    byteWarning = finalByteCut ? finalized.warnings[finalized.warnings.length - 1] : void 0;
+    loadedFrom = finalByteCut ? finalized.kept[0] ?? r.nextTx : r.ctx.from;
+    complete2 = !finalByteCut && missingSegments.length === 0 && finalized.pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length;
   }
-  const pins = r.ctx.pin.filter((tx) => tx < r.ctx.from && r.turns.has(tx));
-  const turns = contextTurns(r, [...pins, ...kept]);
   finishReplay(r);
   const h = r.h;
   h.turns = turns;
@@ -2738,6 +3386,7 @@ function* readLog(id, maxRows, wait) {
   for (const turn of r.turns.values()) if (turn.rowSeq !== void 0 && turn.rowSeq >= nextRow) nextRow = turn.rowSeq + 1;
   for (const event of r.events) if (event.seq >= nextRow) nextRow = event.seq + 1;
   if (nextRow > (h.nextRow ?? 0)) h.nextRow = nextRow;
+  const inboundSnap = snapshotInbound(h.inbound);
   const state = {
     profileRef: h.profile,
     profileJson: JSON.stringify(h.profile),
@@ -2750,10 +3399,12 @@ function* readLog(id, maxRows, wait) {
     compactionJson: JSON.stringify(h.compaction),
     inbound: h.inbound,
     inboundFields: shallowFields(h.inbound),
+    ...inboundSnap,
     ctx: r.ctx,
     ctxTurns: new Map(turns.map((turn) => [turn.tx, turn])),
-    complete: !budgetCut && pins.length === r.ctx.pin.filter((tx) => tx < r.ctx.from).length,
-    loadedFrom: budgetCut ? kept[0] ?? r.nextTx : r.ctx.from,
+    complete: complete2,
+    ...hydrating ? { hydrating: true } : {},
+    loadedFrom,
     usage: (h.usage ?? []).slice(),
     events: (h.events ?? []).slice(),
     ledger: new Map(Object.keys(h.ledger).map((key) => [key, h.ledger[key]])),
@@ -2771,19 +3422,20 @@ function* readLog(id, maxRows, wait) {
     // After a torn, partly read or unread tail a save opens a new segment: never append to or rewrite it.
     rotate: !tail || tail.torn,
     headers: loc.headers,
+    diskSegSizes: loc.diskSegSizes,
     state
   };
   const replayed = r.records.slice();
   const answered = h.turns.length;
   recover(h);
   for (const turn of h.turns.slice(answered)) r.records.push({ turn });
-  if (budgetCut) {
+  if (byteWarning) {
     const seq = h.nextRow ?? 0;
     h.nextRow = seq + 1;
     const event = {
       id: `row_${id}_${seq}`,
       type: "system",
-      content: `Restored the newest ${kept.length} turns of the model context${pins.length ? ` (plus ${pins.length} pinned)` : ""}; older context exceeds the ${HISTORY_CONTEXT_LOAD_BYTES}-byte load budget and stays in the transcript.`,
+      content: byteWarning,
       systemSubtype: "warning",
       seq
     };
@@ -2791,11 +3443,37 @@ function* readLog(id, maxRows, wait) {
     r.records.push({ event });
   }
   r.records.sort((a, b) => recordTx(a) - recordTx(b));
-  return { history: h, records: newestRecords(r.records, maxRows), replayed, cursor, writes };
+  const hydration = hydrating ? {
+    id,
+    base,
+    gen: loc.gen,
+    loc,
+    ctx: r.ctx,
+    initialNextTx: r.nextTx,
+    low,
+    windowBytes,
+    turns: r.turns,
+    turnBytes: r.turnBytes,
+    meters: r.meters,
+    pinsRemaining,
+    missingSegments,
+    byteBudgetCut
+  } : void 0;
+  return {
+    history: h,
+    records: newestRecords(r.records, maxRows),
+    replayed,
+    nextTx: r.nextTx,
+    ...missingWarnings.length ? { warnings: missingWarnings } : {},
+    ...hydration ? { hydration } : {},
+    cursor,
+    writes
+  };
 }
-function* loadLegacy(id, base, maxRows, writes) {
+function* loadLegacy(id, base, maxRows, writes, budget) {
+  budget?.setStage("legacy");
   const legacyPath = legacySegmentPath(base, 0);
-  const first = yield* readExisting(legacyPath, () => readWhole(legacyPath));
+  const first = yield* readExisting(legacyPath, () => readWhole(legacyPath, budget), budget);
   if (first === null) return null;
   const raws = [first.text];
   const header = parseHeader(first.text);
@@ -2804,8 +3482,11 @@ function* loadLegacy(id, base, maxRows, writes) {
     throw new Error(`unsupported persisted history version: ${String(header.v)} (expected ${HISTORY_VERSION})`);
   }
   if (header.id !== id || header.seg !== 0 || typeof header.gen !== "string") throw new Error("invalid persisted history");
+  const listedSegs = (yield* listSessionFiles(base, budget)).legacy;
+  const maxListed = listedSegs.length ? listedSegs[listedSegs.length - 1] : void 0;
   for (let seg = 1; ; seg++) {
-    const raw = yield* readWhole(legacySegmentPath(base, seg));
+    if (maxListed !== void 0 && seg > maxListed) break;
+    const raw = yield* readWhole(legacySegmentPath(base, seg), budget);
     const next = raw === null ? null : parseHeader(raw.text);
     if (!next || next.v !== LEGACY_HISTORY_VERSION || next.id !== id || next.gen !== header.gen || next.seg !== seg) break;
     raws.push(raw.text);
@@ -2813,7 +3494,8 @@ function* loadLegacy(id, base, maxRows, writes) {
   const h = validated(id, legacyReplay(id, raws));
   if (h.occupancy) h.occupancy = { ...h.occupancy, measured: false };
   recover(h);
-  return { history: h, records: newestRecords(mergeBySeq(h.turns, h.events ?? []), maxRows), replayed: [], writes };
+  const merged = mergeBySeq(h.turns, h.events ?? []);
+  return { history: h, records: newestRecords(merged, maxRows), replayed: [], nextTx: merged.length, writes };
 }
 function keepRanges(list, ranges) {
   if (!Array.isArray(ranges)) return null;
@@ -2972,26 +3654,58 @@ function* readTranscriptPage(id, beforeTx, maxRows, gen) {
     throw new Error("invalid cursor");
   }
   if (!isOrdinal(beforeTx) || beforeTx === 0) return { records: [], cursor: null, gen: cursor.gen };
-  const loc = { gen: cursor.gen, last: cursor.seg, headers: cursor.headers };
-  let seg = yield* segmentOfTx(cursor.base, id, loc, beforeTx - 1, cursor.seg);
+  const budget = new IoBudget(HISTORY_PAGE_IO_BUDGET, "page");
+  const loc = {
+    gen: cursor.gen,
+    last: cursor.seg,
+    headers: cursor.headers,
+    diskSegSizes: cursor.diskSegSizes
+  };
+  let seg = yield* segmentOfTx(cursor.base, id, loc, beforeTx - 1, cursor.seg, budget);
   const collected = [];
   let rows = 0;
   let full = false;
   let retry = null;
+  let emptyStreak = 0;
+  let earliestSeenTx = beforeTx;
+  let progress = false;
   while (seg !== null && seg >= 0 && !full) {
     let records;
-    if (cursor.page?.seg === seg) records = cursor.page.records;
-    else {
-      const parsed = yield* readSegment(cursor.base, id, cursor.gen, seg);
-      if (!parsed) {
-        retry = collected.length ? recordTx(collected[collected.length - 1]) : beforeTx;
+    let segStartTx;
+    if (cursor.page?.seg === seg) {
+      records = cursor.page.records;
+      segStartTx = cursor.headers.get(seg)?.tx;
+    } else {
+      const needed = estimatedSegmentReads(cursor.diskSegSizes, seg);
+      if (budget.left() < needed) {
+        if (!progress && collected.length === 0) throw new HistoryIoBudgetError("page", budget.limit, budget.used);
+        retry = collected.length ? recordTx(collected[collected.length - 1]) : earliestSeenTx;
         break;
       }
+      let parsed;
+      try {
+        parsed = yield* readSegment(cursor.base, id, cursor.gen, seg, false, budget);
+      } catch (error) {
+        if (error instanceof HistoryIoBudgetError) {
+          if (!progress && collected.length === 0) throw error;
+          retry = collected.length ? recordTx(collected[collected.length - 1]) : earliestSeenTx;
+          break;
+        }
+        throw error;
+      }
+      if (!parsed) {
+        retry = collected.length ? recordTx(collected[collected.length - 1]) : earliestSeenTx;
+        break;
+      }
+      cursor.headers.set(seg, parsed.header);
+      segStartTx = parsed.header.tx;
       const r = newReplay(id);
       replaySegment(r, parsed, { state: false, rows: true });
       records = r.records.sort((a, b) => recordTx(a) - recordTx(b));
       if (seg !== cursor.seg) cursor.page = { seg, records };
     }
+    progress = true;
+    let addedHere = 0;
     for (let i = records.length - 1; i >= 0; i--) {
       const record = records[i];
       if (recordTx(record) >= beforeTx) continue;
@@ -3002,11 +3716,33 @@ function* readTranscriptPage(id, beforeTx, maxRows, gen) {
       }
       collected.push(record);
       rows += n;
+      addedHere++;
+    }
+    if (segStartTx !== void 0 && segStartTx < earliestSeenTx) earliestSeenTx = segStartTx;
+    if (full || seg === 0) break;
+    if (addedHere === 0 && segStartTx !== void 0 && segStartTx > 0) {
+      emptyStreak++;
+      if (emptyStreak >= 2 && budget.left() >= 2) {
+        try {
+          const jumpTo = yield* segmentOfTx(cursor.base, id, loc, segStartTx - 1, seg - 1, budget);
+          seg = jumpTo !== null && jumpTo < seg ? jumpTo : seg - 1;
+        } catch (error) {
+          if (error instanceof HistoryIoBudgetError) {
+            retry = collected.length ? recordTx(collected[collected.length - 1]) : earliestSeenTx;
+            break;
+          }
+          throw error;
+        }
+        emptyStreak = 0;
+        continue;
+      }
+    } else {
+      emptyStreak = 0;
     }
     seg--;
   }
   collected.reverse();
-  if (retry !== null) return { records: collected, cursor: retry, gen: cursor.gen };
+  if (retry !== null) return { records: collected, cursor: retry > 0 ? retry : null, gen: cursor.gen };
   const oldest = collected.length ? recordTx(collected[0]) : 0;
   return { records: collected, cursor: oldest > 0 ? oldest : null, gen: cursor.gen };
 }
@@ -3277,7 +4013,7 @@ var SEARCH_WALK_BUDGET = 64;
 var SEARCH_TIMEOUT_MS = 3e4;
 var MAX_MATCHES = 200;
 var SKIP_DIRS = ["node_modules", ".git", "target", "dist", ".next", ".turbo", ".venv", "__pycache__"];
-var IoBudget = class {
+var IoBudget2 = class {
   constructor(limit) {
     this.limit = limit;
     this.used = 0;
@@ -3596,7 +4332,7 @@ function* execute(profile, name, raw, deadline) {
     const rawPattern = a.pattern || "**/*";
     const pattern = globPattern(rawPattern);
     if (name === "search" && (!a.text || a.text.length > 4096)) throw new Error("invalid search text");
-    const budget = new IoBudget(IO_BUDGET);
+    const budget = new IoBudget2(IO_BUDGET);
     const root = yield* budget.run(host.io.fs.canonicalPath(profile.root));
     if (!root) throw new Error("root unavailable or denied by host");
     const normRoot = root.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").replace(/\/+$/, "");
@@ -3704,6 +4440,7 @@ function* execute(profile, name, raw, deadline) {
 // rotterdom/src/images.ts
 var MAX_IMAGE_ATTACHMENTS_PER_TURN = 16;
 var MAX_INBOUND_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+var MAX_HYDRATE_IMAGES_PER_CALL = 32;
 var IMAGE_ATTACHMENT_ESTIMATED_TOKENS = 1024;
 var MIME_BY_EXT = {
   png: "image/png",
@@ -3897,13 +4634,36 @@ function resolveImageUrlForWire(ref, vision, imageCache) {
   }
   return null;
 }
-function* hydrateCachedImages(turns, vision, imageCache) {
-  if (!vision) return;
+var loggedImageCap = /* @__PURE__ */ new WeakSet();
+function countUncachedImagePaths(turns, imageCache, attempted) {
+  const seen = /* @__PURE__ */ new Set();
   for (const turn of turns) {
     if (turn.role !== "user" || !turn.attachments?.length) continue;
     for (const ref of turn.attachments) {
       if (resolveImageUrlForWire(ref, true, imageCache)) continue;
-      if (!ref.path) continue;
+      if (!ref.path || attempted?.has(ref.path)) continue;
+      seen.add(ref.path);
+    }
+  }
+  return seen.size;
+}
+function* hydrateCachedImages(turns, vision, imageCache, attempted) {
+  if (!vision) return { hydrated: 0, remaining: 0 };
+  let reads = 0;
+  let hydrated = 0;
+  const remainingPaths = /* @__PURE__ */ new Set();
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const turn = turns[i];
+    if (turn.role !== "user" || !turn.attachments?.length) continue;
+    for (const ref of turn.attachments) {
+      if (resolveImageUrlForWire(ref, true, imageCache)) continue;
+      if (!ref.path || attempted?.has(ref.path)) continue;
+      if (reads >= MAX_HYDRATE_IMAGES_PER_CALL) {
+        remainingPaths.add(ref.path);
+        continue;
+      }
+      reads++;
+      attempted?.add(ref.path);
       try {
         const text = yield* host.io.fs.readFile(ref.path);
         if (!text) continue;
@@ -3912,11 +4672,24 @@ function* hydrateCachedImages(turns, vision, imageCache) {
           imageCache.set(imageRefCacheKey(ref), parsed);
           imageCache.set(ref.path, parsed);
           if (ref.sha256) imageCache.set(ref.sha256, parsed);
+          hydrated++;
         }
       } catch {
       }
     }
   }
+  const remaining = remainingPaths.size;
+  if (remaining > 0 && !attempted && !loggedImageCap.has(imageCache)) {
+    loggedImageCap.add(imageCache);
+    try {
+      host.log(
+        "warn",
+        `[rotterdom.images] ${remaining} older image attachment(s) exceeded per-call hydration cap (${MAX_HYDRATE_IMAGES_PER_CALL}); sending as [image: <path>] placeholders`
+      );
+    } catch {
+    }
+  }
+  return { hydrated, remaining };
 }
 
 // rotterdom/src/toolwire.ts
@@ -4339,6 +5112,7 @@ var openaiChatAdapter = {
     return resolveEndpointKey(endpoint);
   },
   *discoverModels(endpoint, key, timeoutMs) {
+    if (endpoint.discoverModels === false) return null;
     try {
       const req = buildEndpointRequest(endpoint, "/models", key);
       return yield* ioThen(
@@ -4601,6 +5375,8 @@ function assertChatCapableEndpoint(endpoint, modelId) {
 // rotterdom/src/catalog.ts
 var CACHE_TTL_MS = 6e4;
 var CACHE_MAX_ENTRIES = 16;
+var CATALOG_CACHE_TTL_MS = CACHE_TTL_MS;
+var MAX_REPORTED_TOKENS = 1e7;
 var discoveryCache = /* @__PURE__ */ new Map();
 var propsVisionCache = /* @__PURE__ */ new Map();
 function clearCatalogCache() {
@@ -4710,13 +5486,33 @@ function mergeCapabilities(defaults, providerKind, discovered, declared, declare
   if (decisionOnly !== void 0) merged.decisionOnly = decisionOnly;
   return merged;
 }
+function clampPositiveContextTokens(value) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) return null;
+  return Math.min(MAX_REPORTED_TOKENS, value);
+}
+function resolveCappedContextWindow(params) {
+  const profileCap = clampPositiveContextTokens(params.profileWindowTokens);
+  if (profileCap === null && params.declaredContextWindow === null) {
+    return null;
+  }
+  const declaredCap = clampPositiveContextTokens(params.declaredContextWindow);
+  const discoveredCap = clampPositiveContextTokens(params.discoveredContextWindow);
+  let effective = null;
+  for (const candidate of [profileCap, declaredCap, discoveredCap]) {
+    if (candidate !== null) {
+      effective = effective === null ? candidate : Math.min(effective, candidate);
+    }
+  }
+  return effective;
+}
 function buildEndpointSpecs(endpoint, discovered, secretAvailable) {
   const adapter = resolveProviderAdapter(endpoint);
   const providerKind = adapter.kind;
   const defaults = adapter.defaultCapabilities();
+  const effectiveDiscovered = endpoint.discoverModels === false ? null : discovered;
   const discoveredById = /* @__PURE__ */ new Map();
-  if (discovered) {
-    for (const item of discovered) discoveredById.set(item.id, item);
+  if (effectiveDiscovered) {
+    for (const item of effectiveDiscovered) discoveredById.set(item.id, item);
   }
   const specs = [];
   const seen = /* @__PURE__ */ new Set();
@@ -4725,7 +5521,10 @@ function buildEndpointSpecs(endpoint, discovered, secretAvailable) {
     if (seen.has(decl.id)) continue;
     seen.add(decl.id);
     const live = discoveredById.get(decl.id);
-    const contextWindow = decl.contextWindow !== void 0 ? decl.contextWindow : live?.contextWindow ?? null;
+    const contextWindow = resolveCappedContextWindow({
+      declaredContextWindow: decl.contextWindow,
+      discoveredContextWindow: live?.contextWindow ?? null
+    });
     const maxOutputTokens = decl.maxOutputTokens !== void 0 ? decl.maxOutputTokens : live?.maxOutputTokens ?? null;
     const capabilities = mergeCapabilities(defaults, providerKind, live?.capabilities, decl.capabilities, decl.vision);
     const group = decl.group ?? live?.group ?? endpoint.group ?? endpoint.id;
@@ -4743,8 +5542,8 @@ function buildEndpointSpecs(endpoint, discovered, secretAvailable) {
       ...description ? { description } : {}
     });
   }
-  if (discovered) {
-    for (const live of discovered) {
+  if (effectiveDiscovered) {
+    for (const live of effectiveDiscovered) {
       if (seen.has(live.id)) continue;
       seen.add(live.id);
       const capabilities = mergeCapabilities(defaults, providerKind, live.capabilities, void 0);
@@ -4754,7 +5553,9 @@ function buildEndpointSpecs(endpoint, discovered, secretAvailable) {
         displayName: live.displayName ?? live.id,
         endpointId: endpoint.id,
         providerKind,
-        contextWindow: live.contextWindow ?? null,
+        contextWindow: resolveCappedContextWindow({
+          discoveredContextWindow: live.contextWindow ?? null
+        }),
         ...live.maxOutputTokens !== void 0 && live.maxOutputTokens !== null ? { maxOutputTokens: live.maxOutputTokens } : {},
         capabilities,
         available: secretAvailable,
@@ -4783,14 +5584,18 @@ function* listCatalog(endpoints, options = {}) {
       secretAvailable = false;
     }
     let discovered = null;
-    if (secretAvailable && !options.skipDiscovery) {
+    if (secretAvailable && !options.skipDiscovery && endpoint.discoverModels !== false) {
       const cached = bucket.byEndpoint.get(endpoint.id);
-      if (cached && now - cached.discoveredAtMs >= 0 && now - cached.discoveredAtMs < CACHE_TTL_MS) {
+      if (cached && cached.baseUrl === endpoint.baseUrl && now - cached.discoveredAtMs >= 0 && now - cached.discoveredAtMs < CACHE_TTL_MS) {
         discovered = cached.models;
       } else {
         const fresh = yield* adapter.discoverModels(endpoint, key, timeoutMs);
         if (fresh !== null) {
-          bucket.byEndpoint.set(endpoint.id, { discoveredAtMs: now, models: fresh });
+          bucket.byEndpoint.set(endpoint.id, {
+            baseUrl: endpoint.baseUrl,
+            discoveredAtMs: host.unixNowMs(),
+            models: fresh
+          });
           discovered = fresh;
         }
       }
@@ -4878,26 +5683,30 @@ function assertModelChatCapable(endpoint, modelId) {
     throw new Error(`decision_only model (${endpoint.id}/${modelId}) cannot be used in chat or tool sessions`);
   }
 }
-function cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints) {
+function findFreshEndpointDiscovery(endpoint, allEndpoints) {
+  if (endpoint.discoverModels === false) return void 0;
   const now = host.unixNowMs();
-  const buckets = allEndpoints ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) : [...discoveryCache.values()];
+  const buckets = allEndpoints?.length ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) : [...discoveryCache.values()].reverse();
   for (const bucket of buckets) {
     const cached = bucket.byEndpoint.get(endpoint.id);
-    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
-    const found = cached.models.find((m) => m.id === modelId);
-    if (found) return found.contextWindow;
+    if (!cached || cached.baseUrl !== endpoint.baseUrl || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) {
+      continue;
+    }
+    return cached;
   }
   return void 0;
 }
+function cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints) {
+  const cached = findFreshEndpointDiscovery(endpoint, allEndpoints);
+  if (!cached) return void 0;
+  const found = cached.models.find((m) => m.id === modelId);
+  return found ? found.contextWindow : null;
+}
 function cachedDiscoveredMaxOutputTokens(endpoint, modelId, allEndpoints) {
-  const now = host.unixNowMs();
-  const buckets = allEndpoints ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) : [...discoveryCache.values()];
-  for (const bucket of buckets) {
-    const cached = bucket.byEndpoint.get(endpoint.id);
-    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
-    const found = cached.models.find((m) => m.id === modelId);
-    if (found && found.maxOutputTokens !== void 0) return found.maxOutputTokens;
-  }
+  const cached = findFreshEndpointDiscovery(endpoint, allEndpoints);
+  if (!cached) return void 0;
+  const found = cached.models.find((m) => m.id === modelId);
+  if (found && found.maxOutputTokens !== void 0) return found.maxOutputTokens;
   return void 0;
 }
 function resolveModelMaxOutputTokens(endpoint, modelId, allEndpoints) {
@@ -4909,14 +5718,10 @@ function resolveModelMaxOutputTokens(endpoint, modelId, allEndpoints) {
   return cached ?? null;
 }
 function cachedDiscoveredVision(endpoint, modelId, allEndpoints) {
-  const now = host.unixNowMs();
-  const buckets = allEndpoints ? [discoveryCache.get(catalogFingerprint(allEndpoints))].filter(Boolean) : [...discoveryCache.values()];
-  for (const bucket of buckets) {
-    const cached = bucket.byEndpoint.get(endpoint.id);
-    if (!cached || now - cached.discoveredAtMs < 0 || now - cached.discoveredAtMs >= CACHE_TTL_MS) continue;
-    const found = cached.models.find((m) => m.id === modelId);
-    if (found && typeof found.capabilities?.vision === "boolean") return found.capabilities.vision;
-  }
+  const cached = findFreshEndpointDiscovery(endpoint, allEndpoints);
+  if (!cached) return void 0;
+  const found = cached.models.find((m) => m.id === modelId);
+  if (found && typeof found.capabilities?.vision === "boolean") return found.capabilities.vision;
   return void 0;
 }
 function* resolveModelVision(endpoint, modelId, allEndpoints) {
@@ -4959,18 +5764,14 @@ function* resolveModelVision(endpoint, modelId, allEndpoints) {
   }
   return false;
 }
-function* resolveCatalogContextWindow(endpoint, modelId, allEndpoints) {
-  const declared = findDeclaredModel(endpoint, modelId);
-  if (declared && declared.contextWindow !== void 0) {
-    return declared.contextWindow;
-  }
+function* resolveDiscoveredContextWindow(endpoint, modelId, allEndpoints) {
+  if (endpoint.discoverModels === false) return null;
   const cached = cachedDiscoveredContextWindow(endpoint, modelId, allEndpoints);
   if (cached !== void 0) return cached;
-  if (endpoint.discoverModels === false) return null;
   const endpoints = allEndpoints && allEndpoints.length ? allEndpoints : [endpoint];
-  const specs = yield* listCatalog(endpoints, { endpointId: endpoint.id, timeoutMs: 3e3 });
-  const spec = specs.find((item) => item.id === modelId);
-  return spec?.contextWindow ?? null;
+  yield* listCatalog(endpoints, { endpointId: endpoint.id, timeoutMs: 3e3 });
+  const afterProbe = cachedDiscoveredContextWindow(endpoint, modelId, endpoints);
+  return afterProbe ?? null;
 }
 
 // rotterdom/src/config.ts
@@ -5461,7 +6262,6 @@ var COMPACTION_ARGS_EXCERPT_CHARS = 400;
 var COMPACTION_TEXT_EXCERPT_CHARS = 2400;
 var MIN_COMPACTION_ENTRY_CHARS = 120;
 var MIN_ELIDE_TOOL_CHARS = 160;
-var MAX_REPORTED_TOKENS = 1e7;
 var ContextWindowError = class extends Error {
   constructor(message) {
     super(message);
@@ -5498,25 +6298,22 @@ function resolveMaxOutputTokens(profile, endpoint) {
 }
 function resolveContextWindow(profile, endpoint, discoveredContextWindow = null) {
   const cfg = extractContextConfig(profile);
-  if (cfg?.windowTokens !== void 0 && Number.isSafeInteger(cfg.windowTokens) && cfg.windowTokens > 0) {
-    return clampReportedTokens(cfg.windowTokens);
-  }
   const declared = findDeclaredModel(endpoint, profile.model);
-  if (declared && declared.contextWindow !== void 0) {
-    return declared.contextWindow === null ? null : clampReportedTokens(declared.contextWindow);
-  }
-  if (discoveredContextWindow !== null && Number.isSafeInteger(discoveredContextWindow) && discoveredContextWindow > 0) {
-    return clampReportedTokens(discoveredContextWindow);
-  }
-  return null;
+  return resolveCappedContextWindow({
+    profileWindowTokens: cfg?.windowTokens,
+    declaredContextWindow: declared?.contextWindow,
+    discoveredContextWindow: endpoint.discoverModels === false ? null : discoveredContextWindow
+  });
 }
 function* resolveEffectiveContextWindow(profile, endpoint, allEndpoints) {
   const cfg = extractContextConfig(profile);
-  if (cfg?.windowTokens !== void 0 && Number.isSafeInteger(cfg.windowTokens) && cfg.windowTokens > 0) {
-    return clampReportedTokens(cfg.windowTokens);
+  const declared = findDeclaredModel(endpoint, profile.model);
+  const hasProfileCap = cfg?.windowTokens !== void 0 && Number.isSafeInteger(cfg.windowTokens) && cfg.windowTokens > 0;
+  if (!hasProfileCap && declared?.contextWindow === null) {
+    return null;
   }
-  const found = yield* resolveCatalogContextWindow(endpoint, profile.model, allEndpoints);
-  return found === null ? null : clampReportedTokens(found);
+  const discovered = yield* resolveDiscoveredContextWindow(endpoint, profile.model, allEndpoints);
+  return resolveContextWindow(profile, endpoint, discovered);
 }
 function resolveContextSettings(profile, endpoint, discoveredContextWindow = null) {
   const cfg = extractContextConfig(profile);
@@ -7084,6 +7881,42 @@ function buildSyntheticTruncatedCalls(calls, scope, existingIds) {
   }
   return out;
 }
+function syncOccupancyContextWindow(history, resolved) {
+  if (!history.occupancy) return;
+  history.occupancy = {
+    ...history.occupancy,
+    windowTokens: resolved.contextWindow,
+    compactionThresholdTokens: resolved.compactionThresholdTokens,
+    mode: resolved.mode
+  };
+}
+function* refreshSessionContextWindow(state) {
+  const now = host.unixNowMs();
+  const profile = state.history.profile;
+  const endpoint = state.endpoint;
+  const allEndpoints = state.allEndpoints;
+  const lastResolvedAt = state.contextResolvedAtMs;
+  const ttlExpired = lastResolvedAt === void 0 || now - lastResolvedAt < 0 || now - lastResolvedAt >= CATALOG_CACHE_TTL_MS;
+  if (!ttlExpired) {
+    const cached = cachedDiscoveredContextWindow(endpoint, profile.model, allEndpoints);
+    if (cached !== void 0) {
+      const nextWindow2 = resolveContextWindow(profile, endpoint, cached);
+      if (nextWindow2 !== state.contextWindow || state.history.occupancy && state.history.occupancy.windowTokens !== nextWindow2) {
+        const nextResolved2 = resolveContextSettings(profile, endpoint, cached);
+        assertContextConfiguration(nextResolved2);
+        state.contextWindow = nextWindow2;
+        syncOccupancyContextWindow(state.history, nextResolved2);
+      }
+    }
+    return;
+  }
+  const nextWindow = yield* resolveEffectiveContextWindow(profile, endpoint, allEndpoints);
+  const nextResolved = resolveContextSettings(profile, endpoint, nextWindow);
+  assertContextConfiguration(nextResolved);
+  state.contextWindow = nextWindow;
+  state.contextResolvedAtMs = host.unixNowMs();
+  syncOccupancyContextWindow(state.history, nextResolved);
+}
 function attachStatusLine(state, completedRound) {
   const history = state.history;
   if (history.profile.statusLine === false) return;
@@ -7115,6 +7948,7 @@ function* prepareModelRequest(state, stream) {
   }
   assertChatCapableEndpoint(state.endpoint, state.history.profile.model);
   assertModelChatCapable(state.endpoint, state.history.profile.model);
+  yield* refreshSessionContextWindow(state);
   attachStatusLine(state, completedRound);
   const forceCompact = state.forceCompact;
   state.forceCompact = void 0;
@@ -7163,7 +7997,7 @@ function* prepareModelRequest(state, stream) {
   );
   opts.timeoutMs = Math.max(1, Math.min(opts.timeoutMs, state.deadline - host.unixNowMs()));
   const scope = toolCallScope(state.history.id, state.history.run, state.rounds);
-  return { opts, scope, maxOutputTokens: prepared.maxOutputTokens };
+  return { opts, scope, maxOutputTokens: prepared.maxOutputTokens, promptTokens: prepared.estimatedPromptTokens };
 }
 function* recordAssistantCompletion(state, completed) {
   var _a;
@@ -7503,6 +8337,7 @@ function* inboundBoundaryStatus(s, boundaryId) {
       if (held.state === "consumed" && held.sendIds.some((id) => !persisted.turns.some((turn) => turn.role === "user" && turn.sourceId === id))) return s.frozen;
       peeked.adopt();
       s.history = persisted;
+      s.hydration = peeked.hydration;
       s.frozen = void 0;
       s.boundary = void 0;
       s.done = false;
@@ -7522,9 +8357,20 @@ function* inboundBoundaryStatus(s, boundaryId) {
 
 // rotterdom/src/harness.ts
 var REJECTION_BODY_CHARS = 4096;
+var IDENTIFYING_ARGS = {
+  shell: ["description", "command"],
+  read_file: ["path"],
+  edit_file: ["path"],
+  write_file: ["path"],
+  glob: ["pattern"],
+  search: ["text"]
+};
+var PREVIEW_DERIVED_KEYS = ["toolArgs", "toolInput", "toolKind", "toolTitle", "toolDescription", "toolLocations", "fileDiffs"];
 var PREVIEW_EVERY_POLL_CHARS = 4096;
 var PREVIEW_GROWTH = 1.125;
 var PREVIEW_MS_PER_CHAR = 1 / 32;
+var WAIT_NOTICE_MS = 3e3;
+var WAIT_STEP_MS = 5e3;
 var sessions = /* @__PURE__ */ new Map();
 function makeEditFileDiff(path, pairs, isAdd = false) {
   const hunks = [];
@@ -7814,7 +8660,7 @@ function recordTimes(records) {
   }
   return times;
 }
-function restoredRows(s, records) {
+function restoredRows(s, records, nextTx) {
   const seen = /* @__PURE__ */ new Set();
   const times = recordTimes(records);
   const maxSeq = emitRecordRows(records, (s.history.nextRow ?? 0) - 1, (type, content, extra, record, index) => {
@@ -7832,6 +8678,7 @@ function restoredRows(s, records) {
   });
   const oldest = records.length ? (records[0].turn ?? records[0].event).tx : void 0;
   if (oldest !== void 0) s.pageFloor = oldest;
+  else if (nextTx !== void 0 && nextTx > 0) s.pageFloor = nextTx;
   s.history.nextRow = Math.max(s.history.nextRow ?? 0, maxSeq + 1);
 }
 var PAGE_CURSOR = /^([0-9]{1,15})\.([A-Za-z0-9-]{1,64})$/;
@@ -7942,21 +8789,26 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
     promptOverrides
   );
   const contextWindow = yield* resolveEffectiveContextWindow(effectiveProfile, endpoint, allEndpoints);
+  const contextResolvedAtMs = host.unixNowMs();
   const resolved = resolveContextSettings(effectiveProfile, endpoint, contextWindow);
   assertContextConfiguration(resolved);
   const history = old || createHistory(id, effectiveProfile);
   history.profile = effectiveProfile;
   if (history.usage) history.usage = history.usage.slice(-COMPLETED_USAGE_LIMIT);
+  syncOccupancyContextWindow(history, resolved);
   const s = {
     history,
     allEndpoints,
     imageCache: /* @__PURE__ */ new Map(),
+    hydration: loaded?.hydration,
+    imageHydrationAttempted: /* @__PURE__ */ new Set(),
     rows: [],
     revisions: [],
     revision: 0,
     rowTx: /* @__PURE__ */ new Map(),
     endpoint,
     contextWindow,
+    contextResolvedAtMs,
     deadline: 0,
     tokens: 0,
     rounds: 0,
@@ -7969,7 +8821,11 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
       emitCommittedEvents(s, events);
     }
   };
-  restoredRows(s, loaded?.records ?? []);
+  if (!s.hydration && countUncachedImagePaths(s.history.turns, s.imageCache) > MAX_HYDRATE_IMAGES_PER_CALL) {
+    s.imageHydrationNeeded = true;
+  }
+  restoredRows(s, loaded?.records ?? [], loaded?.nextTx);
+  for (const warning of loaded?.warnings ?? []) emitWarningEvent(s, warning);
   if (ownTab && history.inbound?.ready) {
     const ready = { ...history.inbound.ready, bindingNonce: ownTab.bindingNonce };
     history.inbound.ready = ready;
@@ -7990,7 +8846,7 @@ function* open(id, profile, endpoint, resume = false, ownTab, promptOverrides = 
 function* cancel(s) {
   if (s.request) yield* ioValue({ op: "fetchStreamClose", job: s.request.job });
   if (s.execution) yield* ioValue({ op: "execClose", job: s.execution.job });
-  s.request = void 0;
+  dropRequest(s);
   s.execution = void 0;
   s.calls = [];
 }
@@ -8047,7 +8903,7 @@ function* scheduleModelRetry(s, cause) {
     }
     abandonProvisional(s, current.provisional);
     yield* ioValue({ op: "fetchStreamClose", job: current.job });
-    s.request = void 0;
+    dropRequest(s);
   }
   s.rounds = Math.max(0, s.rounds - 1);
   s.transientRetries = attempt;
@@ -8059,9 +8915,93 @@ function* scheduleModelRetry(s, cause) {
   yield* save(s.history);
   return true;
 }
+function formatPromptTokens(promptTokens) {
+  if (promptTokens === void 0 || !Number.isFinite(promptTokens) || promptTokens <= 0) return "";
+  const rounded = Math.round(promptTokens);
+  if (rounded <= 0) return "";
+  if (rounded < 1e3) return ` \xB7 prompt ~${rounded} tokens`;
+  const tenths = Math.round(rounded / 100);
+  const whole = Math.floor(tenths / 10);
+  const frac = tenths % 10;
+  return ` \xB7 prompt ~${frac ? `${whole}.${frac}` : whole}k tokens`;
+}
+function waitText(waitedMs, promptTokens) {
+  const total = Math.max(0, Math.floor(waitedMs / 1e3));
+  const minutes = Math.floor(total / 60);
+  const elapsed = minutes ? `${minutes}m ${String(total % 60).padStart(2, "0")}s` : `${total}s`;
+  const size = formatPromptTokens(promptTokens);
+  return `Waiting for the model's first token \xB7 ${elapsed}${size}`;
+}
+function showWait(s, current, now) {
+  if (current.firstTokenAt !== void 0) {
+    clearWait(s, current);
+    return;
+  }
+  const waited = now - current.startedAt;
+  const wait = current.wait;
+  if (waited < WAIT_NOTICE_MS || wait && now - wait.at < WAIT_STEP_MS) return;
+  const text = waitText(waited, current.promptTokens);
+  if (!wait) {
+    current.wait = { row: addRow(s, "status", text).id, at: now };
+    return;
+  }
+  const at = s.rows.findIndex((entry) => entry.id === wait.row);
+  if (at >= 0 && s.rows[at].content !== text) {
+    s.rows[at].content = text;
+    s.revisions[at] = ++s.revision;
+  }
+  wait.at = now;
+}
+function clearWait(s, current) {
+  const wait = current.wait;
+  if (!wait) return;
+  const at = s.rows.findIndex((entry) => entry.id === wait.row);
+  if (at >= 0 && s.rows[at].content) {
+    s.rows[at].content = "";
+    s.revisions[at] = ++s.revision;
+  }
+  current.wait = void 0;
+}
+function dropRequest(s) {
+  if (s.request) clearWait(s, s.request);
+  s.request = void 0;
+}
 function textDue(shown, len, now, final) {
   if (len === shown.len) return false;
   return final || len <= PREVIEW_EVERY_POLL_CHARS || len >= shown.len * PREVIEW_GROWTH || now - shown.at >= len * PREVIEW_MS_PER_CHAR;
+}
+function closedJsonObject(args, scan) {
+  if (scan.inString || scan.closers.length > 0 || !args.trimEnd().endsWith("}")) return void 0;
+  try {
+    const value = JSON.parse(args);
+    return value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function callPreviewFields(name, args, input, header) {
+  return input === null ? { toolName: name, ...toolPresentation(name, void 0), ...header } : { toolName: name, toolArgs: args, ...input ? { toolInput: input, ...toolPresentation(name, input) } : {} };
+}
+function streamingHeader(name, args, scan) {
+  const keys = IDENTIFYING_ARGS[name];
+  if (!keys) return void 0;
+  const sofar = partialJsonObject(args, scan);
+  if (!sofar) return void 0;
+  const keysSoFar = Object.keys(sofar);
+  const last = keysSoFar[keysSoFar.length - 1];
+  for (const key of keys) {
+    if (typeof sofar[key] !== "string" || key === last && scan.inString) continue;
+    const { toolTitle, toolDescription, toolLocations } = toolPresentation(name, { [key]: sofar[key] });
+    if (toolTitle !== void 0) return { toolTitle, ...toolDescription ? { toolDescription } : {}, ...toolLocations ? { toolLocations } : {} };
+  }
+  return void 0;
+}
+function showCallPreview(entry, name, args, input, header) {
+  const row2 = entry;
+  const { id, type, timestamp, toolId, ...rest } = row2;
+  for (const key of [...PREVIEW_DERIVED_KEYS, "toolName", "content"]) delete rest[key];
+  for (const key of Object.keys(row2)) delete row2[key];
+  Object.assign(row2, { id, type, content: args, timestamp, toolId, ...callPreviewFields(name, args, input, header), ...rest });
 }
 function partial(s, current, final = false) {
   var _a;
@@ -8069,6 +9009,8 @@ function partial(s, current, final = false) {
     current.firstTokenAt = host.unixNowMs();
   }
   const now = host.unixNowMs();
+  if (final) clearWait(s, current);
+  else showWait(s, current, now);
   const shown = current.shown ?? (current.shown = { reasoning: { len: 0, at: now }, content: { len: 0, at: now } });
   const reasoning = current.stream.reasoning;
   if (reasoning.length !== shown.reasoning.len) {
@@ -8105,32 +9047,47 @@ function partial(s, current, final = false) {
     const rowId = current.provisional?.[part.index];
     const previews = current.presented ?? (current.presented = {});
     const preview = previews[_a = part.index] ?? (previews[_a] = { len: -1, scan: newPartialJsonScan(), shownLen: 0, shownAt: now });
-    if (rowId && part.args.length === preview.shownLen) continue;
     if (part.args.length !== preview.len) {
       preview.len = part.args.length;
       scanPartialJson(preview.scan, part.args);
+      preview.complete = closedJsonObject(part.args, preview.scan);
     }
-    const due = !rowId || final || preview.len <= PREVIEW_EVERY_POLL_CHARS || preview.len >= preview.shownLen * PREVIEW_GROWTH || now - preview.shownAt >= preview.len * PREVIEW_MS_PER_CHAR;
-    if (!due) continue;
+    const stable = final || preview.complete !== void 0;
+    if (rowId && part.name === preview.name) {
+      if (stable && preview.settled === preview.len) continue;
+      if (!stable && preview.settled === void 0) {
+        if (preview.len === preview.shownLen) continue;
+        const due = preview.len <= PREVIEW_EVERY_POLL_CHARS || preview.len >= preview.shownLen * PREVIEW_GROWTH || now - preview.shownAt >= preview.len * PREVIEW_MS_PER_CHAR;
+        if (!due) continue;
+      }
+    }
+    const at = rowId ? s.rows.findIndex((entry) => entry.id === rowId) : -1;
+    if (rowId && at < 0) continue;
+    if (preview.name !== part.name) {
+      preview.name = part.name;
+      preview.header = void 0;
+    }
     preview.shownLen = preview.len;
     preview.shownAt = now;
-    const input = partialJsonObject(part.args, preview.scan);
-    const fields = { toolName: part.name, toolArgs: part.args, ...input ? { toolInput: input, ...toolPresentation(part.name, input) } : {} };
+    const input = stable ? preview.complete ?? partialJsonObject(part.args, preview.scan) : null;
+    preview.settled = stable ? preview.len : void 0;
+    if (!stable) preview.header ?? (preview.header = streamingHeader(part.name, part.args, preview.scan));
     if (!rowId) {
-      const meta = addRow(s, "tool_call", part.args, { toolId: part.id || `rotterdom_pending_${part.index}`, ...fields, toolStatus: "running" });
+      const meta = addRow(s, "tool_call", part.args, {
+        toolId: part.id || `rotterdom_pending_${part.index}`,
+        ...callPreviewFields(part.name, part.args, input, preview.header),
+        toolStatus: "running"
+      });
       (current.provisional ?? (current.provisional = {}))[part.index] = meta.id;
       continue;
     }
-    const at = s.rows.findIndex((entry) => entry.id === rowId);
-    if (at >= 0 && s.rows[at].toolArgs !== part.args) {
-      Object.assign(s.rows[at], { content: part.args, ...fields });
-      s.revisions[at] = ++s.revision;
-    }
+    showCallPreview(s.rows[at], part.name, part.args, input, preview.header);
+    s.revisions[at] = ++s.revision;
   }
 }
 function* startRequest(s, repair = false) {
   const prepared = yield* prepareModelRequest(s, true);
-  const { scope, maxOutputTokens } = prepared;
+  const { scope, maxOutputTokens, promptTokens } = prepared;
   const opts = repair ? { ...prepared.opts, body: repairJsonBody(prepared.opts.body) } : prepared.opts;
   const job = yield* ioValue({ op: "fetchStreamStart", options: opts });
   if (!job.jobId) throw new Error(job.error || "request start failed");
@@ -8139,13 +9096,71 @@ function* startRequest(s, repair = false) {
     stream: new CompletionStream(scope),
     scope,
     maxOutputTokens,
+    promptTokens,
     startedAt: host.unixNowMs(),
     ...repair ? { repaired: true } : {}
   };
 }
+var HYDRATION_IN_FLIGHT_LEASE_MS = 6e4;
+var hydrationAdvanceToken = 0;
+function* advanceSessionHydration(s) {
+  const now = host.unixNowMs();
+  if (s.hydratingInFlight && now - s.hydratingInFlight.startedAt < HYDRATION_IN_FLIGHT_LEASE_MS) return;
+  const token = ++hydrationAdvanceToken;
+  s.hydratingInFlight = { token, startedAt: now };
+  try {
+    const pending = s.hydration;
+    if (pending) {
+      const id = s.history.id;
+      const isCurrent = () => sessions.get(id) === s && s.hydration === pending && s.hydratingInFlight?.token === token;
+      const step = yield* advanceHydration(pending, isCurrent);
+      if (!step.done || !isCurrent()) return;
+      s.hydration = void 0;
+      const restored = step.turns ?? [];
+      const restoredTxs = new Set(restored.map((t) => t.tx));
+      const existingByTx = /* @__PURE__ */ new Map();
+      const appendedSinceOpen = [];
+      for (const turn of s.history.turns) {
+        if (typeof turn.tx === "number" && restoredTxs.has(turn.tx)) existingByTx.set(turn.tx, turn);
+        else if (turn.tx === void 0 || turn.tx >= pending.initialNextTx) appendedSinceOpen.push(turn);
+      }
+      const merged = restored.map((turn) => existingByTx.get(turn.tx) ?? turn);
+      s.history.turns = [...merged, ...appendedSinceOpen];
+      let nextRow = s.history.nextRow ?? 0;
+      for (const turn of merged) if (turn.rowSeq !== void 0 && turn.rowSeq >= nextRow) nextRow = turn.rowSeq + 1;
+      if (nextRow > (s.history.nextRow ?? 0)) s.history.nextRow = nextRow;
+      if (step.warnings?.length) {
+        for (const warning of step.warnings) emitWarningEvent(s, warning);
+        yield* save(s.history);
+      }
+      if (countUncachedImagePaths(s.history.turns, s.imageCache, s.imageHydrationAttempted) > MAX_HYDRATE_IMAGES_PER_CALL) {
+        s.imageHydrationNeeded = true;
+      }
+      return;
+    }
+    if (s.imageHydrationNeeded) {
+      const id = s.history.id;
+      const vision = yield* resolveModelVision(s.endpoint, s.history.profile.model, s.allEndpoints);
+      if (sessions.get(id) !== s || s.hydratingInFlight?.token !== token) return;
+      if (!vision) {
+        s.imageHydrationNeeded = false;
+        return;
+      }
+      const res = yield* hydrateCachedImages(s.history.turns, true, s.imageCache, s.imageHydrationAttempted);
+      if (sessions.get(id) !== s || s.hydratingInFlight?.token !== token) return;
+      if (res.remaining === 0) s.imageHydrationNeeded = false;
+    }
+  } finally {
+    if (s.hydratingInFlight?.token === token) s.hydratingInFlight = void 0;
+  }
+}
 function* compact(id, instructions) {
   const s = session(id);
   if (s.frozen) throw new Error("session has an unresolved inbound boundary");
+  if (s.hydration) {
+    yield* advanceSessionHydration(s);
+    if (s.hydration) throw new Error("session history is still loading; retry compaction once loaded");
+  }
   const normalizedInstructions = typeof instructions === "string" && instructions.trim() ? instructions.trim() : void 0;
   if (!s.done || s.boundary) {
     s.forceCompact = normalizedInstructions ? { instructions: normalizedInstructions } : {};
@@ -8158,6 +9173,7 @@ function* compact(id, instructions) {
   }
   assertChatCapableEndpoint(s.endpoint, s.history.profile.model);
   assertModelChatCapable(s.endpoint, s.history.profile.model);
+  yield* refreshSessionContextWindow(s);
   const key = yield* endpointKey(s.endpoint);
   const result = yield* compactContextNow({
     history: s.history,
@@ -8269,6 +9285,7 @@ function* send(id, textOrInput, attachmentsArg) {
   s.consecutiveTruncations = 0;
   s.done = false;
   yield* save(s.history);
+  if (s.hydration || s.imageHydrationNeeded) return;
   try {
     yield* startRequest(s);
   } catch (e) {
@@ -8330,6 +9347,10 @@ function* pump(id) {
   }
   try {
     if (host.unixNowMs() >= s.deadline) throw new Error("deadline budget exhausted");
+    if (s.hydration || s.imageHydrationNeeded) {
+      yield* advanceSessionHydration(s);
+      if (s.hydration || s.imageHydrationNeeded) return;
+    }
     if (s.retryAt !== void 0) {
       if (host.unixNowMs() < s.retryAt) return;
       s.retryAt = void 0;
@@ -8344,10 +9365,14 @@ function* pump(id) {
         rejected.body = headUnits(rejected.body + (pollResult.chunks ?? []).join(""), REJECTION_BODY_CHARS);
         if (!pollResult.done && !pollResult.error && rejected.body.length < REJECTION_BODY_CHARS) return;
         const malformed = malformedBodyRejection(rejected.status, rejected.body);
-        host.log("debug", `[rotterdom.stream] http_${rejected.status}${malformed ? " malformed_request" : ""}`);
+        const overflow = malformed ? null : contextOverflowRejection(rejected.status, rejected.body);
+        host.log(
+          "debug",
+          `[rotterdom.stream] http_${rejected.status}${malformed ? " malformed_request" : overflow ? " context_overflow" : ""}`
+        );
         if (malformed && !current.repaired) {
           yield* ioValue({ op: "fetchStreamClose", job: current.job });
-          s.request = void 0;
+          dropRequest(s);
           abandonProvisional(s, current.provisional);
           emitWarningEvent(
             s,
@@ -8358,9 +9383,9 @@ function* pump(id) {
         }
         throw new StreamInterrupted(
           `http_${rejected.status}`,
-          malformed ? `The model server could not parse the request (HTTP ${rejected.status}), even after one retry with its text repaired.` : void 0,
+          malformed ? `The model server could not parse the request (HTTP ${rejected.status}), even after one retry with its text repaired.` : overflow ? formatContextOverflowReason(overflow) : void 0,
           void 0,
-          malformed
+          malformed || overflow !== null
         );
       }
       try {
@@ -8388,7 +9413,7 @@ function* pump(id) {
         }
         host.log("debug", `[rotterdom.response] parser=truncated finish=length calls=${truncated.calls.length}`);
         yield* ioValue({ op: "fetchStreamClose", job: current.job });
-        s.request = void 0;
+        dropRequest(s);
         s.transientRetries = 0;
         try {
           yield* recordAssistantCompletion(s, {
@@ -8571,7 +9596,7 @@ function* pump(id) {
       }
       host.log("debug", `[rotterdom.response] parser=accepted finish=${summary.finish} calls=${summary.calls}`);
       yield* ioValue({ op: "fetchStreamClose", job: current.job });
-      s.request = void 0;
+      dropRequest(s);
       s.consecutiveTruncations = 0;
       s.transientRetries = 0;
       yield* recordAssistantCompletion(s, completed);
@@ -8621,6 +9646,7 @@ function* pump(id) {
         if (s.forceCompact) {
           const queued = s.forceCompact;
           s.forceCompact = void 0;
+          yield* refreshSessionContextWindow(s);
           const key = yield* endpointKey(s.endpoint);
           yield* compactContextNow({
             history: s.history,
@@ -8739,11 +9765,30 @@ function* pump(id) {
     }
   }
 }
-function poll(id, cursor) {
-  const s = session(id);
+function pollSync(s, cursor) {
   const index = cursor == null ? 0 : Number(cursor);
   if (!Number.isInteger(index) || index < 0 || index > s.revision) throw new Error("invalid cursor");
   return { messages: s.rows.filter((_, i) => s.revisions[i] > index), cursor: String(s.revision), done: s.done };
+}
+function poll(id, cursor) {
+  const s = session(id);
+  if (!s.hydration && !s.imageHydrationNeeded) return pollSync(s, cursor);
+  return (function* () {
+    try {
+      yield* advanceSessionHydration(s);
+      s.hydrationPollErrorLogged = void 0;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (s.hydrationPollErrorLogged !== msg) {
+        s.hydrationPollErrorLogged = msg;
+        try {
+          host.log("warn", `[rotterdom.history] background hydration failed during poll: ${msg}`);
+        } catch {
+        }
+      }
+    }
+    return pollSync(s, cursor);
+  })();
 }
 function* cancelTurn(id) {
   const s = session(id);
@@ -8756,18 +9801,27 @@ function* cancelTurn(id) {
 }
 function* close(id) {
   const s = session(id);
+  s.hydration = void 0;
+  s.hydratingInFlight = void 0;
+  s.imageHydrationNeeded = false;
   if (s.frozen) yield* cancel(s);
   else if (!s.done) yield* stop(s, "Turn cancelled; uncertain calls will not replay.");
   sessions.delete(id);
   forget(id);
   return { sessionId: id, processExited: true };
 }
+function sessionEndpoints(s) {
+  return s.allEndpoints?.length ? s.allEndpoints : [s.endpoint];
+}
 function info(id) {
   const s = session(id);
-  const resolved = resolveContextSettings(s.history.profile, s.endpoint, s.contextWindow);
+  const cached = cachedDiscoveredContextWindow(s.endpoint, s.history.profile.model, s.allEndpoints);
+  const effectiveDiscovered = cached !== void 0 ? cached : s.contextWindow;
+  const resolved = resolveContextSettings(s.history.profile, s.endpoint, effectiveDiscovered);
   const tokensPerSec = s.genTokens && s.genMs && s.genMs >= 20 ? s.genTokens / (s.genMs / 1e3) : void 0;
   const context = buildTurnContext(s.history.occupancy, resolved, tokensPerSec);
-  const sharedCount = s.allEndpoints.filter(
+  const endpoints = sessionEndpoints(s);
+  const sharedCount = endpoints.filter(
     (e) => e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, s.history.profile.model)
   ).length;
   const reportedModel = sharedCount > 1 ? `${s.endpoint.id}/${s.history.profile.model}` : s.history.profile.model;
@@ -8782,6 +9836,7 @@ function completedUsage(id) {
 function* setModel(id, rawModel) {
   const s = session(id);
   if (!s.done || s.boundary || s.frozen) throw new Error("session is busy");
+  const endpoints = sessionEndpoints(s);
   let model = typeof rawModel === "string" ? rawModel.replace(/^rotterdom:/, "") : rawModel;
   let targetEndpoint = s.endpoint;
   if (typeof model === "string") {
@@ -8789,7 +9844,7 @@ function* setModel(id, rawModel) {
     if (slash > 0) {
       const candidateEndpoint = model.slice(0, slash);
       const restModel = model.slice(slash + 1);
-      const matched = restModel ? s.allEndpoints.find((e) => e.id === candidateEndpoint) : void 0;
+      const matched = restModel ? endpoints.find((e) => e.id === candidateEndpoint) : void 0;
       if (matched) {
         targetEndpoint = matched;
         model = restModel;
@@ -8797,7 +9852,7 @@ function* setModel(id, rawModel) {
     }
   }
   if (!isModelDeclaredOnEndpoint(targetEndpoint, model)) {
-    const owner = s.allEndpoints.find(
+    const owner = endpoints.find(
       (e) => typeof e.baseUrl === "string" && Array.isArray(e.models) && e.kind !== "decision_only" && isModelDeclaredOnEndpoint(e, model)
     );
     if (owner) targetEndpoint = owner;
@@ -8809,19 +9864,14 @@ function* setModel(id, rawModel) {
   assertModelChatCapable(targetEndpoint, model);
   const nextProfile = { ...s.history.profile, model, endpoint: targetEndpoint.id };
   const nextWindow = yield* resolveEffectiveContextWindow(nextProfile, targetEndpoint, s.allEndpoints);
+  const contextResolvedAtMs = host.unixNowMs();
   const nextResolved = resolveContextSettings(nextProfile, targetEndpoint, nextWindow);
   assertContextConfiguration(nextResolved);
   s.endpoint = targetEndpoint;
   s.history.profile = nextProfile;
   s.contextWindow = nextWindow;
-  if (s.history.occupancy) {
-    s.history.occupancy = {
-      ...s.history.occupancy,
-      windowTokens: nextResolved.contextWindow,
-      compactionThresholdTokens: nextResolved.compactionThresholdTokens,
-      mode: nextResolved.mode
-    };
-  }
+  s.contextResolvedAtMs = contextResolvedAtMs;
+  syncOccupancyContextWindow(s.history, nextResolved);
   yield* save(s.history);
 }
 function inboundBoundary2(id) {
@@ -8956,6 +10006,7 @@ function* runAgentTask(input) {
   }
   const allEndpoints = settings().endpoints;
   const contextWindow = yield* resolveEffectiveContextWindow(profile, selected.endpoint, allEndpoints);
+  const contextResolvedAtMs = host.unixNowMs();
   const resolved = resolveContextSettings(profile, selected.endpoint, contextWindow);
   assertContextConfiguration(resolved);
   const id = `task_${input.runId}`;
@@ -8979,7 +10030,9 @@ function* runAgentTask(input) {
   const run = {
     history,
     endpoint: selected.endpoint,
+    allEndpoints,
     contextWindow,
+    contextResolvedAtMs,
     deadline: host.unixNowMs() + profile.budgets.deadlineMs,
     jobs: /* @__PURE__ */ new Set(),
     tokens: 0,
@@ -9068,6 +10121,10 @@ function* runAgentTask(input) {
               });
             }
             if (value.error || !value.status || value.status < 200 || value.status >= 300) {
+              if (!value.error) {
+                const overflow = contextOverflowRejection(value.status, value.body);
+                if (overflow) throw new Error(formatContextOverflowReason(overflow));
+              }
               throw new Error(value.error || `endpoint HTTP ${value.status}`);
             }
             const truncated = truncatedResponse(value.body || "");
@@ -9157,16 +10214,23 @@ function isDeepseekEndpoint(endpoint) {
   const match = raw.match(/^https?:\/\/([^/:?#]+)/i);
   return match ? match[1].toLowerCase() === DEEPSEEK_HOST : false;
 }
+function isBalanceRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 function parseDeepseekBalanceCents(response2) {
   if (!response2 || response2.status !== 200 || typeof response2.body !== "string") return null;
-  let parsed = null;
+  let parsed;
   try {
     parsed = JSON.parse(response2.body);
   } catch {
     return null;
   }
-  const infos = parsed && Array.isArray(parsed.balance_infos) ? parsed.balance_infos : [];
-  const total = infos.find((info2) => info2?.currency === "USD")?.total_balance;
+  if (!isBalanceRecord(parsed) || !Array.isArray(parsed.balance_infos)) return null;
+  const infos = parsed.balance_infos;
+  const usd = infos.find(
+    (info2) => isBalanceRecord(info2) && info2.currency === "USD"
+  );
+  const total = usd?.total_balance;
   if (typeof total !== "string" || !/^-?\d+(?:\.\d+)?$/.test(total)) return null;
   const cents = Math.round(Number(total) * 100);
   return Number.isSafeInteger(cents) ? cents : null;
@@ -9640,6 +10704,9 @@ var plugin_default = defineProviderIo({
       HISTORY_REWRITE_SEGMENT_BYTES,
       HISTORY_CONTEXT_LOAD_BYTES,
       HISTORY_FIRST_PAGE_ROWS,
+      HISTORY_LOAD_IO_BUDGET,
+      HISTORY_PAGE_IO_BUDGET,
+      HistoryIoBudgetError,
       partialJsonObject,
       LEDGER_RECENT_LIMIT,
       CALL_FINGERPRINT_LIMIT,

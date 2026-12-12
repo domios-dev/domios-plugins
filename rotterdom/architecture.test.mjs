@@ -137,6 +137,7 @@ test("model catalogue extracts contextWindow without fabrication, merges config 
         { id: "declared-ctx", name: "Upstream Name", context_length: 8192 },
         { id: "unreported-model", name: "Unreported Context" },
         { id: "llama-cpp", max_model_len: 32768 },
+        { id: "llama-runtime", meta: { n_ctx: 87552, n_ctx_train: 1048576 } },
         { id: "ollama-meta", meta: { n_ctx_train: 131072 } },
       ],
     }),
@@ -160,14 +161,16 @@ test("model catalogue extracts contextWindow without fabrication, merges config 
   assert.equal(env.fetches.length, 1);
 
   const byId = Object.fromEntries(specs.map((s) => [s.id, s]));
-  // Declared displayName, contextWindow, and capabilities take precedence over upstream discovery.
+  // Declared displayName and capabilities take precedence; declared contextWindow acts as a cap
+  // (never overriding a smaller live server operational window).
   assert.equal(byId["declared-ctx"].displayName, "Declared Override");
-  assert.equal(byId["declared-ctx"].contextWindow, 65536);
+  assert.equal(byId["declared-ctx"].contextWindow, 8192);
   assert.equal(byId["declared-ctx"].capabilities.reasoning, true);
-  // Unreported contextWindow stays null (never fabricated).
+  // Unreported contextWindow and training-only meta.n_ctx_train stay null (never fabricated).
   assert.equal(byId["unreported-model"].contextWindow, null);
   assert.equal(byId["llama-cpp"].contextWindow, 32768);
-  assert.equal(byId["ollama-meta"].contextWindow, 131072);
+  assert.equal(byId["llama-runtime"].contextWindow, 87552);
+  assert.equal(byId["ollama-meta"].contextWindow, null);
   // Jev decision_only model declares hard no-tools capabilities.
   assert.deepEqual(byId["jev-latest"].capabilities, {
     toolCalls: false,
@@ -183,7 +186,7 @@ test("model catalogue extracts contextWindow without fabrication, merges config 
   const jevWire = pluginModels.find((m) => m.id === "jev-latest");
   assert.match(jevWire.description, /decision-only, no tools/);
   const declaredWire = pluginModels.find((m) => m.id === "declared-ctx");
-  assert.match(declaredWire.description, /65536 ctx/);
+  assert.match(declaredWire.description, /8192 ctx/);
   assert.match(declaredWire.description, /reasoning/);
   const unreportedWire = projectPluginModel(byId["unreported-model"]);
   assert.equal(/ctx/.test(unreportedWire.description), false);

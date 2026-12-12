@@ -8,7 +8,7 @@ const { installTestHostIo, attachHostIo } = require("../scripts/host-io-fixture.
 installTestHostIo();
 
 import plugin from "./src/plugin.ts";
-import { clearCatalogCache } from "./src/catalog.ts";
+import { CATALOG_CACHE_TTL_MS, cachedDiscoveredContextWindow, clearCatalogCache } from "./src/catalog.ts";
 import {
   CALL_FINGERPRINT_LIMIT,
   CallLedgerLimitError,
@@ -50,7 +50,8 @@ import {
   summarizeWithFallback,
 } from "./src/context.ts";
 import { truncateMiddle } from "./src/meter.ts";
-import { parseEndpointPropsVision, propsUrlForEndpoint } from "./src/providers/types.ts";
+import { extractContextWindow, parseEndpointPropsVision, propsUrlForEndpoint } from "./src/providers/types.ts";
+import { contextOverflowRejection, formatContextOverflowReason } from "./src/textCut.ts";
 import {
   MAX_CONSECUTIVE_TRUNCATIONS,
   TRANSIENT_RETRY_DELAYS_MS,
@@ -3540,4 +3541,557 @@ test("39. Windows shell commands start with the hidden Start-Process prelude and
     }
     plugin.closeSession(tab);
   }
+});
+
+test("40. Operational context extraction prefers meta.n_ctx, rejects n_ctx_train fallback, and aligns listModels/sessionInfo/compaction", () => {
+  // Operational fields vs training-only n_ctx_train.
+  assert.equal(extractContextWindow({ meta: { n_ctx: 87_552, n_ctx_train: 1_048_576 } }), 87_552);
+  assert.equal(extractContextWindow({ meta: { n_ctx_train: 1_048_576 } }), null);
+  assert.equal(extractContextWindow({ meta: { n_ctx: 0, n_ctx_train: 1_048_576 } }), null);
+  assert.equal(extractContextWindow({ meta: { n_ctx: -4096, n_ctx_train: 1_048_576 } }), null);
+  assert.equal(extractContextWindow({ meta: { n_ctx: "87552", n_ctx_train: 1_048_576 } }), null);
+  assert.equal(extractContextWindow({ meta: { n_ctx: 87_552 }, context_length: 262_144 }), 87_552);
+  assert.equal(extractContextWindow({ n_ctx: 65_536, meta: { n_ctx_train: 1_048_576 } }), 65_536);
+  assert.equal(extractContextWindow({ context_length: 32_768 }), 32_768);
+  assert.equal(extractContextWindow({ max_context_length: 16_384 }), 16_384);
+  assert.equal(extractContextWindow({ max_model_len: 131_072 }), 131_072);
+
+  // Configured 262144 vs live llama-server meta.n_ctx 87552 (with n_ctx_train 1048576): effective 87552 everywhere.
+  const config = {
+    endpoints: [
+      {
+        id: "local",
+        baseUrl: "http://127.0.0.1:18084/v1",
+        models: [
+          { id: "qwen4-35b-a3b", contextWindow: 262_144 },
+          { id: "train-only-configured", contextWindow: 262_144 },
+          "train-only-unconfigured",
+        ],
+      },
+    ],
+    profiles: [
+      { ...baseProfile, id: "qwen", model: "qwen4-35b-a3b" },
+      { ...baseProfile, id: "train-cfg", model: "train-only-configured" },
+      { ...baseProfile, id: "train-bare", model: "train-only-unconfigured" },
+    ],
+    defaultProfile: "qwen",
+  };
+  const env = installRuntime(config, {
+    fetchHandler: (req) => {
+      if (req.url.endsWith("/models")) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            data: [
+              { id: "qwen4-35b-a3b", meta: { n_ctx: 87_552, n_ctx_train: 1_048_576 } },
+              { id: "train-only-configured", meta: { n_ctx_train: 1_048_576 } },
+              { id: "train-only-unconfigured", meta: { n_ctx_train: 1_048_576 } },
+            ],
+          }),
+        };
+      }
+      return { status: 404, body: "{}" };
+    },
+  });
+
+  const listed = plugin.listModels();
+  assert.equal(env.fetchRequests.filter((r) => r.url.endsWith("/models")).length, 1);
+  assert.match(listed.find((m) => m.id === "qwen4-35b-a3b").description, /\b87552 ctx\b/);
+  assert.match(listed.find((m) => m.id === "train-only-configured").description, /\b262144 ctx\b/);
+  assert.equal(/ctx/.test(listed.find((m) => m.id === "train-only-unconfigured").description), false);
+
+  plugin.openSession({ tabId: "s-qwen", config: { profile: "qwen" } });
+  assert.equal(plugin.sessionInfo("s-qwen").context.window_tokens, 87_552);
+  plugin.openSession({ tabId: "s-train-cfg", config: { profile: "train-cfg" } });
+  assert.equal(plugin.sessionInfo("s-train-cfg").context.window_tokens, 262_144);
+  plugin.openSession({ tabId: "s-train-bare", config: { profile: "train-bare" } });
+  assert.equal(plugin.sessionInfo("s-train-bare").context, undefined);
+  // All three sessions reused the cached discovery (zero extra /models fetches).
+  assert.equal(env.fetchRequests.filter((r) => r.url.endsWith("/models")).length, 1);
+  plugin.closeSession("s-qwen");
+  plugin.closeSession("s-train-cfg");
+  plugin.closeSession("s-train-bare");
+});
+
+test("41. Cap semantics: lower declared/profile caps clamp down, and higher profile windowTokens never bypasses smaller live server window", () => {
+  const endpoint = {
+    id: "local",
+    baseUrl: "http://127.0.0.1:18084/v1",
+    models: [
+      { id: "qwen-262k", contextWindow: 262_144 },
+      { id: "qwen-64k", contextWindow: 65_536 },
+      { id: "qwen-null", contextWindow: null },
+      "qwen-bare",
+    ],
+  };
+
+  // Pure cap math.
+  assert.equal(resolveContextWindow({ ...baseProfile, model: "qwen-262k" }, endpoint, 87_552), 87_552);
+  assert.equal(resolveContextWindow({ ...baseProfile, model: "qwen-64k" }, endpoint, 87_552), 65_536);
+  assert.equal(
+    resolveContextWindow({ ...baseProfile, model: "qwen-262k", context: { mode: "compact", windowTokens: 65_536 } }, endpoint, 87_552),
+    65_536,
+  );
+  assert.equal(
+    resolveContextWindow({ ...baseProfile, model: "qwen-262k", context: { mode: "compact", windowTokens: 262_144 } }, endpoint, 87_552),
+    87_552,
+  );
+  assert.equal(
+    resolveContextWindow({ ...baseProfile, model: "qwen-null", context: { mode: "compact", windowTokens: 262_144 } }, endpoint, 87_552),
+    87_552,
+  );
+  assert.equal(resolveContextWindow({ ...baseProfile, model: "qwen-null" }, endpoint, 87_552), null);
+
+  // End-to-end session agreement for profile caps above and below live server capacity.
+  const config = {
+    endpoints: [endpoint],
+    profiles: [
+      { ...baseProfile, id: "p-high", model: "qwen-262k", context: { mode: "compact", windowTokens: 262_144 } },
+      { ...baseProfile, id: "p-low", model: "qwen-262k", context: { mode: "compact", windowTokens: 65_536 } },
+      { ...baseProfile, id: "p-decl-low", model: "qwen-64k" },
+      { ...baseProfile, id: "p-null-high", model: "qwen-null", context: { mode: "compact", windowTokens: 262_144 } },
+    ],
+    defaultProfile: "p-high",
+  };
+  installRuntime(config, {
+    fetchHandler: (req) => {
+      if (req.url.endsWith("/models")) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            data: [
+              { id: "qwen-262k", meta: { n_ctx: 87_552, n_ctx_train: 1_048_576 } },
+              { id: "qwen-64k", meta: { n_ctx: 87_552 } },
+              { id: "qwen-null", meta: { n_ctx: 87_552 } },
+              { id: "qwen-bare", meta: { n_ctx: 87_552 } },
+            ],
+          }),
+        };
+      }
+      return { status: 404, body: "{}" };
+    },
+  });
+
+  const models = plugin.listModels();
+  assert.match(models.find((m) => m.id === "qwen-64k").description, /\b65536 ctx\b/);
+  assert.match(models.find((m) => m.id === "qwen-262k").description, /\b87552 ctx\b/);
+  assert.equal(/ctx/.test(models.find((m) => m.id === "qwen-null").description), false);
+
+  plugin.openSession({ tabId: "cap-high", config: { profile: "p-high" } });
+  assert.equal(plugin.sessionInfo("cap-high").context.window_tokens, 87_552, "profile 262144 cannot bypass smaller server window 87552");
+  plugin.openSession({ tabId: "cap-low", config: { profile: "p-low" } });
+  assert.equal(plugin.sessionInfo("cap-low").context.window_tokens, 65_536, "lower profile cap 65536 clamps below 87552");
+  plugin.openSession({ tabId: "cap-decl-low", config: { profile: "p-decl-low" } });
+  assert.equal(plugin.sessionInfo("cap-decl-low").context.window_tokens, 65_536, "lower declared cap 65536 clamps below 87552");
+  plugin.openSession({ tabId: "cap-null-high", config: { profile: "p-null-high" } });
+  assert.equal(plugin.sessionInfo("cap-null-high").context.window_tokens, 87_552, "explicit profile cap on null-declared model still respects smaller server window");
+
+  for (const id of ["cap-high", "cap-low", "cap-decl-low", "cap-null-high"]) plugin.closeSession(id);
+});
+
+test("42. Endpoint cache isolation, exact model matching, rotterdom: aliases, and setModel switching", () => {
+  const epA = {
+    id: "ep_a",
+    baseUrl: "http://127.0.0.1:18084/v1",
+    models: [{ id: "qwen4-35b-a3b", contextWindow: 262_144 }],
+  };
+  const epB = {
+    id: "ep_b",
+    baseUrl: "http://127.0.0.1:18085/v1",
+    models: [
+      { id: "qwen4-35b-a3b", contextWindow: 262_144 },
+      { id: "qwen4-exact", contextWindow: 262_144 },
+    ],
+  };
+  const config = {
+    endpoints: [epA, epB],
+    profiles: [{ ...baseProfile, id: "multi", endpoint: "ep_a", model: "qwen4-35b-a3b" }],
+    defaultProfile: "multi",
+  };
+  const env = installRuntime(config, {
+    streamReplies: [makeReply("ok", { promptTokens: 500, completionTokens: 20 })],
+    fetchHandler: (req) => {
+      if (req.url === "http://127.0.0.1:18084/v1/models") {
+        return {
+          status: 200,
+          body: JSON.stringify({ data: [{ id: "qwen4-35b-a3b", meta: { n_ctx: 87_552 } }] }),
+        };
+      }
+      if (req.url === "http://127.0.0.1:18085/v1/models") {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            data: [
+              { id: "qwen4-35b-a3b", meta: { n_ctx: 262_144 } },
+              // Prefix-similar ID must never fuzzy-match "qwen4-exact".
+              { id: "qwen4-exact-mini", meta: { n_ctx: 4_096 } },
+            ],
+          }),
+        };
+      }
+      return { status: 404, body: "{}" };
+    },
+  });
+
+  const listed = plugin.listModels();
+  assert.match(listed.find((m) => m.id === "ep_a/qwen4-35b-a3b").description, /\b87552 ctx\b/);
+  assert.match(listed.find((m) => m.id === "ep_b/qwen4-35b-a3b").description, /\b262144 ctx\b/);
+  assert.match(listed.find((m) => m.id === "qwen4-exact").description, /\b262144 ctx\b/, "prefix-similar ID must not match");
+
+  // Same endpoint ID with a different baseUrl must never inherit ep_a's cached window.
+  assert.equal(
+    cachedDiscoveredContextWindow({ ...epA, baseUrl: "http://127.0.0.1:19999/v1" }, "qwen4-35b-a3b"),
+    undefined,
+  );
+  assert.equal(cachedDiscoveredContextWindow(epA, "qwen4-35b-a3b", [epA, epB]), 87_552);
+  assert.equal(cachedDiscoveredContextWindow(epB, "qwen4-35b-a3b", [epA, epB]), 262_144);
+  assert.equal(cachedDiscoveredContextWindow(epB, "qwen4-exact", [epA, epB]), null);
+
+  // Open via rotterdom: alias, complete one turn to populate occupancy, then switch via setModel.
+  plugin.openSession({ tabId: "ep-switch", model: "rotterdom:ep_a/qwen4-35b-a3b", config: { profile: "multi" } });
+  assert.equal(plugin.sessionInfo("ep-switch").model, "ep_a/qwen4-35b-a3b");
+  assert.equal(plugin.sessionInfo("ep-switch").context.window_tokens, 87_552);
+  plugin.sendMessage("ep-switch", "hi");
+  drain("ep-switch");
+  assert.equal(readHistory(env, "ep-switch").occupancy.windowTokens, 87_552);
+
+  plugin.setModel("ep-switch", "ep_b/qwen4-35b-a3b");
+  assert.equal(plugin.sessionInfo("ep-switch").model, "ep_b/qwen4-35b-a3b");
+  assert.equal(plugin.sessionInfo("ep-switch").context.window_tokens, 262_144);
+  assert.equal(readHistory(env, "ep-switch").occupancy.windowTokens, 262_144);
+
+  plugin.setModel("ep-switch", "rotterdom:ep_a/qwen4-35b-a3b");
+  assert.equal(plugin.sessionInfo("ep-switch").model, "ep_a/qwen4-35b-a3b");
+  assert.equal(plugin.sessionInfo("ep-switch").context.window_tokens, 87_552);
+  assert.equal(readHistory(env, "ep-switch").occupancy.windowTokens, 87_552);
+
+  plugin.setModel("ep-switch", "qwen4-exact");
+  assert.equal(plugin.sessionInfo("ep-switch").context.window_tokens, 262_144);
+  plugin.closeSession("ep-switch");
+});
+
+test("43. Offline fallback without caching errors, discoverModels: false skips all probes and caches, explicit null preserved", () => {
+  let serverReply = { status: 500, body: "server booting" };
+  const config = {
+    endpoints: [
+      {
+        id: "live",
+        baseUrl: "http://127.0.0.1:18084/v1",
+        models: [
+          { id: "qwen4-35b-a3b", contextWindow: 262_144 },
+          { id: "explicit-null", contextWindow: null },
+        ],
+      },
+      {
+        id: "disabled",
+        baseUrl: "http://127.0.0.1:18084/v1",
+        discoverModels: false,
+        models: [
+          { id: "qwen4-35b-a3b", contextWindow: 262_144 },
+          { id: "bare-disabled" },
+        ],
+      },
+    ],
+    profiles: [
+      { ...baseProfile, id: "live-p", endpoint: "live", model: "qwen4-35b-a3b" },
+      { ...baseProfile, id: "disabled-p", endpoint: "disabled", model: "qwen4-35b-a3b" },
+      { ...baseProfile, id: "null-p", endpoint: "live", model: "explicit-null" },
+    ],
+    defaultProfile: "live-p",
+  };
+
+  const env = installRuntime(config, {
+    streamReplies: [makeReply("ok")],
+    fetchHandler: (req) => {
+      if (req.url.endsWith("/models")) return serverReply;
+      return { status: 404, body: "{}" };
+    },
+  });
+
+  // 1. Offline (500): falls back to configured 262144 and never caches the failure.
+  plugin.openSession({ tabId: "offline-s", config: { profile: "live-p" } });
+  assert.equal(plugin.sessionInfo("offline-s").context.window_tokens, 262_144);
+  const probesAfterOffline = env.fetchRequests.filter((r) => r.url.endsWith("/models")).length;
+  assert.equal(probesAfterOffline, 1);
+  plugin.closeSession("offline-s");
+
+  // 2. Server recovers immediately (same clock!) -> next open probes again and gets 87552.
+  serverReply = {
+    status: 200,
+    body: JSON.stringify({
+      data: [
+        { id: "qwen4-35b-a3b", meta: { n_ctx: 87_552 } },
+        { id: "explicit-null", meta: { n_ctx: 87_552 } },
+      ],
+    }),
+  };
+  plugin.openSession({ tabId: "recovered-s", config: { profile: "live-p" } });
+  assert.equal(plugin.sessionInfo("recovered-s").context.window_tokens, 87_552);
+  assert.equal(env.fetchRequests.filter((r) => r.url.endsWith("/models")).length, 2);
+  plugin.closeSession("recovered-s");
+
+  // 3. Explicit contextWindow: null stays null even when live discovery reports 87552.
+  plugin.openSession({ tabId: "null-s", config: { profile: "null-p" } });
+  assert.equal(plugin.sessionInfo("null-s").context, undefined);
+  plugin.closeSession("null-s");
+
+  // 4. discoverModels: false makes ZERO /models fetches and never borrows cached windows even with same baseUrl.
+  const probesBeforeDisabled = env.fetchRequests.filter((r) => r.url.endsWith("/models")).length;
+  plugin.openSession({ tabId: "disabled-s", config: { profile: "disabled-p" } });
+  assert.equal(plugin.sessionInfo("disabled-s").context.window_tokens, 262_144);
+  plugin.sendMessage("disabled-s", "hello");
+  drain("disabled-s");
+  env.advance(CATALOG_CACHE_TTL_MS + 1000);
+  plugin.compactSession("disabled-s");
+  assert.equal(plugin.sessionInfo("disabled-s").context.window_tokens, 262_144);
+  assert.equal(
+    env.fetchRequests.filter((r) => r.url.endsWith("/models")).length,
+    probesBeforeDisabled,
+    "discoverModels: false must trigger zero /models probes",
+  );
+  assert.equal(
+    resolveContextWindow({ ...baseProfile, model: "qwen4-35b-a3b" }, config.endpoints[1], 87_552),
+    262_144,
+    "resolveContextWindow ignores discovered window when discoverModels is false",
+  );
+  plugin.closeSession("disabled-s");
+});
+
+test("44. Refresh on resume and after TTL expiry (shrink 262144->87552 and expand 87552->262144, zero extra probes within TTL)", () => {
+  let liveCtx = 262_144;
+  const config = {
+    endpoints: [
+      {
+        id: "local",
+        baseUrl: "http://127.0.0.1:18084/v1",
+        models: [{ id: "qwen4-35b-a3b", contextWindow: 262_144 }],
+      },
+    ],
+    profiles: [{ ...baseProfile, id: "qwen", model: "qwen4-35b-a3b" }],
+    defaultProfile: "qwen",
+  };
+  const env = installRuntime(config, {
+    streamReplies: [
+      makeReply("turn 1", { promptTokens: 4_000, completionTokens: 20 }),
+      makeReply("turn 2", { promptTokens: 4_100, completionTokens: 20 }),
+      makeReply("turn 3", { promptTokens: 4_200, completionTokens: 20 }),
+      makeReply("turn 4", { promptTokens: 4_300, completionTokens: 20 }),
+    ],
+    fetchHandler: (req) => {
+      if (req.url.endsWith("/models")) {
+        return {
+          status: 200,
+          body: JSON.stringify({ data: [{ id: "qwen4-35b-a3b", meta: { n_ctx: liveCtx, n_ctx_train: 1_048_576 } }] }),
+        };
+      }
+      return { status: 404, body: "{}" };
+    },
+  });
+  const modelProbes = () => env.fetchRequests.filter((r) => r.url.endsWith("/models")).length;
+
+  // Startup at 262144.
+  plugin.openSession({ tabId: "ttl-s", config: { profile: "qwen" } });
+  assert.equal(plugin.sessionInfo("ttl-s").context.window_tokens, 262_144);
+  assert.equal(modelProbes(), 1);
+  plugin.sendMessage("ttl-s", "one");
+  drain("ttl-s");
+  assert.equal(modelProbes(), 1, "zero extra /models probes within TTL");
+  assert.equal(readHistory(env, "ttl-s").occupancy.windowTokens, 262_144);
+
+  // Within TTL: another turn triggers zero extra /models probes.
+  env.advance(CATALOG_CACHE_TTL_MS - 1_000);
+  plugin.sendMessage("ttl-s", "two");
+  drain("ttl-s");
+  assert.equal(modelProbes(), 1, "still within TTL: zero extra /models probes");
+
+  // Server shrinks to 87552 and TTL expires: next turn probes once and updates occupancy + sessionInfo.
+  liveCtx = 87_552;
+  env.advance(2_000);
+  plugin.sendMessage("ttl-s", "three");
+  drain("ttl-s");
+  assert.equal(modelProbes(), 2, "exactly one /models probe after TTL expiry");
+  assert.equal(plugin.sessionInfo("ttl-s").context.window_tokens, 87_552);
+  assert.equal(readHistory(env, "ttl-s").occupancy.windowTokens, 87_552);
+
+  // Server expands back to 262144 and TTL expires; listModels refreshes cache first -> sessionInfo reflects
+  // 262144 synchronously, and next turn adopts 262144 with zero duplicate /models probe.
+  liveCtx = 262_144;
+  env.advance(CATALOG_CACHE_TTL_MS + 1_000);
+  const listed = plugin.listModels();
+  assert.match(listed.find((m) => m.id === "qwen4-35b-a3b").description, /\b262144 ctx\b/);
+  assert.equal(modelProbes(), 3);
+  assert.equal(plugin.sessionInfo("ttl-s").context.window_tokens, 262_144, "synchronous info() sees fresh listModels cache");
+  plugin.sendMessage("ttl-s", "four");
+  drain("ttl-s");
+  assert.equal(modelProbes(), 3, "next turn reuses fresh listModels cache without duplicate probe");
+  assert.equal(readHistory(env, "ttl-s").occupancy.windowTokens, 262_144);
+  plugin.closeSession("ttl-s");
+
+  // Resume persisted session (stored at 262144) after server shrinks to 87552.
+  liveCtx = 87_552;
+  env.advance(CATALOG_CACHE_TTL_MS + 1_000);
+  plugin.openSession({ tabId: "ttl-s", config: { profile: "qwen" } });
+  assert.equal(plugin.sessionInfo("ttl-s").context.window_tokens, 87_552, "resume updates sessionInfo immediately");
+  assert.equal(readHistory(env, "ttl-s").occupancy.windowTokens, 87_552, "resume updates persisted occupancy");
+  plugin.closeSession("ttl-s");
+});
+
+test("45. Pre-send compaction triggers automatically after TTL drop (89022 > 87552) and upstream context-overflow rejection is safe and non-retrying", () => {
+  // Part A: 89022 measured tokens at 262144 -> TTL expires & server drops to 87552 -> pre-send compaction runs automatically.
+  let liveCtx = 262_144;
+  const config = {
+    endpoints: [
+      {
+        id: "local",
+        baseUrl: "http://127.0.0.1:18084/v1",
+        models: [{ id: "qwen4-35b-a3b", contextWindow: 262_144 }],
+      },
+    ],
+    profiles: [
+      {
+        ...baseProfile,
+        id: "qwen",
+        model: "qwen4-35b-a3b",
+        context: { mode: "compact", compactThreshold: 0.8, keepRecentTurns: 2 },
+      },
+    ],
+    defaultProfile: "qwen",
+  };
+
+  let compactionCalls = 0;
+  const env = installRuntime(config, {
+    streamReplies: [
+      makeReply("turn 7 reply at 262k", { promptTokens: 89_022, completionTokens: 25 }),
+      makeReply("after compaction reply", { promptTokens: 4_500, completionTokens: 25 }),
+    ],
+    fetchHandler: (req) => {
+      if (req.url.endsWith("/models")) {
+        return {
+          status: 200,
+          body: JSON.stringify({ data: [{ id: "qwen4-35b-a3b", meta: { n_ctx: liveCtx, n_ctx_train: 1_048_576 } }] }),
+        };
+      }
+      if (req.url.endsWith("/chat/completions")) {
+        compactionCalls++;
+        return {
+          status: 200,
+          body: JSON.stringify(makeReply("Compacted summary of earlier work.", { promptTokens: 800, completionTokens: 40 })),
+        };
+      }
+      return { status: 404, body: "{}" };
+    },
+  });
+
+  // Seed prior completed turns, then run a live turn at 262144 whose server usage reports 89022 prompt tokens
+  // (well below 262144's compaction threshold, so no compaction runs yet).
+  const seededTurns = [];
+  for (let i = 0; i < 6; i++) {
+    seededTurns.push({ role: "user", content: `task ${i}: ${"context detail ".repeat(80)}`, rowSeq: i * 2 });
+    seededTurns.push({ role: "assistant", content: `result ${i}: ${"analysis output ".repeat(80)}`, rowSeq: i * 2 + 1 });
+  }
+  const seeded = createHistory("compact-drop", config.profiles[0], seededTurns, 6);
+  seeded.nextRow = 12;
+  writeHistory(env, seeded);
+
+  plugin.openSession({ tabId: "compact-drop", config: { profile: "qwen" } });
+  assert.equal(plugin.sessionInfo("compact-drop").context.window_tokens, 262_144);
+  plugin.sendMessage("compact-drop", "work before server slot change");
+  drain("compact-drop");
+  assert.equal(compactionCalls, 0, "no compaction at 89022 / 262144");
+  assert.equal(plugin.sessionInfo("compact-drop").context.used_tokens, 89_022);
+  assert.equal(plugin.sessionInfo("compact-drop").context.window_tokens, 262_144);
+
+  // Server drops to 87552 and TTL expires -> next turn refreshes to 87552 and compacts automatically before sending.
+  liveCtx = 87_552;
+  env.advance(CATALOG_CACHE_TTL_MS + 1_000);
+  plugin.sendMessage("compact-drop", "continue after server slot change");
+  const polled = drain("compact-drop");
+  assert.equal(polled.done, true);
+  assert.equal(compactionCalls, 1, "pre-send compaction triggered automatically after TTL drop to 87552");
+  assert.equal(env.streamRequests.length, 2);
+  assert.ok(
+    env.streamRequests[1].messages.some((m) => typeof m.content === "string" && m.content.includes("Compacted summary of earlier work.")),
+    "outbound request carries compacted summary and fits within 87552",
+  );
+  assert.equal(plugin.sessionInfo("compact-drop").context.window_tokens, 87_552);
+  assert.ok(plugin.sessionInfo("compact-drop").context.used_tokens < 87_552);
+  plugin.closeSession("compact-drop");
+
+  // Part B: Safe upstream context-overflow rejection classifier & non-retrying harness/agent handling.
+  const secretSnippet = "TOP_SECRET_USER_PROMPT_TOKEN_XYZ_999";
+  const overflowBody = JSON.stringify({
+    error: {
+      code: 400,
+      message: `request (89022 tokens) exceeds the available context size (87552 tokens), snippet=${secretSnippet}`,
+      type: "exceed_context_size_error",
+      n_prompt_tokens: 89_022,
+      n_ctx: 87_552,
+    },
+  });
+  const parsedOverflow = contextOverflowRejection(400, overflowBody);
+  assert.deepEqual(parsedOverflow, { status: 400, promptTokens: 89_022, contextTokens: 87_552 });
+  assert.equal(
+    formatContextOverflowReason(parsedOverflow),
+    "Model server refused the request: prompt exceeds the server context limit (89022 > 87552 tokens, HTTP 400).",
+  );
+  assert.equal(formatContextOverflowReason(parsedOverflow).includes(secretSnippet), false);
+  // Generic HTTP 400 stays null (still produces "Response interrupted").
+  assert.equal(contextOverflowRejection(400, '{"error":"bad request"}'), null);
+  // HTTP 413/422 without counts produces safe fixed message without counts.
+  const parsed413 = contextOverflowRejection(413, `{"error":{"code":"context_length_exceeded","message":"prompt is too long: ${secretSnippet}"}}`);
+  assert.deepEqual(parsed413, { status: 413 });
+  assert.equal(
+    formatContextOverflowReason(parsed413),
+    "Model server refused the request: prompt exceeds the server context limit (HTTP 413).",
+  );
+
+  const logged = [];
+  const overflowEnv = installRuntime(
+    {
+      endpoints: [
+        {
+          id: "local",
+          baseUrl: "http://127.0.0.1:18084/v1",
+          discoverModels: false,
+          models: [{ id: "qwen4-35b-a3b", contextWindow: 262_144 }],
+        },
+      ],
+      profiles: [{ ...baseProfile, id: "overflow", model: "qwen4-35b-a3b" }],
+      defaultProfile: "overflow",
+    },
+    {
+      streamReplies: [{ poll: { done: true, status: 400, chunks: [overflowBody] } }],
+    },
+  );
+  globalThis.host.log = (_level, msg) => logged.push(String(msg));
+  plugin.openSession({ tabId: "overflow-s", config: { profile: "overflow" } });
+  plugin.sendMessage("overflow-s", "send huge prompt");
+  drain("overflow-s");
+  assert.equal(overflowEnv.streamRequests.length, 1, "context overflow rejection must never retry");
+  assert.deepEqual(warnings("overflow-s"), []);
+  assert.deepEqual(stopReasons("overflow-s"), [
+    "Model server refused the request: prompt exceeds the server context limit (89022 > 87552 tokens, HTTP 400).",
+  ]);
+  assert.equal(stopReasons("overflow-s")[0].includes(secretSnippet), false, "stop reason must never leak raw upstream body");
+  assert.equal(logged.some((line) => line.includes(secretSnippet)), false, "logs must never leak raw upstream body");
+  plugin.closeSession("overflow-s");
+
+  // Blueprint runAgentTask also preserves the safe fixed reason without leaking raw body text.
+  globalThis.host.fetchStart = () => JSON.stringify({ jobId: "bp-overflow-1" });
+  globalThis.host.awaitJob = (_job, then) => then({ status: 400, body: overflowBody });
+  const taskResult = plugin.runAgentTask({
+    runId: "overflow_task_1",
+    profile: "overflow",
+    task: "summarize",
+    input: "",
+    maxTokens: 10_000,
+    maxTurns: 3,
+    timeoutMs: 10_000,
+  });
+  assert.equal(taskResult.status, "failed");
+  assert.match(
+    taskResult.error,
+    /Model server refused the request: prompt exceeds the server context limit \(89022 > 87552 tokens, HTTP 400\)\./,
+  );
+  assert.equal(taskResult.error.includes(secretSnippet), false);
 });

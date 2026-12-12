@@ -6,6 +6,7 @@ export interface TrayAction {
   id: string;
   label: string;
   tone?: TrayTone;
+  args?: Record<string, unknown>;
 }
 
 export interface TrayMetric {
