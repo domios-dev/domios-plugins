@@ -1,13 +1,14 @@
 import type { DictationLaunch, HostIoSteps } from "@codeterm/plugin-sdk";
 import { configuredDictionaryRules } from "./dictionary";
-import { dictionaryPath, hasModel, hasRuntime, modelPath, runtimePython, selectedModel, WORKER } from "./models";
+import { dictionaryPath, hasRuntime, installedModelPath, runtimePython, selectedModel, WORKER } from "./models";
 
 export function* dictationLaunch(): HostIoSteps<DictationLaunch> {
   const model = yield* selectedModel();
-  if (!(yield* hasRuntime()) || !(yield* hasModel(model))) {
+  const mPath = yield* installedModelPath(model);
+  if (!(yield* hasRuntime()) || !mPath) {
     return { state: "setup", reason: model.label + " and its local CPU runtime need to be installed." };
   }
-  const args = ["stream", modelPath(model)];
+  const args = ["stream", mPath];
   const rules = configuredDictionaryRules();
   if (rules.length) {
     const path = dictionaryPath();

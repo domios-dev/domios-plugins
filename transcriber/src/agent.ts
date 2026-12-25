@@ -21,7 +21,7 @@ import {
 
 type AgentCommandResult = { result: string } | { error: string };
 
-const PLUGIN_VERSION = "0.5.2";
+const PLUGIN_VERSION = "0.5.3";
 const VALID_MODEL_IDS = MODELS.map((m) => m.id).join(", ");
 
 function hasUnexpectedBody(ctx: AgentCommandCtx): boolean {
@@ -94,22 +94,22 @@ function buildHelpPayload() {
     })),
     requirements: {
       modelDownload:
-        "Parakeet TDT 0.6B v3 (Russian-capable default): ~487 MB; Parakeet TDT 0.6B v2 (English): ~482 MB.",
+        "Parakeet TDT 0.6B v3 (Russian-capable default): ~671 MB; Parakeet TDT 0.6B v2 (English): ~662 MB.",
       diskSpace:
-        RUNTIME_DISK_ESTIMATE + " free disk space in the instance plugin data directory (private runtime + unpacked model).",
+        RUNTIME_DISK_ESTIMATE + " free disk space in the instance plugin data directory (private runtime + model files).",
       python:
         RUNTIME_PYTHON_REQUIREMENT + " (Windows x64 python.exe; macOS/Linux x64 or arm64 python3.12).",
       subprocess:
         "Spawns local Python (-I) with the bundled parakeet.py helper under the host subprocess permission allowlist.",
       network:
-        "Downloads pinned sherpa-onnx==2.0.2 wheels from https://pypi.org/simple and the model archive from https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/, verified against pinned SHA-256 hashes.",
+        "Downloads pinned sherpa-onnx==2.0.2 wheels from https://pypi.org/simple and immutable commit-pinned model files from https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8 (or v2-int8), verified against exact byte sizes and SHA-256 hashes.",
       filesystem:
         "Writes only inside the host-assigned plugin data directory (<dataDir>/transcriber/live-dictation).",
     },
     consent: {
       flag: "--consent",
       rule:
-        "Explain the ~487 MB model download, ~1.5 GB disk / 64-bit Python 3.12 runtime, and subprocess/network/filesystem effects to the owner and get explicit approval before passing --consent.",
+        "Explain the ~671 MB model download, ~1.5 GB disk / 64-bit Python 3.12 runtime, and subprocess/network/filesystem effects to the owner and get explicit approval before passing --consent.",
       hostAuthority:
         "--consent records owner confirmation for this plugin command only; it is not a host permission grant. Domios natively enforces agent_commands and subprocess permissions.",
     },
@@ -134,7 +134,7 @@ function consentRequiredError(model: Model): string {
     RUNTIME_DISK_ESTIMATE +
     " free disk space with private " +
     RUNTIME_PYTHON_REQUIREMENT +
-    " CPU runtime; downloads pinned wheels from PyPI and model archive from GitHub with SHA-256 verification; runs local Python subprocess under the plugin data directory). " +
+    " CPU runtime; downloads pinned wheels from PyPI and commit-pinned model files from Hugging Face with exact size and SHA-256 verification; runs local Python subprocess under the plugin data directory). " +
     "After informing the owner and receiving explicit approval, run: domios plugin transcriber dictation-install " +
     model.id +
     " --consent. " +

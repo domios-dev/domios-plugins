@@ -20,13 +20,13 @@ Read-only verbs (`help`, `dictation-status`, `dictation-progress`) never start i
 
 | Model ID | Label | Languages | Download |
 | --- | --- | --- | --- |
-| `parakeet-tdt-0.6b-v3-int8` (default) | Parakeet TDT 0.6B v3 | 25 European languages, including Russian and English | ~487 MB |
-| `parakeet-tdt-0.6b-v2-int8` | Parakeet TDT 0.6B v2 | English | ~482 MB |
+| `parakeet-tdt-0.6b-v3-int8` (default) | Parakeet TDT 0.6B v3 | 25 European languages, including Russian and English | ~671 MB |
+| `parakeet-tdt-0.6b-v2-int8` | Parakeet TDT 0.6B v2 | English | ~662 MB |
 
 Before requesting installation, tell the owner:
-- **Model download**: ~487 MB for the Russian-capable default `Parakeet TDT 0.6B v3` (~482 MB for `v2`).
+- **Model download**: ~671 MB for the Russian-capable default `Parakeet TDT 0.6B v3` (~662 MB for `v2`).
 - **Private runtime & disk**: ~1.5 GB free disk space in this instance's plugin data directory, and a supported 64-bit Python 3.12 installation (`python.exe` on Windows x64; `python3.12` on macOS/Linux x64 or arm64).
-- **Subprocess, network & filesystem**: runs local Python (`-I`) with the bundled `parakeet.py` worker inside `<dataDir>/transcriber/live-dictation`, downloads pinned `sherpa-onnx==2.0.2` wheels from `https://pypi.org/simple` and the model archive from `https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/`, verifies pinned SHA-256 hashes, and writes only inside this plugin's data directory.
+- **Subprocess, network & filesystem**: runs local Python (`-I`) with the bundled `parakeet.py` worker inside `<dataDir>/transcriber/live-dictation`, downloads pinned `sherpa-onnx==2.0.2` wheels from `https://pypi.org/simple` and immutable commit-pinned model files from `https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8` (or `v2-int8`), verifies exact byte sizes and pinned SHA-256 hashes for every file, and writes only inside this plugin's data directory. Existing verified model installations are preserved without re-downloading.
 
 ## Consent & host permissions
 

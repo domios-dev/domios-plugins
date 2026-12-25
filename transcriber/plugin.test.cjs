@@ -935,11 +935,17 @@ test("custom dictionary: malformed array items fail open and dictationLaunch sta
 
 const DICTATION_ROOT = DATA_DIR + "/transcriber/live-dictation";
 const V3_ID = "parakeet-tdt-0.6b-v3-int8";
-const V3_SHA = "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9";
+const V3_SHA = "a42a35d6e5fb2cc498f1721053dcabfd8b5eea2da7a233fcf39379fe7e1bd8ff";
 const V3_DIR = DICTATION_ROOT + "/" + V3_ID + "-" + V3_SHA.slice(0, 12);
+const V3_LEGACY_SHA = "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9";
+const V3_LEGACY_DIR = DICTATION_ROOT + "/" + V3_ID + "-" + V3_LEGACY_SHA.slice(0, 12);
+const V3_SOURCE_BASE =
+  "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8";
 const V2_ID = "parakeet-tdt-0.6b-v2-int8";
-const V2_SHA = "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714";
+const V2_SHA = "e092279f04ad46a9ed5a1dd1bb3b74b1b695425946ec349a12ffd838870451c4";
 const V2_DIR = DICTATION_ROOT + "/" + V2_ID + "-" + V2_SHA.slice(0, 12);
+const V2_LEGACY_SHA = "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714";
+const V2_LEGACY_DIR = DICTATION_ROOT + "/" + V2_ID + "-" + V2_LEGACY_SHA.slice(0, 12);
 const CANONICAL_PARAKEET_PY = readFileSync(join(__dirname, "runtime", "parakeet.py"), "utf8");
 const CANONICAL_REQUIREMENTS_TXT = readFileSync(join(__dirname, "runtime", "requirements.txt"), "utf8");
 
@@ -966,31 +972,40 @@ function seedModel(modelId) {
   }
 }
 
+function seedLegacyModel(modelId) {
+  const dir = modelId === V3_ID ? V3_LEGACY_DIR : V2_LEGACY_DIR;
+  const sha = modelId === V3_ID ? V3_LEGACY_SHA : V2_LEGACY_SHA;
+  files[dir + "/.verified"] = sha;
+  for (const asset of ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]) {
+    files[dir + "/" + asset] = "";
+  }
+}
+
 test("metadata & exports: version agreement, minCodeterm 1.24.0 for titlebarTray, MIT, discoverable agentVerbs/agentGuide/help", () => {
   reset({}, "windows");
   const pkg = JSON.parse(readFileSync(join(__dirname, "package.json"), "utf8"));
   const channel = JSON.parse(readFileSync(join(__dirname, "..", "channel.json"), "utf8"));
   const channelEntry = channel.plugins.find((p) => p.id === "transcriber");
-  assert(MANIFEST.version === "0.5.2" && MANIFEST.minCodeterm === "1.24.0", "plugin.json version/minCodeterm mismatch");
+  assert(MANIFEST.version === "0.5.3" && MANIFEST.minCodeterm === "1.24.0", "plugin.json version/minCodeterm mismatch");
   assert(MANIFEST.license === "MIT", "plugin.json license must be MIT");
   assert(MANIFEST.capabilities.titlebarTray === true, "titlebarTray (Domios 1.24) must be declared");
   assert(pkg.version === MANIFEST.version, "package.json version mismatch");
-  // channel.json minCodeterm is raised together with the 0.5.2 release bump.
+  // channel.json minCodeterm is raised together with the release bump.
   assert(channelEntry && channelEntry.version === MANIFEST.version, "channel.json version mismatch");
   assert(MANIFEST.permissions.agent_commands === true, "agent_commands permission must be declared");
   assert(MANIFEST.agentGuide === "agent-guide.md", "agentGuide must point to agent-guide.md");
   const guide = readFileSync(join(__dirname, "agent-guide.md"), "utf8");
-  assert(guide.includes("487 MB") && guide.includes("1.5 GB") && guide.includes("Python 3.12"), "agent-guide.md must state resource requirements");
+  assert(guide.includes("671 MB") && guide.includes("1.5 GB") && guide.includes("Python 3.12"), "agent-guide.md must state resource requirements");
   assert(Array.isArray(MANIFEST.agentVerbs) && MANIFEST.agentVerbs.length >= 6, "agentVerbs must expose dictation operations");
   assert(Array.isArray(MANIFEST.agentReadOnlyVerbs) && MANIFEST.agentReadOnlyVerbs.includes("dictation-status") && MANIFEST.agentReadOnlyVerbs.includes("dictation-progress"), "read-only verbs declared");
   assert(!MANIFEST.agentReadOnlyVerbs.includes("dictation-install"), "dictation-install must not be read-only");
   assert(typeof plugin.onAgentCommand === "function", "plugin must export onAgentCommand");
 
   const help = parseAgentOk(agentCall("help"), "help");
-  assert(help.version === "0.5.2" && help.defaultModelId === V3_ID, "help reports version and Russian-capable default");
-  assert(/487 MB/.test(help.requirements.modelDownload), "help states ~487 MB model");
+  assert(help.version === "0.5.3" && help.defaultModelId === V3_ID, "help reports version and Russian-capable default");
+  assert(/671 MB/.test(help.requirements.modelDownload), "help states ~671 MB model");
   assert(/1\.5 GB/.test(help.requirements.diskSpace) && /Python 3\.12/.test(help.requirements.python), "help states ~1.5 GB / Python 3.12");
-  assert(/pypi\.org/i.test(help.requirements.network) && /github\.com/i.test(help.requirements.network), "help states network implications");
+  assert(/pypi\.org/i.test(help.requirements.network) && /huggingface\.co/i.test(help.requirements.network), "help states network implications");
   assert(/not a host permission grant/i.test(help.consent.hostAuthority), "help states --consent is not a host permission grant");
   assert(execCalls.length === 0 && Object.keys(files).length === 0, "help must be strictly side-effect free");
 });
@@ -1017,7 +1032,7 @@ test("agent dictation-install requires explicit --consent and returns real nativ
   reset({}, "windows");
   const noConsent = agentCall("dictation-install");
   assert(noConsent.error && /^consent_required:/.test(noConsent.error), "install without --consent must refuse");
-  assert(/487 MB/.test(noConsent.error) && /1\.5 GB/.test(noConsent.error) && /not a host permission grant/i.test(noConsent.error),
+  assert(/671 MB/.test(noConsent.error) && /1\.5 GB/.test(noConsent.error) && /not a host permission grant/i.test(noConsent.error),
     "consent error states size/disk and honest host permission contract");
   assert(execCalls.length === 0 && Object.keys(files).length === 0, "consent refusal writes nothing and spawns nothing");
 
@@ -1065,15 +1080,15 @@ test("agent dictation-install stages canonical parakeet.py + requirements.txt in
   assert(p.activeJob.progress.stage === "installing_runtime", "runtime stage parsed");
 
   // Stage 3: real download MB
-  files[progressFile] = "Downloading model: 212 / 488 MB";
+  files[progressFile] = "Downloading model: 212 / 671 MB";
   p = parseAgentOk(agentCall("dictation-progress"), "progress downloading");
-  assert(p.activeJob.progress.stage === "downloading_model" && p.activeJob.progress.downloadedMb === 212 && p.activeJob.progress.totalMb === 488,
+  assert(p.activeJob.progress.stage === "downloading_model" && p.activeJob.progress.downloadedMb === 212 && p.activeJob.progress.totalMb === 671,
     "real MB progress parsed");
 
   // Stage 4: verifying/unpacking
-  files[progressFile] = "Verifying and unpacking the model…";
-  p = parseAgentOk(agentCall("dictation-progress"), "progress unpacking");
-  assert(p.activeJob.progress.stage === "verifying_and_unpacking", "unpack stage parsed");
+  files[progressFile] = "Verifying model files…";
+  p = parseAgentOk(agentCall("dictation-progress"), "progress verifying");
+  assert(p.activeJob.progress.stage === "verifying_and_unpacking", "verify stage parsed");
 
   // Complete WITH verified runtime + model files on disk
   seedRuntime("windows");
@@ -1105,6 +1120,25 @@ test("agent install catches false success (exit 0 without verified files) and cl
   p = parseAgentOk(agentCall("dictation-progress"), "progress disk failure");
   assert(p.state === "failed" && p.lastJob.failure.code === "disk_space" && p.lastJob.failure.exitCode === 1,
     "disk space error classified accurately");
+
+  // Upstream source changed failure
+  parseAgentOk(agentCall("dictation-install", [V3_ID, "--consent"]), "start for source changed");
+  for (const id of fakeJobs.keys()) {
+    fakeJobs.set(id, {
+      done: true,
+      code: 1,
+      stderr:
+        "The upstream model source has changed and no longer matches the pinned verification data. Dictation installation will work again after updating the Transcriber plugin.",
+    });
+  }
+  p = parseAgentOk(agentCall("dictation-progress"), "progress source changed");
+  assert(
+    p.state === "failed" &&
+      p.lastJob.failure.code === "verification_failed" &&
+      /source has changed/i.test(p.lastJob.failure.message) &&
+      /updating the Transcriber plugin/i.test(p.lastJob.failure.message),
+    "upstream source changed classified as verification_failed with update guidance: " + JSON.stringify(p),
+  );
 
   // Unsupported Python failure
   parseAgentOk(agentCall("dictation-install", [V3_ID, "--consent"]), "start for python unsupported");
@@ -1226,10 +1260,10 @@ test("glance and agent share one job lifecycle without duplicates in either dire
   // Direction 1: Agent starts install -> Glance sees real progress, cannot duplicate, and can cancel it
   const agentStarted = parseAgentOk(agentCall("dictation-install", [V3_ID, "--consent"]), "agent starts install");
   const nonce1 = pythonCalls()[0].args[pythonCalls()[0].args.length - 1];
-  files[DICTATION_ROOT + "/.progress-" + nonce1] = "Downloading model: 90 / 488 MB";
+  files[DICTATION_ROOT + "/.progress-" + nonce1] = "Downloading model: 90 / 671 MB";
 
   const glanceView = plugin.renderGlance({}, bundleDir);
-  assert(glanceView.nodes.some((n) => n.kind === "note" && n.body === "Downloading model: 90 / 488 MB"),
+  assert(glanceView.nodes.some((n) => n.kind === "note" && n.body === "Downloading model: 90 / 671 MB"),
     "glance displays real progress of agent-started install");
   assert(glanceView.nodes.some((n) => n.kind === "button" && n.action === "dictation:cancel"),
     "glance offers cancel for agent-started install");
@@ -1267,7 +1301,7 @@ test("stale or lost host jobs release the single slot truthfully instead of wedg
   reset({}, "windows");
   parseAgentOk(agentCall("dictation-install", [V3_ID, "--consent"]), "start job that host will lose");
   const nonce = execCalls[0].args[execCalls[0].args.length - 1];
-  files[DICTATION_ROOT + "/.progress-" + nonce] = "Downloading model: 10 / 488 MB";
+  files[DICTATION_ROOT + "/.progress-" + nonce] = "Downloading model: 10 / 671 MB";
 
   // Simulate host losing/evicting the background job handle (execPoll returns undefined)
   fakeJobs.clear();
@@ -1358,18 +1392,18 @@ test("titlebarTray: quick toggle switches between installed Parakeet models and 
   execHandler = () => JSON.stringify({ code: 0, stdout: "", stderr: "" });
 
   const readyTray = plugin.trayStatus();
-  assert(readyTray.badge === "487M" && readyTray.tone === "ok", "when Parakeet v3 is ready, badge shows compact size 487M/ok: " + JSON.stringify(readyTray));
+  assert(readyTray.badge === "671M" && readyTray.tone === "ok", "when Parakeet v3 is ready, badge shows compact size 671M/ok: " + JSON.stringify(readyTray));
   assert(readyTray.items[0].title === "Parakeet TDT 0.6B v3", "starts on v3");
   assert(readyTray.actions.some(a => a.id === "toggle-model"), "offers quick switch when second Parakeet model is installed");
   assert(!readyTray.actions.some(a => a.id === "install-whisper"), "never pushes install-whisper when Parakeet is ready");
 
   const switched = plugin.trayAction("toggle-model");
-  assert(switched.badge === "482M" && switched.tone === "ok", "after switching to Parakeet v2, badge shows 482M/ok: " + JSON.stringify(switched));
+  assert(switched.badge === "662M" && switched.tone === "ok", "after switching to Parakeet v2, badge shows 662M/ok: " + JSON.stringify(switched));
   assert(switched.items[0].title === "Parakeet TDT 0.6B v2", "switched to v2");
   assert(switched.subtitle.includes("Parakeet TDT 0.6B v2"), "action notice reflects switch");
 
   const refreshed = plugin.trayAction("refresh");
-  assert(refreshed.badge === "482M", "compact badge reflects persisted v2 selection");
+  assert(refreshed.badge === "662M", "compact badge reflects persisted v2 selection");
   assert(refreshed.items[0].title === "Parakeet TDT 0.6B v2", "selection persisted after refresh");
   assert(!refreshed.subtitle.startsWith("Switched"), "refresh clears transient notice");
 });
@@ -1497,7 +1531,7 @@ test("titlebarTray & glance: Parakeet ready shows Live + Voice active with zero 
   execHandler = () => JSON.stringify({ error: "not found" });
 
   const tray = plugin.trayAction("refresh");
-  assert(tray.badge === "487M" && tray.tone === "ok", "badge is compact size 487M/ok: " + JSON.stringify(tray));
+  assert(tray.badge === "671M" && tray.tone === "ok", "badge is compact size 671M/ok: " + JSON.stringify(tray));
   assert(tray.subtitle.includes("Parakeet TDT 0.6B v3") && tray.subtitle.includes("Real-time transcription"),
     "model name and real-time label stay in subtitle: " + JSON.stringify(tray));
   assert(tray.tooltip.includes("Parakeet TDT 0.6B v3") && tray.tooltip.includes("Real-time"),
@@ -1541,8 +1575,8 @@ test("titlebarTray & glance: Parakeet ready shows Live + Voice active with zero 
 
   // Switching back to Parakeet restores Parakeet Ready with compact size badge and zero Install Whisper CTA.
   const backToParakeet = plugin.trayAction("use-parakeet");
-  assert(backToParakeet.badge === "487M" && backToParakeet.tone === "ok",
-    "switching back restores 487M/ok: " + JSON.stringify(backToParakeet));
+  assert(backToParakeet.badge === "671M" && backToParakeet.tone === "ok",
+    "switching back restores 671M/ok: " + JSON.stringify(backToParakeet));
   assert(backToParakeet.actions.every(a => a.id !== "install-whisper"),
     "zero Install Whisper CTA after switching back to Parakeet");
 
@@ -1573,7 +1607,7 @@ test("titlebarTray shares the 0.5.1 setup job lifecycle: tray cancel and busy-gu
   assert(parseAgentOk(agentCall("dictation-progress"), "progress").activeJob.state === "cancelling", "agent sees tray cancel");
   for (const id of fakeJobs.keys()) fakeJobs.set(id, { done: true, code: 3 });
   const settled = plugin.trayAction("refresh");
-  assert(settled.badge === "482M" && settled.tone === "ok" && files[DICTATION_ROOT + "/selected"] === V2_ID,
+  assert(settled.badge === "662M" && settled.tone === "ok" && files[DICTATION_ROOT + "/selected"] === V2_ID,
     "after observed cancel exit the tray returns to the preserved v2 selection: " + JSON.stringify(settled));
   assert(plugin.trayAction("cancel-install").subtitle.startsWith("No live dictation installation"), "cancel with no job is truthful");
 
@@ -1589,6 +1623,48 @@ test("titlebarTray shares the 0.5.1 setup job lifecycle: tray cancel and busy-gu
     "toggle refused while a job is active: " + JSON.stringify(busy));
   assert(/^Wait for the active live dictation job/.test(busy.subtitle), "busy refusal surfaced: " + busy.subtitle);
   assert(/^not_cancellable:/.test(agentCall("dictation-cancel").error || ""), "test job stays non-cancellable");
+});
+
+test("immutable model source: Windows, macOS, and Linux install from the same pinned Hugging Face commit with per-file hashes", () => {
+  for (const os of ["windows", "macos", "linux"]) {
+    reset({}, os);
+    const started = parseAgentOk(agentCall("dictation-install", [V3_ID, "--consent"]), `start on ${os}`);
+    assert(started.outcome === "started", `started install on ${os}`);
+    assert(execCalls.length === 1, `single python spawn on ${os}`);
+    const args = execCalls[0].args;
+    assert(args[2] === "install", `install mode on ${os}`);
+    assert(args[5] === V3_DIR, `fresh install targets manifest dir on ${os}: ${args[5]}`);
+    assert(args[6] === V3_SOURCE_BASE, `exact immutable HF commit URL on ${os}: ${args[6]}`);
+    const fileSpecs = JSON.parse(args[7]);
+    assert(Array.isArray(fileSpecs) && fileSpecs.length === 5, `5 pinned files on ${os}`);
+    assert(fileSpecs.every((f) => typeof f.bytes === "number" && f.bytes > 0 && /^[0-9a-f]{64}$/.test(f.sha256)),
+      `every file has exact byte length and sha256 on ${os}`);
+    assert(args[8] === V3_SHA, `pinned manifest sha256 passed on ${os}`);
+  }
+});
+
+test("existing 0.5.x installations stay ready without re-download and preserve selection", () => {
+  reset({}, "windows");
+  seedRuntime("windows");
+  seedLegacyModel(V3_ID);
+  seedLegacyModel(V2_ID);
+  files[DICTATION_ROOT + "/selected"] = V2_ID;
+
+  const status = parseAgentOk(agentCall("dictation-status"), "status with legacy models");
+  assert(status.ready === true && status.selectedModelId === V2_ID, "legacy selection preserved: " + JSON.stringify(status));
+  assert(status.models.every((m) => m.installed && m.ready), "both legacy verified models recognized as installed");
+
+  const reinstall = parseAgentOk(agentCall("dictation-install", [V2_ID, "--consent"]), "install on existing legacy model");
+  assert(reinstall.outcome === "already_installed" && execCalls.length === 0,
+    "existing legacy installation must not re-download");
+
+  const launch = plugin.dictationLaunch();
+  assert(launch.state === "ready" && launch.args[1] === V2_LEGACY_DIR,
+    "dictationLaunch uses existing legacy model dir: " + JSON.stringify(launch));
+
+  const testStart = parseAgentOk(agentCall("dictation-test"), "test existing legacy model");
+  assert(testStart.outcome === "started" && execCalls[0].args[3] === V2_LEGACY_DIR,
+    "dictation-test uses existing legacy model dir: " + JSON.stringify(execCalls[0]));
 });
 
 for (const [name, fn] of tests) {

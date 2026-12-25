@@ -8,13 +8,14 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import struct
 import subprocess
 import sys
-import tarfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import venv
@@ -34,7 +35,23 @@ MAX_DICTIONARY_RULES = 200
 MAX_RULE_CHARS = 128
 FILES = {"encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"}
 CHUNK_BYTES = 256 * 1024
-DOWNLOAD_HOSTS = {"github.com", "release-assets.githubusercontent.com"}
+MIN_FREE_DISK_BYTES = 1_500_000_000
+MAX_MODEL_BYTES = 825 * 1024 * 1024
+SOURCE_HOST = "huggingface.co"
+SOURCE_BASE_RE = re.compile(
+    r"^/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0\.6b-v[23]-int8/resolve/[0-9a-f]{40}$"
+)
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+ALLOWED_REMOTE_RE = re.compile(
+    r"^(?:encoder\.int8\.onnx|decoder\.int8\.onnx|joiner\.int8\.onnx|tokens\.txt|test_wavs/(?:en|0)\.wav)$"
+)
+ALLOWED_LOCAL_RE = re.compile(
+    r"^(?:encoder\.int8\.onnx|decoder\.int8\.onnx|joiner\.int8\.onnx|tokens\.txt|(?:en|0)\.wav)$"
+)
+SOURCE_CHANGED_MESSAGE = (
+    "The upstream model source has changed and no longer matches the pinned verification data. "
+    "Dictation installation will work again after updating the Transcriber plugin."
+)
 
 
 class Cancelled(Exception):
@@ -45,11 +62,29 @@ class NeedsConvert(Exception):
     pass
 
 
+def is_allowed_download_host(hostname):
+    if not hostname:
+        return False
+    host = hostname.lower().rstrip(".")
+    return (
+        host == "huggingface.co"
+        or host.endswith(".huggingface.co")
+        or host == "hf.co"
+        or host.endswith(".hf.co")
+    )
+
+
 class OwnerRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         dest = urllib.parse.urlsplit(newurl)
-        if dest.scheme != "https" or dest.hostname not in DOWNLOAD_HOSTS or dest.username or dest.password:
-            raise ValueError("The model download redirected outside the release hosts.")
+        if (
+            dest.scheme != "https"
+            or not is_allowed_download_host(dest.hostname)
+            or dest.port not in (None, 443)
+            or dest.username
+            or dest.password
+        ):
+            raise ValueError("The model download redirected outside the supported model hosts.")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -342,57 +377,148 @@ def exclusive_job(root, name):
         yield
 
 
-def download(url, target, expected_bytes, expected_hash, checkpoint):
-    source = urllib.parse.urlsplit(url)
-    if (source.scheme, source.hostname) != ("https", "github.com") or not source.path.startswith(
-            "/k2-fsa/sherpa-onnx/releases/download/asr-models/"):
-        raise ValueError("The model is outside the supported release source.")
+def validate_source_base(base_url):
+    source = urllib.parse.urlsplit(base_url)
+    if (
+        source.scheme != "https"
+        or source.hostname != SOURCE_HOST
+        or source.port not in (None, 443)
+        or source.username
+        or source.password
+        or source.query
+        or source.fragment
+        or not SOURCE_BASE_RE.fullmatch(source.path)
+    ):
+        raise ValueError("The model is outside the supported immutable model source.")
+    return base_url
+
+
+def compute_manifest_sha256(entries):
+    canonical = "".join(
+        f"{local} {size} {digest}\n" for local, size, digest in sorted(entries, key=lambda item: item[0])
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def parse_file_manifest(files_json, expected_manifest_sha256):
+    if not isinstance(expected_manifest_sha256, str) or not SHA256_RE.fullmatch(expected_manifest_sha256):
+        raise ValueError("Invalid model verification manifest.")
+    try:
+        raw = json.loads(files_json)
+    except Exception as err:
+        raise ValueError("Invalid model verification manifest.") from err
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("Invalid model verification manifest.")
+    specs = []
+    seen_local = set()
+    total_bytes = 0
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid model verification manifest.")
+        remote = item.get("remote")
+        local = item.get("local")
+        size = item.get("bytes")
+        digest = item.get("sha256")
+        if (
+            not isinstance(remote, str)
+            or not ALLOWED_REMOTE_RE.fullmatch(remote)
+            or not isinstance(local, str)
+            or not ALLOWED_LOCAL_RE.fullmatch(local)
+            or local in seen_local
+            or not isinstance(size, int)
+            or isinstance(size, bool)
+            or size <= 0
+            or not isinstance(digest, str)
+            or not SHA256_RE.fullmatch(digest)
+        ):
+            raise ValueError("Invalid model verification manifest.")
+        seen_local.add(local)
+        total_bytes += size
+        specs.append({"remote": remote, "local": local, "bytes": size, "sha256": digest})
+    if not FILES.issubset(seen_local) or not any(name.endswith(".wav") for name in seen_local):
+        raise ValueError("The model manifest is missing required model files.")
+    if total_bytes > MAX_MODEL_BYTES:
+        raise ValueError("The model exceeds the installation bound.")
+    if compute_manifest_sha256([(s["local"], s["bytes"], s["sha256"]) for s in specs]) != expected_manifest_sha256:
+        raise ValueError("The model verification manifest does not match its pinned SHA-256.")
+    return specs
+
+
+def download_file(url, target, expected_bytes, expected_hash, checkpoint, progress_state):
+    opener = urllib.request.build_opener(OwnerRedirects())
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Domios-Transcriber", "Accept-Encoding": "identity"},
+    )
     digest = hashlib.sha256()
     received = 0
-    next_progress = 0
-    opener = urllib.request.build_opener(OwnerRedirects())
-    request = urllib.request.Request(url, headers={"User-Agent": "Domios-Transcriber"})
-    with opener.open(request, timeout=15) as response, target.open("xb") as output:
-        while True:
-            checkpoint()
-            chunk = response.read(CHUNK_BYTES)
-            if not chunk:
-                break
-            received += len(chunk)
-            if received > expected_bytes:
-                raise ValueError("The model download exceeds the pinned length.")
-            digest.update(chunk)
-            output.write(chunk)
-            if received >= next_progress:
-                checkpoint(f"Downloading model: {received // 1000000} / {math.ceil(expected_bytes / 1000000)} MB")
-                next_progress = received + 4 * 1024 * 1024
-    if received != expected_bytes or digest.hexdigest() != expected_hash:
-        raise ValueError("The model download failed its length or SHA-256 verification.")
-
-
-def unpack(archive, target, archive_name, sample, checkpoint):
-    target.mkdir()
-    members = {f"{archive_name}/{name}": name for name in FILES}
-    members[f"{archive_name}/test_wavs/{sample}"] = sample
-    missing = set(members)
-    extracted = 0
-    with tarfile.open(archive, "r|bz2") as contents:
-        for member in contents:
-            checkpoint()
-            if member.name not in members:
-                continue
-            if member.name not in missing or not member.isfile() or member.size <= 0:
-                raise ValueError("Invalid model archive member.")
-            extracted += member.size
-            if extracted > 825 * 1024 * 1024:
-                raise ValueError("The unpacked model exceeds the installation bound.")
-            with contents.extractfile(member) as source, (target / members[member.name]).open("xb") as output:
-                while chunk := source.read(CHUNK_BYTES):
+    content_length = None
+    try:
+        with opener.open(request, timeout=30) as response:
+            raw_length = response.headers.get("Content-Length")
+            if raw_length is not None:
+                try:
+                    content_length = int(raw_length.strip())
+                except ValueError:
+                    content_length = None
+                if content_length is not None and content_length != expected_bytes:
+                    raise ValueError(SOURCE_CHANGED_MESSAGE)
+            with target.open("xb") as output:
+                while True:
                     checkpoint()
+                    chunk = response.read(CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    received += len(chunk)
+                    if received > expected_bytes:
+                        raise ValueError(SOURCE_CHANGED_MESSAGE)
+                    digest.update(chunk)
                     output.write(chunk)
-            missing.remove(member.name)
-    if missing:
-        raise ValueError("The release archive is missing required model files.")
+                    progress_state["received"] += len(chunk)
+                    if progress_state["received"] >= progress_state["next_progress"]:
+                        total = progress_state["total"]
+                        checkpoint(
+                            f"Downloading model: {progress_state['received'] // 1000000} / {math.ceil(total / 1000000)} MB"
+                        )
+                        progress_state["next_progress"] = progress_state["received"] + 4 * 1024 * 1024
+    except urllib.error.HTTPError as err:
+        if err.code in {404, 410}:
+            raise ValueError(SOURCE_CHANGED_MESSAGE) from err
+        raise
+    if received != expected_bytes:
+        if content_length is not None and content_length == expected_bytes:
+            raise ValueError(
+                "The model download ended early due to an interrupted connection. Check your connection and try again."
+            )
+        raise ValueError(SOURCE_CHANGED_MESSAGE)
+    actual_hash = digest.hexdigest()
+    if actual_hash != expected_hash:
+        raise ValueError(SOURCE_CHANGED_MESSAGE)
+    return (received, actual_hash)
+
+
+def download_model_files(base_url, target_dir, specs, expected_manifest_sha256, checkpoint):
+    validate_source_base(base_url)
+    target_dir.mkdir()
+    total_bytes = sum(spec["bytes"] for spec in specs)
+    progress_state = {"received": 0, "total": total_bytes, "next_progress": 0}
+    verified_entries = []
+    for spec in specs:
+        url = f"{base_url}/{spec['remote']}"
+        actual_bytes, actual_hash = download_file(
+            url,
+            target_dir / spec["local"],
+            spec["bytes"],
+            spec["sha256"],
+            checkpoint,
+            progress_state,
+        )
+        verified_entries.append((spec["local"], actual_bytes, actual_hash))
+    checkpoint("Verifying model files…")
+    actual_manifest_sha256 = compute_manifest_sha256(verified_entries)
+    if actual_manifest_sha256 != expected_manifest_sha256:
+        raise ValueError(SOURCE_CHANGED_MESSAGE)
+    (target_dir / ".verified").write_text(actual_manifest_sha256, encoding="utf-8")
 
 
 def install_runtime(target):
@@ -411,12 +537,16 @@ def install_runtime(target):
     subprocess.run([str(binary), "-I", "-c", "import sherpa_onnx"], check=True, timeout=20)
 
 
-def install(root, runtime, destination, archive_name, url, count, digest, sample, nonce):
+def install(root, runtime, destination, base_url, files_json, manifest_sha256, nonce):
     if not python_supported():
         raise ValueError("Install a supported 64-bit Python 3.12 to use local CPU dictation.")
     if (not nonce or not all(ch.isascii() and (ch.isalnum() or ch == "-") for ch in nonce)
             or destination.parent != root or Path(runtime).name != runtime):
         raise ValueError("Invalid installation destination.")
+    validate_source_base(base_url)
+    specs = parse_file_manifest(files_json, manifest_sha256)
+    total_bytes = sum(spec["bytes"] for spec in specs)
+    required_free = max(MIN_FREE_DISK_BYTES, total_bytes * 2)
     root.mkdir(exist_ok=True, parents=True)
     progress = root / f".progress-{nonce}"
     cancelling = root / f".cancel-{nonce}"
@@ -442,17 +572,13 @@ def install(root, runtime, destination, archive_name, url, count, digest, sample
             marker.touch(exist_ok=False)
             try:
                 runtime_path = root / runtime
-                if shutil.disk_usage(root).free < count * 3:
+                if shutil.disk_usage(root).free < required_free:
                     raise ValueError("Free at least 1.5 GB in the instance data directory to install this model.")
                 if not runtime_path.exists():
                     checkpoint("Installing the pinned local CPU runtime…")
                     install_runtime(stage / "runtime")
                 if not destination.exists():
-                    archive = stage / "model.tar.bz2"
-                    download(url, archive, count, digest, checkpoint)
-                    checkpoint("Verifying and unpacking the model…")
-                    unpack(archive, stage / "model", archive_name, sample, checkpoint)
-                    (stage / "model" / ".verified").write_text(digest, encoding="utf-8")
+                    download_model_files(base_url, stage / "model", specs, manifest_sha256, checkpoint)
                 checkpoint()
                 if (stage / "runtime").exists():
                     (stage / "runtime").rename(runtime_path)
@@ -509,8 +635,8 @@ def main():
             raise ValueError("Missing model directory for --transcribe-file.")
         transcribe_file(model, wav_path, load_dictionary(dict_path))
     elif mode == "install":
-        root, runtime, path, archive_name, url, length, digest, sample, nonce = args
-        install(Path(root), runtime, Path(path), archive_name, url, int(length), digest, sample, nonce)
+        root, runtime, path, base_url, files_json, manifest_sha256, nonce = args
+        install(Path(root), runtime, Path(path), base_url, files_json, manifest_sha256, nonce)
     else:
         raise ValueError("Unknown dictation worker mode.")
 

@@ -3,15 +3,15 @@ type ExecPollResult = ExecResult & { done?: boolean };
 import parakeetWorkerSource from "../runtime/parakeet.py";
 import runtimeRequirementsSource from "../runtime/requirements.txt";
 import {
-  archiveName,
-  archiveUrl,
   DEFAULT_MODEL_ID,
   hasExplicitSelection,
   hasModel,
   hasRuntime,
   INSTALL_TIMEOUT_MS,
+  installedModelPath,
   modelPath,
   MODELS,
+  modelSourceBaseUrl,
   python,
   root,
   RUNTIME,
@@ -160,7 +160,7 @@ interface ActiveJob {
 const MAX_PROGRESS_CHARS = 180;
 const MAX_OUTPUT_CHARS = 360;
 const MAX_ERROR_CHARS = 400;
-const WORKER_VERSION = "0.5.2";
+const WORKER_VERSION = "0.5.3";
 
 function fnv1aHex(input: string): string {
   let hash = 0x811c9dc5;
@@ -236,6 +236,10 @@ function classifyFailure(rawMessage: string, exitCode: number | undefined, mode:
   } else if (
     lower.includes("sha-256") ||
     lower.includes("pinned length") ||
+    lower.includes("pinned verification") ||
+    lower.includes("source has changed") ||
+    lower.includes("verification manifest") ||
+    lower.includes("supported immutable model source") ||
     lower.includes("invalid model archive") ||
     lower.includes("missing required model files") ||
     lower.includes("installation bound") ||
@@ -259,6 +263,8 @@ function classifyFailure(rawMessage: string, exitCode: number | undefined, mode:
     lower.includes("connection") ||
     lower.includes("ssl") ||
     lower.includes("pypi") ||
+    lower.includes("huggingface.co") ||
+    lower.includes("hf.co") ||
     lower.includes("github.com")
   ) {
     code = "network_error";
@@ -667,22 +673,21 @@ function* beginJob(
     }
     const nonce = makeNonce();
     const installedRuntime = yield* hasRuntime();
+    const existingModelPath = yield* installedModelPath(model);
     const bin = mode === "test" || installedRuntime ? runtimePython() : python();
     const args =
       mode === "test"
-        ? ["-I", resolved.script, "test", modelPath(model), model.sample]
+        ? ["-I", resolved.script, "test", existingModelPath ?? modelPath(model), model.sample]
         : [
             "-I",
             resolved.script,
             "install",
             root(),
             RUNTIME,
-            modelPath(model),
-            archiveName(model),
-            archiveUrl(model),
-            String(model.bytes),
+            existingModelPath ?? modelPath(model),
+            modelSourceBaseUrl(model),
+            JSON.stringify(model.files),
             model.sha256,
-            model.sample,
             nonce,
           ];
     const start = (yield {

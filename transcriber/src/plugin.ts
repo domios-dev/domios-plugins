@@ -15,7 +15,7 @@ import {
   findModel,
   hasModel,
   hasRuntime,
-  modelPath as parakeetModelPath,
+  installedModelPath as parakeetInstalledModelPath,
   runtimePython,
   selectedModel,
   type Model,
@@ -685,7 +685,8 @@ function* finishParakeetRun(tr: ExecResult): HostIoSteps<TranscribeResult> {
 
 function* transcribeParakeet(path: string): HostIoSteps<TranscribeResult> {
   const model = yield* selectedModel();
-  if (!(yield* hasRuntime()) || !(yield* hasModel(model))) {
+  const mPath = yield* parakeetInstalledModelPath(model);
+  if (!(yield* hasRuntime()) || !mPath) {
     return yield* errorResult(
       model.label +
         " and its local CPU runtime need to be installed. Open the Transcriber glance panel to install Parakeet, or switch the local backend to Whisper in Settings.",
@@ -697,7 +698,6 @@ function* transcribeParakeet(path: string): HostIoSteps<TranscribeResult> {
   if (!worker.ok) return yield* errorResult(worker.failure.message);
   const script = worker.script;
   const pyBin = runtimePython();
-  const mPath = parakeetModelPath(model);
   let reportedProgress = false;
 
   if (/\.wav$/i.test(path)) {

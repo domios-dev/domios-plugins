@@ -18,10 +18,10 @@ In the Transcriber glance panel, install a model, select it with **Use model**, 
 
 | Model | Languages | Download |
 | --- | --- | --- |
-| Parakeet TDT 0.6B v3 int8 (`parakeet-tdt-0.6b-v3-int8`), default | 25 European languages, including Russian and English | 487 MB |
-| Parakeet TDT 0.6B v2 int8 (`parakeet-tdt-0.6b-v2-int8`) | English | 482 MB |
+| Parakeet TDT 0.6B v3 int8 (`parakeet-tdt-0.6b-v3-int8`), default | 25 European languages, including Russian and English | 671 MB |
+| Parakeet TDT 0.6B v2 int8 (`parakeet-tdt-0.6b-v2-int8`) | English | 662 MB |
 
-Setup needs 64-bit Python 3.12, about 1.5 GB of free disk space, and access to the sherpa-onnx GitHub release and PyPI. The private CPU runtime supports Windows x64 and compatible macOS and Linux x64 or arm64 Python installations. Linux may need the matching Python venv package. Setup verifies the model archive and runtime wheels against pinned SHA-256 values, runs local Python (`-I`) under the host `subprocess` grant, and writes only inside this plugin's instance data directory. Agent commands additionally require the host `agent_commands` permission.
+Setup needs 64-bit Python 3.12, about 1.5 GB of free disk space, and access to Hugging Face (immutable commit-pinned model files) and PyPI. The private CPU runtime supports Windows x64 and compatible macOS and Linux x64 or arm64 Python installations. Linux may need the matching Python venv package. Setup verifies every downloaded model file and runtime wheel against pinned exact byte sizes and SHA-256 values, runs local Python (`-I`) under the host `subprocess` grant, and writes only inside this plugin's instance data directory. Existing verified model installations are preserved without re-downloading. Agent commands additionally require the host `agent_commands` permission.
 
 Use the composer microphone or select **Dictation** from the @ picker. Tap to start or stop, hold to dictate until release, or slide upward to keep listening after release. Parakeet revises the current bounded speech segment as you speak. A pause or the segment limit commits that segment. **Stop** finishes the remaining text in the draft. **Cancel** discards provisional text. A recording lasts at most five minutes. Model selection changes apply to the next recording.
 
@@ -46,7 +46,7 @@ Audio travels over a local connection to the active plugin worker. The worker ru
 ## Titlebar tray
 
 On Domios 1.24+ the titlebar tray shows the active backend. When it is ready, the badge
-shows the compact model size (`487M` for Parakeet v3), or `Setup`, `Installing`, `Testing`
+shows the compact model size (`671M` for Parakeet v3), or `Setup`, `Installing`, `Testing`
 or `Remote`. The popover can switch between Parakeet and Whisper, switch between
 installed Parakeet models, install Whisper, and cancel an in-progress Parakeet installation.
 It uses the same setup job and guards as the glance panel and agent commands.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -10,6 +11,8 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.request
 import wave
 
 
@@ -405,6 +408,190 @@ class ParakeetTranscribeFileTests(unittest.TestCase):
                 with self.subTest(name=name):
                     with self.assertRaises(parakeet.NeedsConvert):
                         parakeet.transcribe_file(model_dir, wav_path)
+
+
+class _FakeResponse:
+    def __init__(self, body: bytes, content_length: int | None = None) -> None:
+        self._stream = io.BytesIO(body)
+        self.headers: dict[str, str] = {}
+        if content_length is not None:
+            self.headers["Content-Length"] = str(content_length)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._stream.read(size)
+
+    def __enter__(self) -> "_FakeResponse":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        return None
+
+
+class ParakeetImmutableDownloadTests(unittest.TestCase):
+    V3_BASE = (
+        "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
+        "/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8"
+    )
+    V2_BASE = (
+        "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
+        "/resolve/84b478d541cdbf0c296a7ab5f1e20a6f8f998114"
+    )
+
+    def _sample_manifest(self) -> tuple[dict[str, bytes], list[dict], str]:
+        payloads = {
+            "encoder.int8.onnx": b"encoder-bytes-123456",
+            "decoder.int8.onnx": b"decoder-bytes-7890",
+            "joiner.int8.onnx": b"joiner-bytes-abc",
+            "tokens.txt": b"<blk> 0\na 1\n",
+            "test_wavs/en.wav": b"RIFF0000WAVE",
+        }
+        specs = []
+        entries = []
+        for remote, data in payloads.items():
+            local = remote.split("/")[-1]
+            digest = hashlib.sha256(data).hexdigest()
+            specs.append({"remote": remote, "local": local, "bytes": len(data), "sha256": digest})
+            entries.append((local, len(data), digest))
+        manifest_sha = parakeet.compute_manifest_sha256(entries)
+        return payloads, specs, manifest_sha
+
+    def test_validate_source_base_requires_immutable_huggingface_commit(self) -> None:
+        self.assertEqual(parakeet.validate_source_base(self.V3_BASE), self.V3_BASE)
+        self.assertEqual(parakeet.validate_source_base(self.V2_BASE), self.V2_BASE)
+        rejected = [
+            "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models",
+            "http://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8",
+            "https://huggingface.co/other-user/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8",
+            self.V3_BASE + "?download=true",
+            "https://user:pass@huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8",
+        ]
+        for url in rejected:
+            with self.subTest(url=url):
+                with self.assertRaisesRegex(ValueError, "immutable model source"):
+                    parakeet.validate_source_base(url)
+
+    def test_owner_redirects_allows_huggingface_cdn_and_rejects_foreign_hosts(self) -> None:
+        handler = parakeet.OwnerRedirects()
+        req = urllib.request.Request(self.V3_BASE + "/encoder.int8.onnx")
+        for allowed in [
+            "https://huggingface.co/api/resolve-cache/models/test",
+            "https://us.aws.cdn.hf.co/xet-bridge-us/abc/def",
+            "https://cas-bridge.xethub.hf.co/obj",
+            "https://cdn-lfs-eu-1.hf.co/obj",
+        ]:
+            redirected = handler.redirect_request(req, None, 302, "Found", {}, allowed)
+            self.assertEqual(redirected.full_url, allowed)
+
+        for blocked in [
+            "http://us.aws.cdn.hf.co/obj",
+            "https://evil.example.com/encoder.int8.onnx",
+            "https://not-hf.co/obj",
+            "https://hf.co.evil.com/obj",
+            "https://user:pass@us.aws.cdn.hf.co/obj",
+            "https://us.aws.cdn.hf.co:8443/obj",
+        ]:
+            with self.subTest(blocked=blocked):
+                with self.assertRaisesRegex(ValueError, "redirected outside"):
+                    handler.redirect_request(req, None, 302, "Found", {}, blocked)
+
+    def test_parse_file_manifest_rejects_tampering_or_missing_files(self) -> None:
+        _, specs, manifest_sha = self._sample_manifest()
+        parsed = parakeet.parse_file_manifest(json.dumps(specs), manifest_sha)
+        self.assertEqual(len(parsed), 5)
+
+        with self.assertRaisesRegex(ValueError, "pinned SHA-256"):
+            parakeet.parse_file_manifest(json.dumps(specs), "0" * 64)
+
+        missing_tokens = [s for s in specs if s["local"] != "tokens.txt"]
+        missing_sha = parakeet.compute_manifest_sha256(
+            [(s["local"], s["bytes"], s["sha256"]) for s in missing_tokens]
+        )
+        with self.assertRaisesRegex(ValueError, "missing required model files"):
+            parakeet.parse_file_manifest(json.dumps(missing_tokens), missing_sha)
+
+        traversal = list(specs)
+        traversal[0] = dict(traversal[0], local="../evil.onnx")
+        with self.assertRaisesRegex(ValueError, "Invalid model verification manifest"):
+            parakeet.parse_file_manifest(json.dumps(traversal), manifest_sha)
+
+    def test_download_model_files_verifies_every_file_and_writes_verified_marker(self) -> None:
+        payloads, specs, manifest_sha = self._sample_manifest()
+        requested_urls: list[str] = []
+        accept_encodings: list[str | None] = []
+
+        class _FakeOpener:
+            def open(self, request, timeout=None):
+                requested_urls.append(request.full_url)
+                accept_encodings.append(request.get_header("Accept-encoding"))
+                rel = request.full_url.split(ParakeetImmutableDownloadTests.V3_BASE + "/", 1)[1]
+                data = payloads[rel]
+                return _FakeResponse(data, content_length=len(data))
+
+        orig_build_opener = urllib.request.build_opener
+        urllib.request.build_opener = lambda *_handlers: _FakeOpener()
+        messages: list[str] = []
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                target_dir = Path(tmp) / "model"
+                parakeet.download_model_files(
+                    self.V3_BASE,
+                    target_dir,
+                    specs,
+                    manifest_sha,
+                    lambda msg=None: messages.append(msg) if msg else None,
+                )
+                self.assertEqual((target_dir / ".verified").read_text(encoding="utf-8"), manifest_sha)
+                for remote, expected in payloads.items():
+                    self.assertEqual((target_dir / remote.split("/")[-1]).read_bytes(), expected)
+        finally:
+            urllib.request.build_opener = orig_build_opener
+
+        self.assertEqual(len(requested_urls), 5)
+        self.assertEqual(accept_encodings, ["identity"] * 5)
+        self.assertTrue(any(m.startswith("Downloading model:") for m in messages))
+        self.assertTrue(any("Verifying" in m for m in messages))
+
+    def test_download_reports_source_changed_on_size_hash_or_404_and_network_on_truncation(self) -> None:
+        payloads, specs, manifest_sha = self._sample_manifest()
+        cases = [
+            ("content_length_mismatch", lambda data: _FakeResponse(data + b"!", content_length=len(data) + 1), parakeet.SOURCE_CHANGED_MESSAGE),
+            ("stream_exceeds_pinned_without_header", lambda data: _FakeResponse(data + b"!", content_length=None), parakeet.SOURCE_CHANGED_MESSAGE),
+            ("sha256_mismatch_same_length", lambda data: _FakeResponse(bytes([data[0] ^ 0xFF]) + data[1:], content_length=len(data)), parakeet.SOURCE_CHANGED_MESSAGE),
+            ("http_404_removed", None, parakeet.SOURCE_CHANGED_MESSAGE),
+            ("interrupted_connection_truncation", lambda data: _FakeResponse(data[:-2], content_length=len(data)), "interrupted connection"),
+        ]
+
+        orig_build_opener = urllib.request.build_opener
+        try:
+            for name, make_resp, expected_pattern in cases:
+                with self.subTest(case=name):
+                    class _CaseOpener:
+                        def open(self, request, timeout=None):
+                            rel = request.full_url.split(ParakeetImmutableDownloadTests.V3_BASE + "/", 1)[1]
+                            data = payloads[rel]
+                            if rel == "encoder.int8.onnx":
+                                if make_resp is None:
+                                    raise urllib.error.HTTPError(
+                                        request.full_url, 404, "Not Found", {}, io.BytesIO(b"")
+                                    )
+                                return make_resp(data)
+                            return _FakeResponse(data, content_length=len(data))
+
+                    urllib.request.build_opener = lambda *_handlers, _o=_CaseOpener(): _o
+                    with tempfile.TemporaryDirectory() as tmp:
+                        with self.assertRaises(ValueError) as ctx:
+                            parakeet.download_model_files(
+                                self.V3_BASE,
+                                Path(tmp) / "model",
+                                specs,
+                                manifest_sha,
+                                lambda _msg=None: None,
+                            )
+                        self.assertIn(expected_pattern, str(ctx.exception))
+                        self.assertNotIn("exceeds the pinned length", str(ctx.exception))
+        finally:
+            urllib.request.build_opener = orig_build_opener
 
 
 if __name__ == "__main__":
