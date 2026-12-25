@@ -120,13 +120,19 @@ function configuredDictionaryRules() {
 }
 
 // transcriber/src/models.ts
-var RELEASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/";
+var HUGGINGFACE_BASE = "https://huggingface.co/";
 var WORKER = "runtime/parakeet.py";
 var RUNTIME = "runtime-py312-sherpa-2.0.2";
 var INSTALL_TIMEOUT_MS = 9e5;
 var TEST_TIMEOUT_MS = 2e4;
 var RUNTIME_DISK_ESTIMATE = "~1.5 GB";
 var RUNTIME_PYTHON_REQUIREMENT = "64-bit Python 3.12";
+var REQUIRED_MODEL_FILES = [
+  "encoder.int8.onnx",
+  "decoder.int8.onnx",
+  "joiner.int8.onnx",
+  "tokens.txt"
+];
 var root = () => host.dataDir() + "/transcriber/live-dictation";
 var selectionPath = () => root() + "/selected";
 var dictionaryPath = () => root() + "/dictionary.json";
@@ -137,19 +143,89 @@ var MODELS = [
     id: "parakeet-tdt-0.6b-v3-int8",
     label: "Parakeet TDT 0.6B v3",
     languages: "25 European languages, including Russian and English",
-    size: "487 MB",
-    bytes: 487211443,
-    sha256: "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9",
-    sample: "en.wav"
+    size: "671 MB",
+    bytes: 670761392,
+    repo: "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
+    revision: "ed5d745623472f97cfc2e6c2916ee248798fc5a8",
+    sha256: "a42a35d6e5fb2cc498f1721053dcabfd8b5eea2da7a233fcf39379fe7e1bd8ff",
+    legacySha256: "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9",
+    sample: "en.wav",
+    files: [
+      {
+        remote: "encoder.int8.onnx",
+        local: "encoder.int8.onnx",
+        bytes: 652282294,
+        sha256: "1afbe69c1ffdabee94755f42e4daf1d93549131a3da11356bda84fcef0f2c479"
+      },
+      {
+        remote: "decoder.int8.onnx",
+        local: "decoder.int8.onnx",
+        bytes: 11845274,
+        sha256: "0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5"
+      },
+      {
+        remote: "joiner.int8.onnx",
+        local: "joiner.int8.onnx",
+        bytes: 6355277,
+        sha256: "cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98"
+      },
+      {
+        remote: "tokens.txt",
+        local: "tokens.txt",
+        bytes: 93939,
+        sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"
+      },
+      {
+        remote: "test_wavs/en.wav",
+        local: "en.wav",
+        bytes: 184608,
+        sha256: "148b936b43ce7c546a866e64da059f0458aee2d65e617f16e9d94f06e8d99ed6"
+      }
+    ]
   },
   {
     id: "parakeet-tdt-0.6b-v2-int8",
     label: "Parakeet TDT 0.6B v2",
     languages: "English",
-    size: "482 MB",
-    bytes: 482440461,
-    sha256: "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714",
-    sample: "0.wav"
+    size: "662 MB",
+    bytes: 661526490,
+    repo: "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
+    revision: "84b478d541cdbf0c296a7ab5f1e20a6f8f998114",
+    sha256: "e092279f04ad46a9ed5a1dd1bb3b74b1b695425946ec349a12ffd838870451c4",
+    legacySha256: "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714",
+    sample: "0.wav",
+    files: [
+      {
+        remote: "encoder.int8.onnx",
+        local: "encoder.int8.onnx",
+        bytes: 652282309,
+        sha256: "92a10bd9c23936ea0566c29f963bc57c2a5df4261b6a8921c39abea66557ca8b"
+      },
+      {
+        remote: "decoder.int8.onnx",
+        local: "decoder.int8.onnx",
+        bytes: 7257753,
+        sha256: "4d097bae3bac5c96018d5293ba39f1b657296102b142affda40378f38b020f41"
+      },
+      {
+        remote: "joiner.int8.onnx",
+        local: "joiner.int8.onnx",
+        bytes: 1739080,
+        sha256: "77a29f3e5ac7d37074e0af465391b80f314015d5b97f0f90c6c7767f1d56f428"
+      },
+      {
+        remote: "tokens.txt",
+        local: "tokens.txt",
+        bytes: 9384,
+        sha256: "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d"
+      },
+      {
+        remote: "test_wavs/0.wav",
+        local: "0.wav",
+        bytes: 237964,
+        sha256: "5fceacff0315d49cb59fcc505bcecf1ed5f2f35c2897b1e65a59f30e5d922150"
+      }
+    ]
   }
 ];
 var DEFAULT_MODEL = MODELS[0];
@@ -157,9 +233,9 @@ var DEFAULT_MODEL_ID = MODELS[0].id;
 function findModel(id) {
   return MODELS.find((model) => model.id === id);
 }
-var archiveName = (model) => "sherpa-onnx-nemo-" + model.id;
-var archiveUrl = (model) => RELEASE + archiveName(model) + ".tar.bz2";
+var modelSourceBaseUrl = (model) => HUGGINGFACE_BASE + model.repo + "/resolve/" + model.revision;
 var modelPath = (model) => root() + "/" + model.id + "-" + model.sha256.slice(0, 12);
+var legacyModelPath = (model) => root() + "/" + model.id + "-" + model.legacySha256.slice(0, 12);
 function* hasExplicitSelection() {
   const selected = (yield* host.io.fs.readFile(selectionPath()))?.trim();
   return Boolean(selected && findModel(selected));
@@ -171,13 +247,22 @@ function* selectedModel() {
 function* hasRuntime() {
   return yield* host.io.fs.fileExists(runtimePython());
 }
-function* hasModel(model) {
-  const path = modelPath(model);
-  if ((yield* host.io.fs.readFile(path + "/.verified"))?.trim() !== model.sha256) return false;
-  for (const file of ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]) {
+function* isVerifiedModelDir(path, expectedSha256) {
+  if ((yield* host.io.fs.readFile(path + "/.verified"))?.trim() !== expectedSha256) return false;
+  for (const file of REQUIRED_MODEL_FILES) {
     if (!(yield* host.io.fs.fileExists(path + "/" + file))) return false;
   }
   return true;
+}
+function* installedModelPath(model) {
+  const current = modelPath(model);
+  if (yield* isVerifiedModelDir(current, model.sha256)) return current;
+  const legacy = legacyModelPath(model);
+  if (yield* isVerifiedModelDir(legacy, model.legacySha256)) return legacy;
+  return null;
+}
+function* hasModel(model) {
+  return (yield* installedModelPath(model)) !== null;
 }
 
 // transcriber/runtime/parakeet.py
@@ -191,13 +276,14 @@ import math\r
 import os\r
 from pathlib import Path\r
 import platform\r
+import re\r
 import shutil\r
 import struct\r
 import subprocess\r
 import sys\r
-import tarfile\r
 import threading\r
 import time\r
+import urllib.error\r
 import urllib.parse\r
 import urllib.request\r
 import venv\r
@@ -217,7 +303,23 @@ MAX_DICTIONARY_RULES = 200\r
 MAX_RULE_CHARS = 128\r
 FILES = {"encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"}\r
 CHUNK_BYTES = 256 * 1024\r
-DOWNLOAD_HOSTS = {"github.com", "release-assets.githubusercontent.com"}\r
+MIN_FREE_DISK_BYTES = 1_500_000_000\r
+MAX_MODEL_BYTES = 825 * 1024 * 1024\r
+SOURCE_HOST = "huggingface.co"\r
+SOURCE_BASE_RE = re.compile(\r
+    r"^/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0\\.6b-v[23]-int8/resolve/[0-9a-f]{40}$"\r
+)\r
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")\r
+ALLOWED_REMOTE_RE = re.compile(\r
+    r"^(?:encoder\\.int8\\.onnx|decoder\\.int8\\.onnx|joiner\\.int8\\.onnx|tokens\\.txt|test_wavs/(?:en|0)\\.wav)$"\r
+)\r
+ALLOWED_LOCAL_RE = re.compile(\r
+    r"^(?:encoder\\.int8\\.onnx|decoder\\.int8\\.onnx|joiner\\.int8\\.onnx|tokens\\.txt|(?:en|0)\\.wav)$"\r
+)\r
+SOURCE_CHANGED_MESSAGE = (\r
+    "The upstream model source has changed and no longer matches the pinned verification data. "\r
+    "Dictation installation will work again after updating the Transcriber plugin."\r
+)\r
 \r
 \r
 class Cancelled(Exception):\r
@@ -228,11 +330,29 @@ class NeedsConvert(Exception):\r
     pass\r
 \r
 \r
+def is_allowed_download_host(hostname):\r
+    if not hostname:\r
+        return False\r
+    host = hostname.lower().rstrip(".")\r
+    return (\r
+        host == "huggingface.co"\r
+        or host.endswith(".huggingface.co")\r
+        or host == "hf.co"\r
+        or host.endswith(".hf.co")\r
+    )\r
+\r
+\r
 class OwnerRedirects(urllib.request.HTTPRedirectHandler):\r
     def redirect_request(self, req, fp, code, msg, headers, newurl):\r
         dest = urllib.parse.urlsplit(newurl)\r
-        if dest.scheme != "https" or dest.hostname not in DOWNLOAD_HOSTS or dest.username or dest.password:\r
-            raise ValueError("The model download redirected outside the release hosts.")\r
+        if (\r
+            dest.scheme != "https"\r
+            or not is_allowed_download_host(dest.hostname)\r
+            or dest.port not in (None, 443)\r
+            or dest.username\r
+            or dest.password\r
+        ):\r
+            raise ValueError("The model download redirected outside the supported model hosts.")\r
         return super().redirect_request(req, fp, code, msg, headers, newurl)\r
 \r
 \r
@@ -525,57 +645,148 @@ def exclusive_job(root, name):\r
         yield\r
 \r
 \r
-def download(url, target, expected_bytes, expected_hash, checkpoint):\r
-    source = urllib.parse.urlsplit(url)\r
-    if (source.scheme, source.hostname) != ("https", "github.com") or not source.path.startswith(\r
-            "/k2-fsa/sherpa-onnx/releases/download/asr-models/"):\r
-        raise ValueError("The model is outside the supported release source.")\r
+def validate_source_base(base_url):\r
+    source = urllib.parse.urlsplit(base_url)\r
+    if (\r
+        source.scheme != "https"\r
+        or source.hostname != SOURCE_HOST\r
+        or source.port not in (None, 443)\r
+        or source.username\r
+        or source.password\r
+        or source.query\r
+        or source.fragment\r
+        or not SOURCE_BASE_RE.fullmatch(source.path)\r
+    ):\r
+        raise ValueError("The model is outside the supported immutable model source.")\r
+    return base_url\r
+\r
+\r
+def compute_manifest_sha256(entries):\r
+    canonical = "".join(\r
+        f"{local} {size} {digest}\\n" for local, size, digest in sorted(entries, key=lambda item: item[0])\r
+    )\r
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()\r
+\r
+\r
+def parse_file_manifest(files_json, expected_manifest_sha256):\r
+    if not isinstance(expected_manifest_sha256, str) or not SHA256_RE.fullmatch(expected_manifest_sha256):\r
+        raise ValueError("Invalid model verification manifest.")\r
+    try:\r
+        raw = json.loads(files_json)\r
+    except Exception as err:\r
+        raise ValueError("Invalid model verification manifest.") from err\r
+    if not isinstance(raw, list) or not raw:\r
+        raise ValueError("Invalid model verification manifest.")\r
+    specs = []\r
+    seen_local = set()\r
+    total_bytes = 0\r
+    for item in raw:\r
+        if not isinstance(item, dict):\r
+            raise ValueError("Invalid model verification manifest.")\r
+        remote = item.get("remote")\r
+        local = item.get("local")\r
+        size = item.get("bytes")\r
+        digest = item.get("sha256")\r
+        if (\r
+            not isinstance(remote, str)\r
+            or not ALLOWED_REMOTE_RE.fullmatch(remote)\r
+            or not isinstance(local, str)\r
+            or not ALLOWED_LOCAL_RE.fullmatch(local)\r
+            or local in seen_local\r
+            or not isinstance(size, int)\r
+            or isinstance(size, bool)\r
+            or size <= 0\r
+            or not isinstance(digest, str)\r
+            or not SHA256_RE.fullmatch(digest)\r
+        ):\r
+            raise ValueError("Invalid model verification manifest.")\r
+        seen_local.add(local)\r
+        total_bytes += size\r
+        specs.append({"remote": remote, "local": local, "bytes": size, "sha256": digest})\r
+    if not FILES.issubset(seen_local) or not any(name.endswith(".wav") for name in seen_local):\r
+        raise ValueError("The model manifest is missing required model files.")\r
+    if total_bytes > MAX_MODEL_BYTES:\r
+        raise ValueError("The model exceeds the installation bound.")\r
+    if compute_manifest_sha256([(s["local"], s["bytes"], s["sha256"]) for s in specs]) != expected_manifest_sha256:\r
+        raise ValueError("The model verification manifest does not match its pinned SHA-256.")\r
+    return specs\r
+\r
+\r
+def download_file(url, target, expected_bytes, expected_hash, checkpoint, progress_state):\r
+    opener = urllib.request.build_opener(OwnerRedirects())\r
+    request = urllib.request.Request(\r
+        url,\r
+        headers={"User-Agent": "Domios-Transcriber", "Accept-Encoding": "identity"},\r
+    )\r
     digest = hashlib.sha256()\r
     received = 0\r
-    next_progress = 0\r
-    opener = urllib.request.build_opener(OwnerRedirects())\r
-    request = urllib.request.Request(url, headers={"User-Agent": "Domios-Transcriber"})\r
-    with opener.open(request, timeout=15) as response, target.open("xb") as output:\r
-        while True:\r
-            checkpoint()\r
-            chunk = response.read(CHUNK_BYTES)\r
-            if not chunk:\r
-                break\r
-            received += len(chunk)\r
-            if received > expected_bytes:\r
-                raise ValueError("The model download exceeds the pinned length.")\r
-            digest.update(chunk)\r
-            output.write(chunk)\r
-            if received >= next_progress:\r
-                checkpoint(f"Downloading model: {received // 1000000} / {math.ceil(expected_bytes / 1000000)} MB")\r
-                next_progress = received + 4 * 1024 * 1024\r
-    if received != expected_bytes or digest.hexdigest() != expected_hash:\r
-        raise ValueError("The model download failed its length or SHA-256 verification.")\r
-\r
-\r
-def unpack(archive, target, archive_name, sample, checkpoint):\r
-    target.mkdir()\r
-    members = {f"{archive_name}/{name}": name for name in FILES}\r
-    members[f"{archive_name}/test_wavs/{sample}"] = sample\r
-    missing = set(members)\r
-    extracted = 0\r
-    with tarfile.open(archive, "r|bz2") as contents:\r
-        for member in contents:\r
-            checkpoint()\r
-            if member.name not in members:\r
-                continue\r
-            if member.name not in missing or not member.isfile() or member.size <= 0:\r
-                raise ValueError("Invalid model archive member.")\r
-            extracted += member.size\r
-            if extracted > 825 * 1024 * 1024:\r
-                raise ValueError("The unpacked model exceeds the installation bound.")\r
-            with contents.extractfile(member) as source, (target / members[member.name]).open("xb") as output:\r
-                while chunk := source.read(CHUNK_BYTES):\r
+    content_length = None\r
+    try:\r
+        with opener.open(request, timeout=30) as response:\r
+            raw_length = response.headers.get("Content-Length")\r
+            if raw_length is not None:\r
+                try:\r
+                    content_length = int(raw_length.strip())\r
+                except ValueError:\r
+                    content_length = None\r
+                if content_length is not None and content_length != expected_bytes:\r
+                    raise ValueError(SOURCE_CHANGED_MESSAGE)\r
+            with target.open("xb") as output:\r
+                while True:\r
                     checkpoint()\r
+                    chunk = response.read(CHUNK_BYTES)\r
+                    if not chunk:\r
+                        break\r
+                    received += len(chunk)\r
+                    if received > expected_bytes:\r
+                        raise ValueError(SOURCE_CHANGED_MESSAGE)\r
+                    digest.update(chunk)\r
                     output.write(chunk)\r
-            missing.remove(member.name)\r
-    if missing:\r
-        raise ValueError("The release archive is missing required model files.")\r
+                    progress_state["received"] += len(chunk)\r
+                    if progress_state["received"] >= progress_state["next_progress"]:\r
+                        total = progress_state["total"]\r
+                        checkpoint(\r
+                            f"Downloading model: {progress_state['received'] // 1000000} / {math.ceil(total / 1000000)} MB"\r
+                        )\r
+                        progress_state["next_progress"] = progress_state["received"] + 4 * 1024 * 1024\r
+    except urllib.error.HTTPError as err:\r
+        if err.code in {404, 410}:\r
+            raise ValueError(SOURCE_CHANGED_MESSAGE) from err\r
+        raise\r
+    if received != expected_bytes:\r
+        if content_length is not None and content_length == expected_bytes:\r
+            raise ValueError(\r
+                "The model download ended early due to an interrupted connection. Check your connection and try again."\r
+            )\r
+        raise ValueError(SOURCE_CHANGED_MESSAGE)\r
+    actual_hash = digest.hexdigest()\r
+    if actual_hash != expected_hash:\r
+        raise ValueError(SOURCE_CHANGED_MESSAGE)\r
+    return (received, actual_hash)\r
+\r
+\r
+def download_model_files(base_url, target_dir, specs, expected_manifest_sha256, checkpoint):\r
+    validate_source_base(base_url)\r
+    target_dir.mkdir()\r
+    total_bytes = sum(spec["bytes"] for spec in specs)\r
+    progress_state = {"received": 0, "total": total_bytes, "next_progress": 0}\r
+    verified_entries = []\r
+    for spec in specs:\r
+        url = f"{base_url}/{spec['remote']}"\r
+        actual_bytes, actual_hash = download_file(\r
+            url,\r
+            target_dir / spec["local"],\r
+            spec["bytes"],\r
+            spec["sha256"],\r
+            checkpoint,\r
+            progress_state,\r
+        )\r
+        verified_entries.append((spec["local"], actual_bytes, actual_hash))\r
+    checkpoint("Verifying model files\u2026")\r
+    actual_manifest_sha256 = compute_manifest_sha256(verified_entries)\r
+    if actual_manifest_sha256 != expected_manifest_sha256:\r
+        raise ValueError(SOURCE_CHANGED_MESSAGE)\r
+    (target_dir / ".verified").write_text(actual_manifest_sha256, encoding="utf-8")\r
 \r
 \r
 def install_runtime(target):\r
@@ -594,12 +805,16 @@ def install_runtime(target):\r
     subprocess.run([str(binary), "-I", "-c", "import sherpa_onnx"], check=True, timeout=20)\r
 \r
 \r
-def install(root, runtime, destination, archive_name, url, count, digest, sample, nonce):\r
+def install(root, runtime, destination, base_url, files_json, manifest_sha256, nonce):\r
     if not python_supported():\r
         raise ValueError("Install a supported 64-bit Python 3.12 to use local CPU dictation.")\r
     if (not nonce or not all(ch.isascii() and (ch.isalnum() or ch == "-") for ch in nonce)\r
             or destination.parent != root or Path(runtime).name != runtime):\r
         raise ValueError("Invalid installation destination.")\r
+    validate_source_base(base_url)\r
+    specs = parse_file_manifest(files_json, manifest_sha256)\r
+    total_bytes = sum(spec["bytes"] for spec in specs)\r
+    required_free = max(MIN_FREE_DISK_BYTES, total_bytes * 2)\r
     root.mkdir(exist_ok=True, parents=True)\r
     progress = root / f".progress-{nonce}"\r
     cancelling = root / f".cancel-{nonce}"\r
@@ -625,17 +840,13 @@ def install(root, runtime, destination, archive_name, url, count, digest, sample
             marker.touch(exist_ok=False)\r
             try:\r
                 runtime_path = root / runtime\r
-                if shutil.disk_usage(root).free < count * 3:\r
+                if shutil.disk_usage(root).free < required_free:\r
                     raise ValueError("Free at least 1.5 GB in the instance data directory to install this model.")\r
                 if not runtime_path.exists():\r
                     checkpoint("Installing the pinned local CPU runtime\u2026")\r
                     install_runtime(stage / "runtime")\r
                 if not destination.exists():\r
-                    archive = stage / "model.tar.bz2"\r
-                    download(url, archive, count, digest, checkpoint)\r
-                    checkpoint("Verifying and unpacking the model\u2026")\r
-                    unpack(archive, stage / "model", archive_name, sample, checkpoint)\r
-                    (stage / "model" / ".verified").write_text(digest, encoding="utf-8")\r
+                    download_model_files(base_url, stage / "model", specs, manifest_sha256, checkpoint)\r
                 checkpoint()\r
                 if (stage / "runtime").exists():\r
                     (stage / "runtime").rename(runtime_path)\r
@@ -692,8 +903,8 @@ def main():\r
             raise ValueError("Missing model directory for --transcribe-file.")\r
         transcribe_file(model, wav_path, load_dictionary(dict_path))\r
     elif mode == "install":\r
-        root, runtime, path, archive_name, url, length, digest, sample, nonce = args\r
-        install(Path(root), runtime, Path(path), archive_name, url, int(length), digest, sample, nonce)\r
+        root, runtime, path, base_url, files_json, manifest_sha256, nonce = args\r
+        install(Path(root), runtime, Path(path), base_url, files_json, manifest_sha256, nonce)\r
     else:\r
         raise ValueError("Unknown dictation worker mode.")\r
 \r
@@ -722,7 +933,7 @@ var requirements_default = "sherpa-onnx==2.0.2 \\\r\n    --hash=sha256:afc9f22ff
 var MAX_PROGRESS_CHARS = 180;
 var MAX_OUTPUT_CHARS = 360;
 var MAX_ERROR_CHARS = 400;
-var WORKER_VERSION = "0.5.2";
+var WORKER_VERSION = "0.5.3";
 function fnv1aHex(input) {
   let hash = 2166136261;
   for (let i = 0; i < input.length; i += 1) {
@@ -766,13 +977,13 @@ function classifyFailure(rawMessage, exitCode, mode) {
     code = "python_missing";
   } else if (lower.includes("free at least 1.5 gb") || lower.includes("no space left")) {
     code = "disk_space";
-  } else if (lower.includes("sha-256") || lower.includes("pinned length") || lower.includes("invalid model archive") || lower.includes("missing required model files") || lower.includes("installation bound") || lower.includes("staging path is occupied") || lower.includes("without producing a verified")) {
+  } else if (lower.includes("sha-256") || lower.includes("pinned length") || lower.includes("pinned verification") || lower.includes("source has changed") || lower.includes("verification manifest") || lower.includes("supported immutable model source") || lower.includes("invalid model archive") || lower.includes("missing required model files") || lower.includes("installation bound") || lower.includes("staging path is occupied") || lower.includes("without producing a verified")) {
     code = "verification_failed";
   } else if (lower.includes("install-lock") || lower.includes("inference-lock") || lower.includes("resource temporarily unavailable") || lower.includes("permissionerror")) {
     code = "lock_busy";
   } else if (lower.includes("time limit") || lower.includes("timed out") || lower.includes("timeout")) {
     code = "timeout";
-  } else if (lower.includes("redirected outside") || lower.includes("urlerror") || lower.includes("httperror") || lower.includes("connection") || lower.includes("ssl") || lower.includes("pypi") || lower.includes("github.com")) {
+  } else if (lower.includes("redirected outside") || lower.includes("urlerror") || lower.includes("httperror") || lower.includes("connection") || lower.includes("ssl") || lower.includes("pypi") || lower.includes("huggingface.co") || lower.includes("hf.co") || lower.includes("github.com")) {
     code = "network_error";
   } else if (mode === "test" && lower.includes("unsupported format")) {
     code = "test_unsupported_sample";
@@ -1150,19 +1361,18 @@ function* beginJob(mode, model, origin, bundle) {
     }
     const nonce = makeNonce();
     const installedRuntime = yield* hasRuntime();
+    const existingModelPath = yield* installedModelPath(model);
     const bin = mode === "test" || installedRuntime ? runtimePython() : python();
-    const args = mode === "test" ? ["-I", resolved.script, "test", modelPath(model), model.sample] : [
+    const args = mode === "test" ? ["-I", resolved.script, "test", existingModelPath ?? modelPath(model), model.sample] : [
       "-I",
       resolved.script,
       "install",
       root(),
       RUNTIME,
-      modelPath(model),
-      archiveName(model),
-      archiveUrl(model),
-      String(model.bytes),
+      existingModelPath ?? modelPath(model),
+      modelSourceBaseUrl(model),
+      JSON.stringify(model.files),
       model.sha256,
-      model.sample,
       nonce
     ];
     const start = yield {
@@ -1362,7 +1572,7 @@ function* startModelTest(model, origin, bundle) {
 }
 
 // transcriber/src/agent.ts
-var PLUGIN_VERSION = "0.5.2";
+var PLUGIN_VERSION = "0.5.3";
 var VALID_MODEL_IDS = MODELS.map((m) => m.id).join(", ");
 function hasUnexpectedBody(ctx) {
   return typeof ctx.body === "string" && ctx.body.trim().length > 0;
@@ -1430,16 +1640,16 @@ function buildHelpPayload() {
       isDefault: model.id === DEFAULT_MODEL_ID
     })),
     requirements: {
-      modelDownload: "Parakeet TDT 0.6B v3 (Russian-capable default): ~487 MB; Parakeet TDT 0.6B v2 (English): ~482 MB.",
-      diskSpace: RUNTIME_DISK_ESTIMATE + " free disk space in the instance plugin data directory (private runtime + unpacked model).",
+      modelDownload: "Parakeet TDT 0.6B v3 (Russian-capable default): ~671 MB; Parakeet TDT 0.6B v2 (English): ~662 MB.",
+      diskSpace: RUNTIME_DISK_ESTIMATE + " free disk space in the instance plugin data directory (private runtime + model files).",
       python: RUNTIME_PYTHON_REQUIREMENT + " (Windows x64 python.exe; macOS/Linux x64 or arm64 python3.12).",
       subprocess: "Spawns local Python (-I) with the bundled parakeet.py helper under the host subprocess permission allowlist.",
-      network: "Downloads pinned sherpa-onnx==2.0.2 wheels from https://pypi.org/simple and the model archive from https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/, verified against pinned SHA-256 hashes.",
+      network: "Downloads pinned sherpa-onnx==2.0.2 wheels from https://pypi.org/simple and immutable commit-pinned model files from https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8 (or v2-int8), verified against exact byte sizes and SHA-256 hashes.",
       filesystem: "Writes only inside the host-assigned plugin data directory (<dataDir>/transcriber/live-dictation)."
     },
     consent: {
       flag: "--consent",
-      rule: "Explain the ~487 MB model download, ~1.5 GB disk / 64-bit Python 3.12 runtime, and subprocess/network/filesystem effects to the owner and get explicit approval before passing --consent.",
+      rule: "Explain the ~671 MB model download, ~1.5 GB disk / 64-bit Python 3.12 runtime, and subprocess/network/filesystem effects to the owner and get explicit approval before passing --consent.",
       hostAuthority: "--consent records owner confirmation for this plugin command only; it is not a host permission grant. Domios natively enforces agent_commands and subprocess permissions."
     },
     boundaries: {
@@ -1449,7 +1659,7 @@ function buildHelpPayload() {
   };
 }
 function consentRequiredError(model) {
-  return "consent_required: Explicit owner consent is required before installing " + model.label + " (" + model.id + ", " + model.size + " model download; " + RUNTIME_DISK_ESTIMATE + " free disk space with private " + RUNTIME_PYTHON_REQUIREMENT + " CPU runtime; downloads pinned wheels from PyPI and model archive from GitHub with SHA-256 verification; runs local Python subprocess under the plugin data directory). After informing the owner and receiving explicit approval, run: domios plugin transcriber dictation-install " + model.id + " --consent. Note: --consent confirms owner approval for this command only and is not a host permission grant; Domios enforces agent_commands and subprocess permissions natively.";
+  return "consent_required: Explicit owner consent is required before installing " + model.label + " (" + model.id + ", " + model.size + " model download; " + RUNTIME_DISK_ESTIMATE + " free disk space with private " + RUNTIME_PYTHON_REQUIREMENT + " CPU runtime; downloads pinned wheels from PyPI and commit-pinned model files from Hugging Face with exact size and SHA-256 verification; runs local Python subprocess under the plugin data directory). After informing the owner and receiving explicit approval, run: domios plugin transcriber dictation-install " + model.id + " --consent. Note: --consent confirms owner approval for this command only and is not a host permission grant; Domios enforces agent_commands and subprocess permissions natively.";
 }
 function parseInstallArgs(args) {
   if (args.length > 2) {
@@ -1630,10 +1840,11 @@ function* onAgentCommand(ctx) {
 // transcriber/src/dictation.ts
 function* dictationLaunch() {
   const model = yield* selectedModel();
-  if (!(yield* hasRuntime()) || !(yield* hasModel(model))) {
+  const mPath = yield* installedModelPath(model);
+  if (!(yield* hasRuntime()) || !mPath) {
     return { state: "setup", reason: model.label + " and its local CPU runtime need to be installed." };
   }
-  const args = ["stream", modelPath(model)];
+  const args = ["stream", mPath];
   const rules = configuredDictionaryRules();
   if (rules.length) {
     const path = dictionaryPath();
@@ -2201,7 +2412,8 @@ function* finishParakeetRun(tr) {
 }
 function* transcribeParakeet(path) {
   const model = yield* selectedModel();
-  if (!(yield* hasRuntime()) || !(yield* hasModel(model))) {
+  const mPath = yield* installedModelPath(model);
+  if (!(yield* hasRuntime()) || !mPath) {
     return yield* errorResult(
       model.label + " and its local CPU runtime need to be installed. Open the Transcriber glance panel to install Parakeet, or switch the local backend to Whisper in Settings."
     );
@@ -2210,7 +2422,6 @@ function* transcribeParakeet(path) {
   if (!worker.ok) return yield* errorResult(worker.failure.message);
   const script = worker.script;
   const pyBin = runtimePython();
-  const mPath = modelPath(model);
   let reportedProgress = false;
   if (/\.wav$/i.test(path)) {
     yield* progress({ label: "Transcribing with " + model.label + "\u2026" });
