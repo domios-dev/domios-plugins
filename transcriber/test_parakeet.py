@@ -662,7 +662,7 @@ class ParakeetWordSeamTests(unittest.TestCase):
 
         def tag_decode(pcm: bytes) -> str:
             counter[0] += 1
-            return f"piece{counter[0]}."
+            return f"piece{chr(ord('a') + (counter[0] % 26))}."
 
         _lines, committed_pcms, forced_flags = self._stream_audio(raw_pcm, tag_decode)
         self.assertGreaterEqual(len(committed_pcms), 2, "must split long fluent stream before 14 s")
@@ -708,7 +708,7 @@ class ParakeetWordSeamTests(unittest.TestCase):
 
         def tag_decode(pcm: bytes) -> str:
             counter[0] += 1
-            return f"utt{counter[0]}."
+            return f"utt{chr(ord('a') + (counter[0] % 26))}."
 
         lines, committed_pcms, forced_flags = self._stream_audio(raw_pcm, tag_decode)
         self.assertEqual(len(committed_pcms), 2, f"expected natural mid-frame split + finish, got {len(committed_pcms)}")
@@ -731,7 +731,7 @@ class ParakeetWordSeamTests(unittest.TestCase):
 
         def tag_decode(pcm: bytes) -> str:
             counter[0] += 1
-            return f"hard{counter[0]}."
+            return f"hard{chr(ord('a') + (counter[0] % 26))}."
 
         _lines, committed_pcms, forced_flags = self._stream_audio(raw_pcm, tag_decode)
         self.assertEqual(len(committed_pcms), 2)
@@ -785,10 +785,12 @@ class ParakeetWordSeamTests(unittest.TestCase):
         self.assertEqual(parakeet.preview_interval_bytes(bps * 12, 2.5), bps * 4)
 
     def test_admission_probe_and_worker_rotation_preserve_all_audio(self) -> None:
-        # Host admission probe sends 320 zero bytes (10 ms) and expects empty reply without invoking recognizer.
+        # Host admission probe sends 320 zero bytes (10 ms) and expects empty reply without invoking decode.
         orig_worker = parakeet.worker
+        orig_decode = parakeet.decode
         orig_stdin = sys.stdin
-        parakeet.worker = lambda _model: self.fail("admission probe silence must not decode")
+        parakeet.worker = lambda _model: FakeRecognizer()
+        parakeet.decode = lambda *_args, **_kwargs: self.fail("admission probe silence must not decode")
         sys.stdin = _FakeStdin(io.BytesIO(frame_bytes(b"\x00" * 320) + frame_bytes(b"")))
         stdout = io.StringIO()
         try:
@@ -796,6 +798,7 @@ class ParakeetWordSeamTests(unittest.TestCase):
                 parakeet.streaming(Path("unused"))
         finally:
             parakeet.worker = orig_worker
+            parakeet.decode = orig_decode
             sys.stdin = orig_stdin
         self.assertEqual(
             [json.loads(line) for line in stdout.getvalue().splitlines()],
@@ -809,7 +812,7 @@ class ParakeetWordSeamTests(unittest.TestCase):
 
         def tag_decode(_pcm: bytes) -> str:
             counter[0] += 1
-            return f"rot{counter[0]}."
+            return f"rot{chr(ord('a') + (counter[0] % 26))}."
 
         _, pcms1, _ = self._stream_audio(full_pcm[:half], tag_decode)
         _, pcms2, _ = self._stream_audio(full_pcm[half:], tag_decode)
