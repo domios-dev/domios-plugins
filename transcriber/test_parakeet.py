@@ -651,7 +651,7 @@ class ParakeetWordSeamTests(unittest.TestCase):
         return lines, committed_pcms, forced_flags
 
     def test_soft_cut_lands_in_quiet_stretch_not_loud_and_preserves_every_sample(self) -> None:
-        # 13.0 s of fluent speech bursts (2200) separated by 240 ms quiet gaps (40) — no >=640 ms pause.
+        # 13.0 s of fluent speech bursts (2200) separated by 240 ms quiet gaps (40) — no >=700 ms pause.
         segments = [
             (2200, 2000), (40, 240),
             (2200, 2000), (40, 240),
@@ -668,7 +668,7 @@ class ParakeetWordSeamTests(unittest.TestCase):
             return f"piece{chr(ord('a') + (counter[0] % 26))}."
 
         _lines, committed_pcms, forced_flags = self._stream_audio(raw_pcm, tag_decode)
-        self.assertGreaterEqual(len(committed_pcms), 2, "must split long fluent stream before 14 s")
+        self.assertGreaterEqual(len(committed_pcms), 2, "must split long fluent stream before 15 s")
         self.assertEqual(b"".join(committed_pcms), raw_pcm, "zero samples lost or doubled")
         self.assertTrue(forced_flags[0], "soft cut in ongoing speech is forced")
         self.assertFalse(forced_flags[-1], "final finish commit is not forced")
@@ -690,7 +690,7 @@ class ParakeetWordSeamTests(unittest.TestCase):
         noisy_stream = (
             self._ms_tone(3000, 7600)
             + self._ms_tone(260, 260)   # quiet relative to 3000 (7.60 s .. 7.86 s)
-            + self._ms_tone(3000, 2640) # total 10.50 s >= soft_window_secs
+            + self._ms_tone(3000, 3640) # total 11.50 s >= SOFT_WINDOW_BYTES (11 s)
         )
         cut = parakeet.find_segment_cut(noisy_stream)
         self.assertIsNotNone(cut)
@@ -699,8 +699,8 @@ class ParakeetWordSeamTests(unittest.TestCase):
         cut_sec = cut_bytes / parakeet.BYTES_PER_SECOND
         self.assertTrue(7.60 <= cut_sec <= 7.86, f"expected cut inside noisy gap 7.60..7.86s, got {cut_sec:.2f}s")
 
-        # Quiet speaker (320) followed by 1160 ms silence (15): long natural pause commits immediately.
-        quiet_stream = self._ms_tone(320, 1200) + self._ms_tone(15, 1160)
+        # Quiet speaker (320) followed by 1240 ms silence (15): long natural pause commits immediately.
+        quiet_stream = self._ms_tone(320, 1200) + self._ms_tone(15, 1240)
         cut_q = parakeet.find_segment_cut(quiet_stream)
         self.assertEqual(cut_q, (len(quiet_stream), False))
 
@@ -725,8 +725,8 @@ class ParakeetWordSeamTests(unittest.TestCase):
         self.assertEqual(b"".join(committed_pcms), raw_pcm)
 
     def test_mid_frame_natural_pause_commits_immediately_without_losing_resumed_speech(self) -> None:
-        # 1.70 s speech + 1.14 s long pause (straddles 2.50 s frame boundary!) + 0.66 s resumed speech.
-        raw_pcm = self._ms_tone(2000, 1700) + self._ms_tone(0, 1140) + self._ms_tone(2000, 660)
+        # 1.70 s speech + 1.24 s long pause (straddles 2.50 s frame boundary!) + 0.56 s resumed speech.
+        raw_pcm = self._ms_tone(2000, 1700) + self._ms_tone(0, 1240) + self._ms_tone(2000, 560)
         counter = [0]
 
         def tag_decode(pcm: bytes) -> str:
@@ -741,7 +741,7 @@ class ParakeetWordSeamTests(unittest.TestCase):
         commit_indices = [idx for idx, line in enumerate(lines) if line.get("committed")]
         self.assertEqual(commit_indices[0], 5, f"expected immediate commit on 6th 0.5s frame, got {commit_indices}")
         cut_sec = len(committed_pcms[0]) / parakeet.BYTES_PER_SECOND
-        self.assertTrue(1.70 <= cut_sec <= 2.84, f"cut must fall inside 1.70..2.84s pause, got {cut_sec:.2f}s")
+        self.assertTrue(1.70 <= cut_sec <= 2.94, f"cut must fall inside 1.70..2.94s pause, got {cut_sec:.2f}s")
 
     def test_hard_limit_cuts_unbroken_speech_at_quietest_dip_and_bounds_memory(self) -> None:
         # 15.5 s unbroken speech (2500) with one narrow 180 ms dip (900 > soft_gap_rms) at 10.40..10.58 s.
@@ -774,7 +774,7 @@ class ParakeetWordSeamTests(unittest.TestCase):
                 self.assertEqual(parakeet.strip_forced_cut_period(kept), kept)
 
         # Full streaming check: forced cut removes invented period on piece 1, never lower-cases proper names on piece 2.
-        raw_pcm = self._ms_tone(2200, 7600) + self._ms_tone(40, 240) + self._ms_tone(2200, 3160)
+        raw_pcm = self._ms_tone(2200, 7600) + self._ms_tone(40, 240) + self._ms_tone(2200, 3660)
         orig_worker = parakeet.worker
         orig_decode = parakeet.decode
         orig_stdin = sys.stdin
@@ -857,6 +857,98 @@ class ParakeetWordSeamTests(unittest.TestCase):
                     sys.stdin = orig_stdin
                 lines = [json.loads(line) for line in stdout.getvalue().splitlines()]
                 self.assertTrue(all(ln["committed"] == "" and ln["provisional"] == "" for ln in lines))
+
+    def test_finish_keeps_quiet_tail_after_mid_session_commit_and_decode_retries_empty_with_pad(self) -> None:
+        # 1. Loud speech (8.0 s) + 240 ms gap + 2.88 s quiet spoken tail (modulated 120 / 6,
+        # below fixed SPEECH_RMS=180 and below 2200 * 0.10). Soft cut at 8.12 s leaves ONLY the
+        # quiet tail in the window; it must stay active and be decoded intact at finish.
+        quiet_tail = b"".join(self._ms_tone(120, 160) + self._ms_tone(6, 80) for _ in range(12))
+        raw_pcm = (
+            self._ms_tone(2200, 8000)
+            + self._ms_tone(10, 240)
+            + quiet_tail
+        )
+        counter = [0]
+
+        def tag_decode(_pcm: bytes) -> str:
+            counter[0] += 1
+            return f"tail{chr(ord('a') + (counter[0] % 26))}."
+
+        _lines, committed_pcms, forced_flags = self._stream_audio(raw_pcm, tag_decode)
+        self.assertEqual(len(committed_pcms), 2)
+        self.assertEqual(forced_flags, [True, False])
+        self.assertEqual(b"".join(committed_pcms), raw_pcm)
+        self.assertTrue(committed_pcms[-1].endswith(quiet_tail))
+        # Ensure the second piece is purely the quiet tail (plus half of the 240 ms quiet gap), no loud audio.
+        self.assertLessEqual(max(parakeet.step_rms_values(committed_pcms[-1])), 130.0)
+
+        # 2. If the recognizer returns empty on an unpadded >=0.5 s speech chunk, decode_raw retries
+        # once with 0.5 s leading and trailing silence padding and returns the recovered transcript.
+        class _RetryRecognizer:
+            def __init__(self) -> None:
+                self.streams: list[FakeStream] = []
+
+            def create_stream(self) -> FakeStream:
+                text = "" if len(self.streams) == 0 else "be considered a medical necessity."
+                stream = FakeStream(text)
+                self.streams.append(stream)
+                return stream
+
+            def decode_stream(self, stream: FakeStream) -> None:
+                assert stream in self.streams
+
+        rec = _RetryRecognizer()
+        chunk = self._ms_tone(1200, 1000)
+        recovered = parakeet.decode_raw(rec, chunk)
+        self.assertEqual(recovered, "be considered a medical necessity.")
+        self.assertEqual(len(rec.streams), 2)
+        self.assertEqual(rec.streams[0].received_len, parakeet.RATE)
+        self.assertEqual(rec.streams[1].received_len, parakeet.RATE * 2)
+
+    def test_post_speech_mic_click_and_room_noise_3s_10s_emit_zero_extra_words(self) -> None:
+        # 1. Real speech followed by natural pause commit and a tiny post-sentence breath/click (45 RMS
+        #    after 800 RMS speech, like ru_ru id=1549): must not open a new window or decode again.
+        lead = self._ms_tone(9, 500)
+        speech = b"".join(self._ms_tone(800, 200) + self._ms_tone(120, 100) for _ in range(30))
+        pause = self._ms_tone(9, 1300)
+        click_tail = self._ms_tone(9, 200) + self._ms_tone(45, 100) + self._ms_tone(9, 240)
+        raw_click = lead + speech + pause + click_tail
+
+        decoded_count = [0]
+
+        def count_decode(_pcm: bytes) -> str:
+            decoded_count[0] += 1
+            return f"sent{chr(ord('a') + (decoded_count[0] % 26))}."
+
+        _lines, committed_pcms, _forced = self._stream_audio(raw_click, count_decode)
+        self.assertEqual(len(committed_pcms), 1, "post-sentence mic click must not create a second commit")
+
+        # 2. Real speech followed by 3 s and 10 s of stationary room noise (~100 RMS), both when
+        #    room noise was already present at t=0 and when speech started from digital silence.
+        rng = random.Random(77)
+        for trailing_secs in (3, 10):
+            for has_leading_noise in (True, False):
+                with self.subTest(trailing_secs=trailing_secs, leading_noise=has_leading_noise):
+                    n_noise = parakeet.RATE * trailing_secs
+                    noise_vals = [max(-32768, min(32767, int(rng.gauss(0.0, 100.0)))) for _ in range(n_noise)]
+                    trailing_noise = struct.pack(f"<{n_noise}h", *noise_vals)
+                    lead_noise = trailing_noise[:parakeet.FRAME_BYTES] if has_leading_noise else b""
+                    gap_amp = 150 if has_leading_noise else 0
+                    uttered = b"".join(self._ms_tone(1500, 180) + self._ms_tone(gap_amp, 70) for _ in range(12))
+                    raw = lead_noise + uttered + trailing_noise
+
+                    calls = [0]
+
+                    def speech_only_decode(_pcm: bytes) -> str:
+                        calls[0] += 1
+                        return f"utt{chr(ord('a') + (calls[0] % 26))}."
+
+                    _ln, commits, _fl = self._stream_audio(raw, speech_only_decode)
+                    self.assertEqual(
+                        len(commits),
+                        1,
+                        f"speech + {trailing_secs}s room noise must commit only the speech (got {len(commits)} commits)",
+                    )
 
     def test_preview_cadence_backs_off_for_long_windows_and_slow_cpus(self) -> None:
         bps = parakeet.BYTES_PER_SECOND

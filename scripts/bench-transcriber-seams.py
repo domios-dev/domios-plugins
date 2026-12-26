@@ -1,19 +1,15 @@
 #!/usr/bin/env python3
-"""Fair tune/unseen-eval benchmark for Parakeet live-dictation streaming (0.5.3 vs 0.5.4).
+"""Short final-round benchmark for Parakeet live-dictation streaming (0.5.4 final settings).
 
-Measures on Google FLEURS dev (CC BY 4.0, ru_ru & en_us, fixed sorted-ID selection, >= 9.0 s
-natural unaltered clips):
-  1. TUNE set (>= 5 min/lang, first sorted >= 9 s IDs):
-     Compare baseline 0.5.3 vs 3 candidate 0.5.4 StreamingConfig variants (sequentially so
-     ONNX CPU timings are never distorted).
-  2. UNSEEN EVAL set (>= 5 min/lang, strictly disjoint next sorted >= 9 s IDs):
-     - Raw unaltered single utterances (ceiling vs 0.5.3 vs best/default 0.5.4; goal: <= 3 pt from ceiling, 0 lost clauses)
-     - Joined 0 ms gap stream (0.5.3 vs 0.5.4)
-     - Loudness ladder on the same unseen clips: normal (-20 dBFS), -12 dB (-32 dBFS),
-       -24 dB (-44 dBFS), and light background noise (SNR ~16 dB)
-  3. 60-second silence/noise hallucination gate proof:
-     - Digital silence (60 s), stationary room noise (60 s), stationary fan noise (60 s) -> 0 text.
-  4. Optional Rubin synthetic 69 s Russian file (--rubin-wav).
+Measures ONLY the shipped 0.5.4 settings against whole-clip ceiling (decode_raw):
+  (a) Targeted regression clips: en_us 1583 (raw, -24 dB), en_us 1580 (raw, -24 dB),
+      ru_ru 1549 (raw), and Rubin's synthetic 69 s RU file (normal and -24 dB).
+  (b) THIRD strictly disjoint unseen FLEURS dev set (CC BY 4.0, >= 5 min/lang, >= 9.0 s
+      unaltered clips AFTER the tune and R3 eval splits), raw and -24 dB, RU and EN
+      evaluated side by side in separate worker processes.
+  (c) Silence & noise hallucination proof: 60 s digital silence, 60 s room noise,
+      60 s fan noise, plus real speech followed by 3 s and 10 s of room noise -> finish.
+  (d) Undistorted sequential timing pass on 5 clips (3 RU + 2 EN) in a single process.
 
 Audio is streamed in memory and never committed to git.
 """
@@ -22,7 +18,7 @@ from __future__ import annotations
 import argparse
 import array
 import contextlib
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import importlib.util
 import io
 import json
@@ -50,6 +46,10 @@ RUBIN_REFERENCE = (
     "Шестое предложение подтверждает, что все шесть фрагментов соединились в один черновик. "
     "Седьмое предложение завершает минутную запись и ни одно слово не должно пропасть."
 )
+TARGET_IDS = {
+    "en_us": [1580, 1583],
+    "ru_ru": [1549],
+}
 
 
 @dataclass
@@ -64,19 +64,14 @@ class Clip:
         return len(self.pcm) / BYTES_PER_SECOND
 
 
-def load_module_from_source(name: str, source: str):
-    with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as tmp:
-        tmp.write(source)
-        tmp_path = Path(tmp.name)
-    try:
-        spec = importlib.util.spec_from_file_location(name, tmp_path)
-        assert spec and spec.loader
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[name] = mod
-        spec.loader.exec_module(mod)
-        return mod
-    finally:
-        tmp_path.unlink(missing_ok=True)
+def load_parakeet(repo_root: Path):
+    path = repo_root / "transcriber" / "runtime" / "parakeet.py"
+    spec = importlib.util.spec_from_file_location("parakeet_final", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def normalize_words(text: str) -> list[str]:
@@ -165,18 +160,20 @@ def read_wav_pcm16(raw: bytes) -> bytes:
     raise ValueError(f"Unsupported WAV encoding (fmt={fmt_tag}, bits={bits})")
 
 
-def load_fleurs_tune_and_eval(
+def load_fleurs_third_and_targets(
     lang: str,
+    target_ids: list[int],
     min_clip_secs: float = 9.0,
     target_per_split_secs: float = 300.0,
-) -> tuple[list[Clip], list[Clip]]:
-    """Deterministically load two disjoint >= 5 min sets (tune, unseen eval) from Google FLEURS dev (CC BY 4.0)."""
+) -> tuple[list[Clip], dict[int, Clip]]:
+    """Skip split 1 (tune) and split 2 (R3 eval); load split 3 (>=5 min) plus targeted IDs in one pass."""
     tsv_url = f"{FLEURS_BASE}/{lang}/dev.tsv"
     req = urllib.request.Request(tsv_url, headers={"User-Agent": "Domios-Transcriber-Bench"})
     with urllib.request.urlopen(req, timeout=30) as r:
         lines = r.read().decode("utf-8").splitlines()
 
     by_id: dict[int, list[tuple[str, str, float]]] = {}
+    all_by_id: dict[int, list[tuple[str, str, float]]] = {}
     for line in lines:
         parts = line.split("\t")
         if len(parts) < 6 or not parts[0].isdigit() or not parts[5].isdigit():
@@ -185,25 +182,32 @@ def load_fleurs_tune_and_eval(
         fname = parts[1].strip()
         raw_text = parts[2].strip()
         dur = int(parts[5]) / float(RATE)
-        if dur >= min_clip_secs and fname and raw_text:
-            by_id.setdefault(uid, []).append((fname, raw_text, dur))
+        if fname and raw_text:
+            all_by_id.setdefault(uid, []).append((fname, raw_text, dur))
+            if dur >= min_clip_secs:
+                by_id.setdefault(uid, []).append((fname, raw_text, dur))
 
-    tune_meta: list[tuple[int, str, str]] = []
-    eval_meta: list[tuple[int, str, str]] = []
-    tune_secs = 0.0
-    eval_secs = 0.0
+    split1_secs = split2_secs = split3_secs = 0.0
+    third_meta: list[tuple[int, str, str]] = []
     for uid in sorted(by_id):
         fname, raw_text, dur = sorted(by_id[uid], key=lambda item: item[0])[0]
-        if tune_secs < target_per_split_secs:
-            tune_meta.append((uid, fname, raw_text))
-            tune_secs += dur
-        elif eval_secs < target_per_split_secs:
-            eval_meta.append((uid, fname, raw_text))
-            eval_secs += dur
+        if split1_secs < target_per_split_secs:
+            split1_secs += dur
+        elif split2_secs < target_per_split_secs:
+            split2_secs += dur
+        elif split3_secs < target_per_split_secs:
+            third_meta.append((uid, fname, raw_text))
+            split3_secs += dur
         else:
             break
 
-    needed = {fname: (uid, raw_text) for uid, fname, raw_text in (tune_meta + eval_meta)}
+    target_meta: list[tuple[int, str, str]] = []
+    for uid in target_ids:
+        if uid in all_by_id:
+            fname, raw_text, _dur = sorted(all_by_id[uid], key=lambda item: item[0])[0]
+            target_meta.append((uid, fname, raw_text))
+
+    needed = {fname: (uid, raw_text) for uid, fname, raw_text in (third_meta + target_meta)}
     collected: dict[str, Clip] = {}
     tar_url = f"{FLEURS_BASE}/{lang}/audio/dev.tar.gz"
     req_tar = urllib.request.Request(tar_url, headers={"User-Agent": "Domios-Transcriber-Bench"})
@@ -227,13 +231,11 @@ def load_fleurs_tune_and_eval(
                 if len(collected) == len(needed):
                     break
 
-    tune_clips = [collected[f] for _u, f, _t in tune_meta if f in collected]
-    eval_clips = [collected[f] for _u, f, _t in eval_meta if f in collected]
-    if sum(c.duration_secs for c in tune_clips) < target_per_split_secs * 0.98:
-        raise RuntimeError(f"{lang} tune set short: {sum(c.duration_secs for c in tune_clips):.1f}s")
-    if sum(c.duration_secs for c in eval_clips) < target_per_split_secs * 0.98:
-        raise RuntimeError(f"{lang} eval set short: {sum(c.duration_secs for c in eval_clips):.1f}s")
-    return tune_clips, eval_clips
+    third_clips = [collected[f] for _u, f, _t in third_meta if f in collected]
+    target_clips = {u: collected[f] for u, f, _t in target_meta if f in collected}
+    if sum(c.duration_secs for c in third_clips) < target_per_split_secs * 0.98:
+        raise RuntimeError(f"{lang} third unseen set short: {sum(c.duration_secs for c in third_clips):.1f}s")
+    return third_clips, target_clips
 
 
 def normalize_pcm_to_rms(pcm: bytes, target_rms: float = 3277.0) -> bytes:
@@ -273,38 +275,17 @@ def scale_pcm_db(pcm: bytes, db: float) -> bytes:
     return out.tobytes()
 
 
-def add_light_background_noise(pcm: bytes, noise_rms: float = 180.0, seed: int = 1234) -> bytes:
-    """Add stationary low-pass room noise (~180 RMS, ~25 dB below -20 dBFS speech) with 0.5 s lead-in."""
-    vals = array.array("h")
-    vals.frombytes(pcm)
-    if sys.byteorder == "big":
-        vals.byteswap()
+def make_room_noise(seconds: float, sigma: float = 100.0, seed: int = 42) -> bytes:
+    n_samples = int(RATE * seconds)
     rng = random.Random(seed)
-    lead = RATE // 2
-    total = lead + len(vals)
-    state = 0.0
-    noise = []
-    for _ in range(total):
-        state = 0.65 * state + 0.35 * rng.gauss(0.0, 1.0)
-        noise.append(state)
-    actual_rms = math.sqrt(sum(x * x for x in noise) / len(noise)) or 1.0
-    gain = noise_rms / actual_rms
-    out = array.array("h")
-    for i in range(total):
-        sig = vals[i - lead] if i >= lead else 0
-        out.append(max(-32768, min(32767, int(round(sig + noise[i] * gain)))))
-    if sys.byteorder == "big":
-        out.byteswap()
-    return out.tobytes()
+    vals = [max(-32768, min(32767, int(rng.gauss(0.0, sigma)))) for _ in range(n_samples)]
+    return struct.pack(f"<{n_samples}h", *vals)
 
 
 def make_noise_test_clips() -> list[tuple[str, bytes]]:
     n_samples = RATE * 60
     digital_silence = b"\x00" * (n_samples * 2)
-
-    rng1 = random.Random(42)
-    room_vals = [max(-32768, min(32767, int(rng1.gauss(0.0, 100.0)))) for _ in range(n_samples)]
-    room_noise = struct.pack(f"<{n_samples}h", *room_vals)
+    room_noise = make_room_noise(60.0, sigma=100.0, seed=42)
 
     rng2 = random.Random(99)
     fan_vals = []
@@ -317,19 +298,37 @@ def make_noise_test_clips() -> list[tuple[str, bytes]]:
     return [("digital_silence_60s", digital_silence), ("room_noise_60s", room_noise), ("fan_noise_60s", fan_noise)]
 
 
+def mix_pcm_with_room_noise(speech_pcm: bytes, trailing_secs: float, noise_rms: float = 100.0, seed: int = 2026) -> bytes:
+    """Place speech over continuous stationary room noise (0.5 s lead + speech + trailing_secs room noise)."""
+    vals = array.array("h")
+    vals.frombytes(speech_pcm)
+    if sys.byteorder == "big":
+        vals.byteswap()
+    lead = RATE // 2
+    tail = int(RATE * trailing_secs)
+    total = lead + len(vals) + tail
+    rng = random.Random(seed)
+    out = array.array("h")
+    for i in range(total):
+        sig = vals[i - lead] if lead <= i < lead + len(vals) else 0
+        out.append(max(-32768, min(32767, int(round(sig + rng.gauss(0.0, noise_rms))))))
+    if sys.byteorder == "big":
+        out.byteswap()
+    return out.tobytes()
+
+
 class _FakeStdin:
     def __init__(self, buf: io.BytesIO) -> None:
         self.buffer = buf
 
 
-def _classify_after_cut(mod, pcm: bytes | bytearray, session_floor, config, result) -> str | None:
+def _classify_cut(mod, pcm: bytes | bytearray, session_floor, result) -> str | None:
     if result is None:
         return None
     cut_bytes, forced = result
     if not forced:
         return "natural_pause"
-    hard_bytes = int(config.hard_window_secs * BYTES_PER_SECOND)
-    if len(pcm) < hard_bytes:
+    if len(pcm) < mod.HARD_WINDOW_BYTES:
         return "soft"
     rms_steps = mod.step_rms_values(pcm)
     total_steps = len(rms_steps)
@@ -337,9 +336,8 @@ def _classify_after_cut(mod, pcm: bytes | bytearray, session_floor, config, resu
     speech_ref = mod.speech_reference_rms(rms_steps, floor_hint)
     _, soft_gap_rms = mod.adaptive_thresholds(rms_steps, speech_ref, session_floor)
     tail_steps = mod.KEEP_TAIL_BYTES // mod.STEP_BYTES
-    min_soft_steps = int(config.min_soft_commit_secs * 1000) // mod.STEP_MS
-    soft_lookback_steps = int(config.soft_lookback_secs * 1000) // mod.STEP_MS
-    lo = max(min_soft_steps, total_steps - tail_steps - soft_lookback_steps)
+    min_soft_steps = mod.MIN_SOFT_COMMIT_BYTES // mod.STEP_BYTES
+    lo = max(min_soft_steps, total_steps - tail_steps - mod.SOFT_LOOKBACK_STEPS)
     hi = total_steps - tail_steps - mod.SOFT_GAP_STEPS
     found = mod._find_quietest_span(rms_steps, lo, hi, mod.SOFT_GAP_STEPS)
     if found is not None and found[1] <= soft_gap_rms and found[0] * mod.STEP_BYTES == cut_bytes:
@@ -347,7 +345,7 @@ def _classify_after_cut(mod, pcm: bytes | bytearray, session_floor, config, resu
     return "hard"
 
 
-def run_streaming_once(mod, recognizer, raw_pcm: bytes, model_dir: Path, config=None) -> dict:
+def run_streaming_once(mod, recognizer, raw_pcm: bytes, model_dir: Path) -> dict:
     frames = bytearray()
     step = mod.FRAME_BYTES
     for offset in range(0, len(raw_pcm), step):
@@ -357,44 +355,37 @@ def run_streaming_once(mod, recognizer, raw_pcm: bytes, model_dir: Path, config=
 
     orig_worker = mod.worker
     orig_decode_raw = mod.decode_raw
-    orig_find_cut = getattr(mod, "find_segment_cut", None)
+    orig_find_cut = mod.find_segment_cut
     orig_stdin = sys.stdin
 
     decode_times: list[float] = []
     cut_counts = {"natural_pause": 0, "soft": 0, "hard": 0}
-    has_config = config is not None and orig_find_cut is not None
 
-    def timed_decode_raw(rec, pcm, sample_rate=RATE, **kwargs):
+    def timed_decode_raw(rec, pcm, sample_rate=RATE):
         t0 = time.perf_counter()
-        out = orig_decode_raw(rec, pcm, sample_rate=sample_rate, **kwargs)
+        out = orig_decode_raw(rec, pcm, sample_rate=sample_rate)
         decode_times.append(time.perf_counter() - t0)
         return out
 
-    def tracked_find_cut(pcm, session_floor=None, cfg=None):
-        active_cfg = cfg if cfg is not None else config
-        res = orig_find_cut(pcm, session_floor, active_cfg)
-        kind = _classify_after_cut(mod, pcm, session_floor, active_cfg, res)
+    def tracked_find_cut(pcm, session_floor=None):
+        res = orig_find_cut(pcm, session_floor)
+        kind = _classify_cut(mod, pcm, session_floor, res)
         if kind is not None:
             cut_counts[kind] += 1
         return res
 
     mod.worker = lambda _m: recognizer
     mod.decode_raw = timed_decode_raw
-    if has_config:
-        mod.find_segment_cut = tracked_find_cut
+    mod.find_segment_cut = tracked_find_cut
     sys.stdin = _FakeStdin(io.BytesIO(frames))
     stdout = io.StringIO()
     try:
         with contextlib.redirect_stdout(stdout):
-            if has_config:
-                mod.streaming(model_dir, (), config)
-            else:
-                mod.streaming(model_dir)
+            mod.streaming(model_dir)
     finally:
         mod.worker = orig_worker
         mod.decode_raw = orig_decode_raw
-        if orig_find_cut is not None:
-            mod.find_segment_cut = orig_find_cut
+        mod.find_segment_cut = orig_find_cut
         sys.stdin = orig_stdin
 
     lines = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
@@ -407,7 +398,7 @@ def run_streaming_once(mod, recognizer, raw_pcm: bytes, model_dir: Path, config=
         "audio_secs": audio_secs,
         "commits": len(committed_pieces),
         "seams": max(0, len(committed_pieces) - 1),
-        "cuts": cut_counts if has_config else None,
+        "cuts": cut_counts,
         "decode_calls": len(decode_times),
         "total_decode_secs": total_decode,
         "max_single_decode_secs": max(decode_times) if decode_times else 0.0,
@@ -417,350 +408,372 @@ def run_streaming_once(mod, recognizer, raw_pcm: bytes, model_dir: Path, config=
     }
 
 
-def evaluate_ceiling(clips: list[Clip], mod_after, recognizer) -> tuple[dict, list[tuple[str, dict]]]:
+def evaluate_set(clips: list[Clip], mod, recognizer, model_dir: Path) -> dict:
     total_audio = sum(c.duration_secs for c in clips)
-    ref_tot = edits = subs = dels = ins = 0
-    dec_tot = max_dec = 0.0
-    per_clip: list[tuple[str, dict]] = []
-    for clip in clips:
-        t0 = time.perf_counter()
-        text = mod_after.decode_raw(recognizer, clip.pcm)
-        dt = time.perf_counter() - t0
-        st = edit_stats(clip.reference, text)
-        per_clip.append((text, st))
-        ref_tot += st["ref_words"]
-        edits += st["edits"]
-        subs += st["substitutions"]
-        dels += st["deletions"]
-        ins += st["insertions"]
-        dec_tot += dt
-        max_dec = max(max_dec, dt)
-    summary = {
-        "wer_pct": round((edits / ref_tot * 100.0), 2) if ref_tot else 0.0,
-        "ref_words": ref_tot,
-        "edits": edits,
-        "substitutions": subs,
-        "deletions": dels,
-        "insertions": ins,
-        "total_decode_secs": round(dec_tot, 3),
-        "decode_ms_per_audio_sec": round((dec_tot / total_audio) * 1000.0, 1),
-        "rtf": round(dec_tot / total_audio, 4),
-        "slowest_single_decode_secs": round(max_dec, 3),
-    }
-    return summary, per_clip
-
-
-def evaluate_single_variant(
-    clips: list[Clip],
-    mod,
-    recognizer,
-    model_dir: Path,
-    config=None,
-    baseline_per_clip: list[tuple[str, dict]] | None = None,
-    ceiling_per_clip: list[tuple[str, dict]] | None = None,
-) -> tuple[dict, list[tuple[str, dict]]]:
-    total_audio = sum(c.duration_secs for c in clips)
-    ref_tot = edits = subs = dels = ins = seams = commits = calls = 0
-    dec_tot = max_dec = 0.0
+    c_ref = c_ed = c_sub = c_del = c_ins = 0
+    s_ref = s_ed = s_sub = s_del = s_ins = seams = commits = 0
     cuts = {"natural_pause": 0, "soft": 0, "hard": 0}
-    per_clip: list[tuple[str, dict]] = []
-    better = worse = same = 0
-    worse_clips: list[dict] = []
-    clause_loss_clips: list[dict] = []
+    clause_losses: list[dict] = []
 
-    for idx, clip in enumerate(clips):
-        run = run_streaming_once(mod, recognizer, clip.pcm, model_dir, config=config)
-        st = edit_stats(clip.reference, run["transcript"])
-        per_clip.append((run["transcript"], st))
-        ref_tot += st["ref_words"]
-        edits += st["edits"]
-        subs += st["substitutions"]
-        dels += st["deletions"]
-        ins += st["insertions"]
+    for clip in clips:
+        c_text = mod.decode_raw(recognizer, clip.pcm)
+        c_st = edit_stats(clip.reference, c_text)
+        c_ref += c_st["ref_words"]
+        c_ed += c_st["edits"]
+        c_sub += c_st["substitutions"]
+        c_del += c_st["deletions"]
+        c_ins += c_st["insertions"]
+
+        run = run_streaming_once(mod, recognizer, clip.pcm, model_dir)
+        s_st = edit_stats(clip.reference, run["transcript"])
+        s_ref += s_st["ref_words"]
+        s_ed += s_st["edits"]
+        s_sub += s_st["substitutions"]
+        s_del += s_st["deletions"]
+        s_ins += s_st["insertions"]
         seams += run["seams"]
         commits += run["commits"]
-        calls += run["decode_calls"]
-        dec_tot += run["total_decode_secs"]
-        max_dec = max(max_dec, run["max_single_decode_secs"])
-        if run["cuts"]:
-            for k, v in run["cuts"].items():
-                cuts[k] += v
+        for k, v in run["cuts"].items():
+            cuts[k] += v
 
-        if ceiling_per_clip is not None:
-            c_text, c_st = ceiling_per_clip[idx]
-            if st["deletions"] - c_st["deletions"] >= 5:
-                clause_loss_clips.append({
-                    "utt_id": clip.utt_id,
-                    "filename": clip.filename,
-                    "ceiling_deletions": c_st["deletions"],
-                    "stream_deletions": st["deletions"],
-                    "reference": clip.reference,
-                    "ceiling_text": c_text,
-                    "stream_text": run["transcript"],
-                })
+        if s_st["deletions"] - c_st["deletions"] >= 5:
+            clause_losses.append({
+                "utt_id": clip.utt_id,
+                "filename": clip.filename,
+                "ceiling_deletions": c_st["deletions"],
+                "stream_deletions": s_st["deletions"],
+                "committed_pieces": run["committed_pieces"],
+                "reference": clip.reference,
+                "ceiling_text": c_text,
+                "stream_text": run["transcript"],
+            })
 
-        if baseline_per_clip is not None:
-            b_text, b_st = baseline_per_clip[idx]
-            if st["edits"] < b_st["edits"]:
-                better += 1
-            elif st["edits"] > b_st["edits"]:
-                worse += 1
-                c_ed = ceiling_per_clip[idx][1]["edits"] if ceiling_per_clip else None
-                worse_clips.append({
-                    "utt_id": clip.utt_id,
-                    "filename": clip.filename,
-                    "duration_secs": round(clip.duration_secs, 2),
-                    "ceiling_edits": c_ed,
-                    "before_edits": b_st["edits"],
-                    "after_edits": st["edits"],
-                    "cuts": run["cuts"],
-                    "reference": clip.reference,
-                    "before_text": b_text,
-                    "after_text": run["transcript"],
-                })
-            else:
-                same += 1
-
-    summary = {
-        "wer_pct": round((edits / ref_tot * 100.0), 2) if ref_tot else 0.0,
-        "ref_words": ref_tot,
-        "edits": edits,
-        "substitutions": subs,
-        "deletions": dels,
-        "insertions": ins,
-        "seams": seams,
-        "commits": commits,
-        "cuts": cuts if config is not None else None,
-        "decode_calls": calls,
-        "total_decode_secs": round(dec_tot, 3),
-        "decode_ms_per_audio_sec": round((dec_tot / total_audio) * 1000.0, 1),
-        "rtf": round(dec_tot / total_audio, 4),
-        "slowest_single_decode_secs": round(max_dec, 3),
-        "clause_losses_ge5_dels": clause_loss_clips,
-    }
-    if baseline_per_clip is not None:
-        summary["clip_deltas"] = {"better": better, "worse": worse, "same": same}
-        summary["worse_clips"] = worse_clips
-    return summary, per_clip
-
-
-def evaluate_joined_zero_gap(clips: list[Clip], mod_before, mod_after, recognizer, model_dir: Path, config) -> dict:
-    joined_pcm = b"".join(c.pcm for c in clips)
-    joined_ref = " ".join(c.reference for c in clips)
-    total_audio = len(joined_pcm) / BYTES_PER_SECOND
-    b_run = run_streaming_once(mod_before, recognizer, joined_pcm, model_dir, config=None)
-    a_run = run_streaming_once(mod_after, recognizer, joined_pcm, model_dir, config=config)
-    b_st = edit_stats(joined_ref, b_run["transcript"])
-    a_st = edit_stats(joined_ref, a_run["transcript"])
+    c_wer = round(c_ed / c_ref * 100.0, 2) if c_ref else 0.0
+    s_wer = round(s_ed / s_ref * 100.0, 2) if s_ref else 0.0
     return {
         "clip_count": len(clips),
         "total_audio_secs": round(total_audio, 2),
-        "before_0_5_3": {
-            **b_st,
-            "seams": b_run["seams"],
-            "decode_ms_per_audio_sec": round((b_run["total_decode_secs"] / total_audio) * 1000.0, 1),
-            "slowest_single_decode_secs": round(b_run["max_single_decode_secs"], 3),
-        },
+        "clip_ids": [c.utt_id for c in clips],
+        "ceiling": {"wer_pct": c_wer, "ref_words": c_ref, "edits": c_ed, "substitutions": c_sub, "deletions": c_del, "insertions": c_ins},
         "after_0_5_4": {
-            **a_st,
-            "seams": a_run["seams"],
-            "cuts": a_run["cuts"],
-            "decode_ms_per_audio_sec": round((a_run["total_decode_secs"] / total_audio) * 1000.0, 1),
-            "slowest_single_decode_secs": round(a_run["max_single_decode_secs"], 3),
+            "wer_pct": s_wer,
+            "gap_from_ceiling": round(s_wer - c_wer, 2),
+            "ref_words": s_ref,
+            "edits": s_ed,
+            "substitutions": s_sub,
+            "deletions": s_del,
+            "insertions": s_ins,
+            "seams": seams,
+            "commits": commits,
+            "cuts": cuts,
+            "clause_losses_ge5_dels": clause_losses,
         },
     }
+
+
+def eval_target_clip(clip: Clip, mod, recognizer, model_dir: Path, pcm_override: bytes | None = None) -> dict:
+    pcm = clip.pcm if pcm_override is None else pcm_override
+    c_text = mod.decode_raw(recognizer, pcm)
+    c_st = edit_stats(clip.reference, c_text)
+    run = run_streaming_once(mod, recognizer, pcm, model_dir)
+    s_st = edit_stats(clip.reference, run["transcript"])
+    return {
+        "utt_id": clip.utt_id,
+        "filename": clip.filename,
+        "duration_secs": round(len(pcm) / BYTES_PER_SECOND, 2),
+        "ceiling": {**c_st, "text": c_text},
+        "after_0_5_4": {
+            **s_st,
+            "seams": run["seams"],
+            "commits": run["commits"],
+            "cuts": run["cuts"],
+            "committed_pieces": run["committed_pieces"],
+            "text": run["transcript"],
+        },
+    }
+
+
+def run_lang_worker(lang: str, model_dir: Path, min_clip_secs: float, target_secs: float, out_path: Path, timing_dump: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    mod = load_parakeet(repo_root)
+    recognizer = mod.worker(model_dir)
+    third_clips, target_clips = load_fleurs_third_and_targets(
+        lang, TARGET_IDS.get(lang, []), min_clip_secs=min_clip_secs, target_per_split_secs=target_secs
+    )
+
+    # Save first 3 (ru) or 2 (en) clips for the sequential timing pass + speech-then-noise test.
+    save_count = 3 if lang == "ru_ru" else 2
+    saved = []
+    for clip in third_clips[:save_count]:
+        raw_path = timing_dump / f"{lang}_{clip.utt_id}.pcm"
+        raw_path.write_bytes(clip.pcm)
+        saved.append({"lang": lang, "utt_id": clip.utt_id, "filename": clip.filename, "reference": clip.reference, "pcm_path": str(raw_path)})
+
+    # Targeted regression clips
+    targets_out = {}
+    for uid in TARGET_IDS.get(lang, []):
+        if uid not in target_clips:
+            continue
+        clip = target_clips[uid]
+        norm_pcm = normalize_pcm_to_rms(clip.pcm, 3277.0)
+        m24_pcm = scale_pcm_db(norm_pcm, -24.0)
+        entry = {"raw": eval_target_clip(clip, mod, recognizer, model_dir)}
+        if lang == "en_us":
+            entry["minus_24dB"] = eval_target_clip(clip, mod, recognizer, model_dir, pcm_override=m24_pcm)
+        targets_out[str(uid)] = entry
+
+    # THIRD unseen split: raw + -24 dB
+    raw_res = evaluate_set(third_clips, mod, recognizer, model_dir)
+    m24_clips = [
+        Clip(c.utt_id, c.filename, c.reference, scale_pcm_db(normalize_pcm_to_rms(c.pcm, 3277.0), -24.0))
+        for c in third_clips
+    ]
+    m24_res = evaluate_set(m24_clips, mod, recognizer, model_dir)
+
+    out_path.write_text(
+        json.dumps(
+            {
+                "lang": lang,
+                "targets": targets_out,
+                "third_unseen": {"raw": raw_res, "minus_24dB": m24_res},
+                "saved_timing_clips": saved,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Fair tune + unseen-eval Parakeet streaming benchmark.")
+    parser = argparse.ArgumentParser(description="Short final-round Parakeet 0.5.4 benchmark.")
     parser.add_argument("--model", required=True, type=Path, help="Path to installed Parakeet v3 model dir")
     parser.add_argument("--rubin-wav", type=Path, default=None, help="Path to Rubin speech-60s-ru.wav")
-    parser.add_argument("--baseline-ref", default="5ceaf27", help="Git ref for baseline 0.5.3 parakeet.py")
     parser.add_argument("--min-clip-secs", type=float, default=9.0, help="Min natural utterance length (s)")
-    parser.add_argument("--target-secs", type=float, default=300.0, help="Min duration per language per split (s)")
+    parser.add_argument("--target-secs", type=float, default=300.0, help="Min duration per language for 3rd unseen set (s)")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON report path")
+    parser.add_argument("--worker-lang", choices=["ru_ru", "en_us"], default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--worker-out", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--timing-dump", type=Path, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
+    if args.worker_lang is not None:
+        assert args.worker_out is not None and args.timing_dump is not None
+        run_lang_worker(args.worker_lang, args.model, args.min_clip_secs, args.target_secs, args.worker_out, args.timing_dump)
+        return
+
+    t_start = time.perf_counter()
     repo_root = Path(__file__).resolve().parent.parent
-    after_path = repo_root / "transcriber" / "runtime" / "parakeet.py"
-    before_source = subprocess.check_output(
-        ["git", "-C", str(repo_root), "show", f"{args.baseline_ref}:transcriber/runtime/parakeet.py"],
-        text=True,
-        encoding="utf-8",
-    )
-    after_source = after_path.read_text(encoding="utf-8")
-    mod_before = load_module_from_source("parakeet_before", before_source)
-    mod_after = load_module_from_source("parakeet_after", after_source)
 
-    print(f"Loading Parakeet recognizer from {args.model} ...", flush=True)
-    recognizer = mod_after.worker(args.model)
+    # 1. Run RU and EN accuracy side by side in separate processes (independent stdin/stdout + parallel ONNX).
+    print("=== 1. LAUNCHING PARALLEL RU + EN WORKERS (targeted clips + 3rd unseen set raw & -24 dB) ===", flush=True)
+    with tempfile.TemporaryDirectory(prefix="parakeet-bench-") as tmpdir:
+        tmp = Path(tmpdir)
+        procs: dict[str, tuple[subprocess.Popen, Path]] = {}
+        for lang in ("ru_ru", "en_us"):
+            out_file = tmp / f"{lang}.json"
+            cmd = [
+                sys.executable,
+                "-B",
+                str(Path(__file__).resolve()),
+                "--model",
+                str(args.model),
+                "--min-clip-secs",
+                str(args.min_clip_secs),
+                "--target-secs",
+                str(args.target_secs),
+                "--worker-lang",
+                lang,
+                "--worker-out",
+                str(out_file),
+                "--timing-dump",
+                str(tmp),
+            ]
+            procs[lang] = (subprocess.Popen(cmd), out_file)
 
-    # 1. Silence / room noise / fan noise hallucination proof (60 s each)
-    print("\n=== 1. SILENCE / NOISE HALLUCINATION PROOF (60 s each) ===", flush=True)
-    noise_results = {}
-    for name, pcm in make_noise_test_clips():
-        res = run_streaming_once(mod_after, recognizer, pcm, args.model, config=mod_after.DEFAULT_STREAM_CONFIG)
-        ok = res["transcript"] == "" and res["provisional_count"] == 0 and res["decode_calls"] == 0
-        noise_results[name] = {
-            "pass": ok,
-            "decode_calls": res["decode_calls"],
-            "committed_chars": len(res["transcript"]),
-            "provisional_nonempty": res["provisional_count"],
-        }
-        print(f"  {name}: PASS={ok} (decodes={res['decode_calls']}, committed={res['transcript']!r}, prov={res['provisional_count']})")
+        lang_data: dict[str, dict] = {}
+        for lang, (proc, out_file) in procs.items():
+            rc = proc.wait()
+            if rc != 0:
+                raise RuntimeError(f"Worker {lang} failed with exit code {rc}")
+            lang_data[lang] = json.loads(out_file.read_text(encoding="utf-8"))
 
-    # Load disjoint TUNE and UNSEEN EVAL sets for RU and EN
-    splits: dict[str, tuple[list[Clip], list[Clip]]] = {}
-    for lang in ["ru_ru", "en_us"]:
-        print(f"\nFetching Google FLEURS {lang} dev (CC BY 4.0, disjoint tune + unseen eval >= {args.target_secs}s each) ...", flush=True)
-        splits[lang] = load_fleurs_tune_and_eval(lang, min_clip_secs=args.min_clip_secs, target_per_split_secs=args.target_secs)
-        t_clips, e_clips = splits[lang]
-        print(
-            f"  {lang}: tune={len(t_clips)} clips ({sum(c.duration_secs for c in t_clips):.1f}s, ids {t_clips[0].utt_id}..{t_clips[-1].utt_id}) | "
-            f"eval={len(e_clips)} clips ({sum(c.duration_secs for c in e_clips):.1f}s, ids {e_clips[0].utt_id}..{e_clips[-1].utt_id})"
-        )
+        # Load single recognizer in main process for undistorted sequential timing, silence/noise, and Rubin.
+        mod = load_parakeet(repo_root)
+        recognizer = mod.worker(args.model)
 
-    # 2. Compare 3 candidate StreamingConfig variants on TUNE set
-    variants = [
-        ("v1_default_med6_soft10_hard14", mod_after.DEFAULT_STREAM_CONFIG),
-        ("v2_longer_med8_soft11_hard15", mod_after.StreamingConfig(
-            min_pause_commit_secs=8.0, medium_pause_ms=700, long_pause_ms=1200,
-            soft_window_secs=11.0, hard_window_secs=15.0, min_soft_commit_secs=6.0, min_hard_commit_secs=8.0,
-        )),
-        ("v3_shorter_med5_soft9_hard13", mod_after.StreamingConfig(
-            min_pause_commit_secs=5.0, medium_pause_ms=600, long_pause_ms=1000,
-            soft_window_secs=9.0, hard_window_secs=13.0, min_soft_commit_secs=4.5, min_hard_commit_secs=6.5,
-        )),
-    ]
+        # Print (a) Targeted regression clips
+        print("\n=== (a) TARGETED REGRESSION CLIPS (1583, 1580, 1549, Rubin) ===", flush=True)
+        for lang in ("en_us", "ru_ru"):
+            for uid_str, variants in lang_data[lang]["targets"].items():
+                for vname, res in variants.items():
+                    c = res["ceiling"]
+                    a = res["after_0_5_4"]
+                    print(
+                        f"  {lang} id={uid_str} [{vname}]: CEIL ed={c['edits']} (D={c['deletions']}) -> "
+                        f"AFTER ed={a['edits']} (D={a['deletions']} I={a['insertions']}) | "
+                        f"commits={a['commits']} cuts={a['cuts']}"
+                    )
+                    print(f"    PIECES: {a['committed_pieces']}")
 
-    print("\n=== 2. TUNE SET VARIANT COMPARISON (single >=9s natural unaltered clips) ===", flush=True)
-    tune_report: dict[str, dict] = {}
-    variant_scores: dict[str, list[float]] = {name: [] for name, _ in variants}
-    variant_slowest: dict[str, float] = {name: 0.0 for name, _ in variants}
-    for lang in ["ru_ru", "en_us"]:
-        t_clips = splits[lang][0]
-        c_sum, c_per = evaluate_ceiling(t_clips, mod_after, recognizer)
-        b_sum, b_per = evaluate_single_variant(t_clips, mod_before, recognizer, args.model, config=None, ceiling_per_clip=c_per)
-        print(f"\n  [{lang} TUNE] CEILING WER={c_sum['wer_pct']}% | BEFORE (0.5.3) WER={b_sum['wer_pct']}% (D={b_sum['deletions']}, seams={b_sum['seams']})")
-        lang_vars = {}
-        for vname, cfg in variants:
-            v_sum, _ = evaluate_single_variant(t_clips, mod_after, recognizer, args.model, config=cfg, baseline_per_clip=b_per, ceiling_per_clip=c_per)
-            gap = round(v_sum["wer_pct"] - c_sum["wer_pct"], 2)
-            variant_scores[vname].append(v_sum["wer_pct"])
-            variant_slowest[vname] = max(variant_slowest[vname], v_sum["slowest_single_decode_secs"])
-            lang_vars[vname] = {"config": asdict(cfg), "gap_from_ceiling": gap, **v_sum}
+        rubin_report = None
+        if args.rubin_wav is not None:
+            pcm_raw = read_wav_pcm16(args.rubin_wav.read_bytes())
+            pcm_m24 = scale_pcm_db(normalize_pcm_to_rms(pcm_raw, 3277.0), -24.0)
+            rubin_report = {}
+            for label, pcm in [("normal", pcm_raw), ("minus_24dB", pcm_m24)]:
+                total_audio = len(pcm) / BYTES_PER_SECOND
+                c_text = mod.decode_raw(recognizer, pcm)
+                c_st = edit_stats(RUBIN_REFERENCE, c_text)
+                run = run_streaming_once(mod, recognizer, pcm, args.model)
+                a_st = edit_stats(RUBIN_REFERENCE, run["transcript"])
+                rubin_report[label] = {
+                    "audio_secs": round(total_audio, 2),
+                    "ceiling": {**c_st, "text": c_text},
+                    "after_0_5_4": {
+                        **a_st,
+                        "seams": run["seams"],
+                        "commits": run["commits"],
+                        "cuts": run["cuts"],
+                        "decode_ms_per_audio_sec": round(run["total_decode_secs"] / total_audio * 1000.0, 1),
+                        "slowest_single_decode_secs": round(run["max_single_decode_secs"], 3),
+                        "committed_pieces": run["committed_pieces"],
+                        "text": run["transcript"],
+                    },
+                }
+                print(
+                    f"  rubin [{label}]: CEIL WER={c_st['wer_pct']}% ({c_st['edits']}/{c_st['ref_words']}) -> "
+                    f"AFTER WER={a_st['wer_pct']}% ({a_st['edits']}/{a_st['ref_words']}) | "
+                    f"seams={run['seams']} cuts={run['cuts']} | "
+                    f"{rubin_report[label]['after_0_5_4']['decode_ms_per_audio_sec']} ms/s | "
+                    f"slowest={rubin_report[label]['after_0_5_4']['slowest_single_decode_secs']}s"
+                )
+                print(f"    AFTER: {run['transcript']}")
+
+        # Print (b) THIRD unseen set
+        print("\n=== (b) THIRD DISJOINT UNSEEN SET (>= 5 min/lang, never used before) ===", flush=True)
+        for lang in ("ru_ru", "en_us"):
+            for lvl in ("raw", "minus_24dB"):
+                entry = lang_data[lang]["third_unseen"][lvl]
+                c = entry["ceiling"]
+                a = entry["after_0_5_4"]
+                ids = entry["clip_ids"]
+                print(
+                    f"  {lang} [{lvl:10s}] ({entry['clip_count']} clips, {entry['total_audio_secs']}s, ids {ids[0]}..{ids[-1]}): "
+                    f"CEIL={c['wer_pct']:5.2f}% (D={c['deletions']}) | AFTER={a['wer_pct']:5.2f}% "
+                    f"(gap={a['gap_from_ceiling']:+5.2f}pt, S={a['substitutions']} D={a['deletions']} I={a['insertions']}) | "
+                    f"seams={a['seams']} cuts={a['cuts']} | clause_loss={len(a['clause_losses_ge5_dels'])}"
+                )
+                for cl in a["clause_losses_ge5_dels"]:
+                    print(f"    CLAUSE LOSS id={cl['utt_id']}: ceil_dels={cl['ceiling_deletions']} stream_dels={cl['stream_deletions']}")
+                    print(f"      PIECES: {cl['committed_pieces']}")
+
+        # (c) Silence, noise, and speech followed by 3 s / 10 s room noise -> finish
+        print("\n=== (c) SILENCE, NOISE & SPEECH-THEN-NOISE HALLUCINATION CHECKS ===", flush=True)
+        noise_results = {}
+        for name, pcm in make_noise_test_clips():
+            res = run_streaming_once(mod, recognizer, pcm, args.model)
+            ok = res["transcript"] == "" and res["provisional_count"] == 0 and res["decode_calls"] == 0
+            noise_results[name] = {
+                "pass": ok,
+                "decode_calls": res["decode_calls"],
+                "committed": res["transcript"],
+                "provisional_nonempty": res["provisional_count"],
+            }
+            print(f"  {name:24s}: PASS={ok} (decodes={res['decode_calls']}, committed={res['transcript']!r}, prov={res['provisional_count']})")
+
+        # Speech followed by 3 s and 10 s room noise (using 1st saved RU clip & 1st saved EN clip)
+        speech_then_noise = {}
+        saved_clips = lang_data["ru_ru"]["saved_timing_clips"] + lang_data["en_us"]["saved_timing_clips"]
+        sample_ru = next(c for c in saved_clips if c["lang"] == "ru_ru")
+        sample_en = next(c for c in saved_clips if c["lang"] == "en_us")
+        for sample in (sample_ru, sample_en):
+            base_pcm = normalize_pcm_to_rms(Path(sample["pcm_path"]).read_bytes(), 3277.0)
+            base_run = run_streaming_once(mod, recognizer, base_pcm, args.model)
+            base_words = normalize_words(base_run["transcript"])
+            for trail_secs in (3, 10):
+                for mode in ("clean_then_noise", "continuous_noise"):
+                    key = f"{sample['lang']}_id{sample['utt_id']}_{mode}_{trail_secs}s"
+                    if mode == "clean_then_noise":
+                        test_pcm = base_pcm + make_room_noise(float(trail_secs), sigma=100.0, seed=500 + trail_secs)
+                    else:
+                        test_pcm = mix_pcm_with_room_noise(base_pcm, float(trail_secs), noise_rms=100.0, seed=700 + trail_secs)
+                    run = run_streaming_once(mod, recognizer, test_pcm, args.model)
+                    run_words = normalize_words(run["transcript"])
+                    extra_words = max(0, len(run_words) - len(base_words))
+                    ok = extra_words == 0
+                    speech_then_noise[key] = {
+                        "pass": ok,
+                        "base_commits": len(base_run["committed_pieces"]),
+                        "test_commits": len(run["committed_pieces"]),
+                        "base_words": len(base_words),
+                        "test_words": len(run_words),
+                        "extra_words": extra_words,
+                        "base_text": base_run["transcript"],
+                        "test_text": run["transcript"],
+                        "test_pieces": run["committed_pieces"],
+                    }
+                    print(
+                        f"  {key:44s}: PASS={ok} (commits {len(base_run['committed_pieces'])}->{len(run['committed_pieces'])}, "
+                        f"words {len(base_words)}->{len(run_words)}, extra={extra_words})"
+                    )
+                    if not ok:
+                        print(f"    BASE: {base_run['transcript']}")
+                        print(f"    TEST: {run['transcript']}")
+
+        # (d) Undistorted sequential timing pass on 5 clips (3 RU + 2 EN)
+        print("\n=== (d) SEQUENTIAL TIMING PASS (5 clips, single recognizer, undistorted) ===", flush=True)
+        timing_items = []
+        tot_audio = tot_dec = slowest = 0.0
+        for item in saved_clips:
+            pcm = Path(item["pcm_path"]).read_bytes()
+            run = run_streaming_once(mod, recognizer, pcm, args.model)
+            tot_audio += run["audio_secs"]
+            tot_dec += run["total_decode_secs"]
+            slowest = max(slowest, run["max_single_decode_secs"])
+            timing_items.append({
+                "lang": item["lang"],
+                "utt_id": item["utt_id"],
+                "audio_secs": round(run["audio_secs"], 2),
+                "decode_calls": run["decode_calls"],
+                "total_decode_secs": round(run["total_decode_secs"], 3),
+                "decode_ms_per_audio_sec": round(run["total_decode_secs"] / run["audio_secs"] * 1000.0, 1),
+                "slowest_single_decode_secs": round(run["max_single_decode_secs"], 3),
+            })
             print(
-                f"    {vname:30s}: WER={v_sum['wer_pct']:5.2f}% (gap={gap:+5.2f}pt, D={v_sum['deletions']}) | "
-                f"seams={v_sum['seams']} cuts={v_sum['cuts']} | {v_sum['decode_ms_per_audio_sec']} ms/s | "
-                f"slowest={v_sum['slowest_single_decode_secs']}s | clause_loss={len(v_sum['clause_losses_ge5_dels'])}"
+                f"  {item['lang']} id={item['utt_id']} ({run['audio_secs']:.2f}s): "
+                f"{timing_items[-1]['decode_ms_per_audio_sec']} ms/s | "
+                f"slowest={timing_items[-1]['slowest_single_decode_secs']}s | calls={run['decode_calls']}"
             )
-        tune_report[lang] = {"ceiling": c_sum, "before_0_5_3": b_sum, "variants": lang_vars}
-
-    eligible = [(sum(variant_scores[n]) / len(variant_scores[n]), variant_slowest[n], n, cfg) for n, cfg in variants]
-    under_budget = [x for x in eligible if x[1] <= 1.5]
-    best_entry = min(under_budget or eligible, key=lambda x: (x[0], x[1]))
-    winner_name, winner_cfg = best_entry[2], best_entry[3]
-    print(f"\n  >> Selected on TUNE: {winner_name} (mean RU+EN WER={best_entry[0]:.2f}%, slowest={best_entry[1]}s)", flush=True)
-
-    # 3. UNSEEN EVAL set (raw + 0 ms joined + loudness ladder: normal, -12 dB, -24 dB, light noise)
-    print(f"\n=== 3. UNSEEN EVAL SET ({winner_name}, disjoint sorted IDs >= 5 min/lang) ===", flush=True)
-    eval_report: dict[str, dict] = {}
-    for lang in ["ru_ru", "en_us"]:
-        e_clips = splits[lang][1]
-        c_sum, c_per = evaluate_ceiling(e_clips, mod_after, recognizer)
-        b_sum, b_per = evaluate_single_variant(e_clips, mod_before, recognizer, args.model, config=None, ceiling_per_clip=c_per)
-        a_sum, _ = evaluate_single_variant(e_clips, mod_after, recognizer, args.model, config=winner_cfg, baseline_per_clip=b_per, ceiling_per_clip=c_per)
-        gap_raw = round(a_sum["wer_pct"] - c_sum["wer_pct"], 2)
-        print(f"\n  [{lang} UNSEEN RAW] ({len(e_clips)} clips, {sum(c.duration_secs for c in e_clips):.1f}s)")
-        print(f"    CEILING      : WER={c_sum['wer_pct']:5.2f}% (S={c_sum['substitutions']} D={c_sum['deletions']} I={c_sum['insertions']} / {c_sum['ref_words']}) | slowest={c_sum['slowest_single_decode_secs']}s")
-        print(f"    BEFORE 0.5.3 : WER={b_sum['wer_pct']:5.2f}% (S={b_sum['substitutions']} D={b_sum['deletions']} I={b_sum['insertions']}) | seams={b_sum['seams']} | {b_sum['decode_ms_per_audio_sec']} ms/s | slowest={b_sum['slowest_single_decode_secs']}s")
-        print(f"    AFTER  0.5.4 : WER={a_sum['wer_pct']:5.2f}% (gap={gap_raw:+5.2f}pt, S={a_sum['substitutions']} D={a_sum['deletions']} I={a_sum['insertions']}) | seams={a_sum['seams']} cuts={a_sum['cuts']} | {a_sum['decode_ms_per_audio_sec']} ms/s | slowest={a_sum['slowest_single_decode_secs']}s")
-        print(f"    Deltas: {a_sum['clip_deltas']} | clause_losses(>=5 dels vs ceiling)={len(a_sum['clause_losses_ge5_dels'])}")
-        for item in a_sum["worse_clips"]:
-            print(f"      WORSE id={item['utt_id']} ({item['duration_secs']}s) ceiling={item['ceiling_edits']} before={item['before_edits']} -> after={item['after_edits']} cuts={item['cuts']}")
-            print(f"        REF   : {item['reference']}")
-            print(f"        BEFORE: {item['before_text']}")
-            print(f"        AFTER : {item['after_text']}")
-
-        joined = evaluate_joined_zero_gap(e_clips, mod_before, mod_after, recognizer, args.model, winner_cfg)
+        timing_summary = {
+            "clip_count": len(timing_items),
+            "total_audio_secs": round(tot_audio, 2),
+            "total_decode_secs": round(tot_dec, 3),
+            "decode_ms_per_audio_sec": round(tot_dec / tot_audio * 1000.0, 1) if tot_audio else 0.0,
+            "rtf": round(tot_dec / tot_audio, 4) if tot_audio else 0.0,
+            "slowest_single_decode_secs": round(slowest, 3),
+            "clips": timing_items,
+        }
         print(
-            f"    JOINED 0ms   : BEFORE {joined['before_0_5_3']['wer_pct']}% (seams={joined['before_0_5_3']['seams']}) -> "
-            f"AFTER {joined['after_0_5_4']['wer_pct']}% (seams={joined['after_0_5_4']['seams']}, cuts={joined['after_0_5_4']['cuts']}, "
-            f"{joined['after_0_5_4']['decode_ms_per_audio_sec']} ms/s, slowest={joined['after_0_5_4']['slowest_single_decode_secs']}s)"
+            f"  OVERALL 5-CLIP TIMING: {timing_summary['decode_ms_per_audio_sec']} ms/s "
+            f"(RTF={timing_summary['rtf']}), slowest={timing_summary['slowest_single_decode_secs']}s | "
+            f"wall={time.perf_counter() - t_start:.1f}s",
+            flush=True,
         )
-
-        # Loudness & light noise ladder on the same unseen eval clips
-        norm_clips = [Clip(c.utt_id, c.filename, c.reference, normalize_pcm_to_rms(c.pcm, 3277.0)) for c in e_clips]
-        m12_clips = [Clip(c.utt_id, c.filename, c.reference, scale_pcm_db(c.pcm, -12.0)) for c in norm_clips]
-        m24_clips = [Clip(c.utt_id, c.filename, c.reference, scale_pcm_db(c.pcm, -24.0)) for c in norm_clips]
-        noisy_clips = [Clip(c.utt_id, c.filename, c.reference, add_light_background_noise(c.pcm, 180.0, seed=1000 + c.utt_id)) for c in norm_clips]
-
-        ladder = {}
-        for lname, lclips, run_before in [
-            ("normal_m20dbfs", norm_clips, False),
-            ("minus_12dB", m12_clips, False),
-            ("minus_24dB", m24_clips, True),
-            ("light_noise", noisy_clips, False),
-        ]:
-            lc_sum, lc_per = evaluate_ceiling(lclips, mod_after, recognizer)
-            la_sum, _ = evaluate_single_variant(lclips, mod_after, recognizer, args.model, config=winner_cfg, ceiling_per_clip=lc_per)
-            lgap = round(la_sum["wer_pct"] - lc_sum["wer_pct"], 2)
-            entry = {"ceiling": lc_sum, "after_0_5_4": la_sum, "gap_from_ceiling": lgap}
-            extra = ""
-            if run_before:
-                lb_sum, _ = evaluate_single_variant(lclips, mod_before, recognizer, args.model, config=None, ceiling_per_clip=lc_per)
-                entry["before_0_5_3"] = lb_sum
-                extra = f" | BEFORE 0.5.3={lb_sum['wer_pct']}% (D={lb_sum['deletions']})"
-            ladder[lname] = entry
-            print(
-                f"    LOUDNESS {lname:14s}: CEILING={lc_sum['wer_pct']:5.2f}% | AFTER={la_sum['wer_pct']:5.2f}% "
-                f"(gap={lgap:+5.2f}pt, D={la_sum['deletions']}, clause_loss={len(la_sum['clause_losses_ge5_dels'])}, "
-                f"slowest={la_sum['slowest_single_decode_secs']}s){extra}"
-            )
-
-        eval_report[lang] = {
-            "clip_ids": [c.utt_id for c in e_clips],
-            "raw_single": {"ceiling": c_sum, "before_0_5_3": b_sum, "after_0_5_4": a_sum, "gap_from_ceiling": gap_raw},
-            "joined_0ms_gap": joined,
-            "loudness_ladder": ladder,
-        }
-
-    # 4. Rubin synthetic RU file
-    rubin_report = None
-    if args.rubin_wav is not None:
-        pcm = read_wav_pcm16(args.rubin_wav.read_bytes())
-        total_audio = len(pcm) / BYTES_PER_SECOND
-        whole_text = mod_after.decode_raw(recognizer, pcm)
-        b_run = run_streaming_once(mod_before, recognizer, pcm, args.model, config=None)
-        a_run = run_streaming_once(mod_after, recognizer, pcm, args.model, config=winner_cfg)
-        c_st = edit_stats(RUBIN_REFERENCE, whole_text)
-        b_st = edit_stats(RUBIN_REFERENCE, b_run["transcript"])
-        a_st = edit_stats(RUBIN_REFERENCE, a_run["transcript"])
-        rubin_report = {
-            "file": args.rubin_wav.name,
-            "total_audio_secs": round(total_audio, 2),
-            "ceiling": {**c_st, "transcript": whole_text},
-            "before_0_5_3": {**b_st, "seams": b_run["seams"], "decode_ms_per_audio_sec": round(b_run["total_decode_secs"] / total_audio * 1000.0, 1), "slowest_single_decode_secs": round(b_run["max_single_decode_secs"], 3), "transcript": b_run["transcript"]},
-            "after_0_5_4": {**a_st, "seams": a_run["seams"], "cuts": a_run["cuts"], "decode_ms_per_audio_sec": round(a_run["total_decode_secs"] / total_audio * 1000.0, 1), "slowest_single_decode_secs": round(a_run["max_single_decode_secs"], 3), "transcript": a_run["transcript"]},
-        }
-        print(f"\n=== 4. RUBIN SYNTHETIC RU ({args.rubin_wav.name}, {total_audio:.2f}s) ===")
-        print(f"  CEILING      : WER={c_st['wer_pct']}% ({c_st['edits']}/{c_st['ref_words']})")
-        print(f"  BEFORE 0.5.3 : WER={b_st['wer_pct']}% | seams={b_run['seams']} | {rubin_report['before_0_5_3']['decode_ms_per_audio_sec']} ms/s")
-        print(f"  AFTER  0.5.4 : WER={a_st['wer_pct']}% | seams={a_run['seams']} cuts={a_run['cuts']} | {rubin_report['after_0_5_4']['decode_ms_per_audio_sec']} ms/s | slowest={rubin_report['after_0_5_4']['slowest_single_decode_secs']}s")
-        print("  AFTER transcript:", a_run["transcript"])
 
     full_report = {
-        "baseline_ref": args.baseline_ref,
-        "dataset": "google/fleurs (dev split, CC BY 4.0, natural >=9.0s clips)",
-        "winner_on_tune": {"name": winner_name, "config": asdict(winner_cfg)},
-        "silence_noise_60s": noise_results,
-        "tune": tune_report,
-        "unseen_eval": eval_report,
+        "dataset": "google/fleurs (dev split, CC BY 4.0, natural >=9.0s clips, 3rd disjoint unseen split)",
+        "wall_secs": round(time.perf_counter() - t_start, 1),
+        "targets": {lang: lang_data[lang]["targets"] for lang in ("en_us", "ru_ru")},
         "rubin_ru": rubin_report,
+        "third_unseen": {lang: lang_data[lang]["third_unseen"] for lang in ("ru_ru", "en_us")},
+        "silence_noise_60s": noise_results,
+        "speech_then_room_noise": speech_then_noise,
+        "sequential_timing_5clips": timing_summary,
     }
     if args.json_out is not None:
         args.json_out.write_text(json.dumps(full_report, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"\nWrote detailed JSON results to {args.json_out}")
+        print(f"\nWrote JSON report to {args.json_out}")
 
 
 if __name__ == "__main__":
