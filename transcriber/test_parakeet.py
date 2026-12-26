@@ -5,7 +5,9 @@ import hashlib
 import importlib.util
 import io
 import json
+import math
 from pathlib import Path
+import random
 import struct
 import sys
 import tempfile
@@ -648,14 +650,14 @@ class ParakeetWordSeamTests(unittest.TestCase):
         return lines, committed_pcms, forced_flags
 
     def test_soft_cut_lands_in_quiet_stretch_not_loud_and_preserves_every_sample(self) -> None:
-        # 12.2 s of fluent speech bursts (2200) separated by 240 ms quiet gaps (40) — no >=440 ms pause.
+        # 13.0 s of fluent speech bursts (2200) separated by 240 ms quiet gaps (40) — no >=640 ms pause.
         segments = [
-            (2200, 1800), (40, 240),
-            (2200, 1900), (40, 240),
-            (2200, 1700), (40, 240),  # gap at 5.88 s .. 6.12 s
-            (2200, 1600), (40, 240),  # gap at 7.72 s .. 7.96 s
             (2200, 2000), (40, 240),
-            (2200, 2000),
+            (2200, 2000), (40, 240),
+            (2200, 2000), (40, 240),
+            (2200, 2000), (40, 240),  # gap at 8.72 s .. 8.96 s
+            (2200, 2000), (40, 240),
+            (2200, 1800),
         ]
         raw_pcm = b"".join(self._ms_tone(amp, ms) for amp, ms in segments)
         counter = [0]
@@ -685,25 +687,45 @@ class ParakeetWordSeamTests(unittest.TestCase):
     def test_relative_energy_detects_gaps_above_fixed_speech_rms_and_quiet_speakers(self) -> None:
         # Loud speech (3000) with noisy-room gaps (260 > fixed SPEECH_RMS=180): cut must land in the 260 gap.
         noisy_stream = (
-            self._ms_tone(3000, 5600)
-            + self._ms_tone(260, 260)   # quiet relative to 3000 (5.60 s .. 5.86 s)
-            + self._ms_tone(3000, 2640) # total 8.50 s >= SOFT_WINDOW_BYTES
+            self._ms_tone(3000, 7600)
+            + self._ms_tone(260, 260)   # quiet relative to 3000 (7.60 s .. 7.86 s)
+            + self._ms_tone(3000, 2640) # total 10.50 s >= soft_window_secs
         )
         cut = parakeet.find_segment_cut(noisy_stream)
         self.assertIsNotNone(cut)
         cut_bytes, forced = cut
         self.assertTrue(forced)
         cut_sec = cut_bytes / parakeet.BYTES_PER_SECOND
-        self.assertTrue(5.60 <= cut_sec <= 5.86, f"expected cut inside noisy gap 5.60..5.86s, got {cut_sec:.2f}s")
+        self.assertTrue(7.60 <= cut_sec <= 7.86, f"expected cut inside noisy gap 7.60..7.86s, got {cut_sec:.2f}s")
 
-        # Quiet speaker (320) followed by 480 ms silence (15): natural pause must commit immediately.
-        quiet_stream = self._ms_tone(320, 1200) + self._ms_tone(15, 480)
+        # Quiet speaker (320) followed by 1160 ms silence (15): long natural pause commits immediately.
+        quiet_stream = self._ms_tone(320, 1200) + self._ms_tone(15, 1160)
         cut_q = parakeet.find_segment_cut(quiet_stream)
         self.assertEqual(cut_q, (len(quiet_stream), False))
 
+    def test_unstressed_soft_clause_is_not_mistaken_for_natural_pause_or_dropped(self) -> None:
+        # Loud opening (3000) + 200 ms true silence (10) + 1.5 s soft unstressed clause (140) + loud ending (2500).
+        # The 140 RMS clause must NOT trigger a false natural_pause or be dropped.
+        raw_pcm = (
+            self._ms_tone(3000, 2000)
+            + self._ms_tone(10, 200)
+            + self._ms_tone(140, 1500)
+            + self._ms_tone(2500, 2000)
+        )
+        counter = [0]
+
+        def tag_decode(pcm: bytes) -> str:
+            counter[0] += 1
+            return f"soft{chr(ord('a') + (counter[0] % 26))}."
+
+        _lines, committed_pcms, forced_flags = self._stream_audio(raw_pcm, tag_decode)
+        self.assertEqual(len(committed_pcms), 1, f"soft unstressed clause must not cause mid-sentence cut: {len(committed_pcms)}")
+        self.assertEqual(forced_flags, [False])
+        self.assertEqual(b"".join(committed_pcms), raw_pcm)
+
     def test_mid_frame_natural_pause_commits_immediately_without_losing_resumed_speech(self) -> None:
-        # 2.30 s speech + 0.48 s pause (straddles 2.50 s frame boundary!) + 0.72 s resumed speech.
-        raw_pcm = self._ms_tone(2000, 2300) + self._ms_tone(0, 480) + self._ms_tone(2000, 720)
+        # 1.70 s speech + 1.14 s long pause (straddles 2.50 s frame boundary!) + 0.66 s resumed speech.
+        raw_pcm = self._ms_tone(2000, 1700) + self._ms_tone(0, 1140) + self._ms_tone(2000, 660)
         counter = [0]
 
         def tag_decode(pcm: bytes) -> str:
@@ -718,10 +740,10 @@ class ParakeetWordSeamTests(unittest.TestCase):
         commit_indices = [idx for idx, line in enumerate(lines) if line.get("committed")]
         self.assertEqual(commit_indices[0], 5, f"expected immediate commit on 6th 0.5s frame, got {commit_indices}")
         cut_sec = len(committed_pcms[0]) / parakeet.BYTES_PER_SECOND
-        self.assertTrue(2.30 <= cut_sec <= 2.78, f"cut must fall inside 2.30..2.78s pause, got {cut_sec:.2f}s")
+        self.assertTrue(1.70 <= cut_sec <= 2.84, f"cut must fall inside 1.70..2.84s pause, got {cut_sec:.2f}s")
 
     def test_hard_limit_cuts_unbroken_speech_at_quietest_dip_and_bounds_memory(self) -> None:
-        # 15.5 s unbroken speech (2500) with one narrow 180 ms dip (900 > soft_gap_rms=550) at 10.40..10.58 s.
+        # 15.5 s unbroken speech (2500) with one narrow 180 ms dip (900 > soft_gap_rms) at 10.40..10.58 s.
         raw_pcm = (
             self._ms_tone(2500, 10400)
             + self._ms_tone(900, 180)
@@ -751,7 +773,7 @@ class ParakeetWordSeamTests(unittest.TestCase):
                 self.assertEqual(parakeet.strip_forced_cut_period(kept), kept)
 
         # Full streaming check: forced cut removes invented period on piece 1, never lower-cases proper names on piece 2.
-        raw_pcm = self._ms_tone(2200, 5600) + self._ms_tone(40, 240) + self._ms_tone(2200, 3160)
+        raw_pcm = self._ms_tone(2200, 7600) + self._ms_tone(40, 240) + self._ms_tone(2200, 3160)
         orig_worker = parakeet.worker
         orig_decode = parakeet.decode
         orig_stdin = sys.stdin
@@ -762,7 +784,7 @@ class ParakeetWordSeamTests(unittest.TestCase):
         stdout = io.StringIO()
         parakeet.worker = lambda _model: FakeRecognizer()
         parakeet.decode = lambda _rec, pcm, sample_rate=parakeet.RATE: (
-            "на телефоне и." if len(pcm) > parakeet.BYTES_PER_SECOND * 5 else "Москва и Domios."
+            "на телефоне и." if len(pcm) > parakeet.BYTES_PER_SECOND * 6 else "Москва и Domios."
         )
         sys.stdin = _FakeStdin(io.BytesIO(frames))
         try:
@@ -775,6 +797,65 @@ class ParakeetWordSeamTests(unittest.TestCase):
 
         committed = [json.loads(ln)["committed"] for ln in stdout.getvalue().splitlines() if json.loads(ln)["committed"]]
         self.assertEqual(committed, ["на телефоне и", "Москва и Domios."])
+
+    def test_quiet_speaker_below_fixed_speech_rms_is_kept_with_lead_in(self) -> None:
+        # 1.0 s quiet room floor (2) + 3.0 s very quiet modulated speech (alternating 35 and 3, well below 180).
+        lead_silence = self._ms_tone(2, 1000)
+        quiet_speech = b"".join(self._ms_tone(35, 160) + self._ms_tone(3, 80) for _ in range(12))
+        raw_pcm = lead_silence + quiet_speech
+        counter = [0]
+
+        def tag_decode(pcm: bytes) -> str:
+            counter[0] += 1
+            return f"quiet{chr(ord('a') + (counter[0] % 26))}."
+
+        _lines, committed_pcms, _forced = self._stream_audio(raw_pcm, tag_decode)
+        self.assertEqual(len(committed_pcms), 1, "quiet speaker must be captured and decoded intact")
+        # Committed audio must include the entire quiet_speech plus up to LEAD_IN_BYTES (300 ms) of lead-in.
+        self.assertTrue(committed_pcms[0].endswith(quiet_speech), "quiet speech must not lose any syllables")
+        self.assertGreater(len(committed_pcms[0]), len(quiet_speech), "must retain pre-speech lead-in")
+        self.assertLessEqual(len(committed_pcms[0]), len(quiet_speech) + parakeet.LEAD_IN_BYTES)
+
+    def test_silence_room_noise_and_fan_noise_60s_produce_zero_text(self) -> None:
+        n_samples = parakeet.RATE * 60
+        digital_silence = b"\x00" * (n_samples * 2)
+
+        rng = random.Random(42)
+        room_vals = [max(-32768, min(32767, int(rng.gauss(0.0, 100.0)))) for _ in range(n_samples)]
+        room_noise = struct.pack(f"<{n_samples}h", *room_vals)
+
+        # Stationary low-pass filtered fan noise (~260 RMS) + 120 Hz motor hum.
+        rng2 = random.Random(99)
+        fan_vals = []
+        state = 0.0
+        for i in range(n_samples):
+            state = 0.80 * state + 0.20 * rng2.gauss(0.0, 750.0)
+            hum = 70.0 * math.sin(2.0 * math.pi * 120.0 * i / parakeet.RATE)
+            fan_vals.append(max(-32768, min(32767, int(state + hum))))
+        fan_noise = struct.pack(f"<{n_samples}h", *fan_vals)
+
+        for name, raw_pcm in [("digital_silence", digital_silence), ("room_noise", room_noise), ("fan_noise", fan_noise)]:
+            with self.subTest(noise=name):
+                orig_worker = parakeet.worker
+                orig_decode = parakeet.decode
+                orig_stdin = sys.stdin
+                frames = bytearray()
+                for start in range(0, len(raw_pcm), parakeet.FRAME_BYTES):
+                    frames.extend(frame_bytes(raw_pcm[start:start + parakeet.FRAME_BYTES]))
+                frames.extend(frame_bytes(b""))
+                parakeet.worker = lambda _model: FakeRecognizer()
+                parakeet.decode = lambda *_args, **_kwargs: self.fail(f"{name} must never invoke decode")
+                sys.stdin = _FakeStdin(io.BytesIO(frames))
+                stdout = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(stdout):
+                        parakeet.streaming(Path("unused"))
+                finally:
+                    parakeet.worker = orig_worker
+                    parakeet.decode = orig_decode
+                    sys.stdin = orig_stdin
+                lines = [json.loads(line) for line in stdout.getvalue().splitlines()]
+                self.assertTrue(all(ln["committed"] == "" and ln["provisional"] == "" for ln in lines))
 
     def test_preview_cadence_backs_off_for_long_windows_and_slow_cpus(self) -> None:
         bps = parakeet.BYTES_PER_SECOND

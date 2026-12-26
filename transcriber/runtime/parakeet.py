@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import array
 import contextlib
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -31,21 +32,28 @@ MIN_TEST_RATE = 8000
 MAX_TEST_RATE = 48000
 FRAME_BYTES = RATE
 MIN_BYTES = BYTES_PER_SECOND
-SOFT_WINDOW_BYTES = BYTES_PER_SECOND * 8
+LEAD_IN_BYTES = STEP_BYTES * 15
+SOFT_WINDOW_BYTES = BYTES_PER_SECOND * 10
 HARD_WINDOW_BYTES = BYTES_PER_SECOND * 14
 WINDOW_BYTES = HARD_WINDOW_BYTES
-MIN_SOFT_COMMIT_BYTES = BYTES_PER_SECOND * 4
-MIN_HARD_COMMIT_BYTES = BYTES_PER_SECOND * 6
+MIN_SOFT_COMMIT_BYTES = BYTES_PER_SECOND * 5
+MIN_HARD_COMMIT_BYTES = BYTES_PER_SECOND * 7
 KEEP_TAIL_BYTES = STEP_BYTES * 15
-NATURAL_PAUSE_STEPS = 22
+MIN_PAUSE_COMMIT_BYTES = BYTES_PER_SECOND * 6
+MEDIUM_PAUSE_STEPS = 32
+LONG_PAUSE_STEPS = 55
+NATURAL_PAUSE_STEPS = MEDIUM_PAUSE_STEPS
 PAUSE_LEAD_IN_STEPS = 2
 SOFT_GAP_STEPS = 10
 HARD_GAP_STEPS = 8
-SOFT_LOOKBACK_STEPS = 200
+SOFT_LOOKBACK_STEPS = 225
 MAX_JSON_BYTES = 7800
 FILE_CHUNK_SECONDS = 30
 MAX_FILE_SECONDS = 30 * 60
 SPEECH_RMS = 180
+ABSOLUTE_FLOOR_RMS = 8.0
+LOUD_SPEECH_RMS = 600.0
+MAX_DECODE_GAIN = 16.0
 SPEECH_SLICE_SAMPLES = RATE // 10
 MAX_DICTIONARY_RULES = 200
 MAX_RULE_CHARS = 128
@@ -54,6 +62,22 @@ _KEEP_PERIOD_ABBREVS = frozenset({
     "г", "д", "кв", "ул", "пр", "стр", "рис", "см", "ср", "им", "др", "проф", "акад", "тел",
     "тыс", "млн", "млрд",
 })
+
+
+@dataclass(frozen=True)
+class StreamingConfig:
+    min_pause_commit_secs: float = 6.0
+    medium_pause_ms: int = 640
+    long_pause_ms: int = 1100
+    soft_window_secs: float = 10.0
+    hard_window_secs: float = 14.0
+    min_soft_commit_secs: float = 5.0
+    min_hard_commit_secs: float = 7.0
+    soft_lookback_secs: float = 4.5
+    max_gain: float = MAX_DECODE_GAIN
+
+
+DEFAULT_STREAM_CONFIG = StreamingConfig()
 FILES = {"encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"}
 CHUNK_BYTES = 256 * 1024
 MIN_FREE_DISK_BYTES = 1_500_000_000
@@ -151,22 +175,22 @@ def heard(pcm):
     return False
 
 
-def decode_raw(recognizer, pcm, sample_rate=RATE):
+def decode_raw(recognizer, pcm, sample_rate=RATE, max_gain=MAX_DECODE_GAIN):
     waveform = samples(pcm)
     if not waveform:
         return ""
     peak = max(abs(min(waveform)), abs(max(waveform)))
     if peak == 0:
         return ""
-    gain = min(8.0, max(1.0, 9000 / peak)) / 32768
+    gain = min(max_gain, max(1.0, 9000 / peak)) / 32768
     stream = recognizer.create_stream()
     stream.accept_waveform(sample_rate, [value * gain for value in waveform])
     recognizer.decode_stream(stream)
     return stream.result.text.strip()
 
 
-def decode(recognizer, pcm, sample_rate=RATE):
-    return decode_raw(recognizer, pcm, sample_rate=sample_rate)[:768]
+def decode(recognizer, pcm, sample_rate=RATE, max_gain=MAX_DECODE_GAIN):
+    return decode_raw(recognizer, pcm, sample_rate=sample_rate, max_gain=max_gain)[:768]
 
 
 def result(committed="", provisional=""):
@@ -191,19 +215,113 @@ def step_rms_values(pcm):
     return out
 
 
-def speech_reference_rms(rms_steps):
-    active = sorted(r for r in rms_steps if r >= SPEECH_RMS)
+def speech_reference_rms(rms_steps, noise_floor=0.0):
+    min_active = max(ABSOLUTE_FLOOR_RMS, noise_floor * 2.0, noise_floor + 8.0)
+    active = sorted(r for r in rms_steps if r >= min_active)
     if not active:
         active = sorted(rms_steps)
     if not active:
-        return float(SPEECH_RMS)
-    return active[int((len(active) - 1) * 0.90)]
+        return ABSOLUTE_FLOOR_RMS
+    return active[int((len(active) - 1) * 0.75)]
 
 
-def adaptive_thresholds(speech_ref):
-    pause_rms = min(max(float(SPEECH_RMS), speech_ref * 0.14), max(80.0, speech_ref * 0.35))
-    soft_gap_rms = min(max(SPEECH_RMS * 1.15, speech_ref * 0.22), max(100.0, speech_ref * 0.42))
+def adaptive_thresholds(rms_steps, speech_ref, session_floor=None):
+    ordered = sorted(rms_steps)
+    win_floor = ordered[max(0, int((len(ordered) - 1) * 0.02))] if ordered else 0.0
+    floor = win_floor if session_floor is None else max(win_floor, session_floor)
+    pause_rms = max(
+        ABSOLUTE_FLOOR_RMS,
+        min(speech_ref * 0.10, max(speech_ref * 0.04, floor * 2.2 + 6.0, floor + 10.0)),
+    )
+    soft_gap_rms = max(
+        ABSOLUTE_FLOOR_RMS * 1.25,
+        min(speech_ref * 0.14, max(speech_ref * 0.07, floor * 2.8 + 10.0, floor + 16.0)),
+    )
     return pause_rms, soft_gap_rms
+
+
+class NoiseTracker:
+    """Adaptive background-noise tracker for gain-independent speech detection."""
+
+    def __init__(self):
+        self.floor = None
+
+    def analyze_frame(self, pcm, window_active=False):
+        rms = step_rms_values(pcm)
+        if not rms:
+            vals = samples(pcm)
+            if not vals:
+                return False
+            frame_rms = math.sqrt(sum(v * v for v in vals) / len(vals))
+            if frame_rms < ABSOLUTE_FLOOR_RMS:
+                self.floor = frame_rms if self.floor is None else min(self.floor, frame_rms)
+                return False
+            if self.floor is None:
+                if frame_rms < LOUD_SPEECH_RMS:
+                    self.floor = frame_rms
+                    return False
+                self.floor = 0.0
+                return True
+            return frame_rms >= max(ABSOLUTE_FLOOR_RMS, self.floor * 2.2, self.floor + 10.0)
+
+        ordered = sorted(rms)
+        n = len(ordered)
+        p10 = ordered[max(0, int((n - 1) * 0.10))]
+        p20 = ordered[max(0, int((n - 1) * 0.20))]
+        p90 = ordered[min(n - 1, int((n - 1) * 0.90))]
+        peak_step = ordered[-1]
+
+        if peak_step < ABSOLUTE_FLOOR_RMS:
+            self.floor = p20 if self.floor is None else min(self.floor, p20)
+            return False
+
+        is_flat = p10 > 0.0 and (p90 / p10) < 1.65 and (peak_step / max(p10, 1.0)) < 2.1
+
+        if self.floor is None:
+            if is_flat and peak_step < LOUD_SPEECH_RMS:
+                self.floor = p20
+                return False
+            self.floor = 0.0 if (is_flat and peak_step >= LOUD_SPEECH_RMS) else min(p10, p20)
+            return True
+
+        speech_thresh = max(ABSOLUTE_FLOOR_RMS, self.floor * 2.2, self.floor + 10.0)
+        if peak_step >= speech_thresh and (not is_flat or peak_step >= max(LOUD_SPEECH_RMS, self.floor * 2.8)):
+            if p10 < self.floor:
+                self.floor = 0.7 * self.floor + 0.3 * p10
+            return True
+
+        if is_flat and not window_active:
+            if self.floor < ABSOLUTE_FLOOR_RMS:
+                self.floor = p20
+            else:
+                self.floor = 0.85 * self.floor + 0.15 * p20
+        elif not window_active:
+            if p10 < self.floor:
+                self.floor = 0.7 * self.floor + 0.3 * p10
+            elif p20 < self.floor * 1.5:
+                self.floor = 0.92 * self.floor + 0.08 * p20
+        return False
+
+    def has_speech(self, pcm):
+        rms = step_rms_values(pcm)
+        if not rms:
+            vals = samples(pcm)
+            if not vals:
+                return False
+            frame_rms = math.sqrt(sum(v * v for v in vals) / len(vals))
+            floor = self.floor or 0.0
+            return frame_rms >= max(ABSOLUTE_FLOOR_RMS, floor * 2.2, floor + 10.0)
+        floor = self.floor if self.floor is not None else min(rms)
+        thresh = max(ABSOLUTE_FLOOR_RMS, floor * 2.2, floor + 10.0)
+        above = sum(1 for r in rms if r >= thresh)
+        if above < 2:
+            return False
+        ordered = sorted(rms)
+        p10 = ordered[max(0, int((len(ordered) - 1) * 0.10))]
+        p90 = ordered[min(len(ordered) - 1, int((len(ordered) - 1) * 0.90))]
+        if p10 > 0.0 and (p90 / p10) < 1.5 and ordered[-1] < LOUD_SPEECH_RMS:
+            return False
+        return True
 
 
 def _find_quietest_span(rms_steps, lo, hi, span_steps):
@@ -226,32 +344,52 @@ def _find_quietest_span(rms_steps, lo, hi, span_steps):
     return center, math.sqrt(max(0.0, sums[best_offset]) / span_steps)
 
 
-def find_segment_cut(pcm):
+def find_segment_cut(pcm, session_floor=None, config=DEFAULT_STREAM_CONFIG):
     """Decide whether to cut `pcm` now. Returns `(cut_bytes, forced)` or `None`."""
     nbytes = len(pcm)
     if nbytes < MIN_BYTES:
         return None
     rms_steps = step_rms_values(pcm)
     total_steps = len(rms_steps)
-    if total_steps < NATURAL_PAUSE_STEPS:
+    med_pause_steps = max(1, config.medium_pause_ms // STEP_MS)
+    long_pause_steps = max(med_pause_steps, config.long_pause_ms // STEP_MS)
+    if total_steps < med_pause_steps:
         return None
-    speech_ref = speech_reference_rms(rms_steps)
-    pause_rms, soft_gap_rms = adaptive_thresholds(speech_ref)
 
-    # 1a. Natural trailing pause (>= 440 ms quiet at end of window): commit whole window at once.
+    floor_hint = session_floor if session_floor is not None else min(rms_steps)
+    speech_ref = speech_reference_rms(rms_steps, floor_hint)
+    pause_rms, soft_gap_rms = adaptive_thresholds(rms_steps, speech_ref, session_floor)
+    active_thresh = max(ABSOLUTE_FLOOR_RMS, pause_rms * 1.5)
+
+    min_pause_commit_steps = int(config.min_pause_commit_secs * 1000) // STEP_MS
+    soft_window_bytes = int(config.soft_window_secs * BYTES_PER_SECOND)
+    hard_window_bytes = int(config.hard_window_secs * BYTES_PER_SECOND)
+    min_soft_commit_steps = int(config.min_soft_commit_secs * 1000) // STEP_MS
+    min_hard_commit_steps = int(config.min_hard_commit_secs * 1000) // STEP_MS
+    soft_lookback_steps = int(config.soft_lookback_secs * 1000) // STEP_MS
+
+    # 1a. Natural trailing pause:
+    # - Long pause (>= long_pause_ms) commits any window >= 1.0 s.
+    # - Medium pause (>= medium_pause_ms) commits once speech before the pause is substantial
+    #   (>= min_pause_commit_secs), avoiding short chopped fragments that hurt model context.
     trailing_quiet = 0
     for r in reversed(rms_steps):
         if r <= pause_rms:
             trailing_quiet += 1
         else:
             break
-    if trailing_quiet >= NATURAL_PAUSE_STEPS:
-        speech_end = total_steps - trailing_quiet
-        if speech_end > 0 and any(r >= SPEECH_RMS for r in rms_steps[:speech_end]):
-            return (nbytes, False)
-        return None
+    speech_end = total_steps - trailing_quiet
+    if (
+        speech_end > 0
+        and any(r >= active_thresh for r in rms_steps[:speech_end])
+        and (
+            trailing_quiet >= long_pause_steps
+            or (trailing_quiet >= med_pause_steps and speech_end >= min_pause_commit_steps)
+        )
+    ):
+        return (nbytes, False)
 
-    # 1b. Natural pause straddling the latest frame boundary (>= 440 ms quiet, then new speech began).
+    # 1b. Natural pause straddling the latest frame boundary (quiet pause ended, new speech began).
     min_prefix_steps = MIN_BYTES // STEP_BYTES
     recent_limit = max(min_prefix_steps, total_steps - (BYTES_PER_SECOND // STEP_BYTES))
     run_len = 0
@@ -259,9 +397,13 @@ def find_segment_cut(pcm):
     for idx, r in enumerate(rms_steps):
         if r <= pause_rms:
             run_len += 1
-            if run_len >= NATURAL_PAUSE_STEPS and (idx + 1) >= recent_limit:
+            if (idx + 1) >= recent_limit:
                 run_start = idx - run_len + 1
-                if run_start >= min_prefix_steps and any(v >= SPEECH_RMS for v in rms_steps[:run_start]):
+                qualifies = (
+                    (run_len >= long_pause_steps and run_start >= min_prefix_steps)
+                    or (run_len >= med_pause_steps and run_start >= min_pause_commit_steps)
+                )
+                if qualifies and any(v >= active_thresh for v in rms_steps[:run_start]):
                     best_pause = (run_start, idx + 1)
         else:
             run_len = 0
@@ -271,10 +413,10 @@ def find_segment_cut(pcm):
         if cut_step < total_steps:
             return (cut_step * STEP_BYTES, False)
 
-    # 2. Soft limit (>= 8 s): look back up to 4 s for a genuinely quiet 200 ms word/phrase gap.
-    if nbytes >= SOFT_WINDOW_BYTES:
+    # 2. Soft limit (>= soft_window_secs): look back for a genuinely quiet 200 ms word/phrase gap.
+    if nbytes >= soft_window_bytes:
         tail_steps = KEEP_TAIL_BYTES // STEP_BYTES
-        lo = max(MIN_SOFT_COMMIT_BYTES // STEP_BYTES, total_steps - tail_steps - SOFT_LOOKBACK_STEPS)
+        lo = max(min_soft_commit_steps, total_steps - tail_steps - soft_lookback_steps)
         hi = total_steps - tail_steps - SOFT_GAP_STEPS
         found = _find_quietest_span(rms_steps, lo, hi, SOFT_GAP_STEPS)
         if found is not None:
@@ -282,11 +424,11 @@ def find_segment_cut(pcm):
             if gap_rms <= soft_gap_rms:
                 return (center_step * STEP_BYTES, True)
 
-    # 3. Hard limit (>= 14 s): unbroken speech without a 200 ms pause; cut at the quietest 160 ms stretch
-    # in [6 s, len - 0.3 s] so memory and decode latency stay strictly bounded.
-    if nbytes >= HARD_WINDOW_BYTES:
+    # 3. Hard limit (>= hard_window_secs): unbroken speech without a 200 ms pause; cut at the
+    # quietest 160 ms stretch in [min_hard_commit_secs, len - 0.3 s] so memory and latency stay bounded.
+    if nbytes >= hard_window_bytes:
         tail_steps = KEEP_TAIL_BYTES // STEP_BYTES
-        lo = MIN_HARD_COMMIT_BYTES // STEP_BYTES
+        lo = min_hard_commit_steps
         hi = total_steps - tail_steps - HARD_GAP_STEPS
         found = _find_quietest_span(rms_steps, lo, hi, HARD_GAP_STEPS)
         if found is not None:
@@ -433,11 +575,13 @@ class _StreamLoader:
         return self._recognizer
 
 
-def streaming(model, rules=()):
+def streaming(model, rules=(), config=DEFAULT_STREAM_CONFIG):
     source = sys.stdin.buffer
     # Start loading immediately so model init overlaps mic setup and lead-in audio.
     loader = _StreamLoader(model)
     recognizer = None
+    tracker = NoiseTracker()
+    lead_in = bytearray()
     window = bytearray()
     window_has_speech = False
     last = ""
@@ -453,7 +597,11 @@ def streaming(model, rules=()):
     def decode_piece(active, pcm_bytes, forced=False):
         nonlocal last_decode_secs
         started = time.monotonic()
-        text = apply_dictionary(decode(active, pcm_bytes), rules)
+        if config.max_gain == MAX_DECODE_GAIN:
+            decoded = decode(active, pcm_bytes)
+        else:
+            decoded = decode(active, pcm_bytes, max_gain=config.max_gain)
+        text = apply_dictionary(decoded, rules)
         last_decode_secs = time.monotonic() - started
         if forced:
             text = strip_forced_cut_period(text)
@@ -466,7 +614,7 @@ def streaming(model, rules=()):
         if size > FRAME_BYTES or size % 2:
             raise ValueError("Invalid microphone frame.")
         if not size:
-            if window and window_has_speech:
+            if window and window_has_speech and tracker.has_speech(window):
                 active = ensure_recognizer()
                 if active is None:
                     return
@@ -477,45 +625,51 @@ def streaming(model, rules=()):
         pcm = source.read(size)
         if len(pcm) != size:
             raise ValueError("Incomplete microphone audio.")
-        speech = heard(pcm)
+        speech = tracker.analyze_frame(pcm, window_active=bool(window))
         if not window and not speech:
             if loader.failed():
                 loader.get()
                 return
+            lead_in.extend(pcm)
+            if len(lead_in) > LEAD_IN_BYTES:
+                del lead_in[:len(lead_in) - LEAD_IN_BYTES]
             result()
             continue
         if loader.failed():
             loader.get()
             return
-        if not window_has_speech and not speech:
-            window.clear()
-            last = ""
-            since_preview = 0
-            result()
-            continue
+        if not window and lead_in:
+            window.extend(lead_in)
+            lead_in.clear()
         window.extend(pcm)
         if speech:
             window_has_speech = True
         since_preview += size
-        cut = find_segment_cut(window) if window_has_speech else None
+        cut = find_segment_cut(window, tracker.floor, config) if window_has_speech else None
         if cut is not None:
             cut_bytes, forced = cut
-            active = ensure_recognizer()
-            if active is None:
-                return
             prefix = bytes(window[:cut_bytes])
             del window[:cut_bytes]
-            window_has_speech = heard(window) if window else False
-            committed = decode_piece(active, prefix, forced=forced)
+            if not window:
+                lead_in.clear()
+            window_has_speech = True if (forced and window) else (tracker.has_speech(window) if window else False)
+            if tracker.has_speech(prefix):
+                active = ensure_recognizer()
+                if active is None:
+                    return
+                committed = decode_piece(active, prefix, forced=forced)
+            else:
+                committed = ""
             last = ""
             since_preview = len(window)
             result(committed)
         else:
             if since_preview >= preview_interval_bytes(len(window), last_decode_secs):
-                active = ensure_recognizer()
-                if active is None:
-                    return
-                last = decode_piece(active, window, forced=False)
+                if tracker.has_speech(window):
+                    active = ensure_recognizer()
+                    if active is None:
+                        return
+                    last = decode_piece(active, window, forced=False)
                 since_preview = 0
             result(provisional=last)
 
