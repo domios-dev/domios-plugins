@@ -1014,79 +1014,85 @@ class ParakeetWordSeamTests(unittest.TestCase):
         self.assertEqual(parakeet.decode_raw(rec, self._ms_tone(1200, 1000)), "Авиакатастрофы обычное явление")
 
     def test_utf8_json_output_and_oversized_dictionary_expansion_never_truncate_committed(self) -> None:
-        # P2: 11x 128 Cyrillic chars (~2,816 UTF-8 bytes) fits in one UTF-8 JSON line without truncation;
-        # 40x 128 Cyrillic chars (>10,000 UTF-8 bytes) splits cleanly across frames without losing a char.
+        # P2: 11x 128 Cyrillic chars (~2,816 UTF-8 bytes) fits in one UTF-8 JSON line with replacements;
+        # 40x 128 Cyrillic chars (>10 KB UTF-8 with replacements) falls back to the plain recognized text
+        # for that piece so every spoken word arrives in 1 line per request with zero truncation.
         cyril_128 = "Абвгдежзийклмнопрстуфхцчшщъыьэюя" * 4  # 128 Cyrillic chars = 256 UTF-8 bytes
         self.assertEqual(len(cyril_128), 128)
         rules = (("к", cyril_128),)
-
-        # Case 1: 11x expansion on finish arrives complete in one UTF-8 line <= 8192 bytes.
-        raw_11 = " ".join(["к"] * 11)
-        expected_11 = " ".join([cyril_128] * 11)
-        orig_worker = parakeet.worker
-        orig_decode = parakeet.decode
-        orig_stdin = sys.stdin
-        orig_stdout = sys.stdout
-        speech_frame = frame_bytes(pcm_tone(1000, parakeet.FRAME_BYTES // 2))
-        finish_frame = frame_bytes(b"")
-        bin_out = io.BytesIO()
 
         class _BinaryStdout:
             def __init__(self, buf: io.BytesIO) -> None:
                 self.buffer = buf
 
-        parakeet.worker = lambda _model: FakeRecognizer()
-        parakeet.decode = lambda _rec, _pcm, sample_rate=parakeet.RATE: raw_11
-        sys.stdin = _FakeStdin(io.BytesIO(speech_frame + finish_frame))
-        sys.stdout = _BinaryStdout(bin_out)
-        try:
-            parakeet.streaming(Path("unused"), rules)
-        finally:
-            parakeet.worker = orig_worker
-            parakeet.decode = orig_decode
-            sys.stdin = orig_stdin
-            sys.stdout = orig_stdout
+        def run_binary(raw_pcm: bytes, decode_fn) -> list[bytes]:
+            orig_worker = parakeet.worker
+            orig_decode = parakeet.decode
+            orig_stdin = sys.stdin
+            orig_stdout = sys.stdout
+            frames = bytearray()
+            for start in range(0, len(raw_pcm), parakeet.FRAME_BYTES):
+                frames.extend(frame_bytes(raw_pcm[start:start + parakeet.FRAME_BYTES]))
+            frames.extend(frame_bytes(b""))
+            bin_out = io.BytesIO()
+            parakeet.worker = lambda _model: FakeRecognizer()
+            parakeet.decode = decode_fn
+            sys.stdin = _FakeStdin(io.BytesIO(frames))
+            sys.stdout = _BinaryStdout(bin_out)
+            try:
+                parakeet.streaming(Path("unused"), rules)
+            finally:
+                parakeet.worker = orig_worker
+                parakeet.decode = orig_decode
+                sys.stdin = orig_stdin
+                sys.stdout = orig_stdout
+            raw_lines = bin_out.getvalue().splitlines(keepends=True)
+            expected_frames = (len(raw_pcm) + parakeet.FRAME_BYTES - 1) // parakeet.FRAME_BYTES + 1
+            self.assertEqual(len(raw_lines), expected_frames, "must emit exactly 1 line per frame")
+            for raw_ln in raw_lines:
+                self.assertLessEqual(len(raw_ln), 8192)
+                self.assertNotIn(b"\\u04", raw_ln, "must emit raw UTF-8, not \\uXXXX ASCII escapes")
+            return raw_lines
 
-        raw_lines = bin_out.getvalue().splitlines(keepends=True)
-        self.assertEqual(len(raw_lines), 2, "must preserve 1:1 reply count")
-        for raw_ln in raw_lines:
-            self.assertLessEqual(len(raw_ln), 8192)
-            self.assertNotIn(b"\\u04", raw_ln, "must emit raw UTF-8, not \\uXXXX ASCII escapes")
-        parsed_11 = [json.loads(ln.decode("utf-8")) for ln in raw_lines]
-        self.assertEqual(parsed_11[-1]["committed"], expected_11)
-
-        # Case 2: 40x expansion (>10 KB UTF-8) on a mid-stream commit splits across consecutive 1:1 replies.
-        raw_40 = " ".join(["к"] * 40)
-        expected_40 = " ".join([cyril_128] * 40)
-        mid_stream = self._ms_tone(2000, 1500) + self._ms_tone(0, 1300) + self._ms_tone(0, 1000)
-        frames = bytearray()
-        for start in range(0, len(mid_stream), parakeet.FRAME_BYTES):
-            frames.extend(frame_bytes(mid_stream[start:start + parakeet.FRAME_BYTES]))
-        frames.extend(frame_bytes(b""))
-        bin_out2 = io.BytesIO()
-        parakeet.worker = lambda _model: FakeRecognizer()
-        parakeet.decode = lambda _rec, _pcm, sample_rate=parakeet.RATE: raw_40
-        sys.stdin = _FakeStdin(io.BytesIO(frames))
-        sys.stdout = _BinaryStdout(bin_out2)
-        try:
-            parakeet.streaming(Path("unused"), rules)
-        finally:
-            parakeet.worker = orig_worker
-            parakeet.decode = orig_decode
-            sys.stdin = orig_stdin
-            sys.stdout = orig_stdout
-
-        raw_lines2 = bin_out2.getvalue().splitlines(keepends=True)
-        expected_frame_count = (len(mid_stream) + parakeet.FRAME_BYTES - 1) // parakeet.FRAME_BYTES + 1
-        self.assertEqual(len(raw_lines2), expected_frame_count, "oversized mid-stream commit must stay 1:1 with frames")
-        for raw_ln in raw_lines2:
-            self.assertLessEqual(len(raw_ln), 8192)
-        joined_40 = " ".join(
-            json.loads(ln.decode("utf-8"))["committed"]
-            for ln in raw_lines2
-            if json.loads(ln.decode("utf-8"))["committed"]
+        # Case 1: 11x 128 Cyrillic expansion at finish fits in one UTF-8 line WITH dictionary applied.
+        raw_11 = " ".join(["к"] * 11)
+        expected_11 = " ".join([cyril_128] * 11)
+        lines_11 = run_binary(
+            pcm_tone(1000, parakeet.FRAME_BYTES // 2),
+            lambda _rec, _pcm, sample_rate=parakeet.RATE: raw_11,
         )
-        self.assertEqual(joined_40, expected_40, "every single character of oversized expansion must arrive intact")
+        self.assertEqual(json.loads(lines_11[-1].decode("utf-8"))["committed"], expected_11)
+
+        # Case 2a: 40x 128 Cyrillic expansion at a pause commit (also checks preview provisional fallback).
+        raw_40 = " ".join(["к"] * 40)
+        pause_pcm = self._ms_tone(2000, 1500) + self._ms_tone(0, 1500)
+        lines_pause = run_binary(pause_pcm, lambda _rec, _pcm, sample_rate=parakeet.RATE: raw_40)
+        parsed_pause = [json.loads(ln.decode("utf-8")) for ln in lines_pause]
+        self.assertIn(raw_40, [p["provisional"] for p in parsed_pause], "provisional falls back to plain words")
+        self.assertEqual([p["committed"] for p in parsed_pause if p["committed"]], [raw_40])
+
+        # Case 2b: 40x 128 Cyrillic expansion at finish.
+        lines_finish = run_binary(
+            pcm_tone(1000, parakeet.FRAME_BYTES // 2),
+            lambda _rec, _pcm, sample_rate=parakeet.RATE: raw_40,
+        )
+        self.assertEqual(json.loads(lines_finish[-1].decode("utf-8"))["committed"], raw_40)
+
+        # Case 2c: 40x 128 Cyrillic expansion at finish directly after a mid-frame pause commit.
+        # Frame 6 (t=3.00 s) commits piece 1 via mid-frame pause (1.70 s speech + 1.20 s pause + 0.10 s resumed),
+        # leaving 140 ms (5 voiced steps) that commits on the very next frame (finish).
+        raw_40_a = "раз " + raw_40
+        raw_40_b = "два " + raw_40
+        back_to_back_pcm = self._ms_tone(2000, 1700) + self._ms_tone(0, 1200) + self._ms_tone(2000, 100)
+        lines_b2b = run_binary(
+            back_to_back_pcm,
+            lambda _rec, pcm, sample_rate=parakeet.RATE: raw_40_a if len(pcm) > parakeet.BYTES_PER_SECOND else raw_40_b,
+        )
+        parsed_b2b = [json.loads(ln.decode("utf-8")) for ln in lines_b2b]
+        commits_b2b = [p["committed"] for p in parsed_b2b if p["committed"]]
+        self.assertEqual(commits_b2b, [raw_40_a, raw_40_b])
+        self.assertEqual(parsed_b2b[-2]["committed"], raw_40_a)
+        self.assertEqual(parsed_b2b[-1]["committed"], raw_40_b)
 
     def test_preview_cadence_backs_off_for_long_windows_and_slow_cpus(self) -> None:
         bps = parakeet.BYTES_PER_SECOND

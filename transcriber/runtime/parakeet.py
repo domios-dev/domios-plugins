@@ -209,45 +209,11 @@ def _write_json_line(payload):
         sys.stdout.flush()
 
 
-def split_committed_chunks(text, max_json_bytes=MAX_JSON_BYTES):
-    if not text:
-        return []
-    if len(_json_line_bytes(text, "")) <= max_json_bytes:
-        return [text]
-    chunks = []
-    remaining = text.strip()
-    while remaining:
-        if len(_json_line_bytes(remaining, "")) <= max_json_bytes:
-            chunks.append(remaining)
-            break
-        lo, hi = 1, len(remaining)
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if len(_json_line_bytes(remaining[:mid], "")) <= max_json_bytes:
-                lo = mid
-            else:
-                hi = mid - 1
-        split_at = lo
-        space_at = remaining.rfind(" ", 1, split_at)
-        if space_at > 0:
-            split_at = space_at
-        chunk = remaining[:split_at].rstrip()
-        if not chunk:
-            chunk = remaining[:lo]
-            split_at = lo
-        chunks.append(chunk)
-        remaining = remaining[split_at:].lstrip()
-    return chunks
-
-
 def result(committed="", provisional=""):
     if provisional and len(_json_line_bytes(committed, provisional)) > MAX_JSON_BYTES:
         provisional = ""
-    chunks = split_committed_chunks(committed) if committed else [""]
-    for idx, chunk in enumerate(chunks):
-        _write_json_line(
-            {"committed": chunk, "provisional": provisional if idx == len(chunks) - 1 else ""}
-        )
+    assert len(_json_line_bytes(committed, provisional)) <= MAX_JSON_BYTES
+    _write_json_line({"committed": committed, "provisional": provisional})
 
 
 def step_rms_values(pcm):
@@ -680,7 +646,6 @@ def streaming(model, rules=()):
     window = bytearray()
     window_has_speech = False
     ever_heard_speech = False
-    pending_commits = []
     last = ""
     since_preview = 0
     last_decode_secs = 0.0
@@ -695,20 +660,15 @@ def streaming(model, rules=()):
         nonlocal last_decode_secs
         started = time.monotonic()
         decoded = decode(active, pcm_bytes)
-        text = apply_dictionary(decoded, rules)
         last_decode_secs = time.monotonic() - started
+        replaced = apply_dictionary(decoded, rules)
         if forced:
-            text = strip_forced_cut_period(text)
-        return text
-
-    def emit_reply(committed="", provisional=""):
-        if committed:
-            pending_commits.extend(split_committed_chunks(committed))
-        if pending_commits:
-            chunk = pending_commits.pop(0)
-            result(chunk, "" if pending_commits else provisional)
-        else:
-            result("", provisional)
+            replaced = strip_forced_cut_period(replaced)
+        if len(_json_line_bytes(replaced, "")) <= MAX_JSON_BYTES:
+            return replaced
+        plain = strip_forced_cut_period(decoded) if forced else decoded
+        assert len(_json_line_bytes(plain, "")) <= MAX_JSON_BYTES
+        return plain
 
     while header := source.read(4):
         if len(header) != 4:
@@ -717,19 +677,13 @@ def streaming(model, rules=()):
         if size > FRAME_BYTES or size % 2:
             raise ValueError("Invalid microphone frame.")
         if not size:
-            final_text = ""
             if window and (window_has_speech or ever_heard_speech) and not tracker.is_only_background_noise(window):
                 active = ensure_recognizer()
                 if active is None:
                     return
-                final_text = decode_piece(active, window, forced=False)
-            if final_text:
-                pending_commits.extend(split_committed_chunks(final_text))
-            if not pending_commits:
-                result("")
+                result(decode_piece(active, window, forced=False))
             else:
-                while pending_commits:
-                    result(pending_commits.pop(0))
+                result("")
             return
         pcm = source.read(size)
         if len(pcm) != size:
@@ -742,7 +696,7 @@ def streaming(model, rules=()):
             lead_in.extend(pcm)
             if len(lead_in) > LEAD_IN_BYTES:
                 del lead_in[:len(lead_in) - LEAD_IN_BYTES]
-            emit_reply()
+            result()
             continue
         if loader.failed():
             loader.get()
@@ -775,7 +729,7 @@ def streaming(model, rules=()):
                 committed = ""
             last = ""
             since_preview = len(window)
-            emit_reply(committed)
+            result(committed)
         else:
             if since_preview >= preview_interval_bytes(len(window), last_decode_secs):
                 if not tracker.is_only_background_noise(window):
@@ -784,7 +738,7 @@ def streaming(model, rules=()):
                         return
                     last = decode_piece(active, window, forced=False)
                 since_preview = 0
-            emit_reply(provisional=last)
+            result(provisional=last)
 
 
 def test_model(model, sample):
