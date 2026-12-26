@@ -290,17 +290,38 @@ import venv\r
 import wave\r
 \r
 RATE = 16000\r
+BYTES_PER_SAMPLE = 2\r
+BYTES_PER_SECOND = RATE * BYTES_PER_SAMPLE\r
+STEP_MS = 20\r
+STEP_SAMPLES = RATE * STEP_MS // 1000\r
+STEP_BYTES = STEP_SAMPLES * BYTES_PER_SAMPLE\r
 MIN_TEST_RATE = 8000\r
 MAX_TEST_RATE = 48000\r
 FRAME_BYTES = RATE\r
-WINDOW_BYTES = RATE * 2 * 6\r
-MIN_BYTES = RATE * 2\r
+MIN_BYTES = BYTES_PER_SECOND\r
+SOFT_WINDOW_BYTES = BYTES_PER_SECOND * 8\r
+HARD_WINDOW_BYTES = BYTES_PER_SECOND * 14\r
+WINDOW_BYTES = HARD_WINDOW_BYTES\r
+MIN_SOFT_COMMIT_BYTES = BYTES_PER_SECOND * 4\r
+MIN_HARD_COMMIT_BYTES = BYTES_PER_SECOND * 6\r
+KEEP_TAIL_BYTES = STEP_BYTES * 15\r
+NATURAL_PAUSE_STEPS = 22\r
+PAUSE_LEAD_IN_STEPS = 2\r
+SOFT_GAP_STEPS = 10\r
+HARD_GAP_STEPS = 8\r
+SOFT_LOOKBACK_STEPS = 200\r
+MAX_JSON_BYTES = 7800\r
 FILE_CHUNK_SECONDS = 30\r
 MAX_FILE_SECONDS = 30 * 60\r
 SPEECH_RMS = 180\r
 SPEECH_SLICE_SAMPLES = RATE // 10\r
 MAX_DICTIONARY_RULES = 200\r
 MAX_RULE_CHARS = 128\r
+_KEEP_PERIOD_ABBREVS = frozenset({\r
+    "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "fig", "no", "inc", "ltd",\r
+    "\u0433", "\u0434", "\u043A\u0432", "\u0443\u043B", "\u043F\u0440", "\u0441\u0442\u0440", "\u0440\u0438\u0441", "\u0441\u043C", "\u0441\u0440", "\u0438\u043C", "\u0434\u0440", "\u043F\u0440\u043E\u0444", "\u0430\u043A\u0430\u0434", "\u0442\u0435\u043B",\r
+    "\u0442\u044B\u0441", "\u043C\u043B\u043D", "\u043C\u043B\u0440\u0434",\r
+})\r
 FILES = {"encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"}\r
 CHUNK_BYTES = 256 * 1024\r
 MIN_FREE_DISK_BYTES = 1_500_000_000\r
@@ -417,7 +438,169 @@ def decode(recognizer, pcm, sample_rate=RATE):\r
 \r
 \r
 def result(committed="", provisional=""):\r
-    print(json.dumps({"committed": committed, "provisional": provisional}, ensure_ascii=True), flush=True)\r
+    payload = json.dumps({"committed": committed, "provisional": provisional}, ensure_ascii=True)\r
+    if len(payload) > MAX_JSON_BYTES:\r
+        provisional = ""\r
+        payload = json.dumps({"committed": committed, "provisional": ""}, ensure_ascii=True)\r
+        while len(payload) > MAX_JSON_BYTES and committed:\r
+            committed = committed[:max(1, len(committed) * 3 // 4)]\r
+            payload = json.dumps({"committed": committed, "provisional": ""}, ensure_ascii=True)\r
+    print(payload, flush=True)\r
+\r
+\r
+def step_rms_values(pcm):\r
+    values = samples(pcm)\r
+    count = len(values) // STEP_SAMPLES\r
+    out = []\r
+    for i in range(count):\r
+        start = i * STEP_SAMPLES\r
+        chunk = values[start:start + STEP_SAMPLES]\r
+        out.append(math.sqrt(sum(v * v for v in chunk) / STEP_SAMPLES))\r
+    return out\r
+\r
+\r
+def speech_reference_rms(rms_steps):\r
+    active = sorted(r for r in rms_steps if r >= SPEECH_RMS)\r
+    if not active:\r
+        active = sorted(rms_steps)\r
+    if not active:\r
+        return float(SPEECH_RMS)\r
+    return active[int((len(active) - 1) * 0.90)]\r
+\r
+\r
+def adaptive_thresholds(speech_ref):\r
+    pause_rms = min(max(float(SPEECH_RMS), speech_ref * 0.14), max(80.0, speech_ref * 0.35))\r
+    soft_gap_rms = min(max(SPEECH_RMS * 1.15, speech_ref * 0.22), max(100.0, speech_ref * 0.42))\r
+    return pause_rms, soft_gap_rms\r
+\r
+\r
+def _find_quietest_span(rms_steps, lo, hi, span_steps):\r
+    if hi < lo:\r
+        return None\r
+    sq = [r * r for r in rms_steps]\r
+    window_sum = sum(sq[lo:lo + span_steps])\r
+    sums = [window_sum]\r
+    for start in range(lo + 1, hi + 1):\r
+        window_sum += sq[start + span_steps - 1] - sq[start - 1]\r
+        sums.append(window_sum)\r
+    min_sum = min(sums)\r
+    tie_cap = min_sum * 1.10\r
+    best_offset = 0\r
+    for offset, value in enumerate(sums):\r
+        if value <= tie_cap:\r
+            best_offset = offset\r
+    best_start = lo + best_offset\r
+    center = best_start + span_steps // 2\r
+    return center, math.sqrt(max(0.0, sums[best_offset]) / span_steps)\r
+\r
+\r
+def find_segment_cut(pcm):\r
+    """Decide whether to cut \`pcm\` now. Returns \`(cut_bytes, forced)\` or \`None\`."""\r
+    nbytes = len(pcm)\r
+    if nbytes < MIN_BYTES:\r
+        return None\r
+    rms_steps = step_rms_values(pcm)\r
+    total_steps = len(rms_steps)\r
+    if total_steps < NATURAL_PAUSE_STEPS:\r
+        return None\r
+    speech_ref = speech_reference_rms(rms_steps)\r
+    pause_rms, soft_gap_rms = adaptive_thresholds(speech_ref)\r
+\r
+    # 1a. Natural trailing pause (>= 440 ms quiet at end of window): commit whole window at once.\r
+    trailing_quiet = 0\r
+    for r in reversed(rms_steps):\r
+        if r <= pause_rms:\r
+            trailing_quiet += 1\r
+        else:\r
+            break\r
+    if trailing_quiet >= NATURAL_PAUSE_STEPS:\r
+        speech_end = total_steps - trailing_quiet\r
+        if speech_end > 0 and any(r >= SPEECH_RMS for r in rms_steps[:speech_end]):\r
+            return (nbytes, False)\r
+        return None\r
+\r
+    # 1b. Natural pause straddling the latest frame boundary (>= 440 ms quiet, then new speech began).\r
+    min_prefix_steps = MIN_BYTES // STEP_BYTES\r
+    recent_limit = max(min_prefix_steps, total_steps - (BYTES_PER_SECOND // STEP_BYTES))\r
+    run_len = 0\r
+    best_pause = None\r
+    for idx, r in enumerate(rms_steps):\r
+        if r <= pause_rms:\r
+            run_len += 1\r
+            if run_len >= NATURAL_PAUSE_STEPS and (idx + 1) >= recent_limit:\r
+                run_start = idx - run_len + 1\r
+                if run_start >= min_prefix_steps and any(v >= SPEECH_RMS for v in rms_steps[:run_start]):\r
+                    best_pause = (run_start, idx + 1)\r
+        else:\r
+            run_len = 0\r
+    if best_pause is not None:\r
+        run_start, run_end = best_pause\r
+        cut_step = max(run_start + 1, run_end - PAUSE_LEAD_IN_STEPS)\r
+        if cut_step < total_steps:\r
+            return (cut_step * STEP_BYTES, False)\r
+\r
+    # 2. Soft limit (>= 8 s): look back up to 4 s for a genuinely quiet 200 ms word/phrase gap.\r
+    if nbytes >= SOFT_WINDOW_BYTES:\r
+        tail_steps = KEEP_TAIL_BYTES // STEP_BYTES\r
+        lo = max(MIN_SOFT_COMMIT_BYTES // STEP_BYTES, total_steps - tail_steps - SOFT_LOOKBACK_STEPS)\r
+        hi = total_steps - tail_steps - SOFT_GAP_STEPS\r
+        found = _find_quietest_span(rms_steps, lo, hi, SOFT_GAP_STEPS)\r
+        if found is not None:\r
+            center_step, gap_rms = found\r
+            if gap_rms <= soft_gap_rms:\r
+                return (center_step * STEP_BYTES, True)\r
+\r
+    # 3. Hard limit (>= 14 s): unbroken speech without a 200 ms pause; cut at the quietest 160 ms stretch\r
+    # in [6 s, len - 0.3 s] so memory and decode latency stay strictly bounded.\r
+    if nbytes >= HARD_WINDOW_BYTES:\r
+        tail_steps = KEEP_TAIL_BYTES // STEP_BYTES\r
+        lo = MIN_HARD_COMMIT_BYTES // STEP_BYTES\r
+        hi = total_steps - tail_steps - HARD_GAP_STEPS\r
+        found = _find_quietest_span(rms_steps, lo, hi, HARD_GAP_STEPS)\r
+        if found is not None:\r
+            center_step, _ = found\r
+            return (center_step * STEP_BYTES, True)\r
+        return (nbytes, True)\r
+\r
+    return None\r
+\r
+\r
+def preview_interval_bytes(window_bytes, last_decode_secs):\r
+    if window_bytes <= BYTES_PER_SECOND * 6:\r
+        base_secs = 1.0\r
+    elif window_bytes <= BYTES_PER_SECOND * 10:\r
+        base_secs = 2.0\r
+    else:\r
+        base_secs = 3.0\r
+    paced_secs = min(4.0, max(base_secs, last_decode_secs * 2.5))\r
+    return int(paced_secs * BYTES_PER_SECOND)\r
+\r
+\r
+def strip_forced_cut_period(text):\r
+    """Remove a single trailing full stop invented at a forced mid-speech cut.\r
+\r
+    Preserves '?', '!', ellipses ('...'), abbreviations, uppercase initials, and numbers.\r
+    Never lower-cases the following piece so proper names and acronyms are not corrupted.\r
+    """\r
+    stripped = text.rstrip()\r
+    if not stripped.endswith(".") or stripped.endswith(".."):\r
+        return stripped\r
+    stem = stripped[:-1]\r
+    if not stem:\r
+        return stripped\r
+    parts = stem.split()\r
+    if not parts:\r
+        return stripped\r
+    last_token = parts[-1].strip("\\"'()[]\xAB\xBB")\r
+    if (\r
+        not last_token\r
+        or (len(last_token) == 1 and last_token.isupper())\r
+        or "." in last_token\r
+        or any(ch.isdigit() for ch in last_token)\r
+        or last_token.lower() in _KEEP_PERIOD_ABBREVS\r
+    ):\r
+        return stripped\r
+    return stem\r
 \r
 \r
 def _is_word_char(ch):\r
@@ -524,14 +707,25 @@ def streaming(model, rules=()):\r
     loader = _StreamLoader(model)\r
     recognizer = None\r
     window = bytearray()\r
+    window_has_speech = False\r
     last = ""\r
     since_preview = 0\r
+    last_decode_secs = 0.0\r
 \r
     def ensure_recognizer():\r
         nonlocal recognizer\r
         if recognizer is None:\r
             recognizer = loader.get()\r
         return recognizer\r
+\r
+    def decode_piece(active, pcm_bytes, forced=False):\r
+        nonlocal last_decode_secs\r
+        started = time.monotonic()\r
+        text = apply_dictionary(decode(active, pcm_bytes), rules)\r
+        last_decode_secs = time.monotonic() - started\r
+        if forced:\r
+            text = strip_forced_cut_period(text)\r
+        return text\r
 \r
     while header := source.read(4):\r
         if len(header) != 4:\r
@@ -540,11 +734,11 @@ def streaming(model, rules=()):\r
         if size > FRAME_BYTES or size % 2:\r
             raise ValueError("Invalid microphone frame.")\r
         if not size:\r
-            if window:\r
+            if window and window_has_speech:\r
                 active = ensure_recognizer()\r
                 if active is None:\r
                     return\r
-                result(apply_dictionary(decode(active, window), rules))\r
+                result(decode_piece(active, window, forced=False))\r
             else:\r
                 result("")\r
             return\r
@@ -561,22 +755,35 @@ def streaming(model, rules=()):\r
         if loader.failed():\r
             loader.get()\r
             return\r
-        window.extend(pcm)\r
-        since_preview += size\r
-        if len(window) >= WINDOW_BYTES or not speech and len(window) >= MIN_BYTES:\r
-            active = ensure_recognizer()\r
-            if active is None:\r
-                return\r
-            result(apply_dictionary(decode(active, window), rules))\r
+        if not window_has_speech and not speech:\r
             window.clear()\r
             last = ""\r
             since_preview = 0\r
+            result()\r
+            continue\r
+        window.extend(pcm)\r
+        if speech:\r
+            window_has_speech = True\r
+        since_preview += size\r
+        cut = find_segment_cut(window) if window_has_speech else None\r
+        if cut is not None:\r
+            cut_bytes, forced = cut\r
+            active = ensure_recognizer()\r
+            if active is None:\r
+                return\r
+            prefix = bytes(window[:cut_bytes])\r
+            del window[:cut_bytes]\r
+            window_has_speech = heard(window) if window else False\r
+            committed = decode_piece(active, prefix, forced=forced)\r
+            last = ""\r
+            since_preview = len(window)\r
+            result(committed)\r
         else:\r
-            if since_preview >= MIN_BYTES:\r
+            if since_preview >= preview_interval_bytes(len(window), last_decode_secs):\r
                 active = ensure_recognizer()\r
                 if active is None:\r
                     return\r
-                last = apply_dictionary(decode(active, window), rules)\r
+                last = decode_piece(active, window, forced=False)\r
                 since_preview = 0\r
             result(provisional=last)\r
 \r
@@ -933,7 +1140,7 @@ var requirements_default = "sherpa-onnx==2.0.2 \\\r\n    --hash=sha256:afc9f22ff
 var MAX_PROGRESS_CHARS = 180;
 var MAX_OUTPUT_CHARS = 360;
 var MAX_ERROR_CHARS = 400;
-var WORKER_VERSION = "0.5.3";
+var WORKER_VERSION = "0.5.4";
 function fnv1aHex(input) {
   let hash = 2166136261;
   for (let i = 0; i < input.length; i += 1) {
@@ -1572,7 +1779,7 @@ function* startModelTest(model, origin, bundle) {
 }
 
 // transcriber/src/agent.ts
-var PLUGIN_VERSION = "0.5.3";
+var PLUGIN_VERSION = "0.5.4";
 var VALID_MODEL_IDS = MODELS.map((m) => m.id).join(", ");
 function hasUnexpectedBody(ctx) {
   return typeof ctx.body === "string" && ctx.body.trim().length > 0;
