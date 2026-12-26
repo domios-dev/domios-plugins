@@ -22,11 +22,13 @@ Run on ROG using the Transcriber private runtime Python (with sherpa_onnx instal
 from __future__ import annotations
 
 import argparse
+import array
 import contextlib
 from dataclasses import dataclass
 import importlib.util
 import io
 import json
+import math
 from pathlib import Path
 import re
 import struct
@@ -36,7 +38,6 @@ import tarfile
 import tempfile
 import time
 import urllib.request
-import wave
 
 RATE = 16000
 BYTES_PER_SECOND = RATE * 2
@@ -121,6 +122,53 @@ def edit_stats(reference: str, hypothesis: str) -> dict:
     }
 
 
+def read_wav_pcm16(raw: bytes) -> bytes:
+    """Decode 16 kHz mono WAV (PCM16 tag=1 or IEEE float32/64 tag=3, incl. extensible) to PCM16 LE bytes."""
+    if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        raise ValueError("Not a RIFF/WAVE file")
+    pos = 12
+    fmt_tag = None
+    channels = None
+    sample_rate = None
+    bits = None
+    data = None
+    while pos + 8 <= len(raw):
+        cid = raw[pos:pos + 4]
+        csize = struct.unpack_from("<I", raw, pos + 4)[0]
+        body_start = pos + 8
+        body_end = min(len(raw), body_start + csize)
+        if cid == b"fmt " and body_end - body_start >= 16:
+            fmt_tag, channels, sample_rate, _, _, bits = struct.unpack_from("<HHIIHH", raw, body_start)
+            if fmt_tag == 0xFFFE and body_end - body_start >= 40:
+                fmt_tag = struct.unpack_from("<H", raw, body_start + 24)[0]
+        elif cid == b"data":
+            data = raw[body_start:body_end]
+        pos = body_start + csize + (csize & 1)
+    if data is None or sample_rate != RATE or channels != 1:
+        raise ValueError(f"Unsupported WAV stream (rate={sample_rate}, ch={channels}, fmt={fmt_tag}, bits={bits})")
+    if fmt_tag == 1 and bits == 16:
+        return data[:len(data) - (len(data) % 2)]
+    if fmt_tag == 3 and bits in (32, 64):
+        elem_size = bits // 8
+        vals = array.array("f" if bits == 32 else "d")
+        vals.frombytes(data[:len(data) - (len(data) % elem_size)])
+        if sys.byteorder == "big":
+            vals.byteswap()
+        out = array.array(
+            "h",
+            (
+                0
+                if not math.isfinite(x)
+                else max(-32768, min(32767, int(round(max(-1.0, min(1.0, x)) * 32767.0))))
+                for x in vals
+            ),
+        )
+        if sys.byteorder == "big":
+            out.byteswap()
+        return out.tobytes()
+    raise ValueError(f"Unsupported WAV encoding (fmt={fmt_tag}, bits={bits})")
+
+
 def load_fleurs_clips(
     lang: str,
     min_clip_secs: float = 9.0,
@@ -172,10 +220,10 @@ def load_fleurs_clips(
                 extracted = tf.extractfile(member)
                 if extracted is None:
                     continue
-                with wave.open(io.BytesIO(extracted.read()), "rb") as w:
-                    if w.getframerate() != RATE or w.getnchannels() != 1 or w.getsampwidth() != 2:
-                        continue
-                    pcm = w.readframes(w.getnframes())
+                try:
+                    pcm = read_wav_pcm16(extracted.read())
+                except ValueError:
+                    continue
                 uid, raw_text = needed[fname]
                 collected[fname] = Clip(utt_id=uid, filename=fname, reference=raw_text, pcm=pcm)
                 if len(collected) == len(needed):
@@ -190,10 +238,7 @@ def load_fleurs_clips(
 
 
 def load_wav_pcm(path: Path) -> bytes:
-    with wave.open(str(path), "rb") as w:
-        if w.getframerate() != RATE or w.getnchannels() != 1 or w.getsampwidth() != 2:
-            raise ValueError(f"{path} must be 16 kHz mono 16-bit PCM WAV")
-        return w.readframes(w.getnframes())
+    return read_wav_pcm16(path.read_bytes())
 
 
 class _FakeStdin:
