@@ -309,11 +309,13 @@ KEEP_TAIL_BYTES = STEP_BYTES * 15\r
 MIN_PAUSE_COMMIT_BYTES = BYTES_PER_SECOND * 8\r
 MEDIUM_PAUSE_STEPS = 35\r
 LONG_PAUSE_STEPS = 60\r
+SENTENCE_PAUSE_STEPS = 20\r
 NATURAL_PAUSE_STEPS = MEDIUM_PAUSE_STEPS\r
 PAUSE_LEAD_IN_STEPS = 2\r
 SOFT_GAP_STEPS = 10\r
 HARD_GAP_STEPS = 8\r
 SOFT_LOOKBACK_STEPS = 225\r
+MIN_VOICED_STEPS = 5\r
 MAX_JSON_BYTES = 7800\r
 FILE_CHUNK_SECONDS = 30\r
 MAX_FILE_SECONDS = 30 * 60\r
@@ -426,6 +428,12 @@ def heard(pcm):\r
     return False\r
 \r
 \r
+def _clean_decoded_text(text):\r
+    if "<unk>" in text:\r
+        text = text.replace("<unk>", " ")\r
+    return re.sub(r"\\s+", " ", text).strip()\r
+\r
+\r
 def decode_raw(recognizer, pcm, sample_rate=RATE):\r
     waveform = samples(pcm)\r
     if not waveform:\r
@@ -438,13 +446,13 @@ def decode_raw(recognizer, pcm, sample_rate=RATE):\r
     stream = recognizer.create_stream()\r
     stream.accept_waveform(sample_rate, scaled)\r
     recognizer.decode_stream(stream)\r
-    text = stream.result.text.strip()\r
+    text = _clean_decoded_text(stream.result.text)\r
     if not text and len(scaled) >= sample_rate // 2:\r
         pad = [0.0] * (sample_rate // 2)\r
         stream = recognizer.create_stream()\r
         stream.accept_waveform(sample_rate, pad + scaled + pad)\r
         recognizer.decode_stream(stream)\r
-        text = stream.result.text.strip()\r
+        text = _clean_decoded_text(stream.result.text)\r
     return text\r
 \r
 \r
@@ -452,15 +460,28 @@ def decode(recognizer, pcm, sample_rate=RATE):\r
     return decode_raw(recognizer, pcm, sample_rate=sample_rate)[:768]\r
 \r
 \r
+def _json_line_bytes(committed, provisional):\r
+    return (\r
+        json.dumps({"committed": committed, "provisional": provisional}, ensure_ascii=False) + "\\n"\r
+    ).encode("utf-8")\r
+\r
+\r
+def _write_json_line(payload):\r
+    raw = (json.dumps(payload, ensure_ascii=False) + "\\n").encode("utf-8")\r
+    buf = getattr(sys.stdout, "buffer", None)\r
+    if buf is not None:\r
+        buf.write(raw)\r
+        buf.flush()\r
+    else:\r
+        sys.stdout.write(raw.decode("utf-8"))\r
+        sys.stdout.flush()\r
+\r
+\r
 def result(committed="", provisional=""):\r
-    payload = json.dumps({"committed": committed, "provisional": provisional}, ensure_ascii=True)\r
-    if len(payload) > MAX_JSON_BYTES:\r
+    if provisional and len(_json_line_bytes(committed, provisional)) > MAX_JSON_BYTES:\r
         provisional = ""\r
-        payload = json.dumps({"committed": committed, "provisional": ""}, ensure_ascii=True)\r
-        while len(payload) > MAX_JSON_BYTES and committed:\r
-            committed = committed[:max(1, len(committed) * 3 // 4)]\r
-            payload = json.dumps({"committed": committed, "provisional": ""}, ensure_ascii=True)\r
-    print(payload, flush=True)\r
+    assert len(_json_line_bytes(committed, provisional)) <= MAX_JSON_BYTES\r
+    _write_json_line({"committed": committed, "provisional": provisional})\r
 \r
 \r
 def step_rms_values(pcm):\r
@@ -507,14 +528,7 @@ class NoiseTracker:\r
 \r
     def __init__(self):\r
         self.floor = None\r
-        self.speech_level = None\r
         self._flat_run = 0\r
-\r
-    def _note_speech(self, level):\r
-        if self.speech_level is None:\r
-            self.speech_level = level\r
-        else:\r
-            self.speech_level = 0.85 * self.speech_level + 0.15 * level\r
 \r
     def analyze_frame(self, pcm, window_active=False):\r
         rms = step_rms_values(pcm)\r
@@ -532,15 +546,9 @@ class NoiseTracker:\r
                     self.floor = frame_rms\r
                     return False\r
                 self.floor = 0.0\r
-                self._note_speech(frame_rms)\r
                 return True\r
             thresh = max(ABSOLUTE_FLOOR_RMS, self.floor * 2.2, self.floor + 10.0)\r
-            if not window_active and self.speech_level is not None:\r
-                thresh = max(thresh, self.speech_level * 0.10)\r
-            if frame_rms >= thresh:\r
-                self._note_speech(frame_rms)\r
-                return True\r
-            return False\r
+            return frame_rms >= thresh\r
 \r
         ordered = sorted(rms)\r
         n = len(ordered)\r
@@ -554,48 +562,52 @@ class NoiseTracker:\r
             self.floor = p20 if self.floor is None else min(self.floor, p20)\r
             return False\r
 \r
-        is_flat = p10 > 0.0 and (p90 / p10) < 1.65 and (peak_step / max(p10, 1.0)) < 2.1\r
+        # Ignore leading digital-zero padding when estimating flatness or initial floor.\r
+        nonzero = [r for r in ordered if r > 0.0]\r
+        if p10 == 0.0 and len(nonzero) >= 5:\r
+            nz_p10 = nonzero[max(0, int((len(nonzero) - 1) * 0.10))]\r
+            nz_p20 = nonzero[max(0, int((len(nonzero) - 1) * 0.20))]\r
+            nz_p90 = nonzero[min(len(nonzero) - 1, int((len(nonzero) - 1) * 0.90))]\r
+            is_flat = (nz_p90 / nz_p10) < 2.0 and (peak_step / max(nz_p10, 1.0)) < 2.4\r
+            floor_sample = nz_p20\r
+        else:\r
+            is_flat = p10 > 0.0 and (p90 / p10) < 1.65 and (peak_step / max(p10, 1.0)) < 2.1\r
+            floor_sample = p20\r
 \r
         if self.floor is None:\r
             if is_flat and peak_step < LOUD_SPEECH_RMS:\r
-                self.floor = p20\r
+                self.floor = floor_sample\r
                 self._flat_run = 1\r
                 return False\r
-            self.floor = 0.0 if (is_flat and peak_step >= LOUD_SPEECH_RMS) else min(p10, p20)\r
+            self.floor = 0.0 if (is_flat and peak_step >= LOUD_SPEECH_RMS) else min(p10, floor_sample)\r
             self._flat_run = 0\r
-            self._note_speech(peak_step)\r
             return True\r
 \r
+        # If ambient floor drops sharply (e.g. quiet speech after louder room noise), lower floor\r
+        # immediately before thresholding so quiet utterances are never missed.\r
+        if not is_flat and p10 < self.floor * 0.5:\r
+            self.floor = p10\r
+\r
         speech_thresh = max(ABSOLUTE_FLOOR_RMS, self.floor * 2.2, self.floor + 10.0)\r
-        if not window_active and self.speech_level is not None:\r
-            idle_thresh = max(speech_thresh, self.speech_level * 0.10)\r
-            above = sum(1 for r in rms if r >= idle_thresh)\r
-            is_speech = above >= 3 and (not is_flat or peak_step >= max(LOUD_SPEECH_RMS, self.floor * 2.8))\r
-        else:\r
-            is_speech = peak_step >= speech_thresh and (\r
-                not is_flat or peak_step >= max(LOUD_SPEECH_RMS, self.floor * 2.8)\r
-            )\r
+        is_speech = peak_step >= speech_thresh and (\r
+            not is_flat or peak_step >= max(LOUD_SPEECH_RMS, self.floor * 2.8)\r
+        )\r
 \r
         if is_speech:\r
             self._flat_run = 0\r
             if p10 < self.floor:\r
                 self.floor = 0.7 * self.floor + 0.3 * p10\r
-            self._note_speech(peak_step)\r
             return True\r
 \r
         if is_flat:\r
             self._flat_run += 1\r
             if not window_active:\r
-                if self.floor < ABSOLUTE_FLOOR_RMS:\r
-                    self.floor = p20\r
+                if self.floor < ABSOLUTE_FLOOR_RMS or floor_sample < self.floor * 0.5:\r
+                    self.floor = floor_sample\r
                 else:\r
-                    self.floor = 0.85 * self.floor + 0.15 * p20\r
-            elif (\r
-                self._flat_run >= 4\r
-                and peak_step < LOUD_SPEECH_RMS\r
-                and (self.speech_level is None or p20 < self.speech_level * 0.35)\r
-            ):\r
-                self.floor = max(self.floor, p20)\r
+                    self.floor = 0.85 * self.floor + 0.15 * floor_sample\r
+            elif self._flat_run >= 4 and peak_step < LOUD_SPEECH_RMS:\r
+                self.floor = max(self.floor, floor_sample)\r
         else:\r
             self._flat_run = 0\r
             if not window_active:\r
@@ -613,18 +625,21 @@ class NoiseTracker:\r
                 return True\r
             frame_rms = math.sqrt(sum(v * v for v in vals) / len(vals))\r
             floor = self.floor or 0.0\r
-            return frame_rms < max(ABSOLUTE_FLOOR_RMS, floor * 2.0, floor + 8.0)\r
+            return frame_rms < max(ABSOLUTE_FLOOR_RMS, floor * 2.2, floor + 10.0)\r
         ordered = sorted(rms)\r
-        p10 = ordered[max(0, int((len(ordered) - 1) * 0.10))]\r
-        p90 = ordered[min(len(ordered) - 1, int((len(ordered) - 1) * 0.90))]\r
+        n = len(ordered)\r
+        p10 = ordered[max(0, int((n - 1) * 0.10))]\r
+        p90 = ordered[min(n - 1, int((n - 1) * 0.90))]\r
         peak_step = ordered[-1]\r
         if peak_step < ABSOLUTE_FLOOR_RMS:\r
             return True\r
-        if p10 > 0.0 and (p90 / p10) < 1.5 and peak_step < LOUD_SPEECH_RMS:\r
+        # Stationary unmodulated room/fan/breath noise (not loud speech).\r
+        if p10 > 0.0 and (p90 / p10) < 2.2 and (peak_step / p10) < 2.6 and peak_step < LOUD_SPEECH_RMS:\r
             return True\r
         floor = self.floor if self.floor is not None else p10\r
-        thresh = max(ABSOLUTE_FLOOR_RMS, floor * 2.0, floor + 8.0)\r
-        return sum(1 for r in rms if r >= thresh) < 2\r
+        thresh = max(ABSOLUTE_FLOOR_RMS, floor * 2.2, floor + 10.0)\r
+        min_voiced = min(MIN_VOICED_STEPS, n)\r
+        return sum(1 for r in rms if r >= thresh) < min_voiced\r
 \r
     def has_speech(self, pcm):\r
         return not self.is_only_background_noise(pcm)\r
@@ -710,6 +725,8 @@ def find_segment_cut(pcm, session_floor=None):\r
             run_len = 0\r
     if best_pause is not None:\r
         run_start, run_end = best_pause\r
+        if not any(v >= active_thresh for v in rms_steps[run_end:]):\r
+            return (nbytes, False)\r
         cut_step = max(run_start + 1, run_end - PAUSE_LEAD_IN_STEPS)\r
         if cut_step < total_steps:\r
             return (cut_step * STEP_BYTES, False)\r
@@ -723,7 +740,16 @@ def find_segment_cut(pcm, session_floor=None):\r
         if found is not None:\r
             center_step, gap_rms = found\r
             if gap_rms <= soft_gap_rms:\r
-                return (center_step * STEP_BYTES, True)\r
+                if not any(r > pause_rms for r in rms_steps[center_step:]):\r
+                    return None\r
+                q_left = center_step\r
+                while q_left > 0 and rms_steps[q_left - 1] <= pause_rms:\r
+                    q_left -= 1\r
+                q_right = center_step\r
+                while q_right < total_steps and rms_steps[q_right] <= pause_rms:\r
+                    q_right += 1\r
+                forced = (q_right - q_left) < SENTENCE_PAUSE_STEPS\r
+                return (center_step * STEP_BYTES, forced)\r
 \r
     # 3. Hard limit (>= 15.0 s): unbroken speech without a 200 ms pause; cut at the quietest\r
     # 160 ms stretch in [8.0 s, len - 0.3 s] so memory and preview latency stay bounded.\r
@@ -734,6 +760,8 @@ def find_segment_cut(pcm, session_floor=None):\r
         found = _find_quietest_span(rms_steps, lo, hi, HARD_GAP_STEPS)\r
         if found is not None:\r
             center_step, _ = found\r
+            if not any(r > pause_rms for r in rms_steps[center_step:]):\r
+                return (nbytes, False)\r
             return (center_step * STEP_BYTES, True)\r
         return (nbytes, True)\r
 \r
@@ -871,7 +899,7 @@ class _StreamLoader:\r
     def get(self):\r
         self._done.wait()\r
         if self._error is not None:\r
-            print(json.dumps({"error": self._error}), flush=True)\r
+            _write_json_line({"error": self._error})\r
             return None\r
         return self._recognizer\r
 \r
@@ -900,11 +928,15 @@ def streaming(model, rules=()):\r
         nonlocal last_decode_secs\r
         started = time.monotonic()\r
         decoded = decode(active, pcm_bytes)\r
-        text = apply_dictionary(decoded, rules)\r
         last_decode_secs = time.monotonic() - started\r
+        replaced = apply_dictionary(decoded, rules)\r
         if forced:\r
-            text = strip_forced_cut_period(text)\r
-        return text\r
+            replaced = strip_forced_cut_period(replaced)\r
+        if len(_json_line_bytes(replaced, "")) <= MAX_JSON_BYTES:\r
+            return replaced\r
+        plain = strip_forced_cut_period(decoded) if forced else decoded\r
+        assert len(_json_line_bytes(plain, "")) <= MAX_JSON_BYTES\r
+        return plain\r
 \r
     while header := source.read(4):\r
         if len(header) != 4:\r
@@ -1012,7 +1044,7 @@ def read_pcm16_wav_chunks(wav_path):\r
 def transcribe_file(model, wav_path, rules=()):\r
     chunks = read_pcm16_wav_chunks(wav_path)\r
     if not chunks:\r
-        print(json.dumps({"text": ""}, ensure_ascii=True), flush=True)\r
+        _write_json_line({"text": ""})\r
         return\r
     with exclusive_job(model.parent, ".inference-lock"):\r
         recognizer = worker(model)\r
@@ -1022,7 +1054,7 @@ def transcribe_file(model, wav_path, rules=()):\r
             if segment:\r
                 parts.append(segment)\r
     text = apply_dictionary(" ".join(parts).strip(), rules)\r
-    print(json.dumps({"text": text}, ensure_ascii=True), flush=True)\r
+    _write_json_line({"text": text})\r
 \r
 \r
 @contextlib.contextmanager\r
