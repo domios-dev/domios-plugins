@@ -22,6 +22,7 @@ MODULE_PATH = Path(__file__).parent / "runtime" / "parakeet.py"
 SPEC = importlib.util.spec_from_file_location("parakeet_runtime", MODULE_PATH)
 assert SPEC and SPEC.loader
 parakeet = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = parakeet
 SPEC.loader.exec_module(parakeet)
 
 

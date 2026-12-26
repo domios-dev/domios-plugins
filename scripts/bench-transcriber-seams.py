@@ -72,6 +72,7 @@ def load_module_from_source(name: str, source: str):
         spec = importlib.util.spec_from_file_location(name, tmp_path)
         assert spec and spec.loader
         mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
         spec.loader.exec_module(mod)
         return mod
     finally:
