@@ -22,17 +22,38 @@ import venv
 import wave
 
 RATE = 16000
+BYTES_PER_SAMPLE = 2
+BYTES_PER_SECOND = RATE * BYTES_PER_SAMPLE
+STEP_MS = 20
+STEP_SAMPLES = RATE * STEP_MS // 1000
+STEP_BYTES = STEP_SAMPLES * BYTES_PER_SAMPLE
 MIN_TEST_RATE = 8000
 MAX_TEST_RATE = 48000
 FRAME_BYTES = RATE
-WINDOW_BYTES = RATE * 2 * 6
-MIN_BYTES = RATE * 2
+MIN_BYTES = BYTES_PER_SECOND
+SOFT_WINDOW_BYTES = BYTES_PER_SECOND * 8
+HARD_WINDOW_BYTES = BYTES_PER_SECOND * 14
+WINDOW_BYTES = HARD_WINDOW_BYTES
+MIN_SOFT_COMMIT_BYTES = BYTES_PER_SECOND * 4
+MIN_HARD_COMMIT_BYTES = BYTES_PER_SECOND * 6
+KEEP_TAIL_BYTES = STEP_BYTES * 15
+NATURAL_PAUSE_STEPS = 22
+PAUSE_LEAD_IN_STEPS = 2
+SOFT_GAP_STEPS = 10
+HARD_GAP_STEPS = 8
+SOFT_LOOKBACK_STEPS = 200
+MAX_JSON_BYTES = 7800
 FILE_CHUNK_SECONDS = 30
 MAX_FILE_SECONDS = 30 * 60
 SPEECH_RMS = 180
 SPEECH_SLICE_SAMPLES = RATE // 10
 MAX_DICTIONARY_RULES = 200
 MAX_RULE_CHARS = 128
+_KEEP_PERIOD_ABBREVS = frozenset({
+    "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "fig", "no", "inc", "ltd",
+    "г", "д", "кв", "ул", "пр", "стр", "рис", "см", "ср", "им", "др", "проф", "акад", "тел",
+    "тыс", "млн", "млрд",
+})
 FILES = {"encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"}
 CHUNK_BYTES = 256 * 1024
 MIN_FREE_DISK_BYTES = 1_500_000_000
@@ -149,7 +170,169 @@ def decode(recognizer, pcm, sample_rate=RATE):
 
 
 def result(committed="", provisional=""):
-    print(json.dumps({"committed": committed, "provisional": provisional}, ensure_ascii=True), flush=True)
+    payload = json.dumps({"committed": committed, "provisional": provisional}, ensure_ascii=True)
+    if len(payload) > MAX_JSON_BYTES:
+        provisional = ""
+        payload = json.dumps({"committed": committed, "provisional": ""}, ensure_ascii=True)
+        while len(payload) > MAX_JSON_BYTES and committed:
+            committed = committed[:max(1, len(committed) * 3 // 4)]
+            payload = json.dumps({"committed": committed, "provisional": ""}, ensure_ascii=True)
+    print(payload, flush=True)
+
+
+def step_rms_values(pcm):
+    values = samples(pcm)
+    count = len(values) // STEP_SAMPLES
+    out = []
+    for i in range(count):
+        start = i * STEP_SAMPLES
+        chunk = values[start:start + STEP_SAMPLES]
+        out.append(math.sqrt(sum(v * v for v in chunk) / STEP_SAMPLES))
+    return out
+
+
+def speech_reference_rms(rms_steps):
+    active = sorted(r for r in rms_steps if r >= SPEECH_RMS)
+    if not active:
+        active = sorted(rms_steps)
+    if not active:
+        return float(SPEECH_RMS)
+    return active[int((len(active) - 1) * 0.90)]
+
+
+def adaptive_thresholds(speech_ref):
+    pause_rms = min(max(float(SPEECH_RMS), speech_ref * 0.14), max(80.0, speech_ref * 0.35))
+    soft_gap_rms = min(max(SPEECH_RMS * 1.15, speech_ref * 0.22), max(100.0, speech_ref * 0.42))
+    return pause_rms, soft_gap_rms
+
+
+def _find_quietest_span(rms_steps, lo, hi, span_steps):
+    if hi < lo:
+        return None
+    sq = [r * r for r in rms_steps]
+    window_sum = sum(sq[lo:lo + span_steps])
+    sums = [window_sum]
+    for start in range(lo + 1, hi + 1):
+        window_sum += sq[start + span_steps - 1] - sq[start - 1]
+        sums.append(window_sum)
+    min_sum = min(sums)
+    tie_cap = min_sum * 1.10
+    best_offset = 0
+    for offset, value in enumerate(sums):
+        if value <= tie_cap:
+            best_offset = offset
+    best_start = lo + best_offset
+    center = best_start + span_steps // 2
+    return center, math.sqrt(max(0.0, sums[best_offset]) / span_steps)
+
+
+def find_segment_cut(pcm):
+    """Decide whether to cut `pcm` now. Returns `(cut_bytes, forced)` or `None`."""
+    nbytes = len(pcm)
+    if nbytes < MIN_BYTES:
+        return None
+    rms_steps = step_rms_values(pcm)
+    total_steps = len(rms_steps)
+    if total_steps < NATURAL_PAUSE_STEPS:
+        return None
+    speech_ref = speech_reference_rms(rms_steps)
+    pause_rms, soft_gap_rms = adaptive_thresholds(speech_ref)
+
+    # 1a. Natural trailing pause (>= 440 ms quiet at end of window): commit whole window at once.
+    trailing_quiet = 0
+    for r in reversed(rms_steps):
+        if r <= pause_rms:
+            trailing_quiet += 1
+        else:
+            break
+    if trailing_quiet >= NATURAL_PAUSE_STEPS:
+        speech_end = total_steps - trailing_quiet
+        if speech_end > 0 and any(r >= SPEECH_RMS for r in rms_steps[:speech_end]):
+            return (nbytes, False)
+        return None
+
+    # 1b. Natural pause straddling the latest frame boundary (>= 440 ms quiet, then new speech began).
+    min_prefix_steps = MIN_BYTES // STEP_BYTES
+    recent_limit = max(min_prefix_steps, total_steps - (BYTES_PER_SECOND // STEP_BYTES))
+    run_len = 0
+    best_pause = None
+    for idx, r in enumerate(rms_steps):
+        if r <= pause_rms:
+            run_len += 1
+            if run_len >= NATURAL_PAUSE_STEPS and (idx + 1) >= recent_limit:
+                run_start = idx - run_len + 1
+                if run_start >= min_prefix_steps and any(v >= SPEECH_RMS for v in rms_steps[:run_start]):
+                    best_pause = (run_start, idx + 1)
+        else:
+            run_len = 0
+    if best_pause is not None:
+        run_start, run_end = best_pause
+        cut_step = max(run_start + 1, run_end - PAUSE_LEAD_IN_STEPS)
+        if cut_step < total_steps:
+            return (cut_step * STEP_BYTES, False)
+
+    # 2. Soft limit (>= 8 s): look back up to 4 s for a genuinely quiet 200 ms word/phrase gap.
+    if nbytes >= SOFT_WINDOW_BYTES:
+        tail_steps = KEEP_TAIL_BYTES // STEP_BYTES
+        lo = max(MIN_SOFT_COMMIT_BYTES // STEP_BYTES, total_steps - tail_steps - SOFT_LOOKBACK_STEPS)
+        hi = total_steps - tail_steps - SOFT_GAP_STEPS
+        found = _find_quietest_span(rms_steps, lo, hi, SOFT_GAP_STEPS)
+        if found is not None:
+            center_step, gap_rms = found
+            if gap_rms <= soft_gap_rms:
+                return (center_step * STEP_BYTES, True)
+
+    # 3. Hard limit (>= 14 s): unbroken speech without a 200 ms pause; cut at the quietest 160 ms stretch
+    # in [6 s, len - 0.3 s] so memory and decode latency stay strictly bounded.
+    if nbytes >= HARD_WINDOW_BYTES:
+        tail_steps = KEEP_TAIL_BYTES // STEP_BYTES
+        lo = MIN_HARD_COMMIT_BYTES // STEP_BYTES
+        hi = total_steps - tail_steps - HARD_GAP_STEPS
+        found = _find_quietest_span(rms_steps, lo, hi, HARD_GAP_STEPS)
+        if found is not None:
+            center_step, _ = found
+            return (center_step * STEP_BYTES, True)
+        return (nbytes, True)
+
+    return None
+
+
+def preview_interval_bytes(window_bytes, last_decode_secs):
+    if window_bytes <= BYTES_PER_SECOND * 6:
+        base_secs = 1.0
+    elif window_bytes <= BYTES_PER_SECOND * 10:
+        base_secs = 2.0
+    else:
+        base_secs = 3.0
+    paced_secs = min(4.0, max(base_secs, last_decode_secs * 2.5))
+    return int(paced_secs * BYTES_PER_SECOND)
+
+
+def strip_forced_cut_period(text):
+    """Remove a single trailing full stop invented at a forced mid-speech cut.
+
+    Preserves '?', '!', ellipses ('...'), abbreviations, uppercase initials, and numbers.
+    Never lower-cases the following piece so proper names and acronyms are not corrupted.
+    """
+    stripped = text.rstrip()
+    if not stripped.endswith(".") or stripped.endswith(".."):
+        return stripped
+    stem = stripped[:-1]
+    if not stem:
+        return stripped
+    parts = stem.split()
+    if not parts:
+        return stripped
+    last_token = parts[-1].strip("\"'()[]«»")
+    if (
+        not last_token
+        or (len(last_token) == 1 and last_token.isupper())
+        or "." in last_token
+        or any(ch.isdigit() for ch in last_token)
+        or last_token.lower() in _KEEP_PERIOD_ABBREVS
+    ):
+        return stripped
+    return stem
 
 
 def _is_word_char(ch):
@@ -256,14 +439,25 @@ def streaming(model, rules=()):
     loader = _StreamLoader(model)
     recognizer = None
     window = bytearray()
+    window_has_speech = False
     last = ""
     since_preview = 0
+    last_decode_secs = 0.0
 
     def ensure_recognizer():
         nonlocal recognizer
         if recognizer is None:
             recognizer = loader.get()
         return recognizer
+
+    def decode_piece(active, pcm_bytes, forced=False):
+        nonlocal last_decode_secs
+        started = time.monotonic()
+        text = apply_dictionary(decode(active, pcm_bytes), rules)
+        last_decode_secs = time.monotonic() - started
+        if forced:
+            text = strip_forced_cut_period(text)
+        return text
 
     while header := source.read(4):
         if len(header) != 4:
@@ -272,11 +466,11 @@ def streaming(model, rules=()):
         if size > FRAME_BYTES or size % 2:
             raise ValueError("Invalid microphone frame.")
         if not size:
-            if window:
+            if window and window_has_speech:
                 active = ensure_recognizer()
                 if active is None:
                     return
-                result(apply_dictionary(decode(active, window), rules))
+                result(decode_piece(active, window, forced=False))
             else:
                 result("")
             return
@@ -293,22 +487,35 @@ def streaming(model, rules=()):
         if loader.failed():
             loader.get()
             return
-        window.extend(pcm)
-        since_preview += size
-        if len(window) >= WINDOW_BYTES or not speech and len(window) >= MIN_BYTES:
-            active = ensure_recognizer()
-            if active is None:
-                return
-            result(apply_dictionary(decode(active, window), rules))
+        if not window_has_speech and not speech:
             window.clear()
             last = ""
             since_preview = 0
+            result()
+            continue
+        window.extend(pcm)
+        if speech:
+            window_has_speech = True
+        since_preview += size
+        cut = find_segment_cut(window) if window_has_speech else None
+        if cut is not None:
+            cut_bytes, forced = cut
+            active = ensure_recognizer()
+            if active is None:
+                return
+            prefix = bytes(window[:cut_bytes])
+            del window[:cut_bytes]
+            window_has_speech = heard(window) if window else False
+            committed = decode_piece(active, prefix, forced=forced)
+            last = ""
+            since_preview = len(window)
+            result(committed)
         else:
-            if since_preview >= MIN_BYTES:
+            if since_preview >= preview_interval_bytes(len(window), last_decode_secs):
                 active = ensure_recognizer()
                 if active is None:
                     return
-                last = apply_dictionary(decode(active, window), rules)
+                last = decode_piece(active, window, forced=False)
                 since_preview = 0
             result(provisional=last)
 

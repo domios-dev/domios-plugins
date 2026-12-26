@@ -594,5 +594,227 @@ class ParakeetImmutableDownloadTests(unittest.TestCase):
             urllib.request.build_opener = orig_build_opener
 
 
+class ParakeetWordSeamTests(unittest.TestCase):
+    @staticmethod
+    def _ms_tone(amplitude: int, ms: int) -> bytes:
+        sample_count = parakeet.RATE * ms // 1000
+        return pcm_tone(amplitude, sample_count)
+
+    @staticmethod
+    def _stream_audio(raw_pcm: bytes, decode_fn) -> tuple[list[dict], list[bytes], list[bool]]:
+        orig_worker = parakeet.worker
+        orig_decode = parakeet.decode
+        orig_stdin = sys.stdin
+        frames = bytearray()
+        for start in range(0, len(raw_pcm), parakeet.FRAME_BYTES):
+            frames.extend(frame_bytes(raw_pcm[start:start + parakeet.FRAME_BYTES]))
+        frames.extend(frame_bytes(b""))
+
+        decoded_by_tag: dict[str, bytes] = {}
+        committed_pcms: list[bytes] = []
+        stdout = io.StringIO()
+
+        def fake_decode(_rec, pcm, sample_rate=parakeet.RATE):
+            raw = bytes(pcm)
+            text = decode_fn(raw)
+            decoded_by_tag[text] = raw
+            return text
+
+        parakeet.worker = lambda _model: FakeRecognizer()
+        parakeet.decode = fake_decode
+        sys.stdin = _FakeStdin(io.BytesIO(frames))
+        try:
+            with contextlib.redirect_stdout(stdout):
+                parakeet.streaming(Path("unused"))
+        finally:
+            parakeet.worker = orig_worker
+            parakeet.decode = orig_decode
+            sys.stdin = orig_stdin
+
+        lines = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        forced_flags: list[bool] = []
+        for line in lines:
+            c = line.get("committed", "")
+            if c:
+                # Match either verbatim tag or tag after forced-cut period stripping.
+                if c in decoded_by_tag:
+                    committed_pcms.append(decoded_by_tag[c])
+                    forced_flags.append(False)
+                elif (c + ".") in decoded_by_tag:
+                    committed_pcms.append(decoded_by_tag[c + "."])
+                    forced_flags.append(True)
+                else:
+                    raise AssertionError(f"unexpected committed tag: {c!r}")
+        return lines, committed_pcms, forced_flags
+
+    def test_soft_cut_lands_in_quiet_stretch_not_loud_and_preserves_every_sample(self) -> None:
+        # 12.2 s of fluent speech bursts (2200) separated by 240 ms quiet gaps (40) — no >=440 ms pause.
+        segments = [
+            (2200, 1800), (40, 240),
+            (2200, 1900), (40, 240),
+            (2200, 1700), (40, 240),  # gap at 5.88 s .. 6.12 s
+            (2200, 1600), (40, 240),  # gap at 7.72 s .. 7.96 s
+            (2200, 2000), (40, 240),
+            (2200, 2000),
+        ]
+        raw_pcm = b"".join(self._ms_tone(amp, ms) for amp, ms in segments)
+        counter = [0]
+
+        def tag_decode(pcm: bytes) -> str:
+            counter[0] += 1
+            return f"piece{counter[0]}."
+
+        _lines, committed_pcms, forced_flags = self._stream_audio(raw_pcm, tag_decode)
+        self.assertGreaterEqual(len(committed_pcms), 2, "must split long fluent stream before 14 s")
+        self.assertEqual(b"".join(committed_pcms), raw_pcm, "zero samples lost or doubled")
+        self.assertTrue(forced_flags[0], "soft cut in ongoing speech is forced")
+        self.assertFalse(forced_flags[-1], "final finish commit is not forced")
+
+        # Every internal cut must land inside a quiet gap (RMS <= 100), never inside a 2200 loud word.
+        rms_all = parakeet.step_rms_values(raw_pcm)
+        offset = 0
+        for chunk in committed_pcms[:-1]:
+            offset += len(chunk)
+            cut_step = offset // parakeet.STEP_BYTES
+            self.assertLessEqual(
+                rms_all[cut_step],
+                100.0,
+                f"cut at {offset / parakeet.BYTES_PER_SECOND:.2f}s landed in loud stretch (rms={rms_all[cut_step]:.1f})",
+            )
+
+    def test_relative_energy_detects_gaps_above_fixed_speech_rms_and_quiet_speakers(self) -> None:
+        # Loud speech (3000) with noisy-room gaps (260 > fixed SPEECH_RMS=180): cut must land in the 260 gap.
+        noisy_stream = (
+            self._ms_tone(3000, 5600)
+            + self._ms_tone(260, 260)   # quiet relative to 3000 (5.60 s .. 5.86 s)
+            + self._ms_tone(3000, 2640) # total 8.50 s >= SOFT_WINDOW_BYTES
+        )
+        cut = parakeet.find_segment_cut(noisy_stream)
+        self.assertIsNotNone(cut)
+        cut_bytes, forced = cut
+        self.assertTrue(forced)
+        cut_sec = cut_bytes / parakeet.BYTES_PER_SECOND
+        self.assertTrue(5.60 <= cut_sec <= 5.86, f"expected cut inside noisy gap 5.60..5.86s, got {cut_sec:.2f}s")
+
+        # Quiet speaker (320) followed by 480 ms silence (15): natural pause must commit immediately.
+        quiet_stream = self._ms_tone(320, 1200) + self._ms_tone(15, 480)
+        cut_q = parakeet.find_segment_cut(quiet_stream)
+        self.assertEqual(cut_q, (len(quiet_stream), False))
+
+    def test_mid_frame_natural_pause_commits_immediately_without_losing_resumed_speech(self) -> None:
+        # 2.30 s speech + 0.48 s pause (straddles 2.50 s frame boundary!) + 0.72 s resumed speech.
+        raw_pcm = self._ms_tone(2000, 2300) + self._ms_tone(0, 480) + self._ms_tone(2000, 720)
+        counter = [0]
+
+        def tag_decode(pcm: bytes) -> str:
+            counter[0] += 1
+            return f"utt{counter[0]}."
+
+        lines, committed_pcms, forced_flags = self._stream_audio(raw_pcm, tag_decode)
+        self.assertEqual(len(committed_pcms), 2, f"expected natural mid-frame split + finish, got {len(committed_pcms)}")
+        self.assertEqual(forced_flags, [False, False], "natural pause must preserve sentence punctuation")
+        self.assertEqual(b"".join(committed_pcms), raw_pcm, "no sample lost or duplicated across mid-frame pause")
+        # Commit 1 must happen on frame 6 (at 3.0 s), before the final finish frame.
+        commit_indices = [idx for idx, line in enumerate(lines) if line.get("committed")]
+        self.assertEqual(commit_indices[0], 5, f"expected immediate commit on 6th 0.5s frame, got {commit_indices}")
+        cut_sec = len(committed_pcms[0]) / parakeet.BYTES_PER_SECOND
+        self.assertTrue(2.30 <= cut_sec <= 2.78, f"cut must fall inside 2.30..2.78s pause, got {cut_sec:.2f}s")
+
+    def test_hard_limit_cuts_unbroken_speech_at_quietest_dip_and_bounds_memory(self) -> None:
+        # 15.5 s unbroken speech (2500) with one narrow 180 ms dip (900 > soft_gap_rms=550) at 10.40..10.58 s.
+        raw_pcm = (
+            self._ms_tone(2500, 10400)
+            + self._ms_tone(900, 180)
+            + self._ms_tone(2500, 4920)
+        )
+        counter = [0]
+
+        def tag_decode(pcm: bytes) -> str:
+            counter[0] += 1
+            return f"hard{counter[0]}."
+
+        _lines, committed_pcms, forced_flags = self._stream_audio(raw_pcm, tag_decode)
+        self.assertEqual(len(committed_pcms), 2)
+        self.assertEqual(forced_flags, [True, False])
+        self.assertEqual(b"".join(committed_pcms), raw_pcm)
+        cut_sec = len(committed_pcms[0]) / parakeet.BYTES_PER_SECOND
+        self.assertTrue(10.40 <= cut_sec <= 10.58, f"hard cut must pick 10.40..10.58s dip, got {cut_sec:.2f}s")
+        for chunk in committed_pcms:
+            self.assertLessEqual(len(chunk), parakeet.HARD_WINDOW_BYTES)
+
+    def test_forced_cut_strips_invented_period_without_lowercasing_names(self) -> None:
+        self.assertEqual(parakeet.strip_forced_cut_period("на телефоне и."), "на телефоне и")
+        self.assertEqual(parakeet.strip_forced_cut_period("стираются при продолжении."), "стираются при продолжении")
+        self.assertEqual(parakeet.strip_forced_cut_period("hello world."), "hello world")
+        for kept in ["что случилось?", "стой!", "подожди...", "и т.д.", "e.g.", "пункт 3.", "Dr.", "А.", "J."]:
+            with self.subTest(kept=kept):
+                self.assertEqual(parakeet.strip_forced_cut_period(kept), kept)
+
+        # Full streaming check: forced cut removes invented period on piece 1, never lower-cases proper names on piece 2.
+        raw_pcm = self._ms_tone(2200, 5600) + self._ms_tone(40, 240) + self._ms_tone(2200, 3160)
+        orig_worker = parakeet.worker
+        orig_decode = parakeet.decode
+        orig_stdin = sys.stdin
+        frames = bytearray()
+        for start in range(0, len(raw_pcm), parakeet.FRAME_BYTES):
+            frames.extend(frame_bytes(raw_pcm[start:start + parakeet.FRAME_BYTES]))
+        frames.extend(frame_bytes(b""))
+        stdout = io.StringIO()
+        parakeet.worker = lambda _model: FakeRecognizer()
+        parakeet.decode = lambda _rec, pcm, sample_rate=parakeet.RATE: (
+            "на телефоне и." if len(pcm) > parakeet.BYTES_PER_SECOND * 5 else "Москва и Domios."
+        )
+        sys.stdin = _FakeStdin(io.BytesIO(frames))
+        try:
+            with contextlib.redirect_stdout(stdout):
+                parakeet.streaming(Path("unused"))
+        finally:
+            parakeet.worker = orig_worker
+            parakeet.decode = orig_decode
+            sys.stdin = orig_stdin
+
+        committed = [json.loads(ln)["committed"] for ln in stdout.getvalue().splitlines() if json.loads(ln)["committed"]]
+        self.assertEqual(committed, ["на телефоне и", "Москва и Domios."])
+
+    def test_preview_cadence_backs_off_for_long_windows_and_slow_cpus(self) -> None:
+        bps = parakeet.BYTES_PER_SECOND
+        self.assertEqual(parakeet.preview_interval_bytes(bps * 4, 0.1), bps * 1)
+        self.assertEqual(parakeet.preview_interval_bytes(bps * 8, 0.1), bps * 2)
+        self.assertEqual(parakeet.preview_interval_bytes(bps * 12, 0.1), bps * 3)
+        self.assertEqual(parakeet.preview_interval_bytes(bps * 4, 1.2), bps * 3)
+        self.assertEqual(parakeet.preview_interval_bytes(bps * 12, 2.5), bps * 4)
+
+    def test_admission_probe_and_worker_rotation_preserve_all_audio(self) -> None:
+        # Host admission probe sends 320 zero bytes (10 ms) and expects empty reply without invoking recognizer.
+        orig_worker = parakeet.worker
+        orig_stdin = sys.stdin
+        parakeet.worker = lambda _model: self.fail("admission probe silence must not decode")
+        sys.stdin = _FakeStdin(io.BytesIO(frame_bytes(b"\x00" * 320) + frame_bytes(b"")))
+        stdout = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(stdout):
+                parakeet.streaming(Path("unused"))
+        finally:
+            parakeet.worker = orig_worker
+            sys.stdin = orig_stdin
+        self.assertEqual(
+            [json.loads(line) for line in stdout.getvalue().splitlines()],
+            [{"committed": "", "provisional": ""}, {"committed": "", "provisional": ""}],
+        )
+
+        # Simulated worker rotation mid-stream: finish worker 1 at 4.5 s, continue on worker 2 with remaining 4.5 s.
+        full_pcm = self._ms_tone(2000, 9000)
+        half = len(full_pcm) // 2
+        counter = [0]
+
+        def tag_decode(_pcm: bytes) -> str:
+            counter[0] += 1
+            return f"rot{counter[0]}."
+
+        _, pcms1, _ = self._stream_audio(full_pcm[:half], tag_decode)
+        _, pcms2, _ = self._stream_audio(full_pcm[half:], tag_decode)
+        self.assertEqual(b"".join(pcms1 + pcms2), full_pcm)
+
+
 if __name__ == "__main__":
     unittest.main()

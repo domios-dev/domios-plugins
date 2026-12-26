@@ -986,7 +986,7 @@ test("metadata & exports: version agreement, minCodeterm 1.24.0 for titlebarTray
   const pkg = JSON.parse(readFileSync(join(__dirname, "package.json"), "utf8"));
   const channel = JSON.parse(readFileSync(join(__dirname, "..", "channel.json"), "utf8"));
   const channelEntry = channel.plugins.find((p) => p.id === "transcriber");
-  assert(MANIFEST.version === "0.5.3" && MANIFEST.minCodeterm === "1.24.0", "plugin.json version/minCodeterm mismatch");
+  assert(MANIFEST.version === "0.5.4" && MANIFEST.minCodeterm === "1.24.0", "plugin.json version/minCodeterm mismatch");
   assert(MANIFEST.license === "MIT", "plugin.json license must be MIT");
   assert(MANIFEST.capabilities.titlebarTray === true, "titlebarTray (Domios 1.24) must be declared");
   assert(pkg.version === MANIFEST.version, "package.json version mismatch");
@@ -1002,7 +1002,7 @@ test("metadata & exports: version agreement, minCodeterm 1.24.0 for titlebarTray
   assert(typeof plugin.onAgentCommand === "function", "plugin must export onAgentCommand");
 
   const help = parseAgentOk(agentCall("help"), "help");
-  assert(help.version === "0.5.3" && help.defaultModelId === V3_ID, "help reports version and Russian-capable default");
+  assert(help.version === "0.5.4" && help.defaultModelId === V3_ID, "help reports version and Russian-capable default");
   assert(/671 MB/.test(help.requirements.modelDownload), "help states ~671 MB model");
   assert(/1\.5 GB/.test(help.requirements.diskSpace) && /Python 3\.12/.test(help.requirements.python), "help states ~1.5 GB / Python 3.12");
   assert(/pypi\.org/i.test(help.requirements.network) && /huggingface\.co/i.test(help.requirements.network), "help states network implications");
