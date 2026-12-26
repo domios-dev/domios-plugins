@@ -906,12 +906,12 @@ class ParakeetWordSeamTests(unittest.TestCase):
         self.assertEqual(rec.streams[1].received_len, parakeet.RATE * 2)
 
     def test_post_speech_mic_click_and_room_noise_3s_10s_emit_zero_extra_words(self) -> None:
-        # 1. Real speech followed by natural pause commit and a tiny post-sentence breath/click (45 RMS
-        #    after 800 RMS speech, like ru_ru id=1549): must not open a new window or decode again.
+        # 1. Real speech followed by natural pause commit and a short 60 ms post-sentence click
+        #    (like ru_ru id=1549: 3 steps at 45 RMS over 9 RMS floor): rejected by length, not loudness.
         lead = self._ms_tone(9, 500)
         speech = b"".join(self._ms_tone(800, 200) + self._ms_tone(120, 100) for _ in range(30))
         pause = self._ms_tone(9, 1300)
-        click_tail = self._ms_tone(9, 200) + self._ms_tone(45, 100) + self._ms_tone(9, 240)
+        click_tail = self._ms_tone(9, 200) + self._ms_tone(45, 60) + self._ms_tone(9, 280)
         raw_click = lead + speech + pause + click_tail
 
         decoded_count = [0]
@@ -921,9 +921,21 @@ class ParakeetWordSeamTests(unittest.TestCase):
             return f"sent{chr(ord('a') + (decoded_count[0] % 26))}."
 
         _lines, committed_pcms, _forced = self._stream_audio(raw_click, count_decode)
-        self.assertEqual(len(committed_pcms), 1, "post-sentence mic click must not create a second commit")
+        self.assertEqual(len(committed_pcms), 1, "post-sentence 60 ms mic click must not create a second commit")
 
-        # 2. Real speech followed by 3 s and 10 s of stationary room noise (~100 RMS), both when
+        # 2. Trailing stationary room noise after a soft-window utterance (like ru_ru id=1595) must
+        #    not leave an orphan breath tail decoded as an extra piece at finish.
+        rng_breath = random.Random(1595)
+        tail_n = parakeet.RATE * 78 // 100
+        breath_tail = struct.pack(
+            f"<{tail_n}h",
+            *(max(-32768, min(32767, int(rng_breath.gauss(0.0, 50.0)))) for _ in range(tail_n)),
+        )
+        raw_breath = self._ms_tone(2000, 10560) + breath_tail
+        _ln_b, commits_b, _fl_b = self._stream_audio(raw_breath, count_decode)
+        self.assertEqual(len(commits_b), 1, "trailing stationary room noise must not spawn a second finish commit")
+
+        # 3. Real speech followed by 3 s and 10 s of stationary room noise (~100 RMS), both when
         #    room noise was already present at t=0 and when speech started from digital silence.
         rng = random.Random(77)
         for trailing_secs in (3, 10):
@@ -949,6 +961,132 @@ class ParakeetWordSeamTests(unittest.TestCase):
                         1,
                         f"speech + {trailing_secs}s room noise must commit only the speech (got {len(commits)} commits)",
                     )
+
+    def test_loud_pause_quiet_and_quiet_pause_loud_pause_quiet_keep_every_sentence(self) -> None:
+        # P1: earlier loudness must NEVER gate out a later quieter sentence after a complete pause commit.
+        loud = b"".join(self._ms_tone(2200, 200) + self._ms_tone(200, 100) for _ in range(10))  # 3.0 s
+        pause_2s = self._ms_tone(10, 2000)
+        quiet = b"".join(self._ms_tone(120, 160) + self._ms_tone(6, 80) for _ in range(10))  # 2.4 s
+        # Also test a short quiet last word ("Да." / "Yes.", 200 ms modulated at 55 RMS over 8 floor).
+        short_quiet_word = self._ms_tone(8, 200) + self._ms_tone(55, 200) + self._ms_tone(8, 200)
+
+        rng = random.Random(101)
+        room_2s = struct.pack(
+            f"<{parakeet.RATE * 2}h",
+            *(max(-32768, min(32767, int(rng.gauss(0.0, 100.0)))) for _ in range(parakeet.RATE * 2)),
+        )
+
+        cases = [
+            ("loud_pause_quiet", loud + pause_2s + quiet, 2, quiet),
+            ("loud_room2s_quiet", loud + room_2s + quiet, 2, quiet),
+            ("quiet_pause_loud_pause_quiet", quiet + pause_2s + loud + pause_2s + quiet, 3, quiet),
+            ("loud_pause_short_quiet_word", loud + pause_2s + short_quiet_word, 2, short_quiet_word),
+        ]
+        for name, raw_pcm, expected_commits, expected_tail in cases:
+            with self.subTest(case=name):
+                counter = [0]
+
+                def tag_decode(_pcm: bytes) -> str:
+                    counter[0] += 1
+                    return f"seq{chr(ord('a') + (counter[0] % 26))}."
+
+                _lines, committed_pcms, _forced = self._stream_audio(raw_pcm, tag_decode)
+                self.assertEqual(
+                    len(committed_pcms),
+                    expected_commits,
+                    f"{name}: expected {expected_commits} commits, got {len(committed_pcms)}",
+                )
+                self.assertTrue(
+                    committed_pcms[-1].endswith(expected_tail),
+                    f"{name}: final quiet utterance must arrive intact",
+                )
+
+    def test_soft_cut_keeps_period_on_sentence_pause_and_strips_unk_tokens(self) -> None:
+        # Sentence-boundary pause (500 ms >= 400 ms) at a soft cut keeps its recognized full stop.
+        raw_pcm = self._ms_tone(2200, 7600) + self._ms_tone(10, 500) + self._ms_tone(2200, 3400)
+        cut = parakeet.find_segment_cut(raw_pcm)
+        self.assertIsNotNone(cut)
+        _cut_bytes, forced = cut
+        self.assertFalse(forced, "sentence-length pause (500 ms) at soft cut should preserve full stop")
+
+        # Raw <unk> tokens from the model must never reach user text.
+        rec = FakeRecognizer("Авиакатастрофы<unk> обычное явление")
+        self.assertEqual(parakeet.decode_raw(rec, self._ms_tone(1200, 1000)), "Авиакатастрофы обычное явление")
+
+    def test_utf8_json_output_and_oversized_dictionary_expansion_never_truncate_committed(self) -> None:
+        # P2: 11x 128 Cyrillic chars (~2,816 UTF-8 bytes) fits in one UTF-8 JSON line without truncation;
+        # 40x 128 Cyrillic chars (>10,000 UTF-8 bytes) splits cleanly across frames without losing a char.
+        cyril_128 = "Абвгдежзийклмнопрстуфхцчшщъыьэюя" * 4  # 128 Cyrillic chars = 256 UTF-8 bytes
+        self.assertEqual(len(cyril_128), 128)
+        rules = (("к", cyril_128),)
+
+        # Case 1: 11x expansion on finish arrives complete in one UTF-8 line <= 8192 bytes.
+        raw_11 = " ".join(["к"] * 11)
+        expected_11 = " ".join([cyril_128] * 11)
+        orig_worker = parakeet.worker
+        orig_decode = parakeet.decode
+        orig_stdin = sys.stdin
+        orig_stdout = sys.stdout
+        speech_frame = frame_bytes(pcm_tone(1000, parakeet.FRAME_BYTES // 2))
+        finish_frame = frame_bytes(b"")
+        bin_out = io.BytesIO()
+
+        class _BinaryStdout:
+            def __init__(self, buf: io.BytesIO) -> None:
+                self.buffer = buf
+
+        parakeet.worker = lambda _model: FakeRecognizer()
+        parakeet.decode = lambda _rec, _pcm, sample_rate=parakeet.RATE: raw_11
+        sys.stdin = _FakeStdin(io.BytesIO(speech_frame + finish_frame))
+        sys.stdout = _BinaryStdout(bin_out)
+        try:
+            parakeet.streaming(Path("unused"), rules)
+        finally:
+            parakeet.worker = orig_worker
+            parakeet.decode = orig_decode
+            sys.stdin = orig_stdin
+            sys.stdout = orig_stdout
+
+        raw_lines = bin_out.getvalue().splitlines(keepends=True)
+        self.assertEqual(len(raw_lines), 2, "must preserve 1:1 reply count")
+        for raw_ln in raw_lines:
+            self.assertLessEqual(len(raw_ln), 8192)
+            self.assertNotIn(b"\\u04", raw_ln, "must emit raw UTF-8, not \\uXXXX ASCII escapes")
+        parsed_11 = [json.loads(ln.decode("utf-8")) for ln in raw_lines]
+        self.assertEqual(parsed_11[-1]["committed"], expected_11)
+
+        # Case 2: 40x expansion (>10 KB UTF-8) on a mid-stream commit splits across consecutive 1:1 replies.
+        raw_40 = " ".join(["к"] * 40)
+        expected_40 = " ".join([cyril_128] * 40)
+        mid_stream = self._ms_tone(2000, 1500) + self._ms_tone(0, 1300) + self._ms_tone(0, 1000)
+        frames = bytearray()
+        for start in range(0, len(mid_stream), parakeet.FRAME_BYTES):
+            frames.extend(frame_bytes(mid_stream[start:start + parakeet.FRAME_BYTES]))
+        frames.extend(frame_bytes(b""))
+        bin_out2 = io.BytesIO()
+        parakeet.worker = lambda _model: FakeRecognizer()
+        parakeet.decode = lambda _rec, _pcm, sample_rate=parakeet.RATE: raw_40
+        sys.stdin = _FakeStdin(io.BytesIO(frames))
+        sys.stdout = _BinaryStdout(bin_out2)
+        try:
+            parakeet.streaming(Path("unused"), rules)
+        finally:
+            parakeet.worker = orig_worker
+            parakeet.decode = orig_decode
+            sys.stdin = orig_stdin
+            sys.stdout = orig_stdout
+
+        raw_lines2 = bin_out2.getvalue().splitlines(keepends=True)
+        expected_frame_count = (len(mid_stream) + parakeet.FRAME_BYTES - 1) // parakeet.FRAME_BYTES + 1
+        self.assertEqual(len(raw_lines2), expected_frame_count, "oversized mid-stream commit must stay 1:1 with frames")
+        for raw_ln in raw_lines2:
+            self.assertLessEqual(len(raw_ln), 8192)
+        joined_40 = " ".join(
+            json.loads(ln.decode("utf-8"))["committed"]
+            for ln in raw_lines2
+            if json.loads(ln.decode("utf-8"))["committed"]
+        )
+        self.assertEqual(joined_40, expected_40, "every single character of oversized expansion must arrive intact")
 
     def test_preview_cadence_backs_off_for_long_windows_and_slow_cpus(self) -> None:
         bps = parakeet.BYTES_PER_SECOND

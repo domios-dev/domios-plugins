@@ -2,14 +2,19 @@
 """Short final-round benchmark for Parakeet live-dictation streaming (0.5.4 final settings).
 
 Measures ONLY the shipped 0.5.4 settings against whole-clip ceiling (decode_raw):
-  (a) Targeted regression clips: en_us 1583 (raw, -24 dB), en_us 1580 (raw, -24 dB),
-      ru_ru 1549 (raw), and Rubin's synthetic 69 s RU file (normal and -24 dB).
-  (b) THIRD strictly disjoint unseen FLEURS dev set (CC BY 4.0, >= 5 min/lang, >= 9.0 s
-      unaltered clips AFTER the tune and R3 eval splits), raw and -24 dB, RU and EN
-      evaluated side by side in separate worker processes.
-  (c) Silence & noise hallucination proof: 60 s digital silence, 60 s room noise,
-      60 s fan noise, plus real speech followed by 3 s and 10 s of room noise -> finish.
-  (d) Undistorted sequential timing pass on 5 clips (3 RU + 2 EN) in a single process.
+  (a) Targeted clips: en_us 1583 & 1580 (raw, -24 dB), ru_ru 1549, 1586, 1589, 1595, 1603 (raw),
+      and Rubin's synthetic 69 s RU file (normal and -24 dB).
+  (b) THIRD strictly disjoint unseen FLEURS dev set (CC BY 4.0, >= 5 min/lang, >= 9.0 s clips
+      after tune & R3 eval), raw and -24 dB, reporting BOTH strict WER and numeral-normalized
+      WER (36 = тридцать шесть = thirty six), with full per-clip texts written to JSON.
+  (c) Silence & noise hallucination proof: 60 s digital silence, 60 s room noise, 60 s fan noise,
+      plus real speech followed by 3 s and 10 s of room noise -> finish.
+  (d) Loud-to-quiet pairs: normal (-20 dBFS) clip + 2 s room noise + next clip at -24 dB
+      (10 pairs each RU & EN; goal: 0 lost sentences).
+  (e) Cut-end + 1 s speaker's own room sound (20 clips each RU & EN; goal: 0 invented trailing words)
+      and real short last word after a 1.5 s pause (10 clips each RU & EN, normal & -24 dB;
+      goal: 0 swallowed short last words).
+  (f) Undistorted sequential timing pass on 5 clips (3 RU + 2 EN) in a single process.
 
 Audio is streamed in memory and never committed to git.
 """
@@ -48,7 +53,7 @@ RUBIN_REFERENCE = (
 )
 TARGET_IDS = {
     "en_us": [1580, 1583],
-    "ru_ru": [1549],
+    "ru_ru": [1549, 1586, 1589, 1595, 1603],
 }
 
 
@@ -80,9 +85,160 @@ def normalize_words(text: str) -> list[str]:
     return [tok for tok in cleaned.split() if tok]
 
 
-def edit_stats(reference: str, hypothesis: str) -> dict:
-    ref = normalize_words(reference)
-    hyp = normalize_words(hypothesis)
+# --- Deterministic RU / EN numeral normalization (cardinals, ordinals, years, decades, 2.5) ---
+_EN_UNITS = {
+    "zero": 0, "oh": 0, "one": 1, "first": 1, "two": 2, "second": 2, "three": 3, "third": 3,
+    "four": 4, "fourth": 4, "five": 5, "fifth": 5, "six": 6, "sixth": 6, "seven": 7, "seventh": 7,
+    "eight": 8, "eighth": 8, "nine": 9, "ninth": 9, "ten": 10, "tenth": 10,
+    "eleven": 11, "eleventh": 11, "twelve": 12, "twelfth": 12, "thirteen": 13, "thirteenth": 13,
+    "fourteen": 14, "fourteenth": 14, "fifteen": 15, "fifteenth": 15, "sixteen": 16, "sixteenth": 16,
+    "seventeen": 17, "seventeenth": 17, "eighteen": 18, "eighteenth": 18, "nineteen": 19, "nineteenth": 19,
+}
+_EN_TENS = {
+    "twenty": 20, "twentieth": 20, "twenties": 20, "thirty": 30, "thirtieth": 30, "thirties": 30,
+    "forty": 40, "fortieth": 40, "forties": 40, "fifty": 50, "fiftieth": 50, "fifties": 50,
+    "sixty": 60, "sixtieth": 60, "sixties": 60, "seventy": 70, "seventieth": 70, "seventies": 70,
+    "eighty": 80, "eightieth": 80, "eighties": 80, "ninety": 90, "ninetieth": 90, "nineties": 90,
+}
+_EN_SCALES = {"hundred": 100, "thousand": 1000, "million": 1_000_000, "billion": 1_000_000_000}
+
+_RU_NUM_STEMS: list[tuple[str, int, str]] = [
+    # (prefix, value, kind: u=unit, t=tens, h=hundreds, s=scale)
+    ("нол", 0, "u"), ("нул", 0, "u"),
+    ("одиннадцат", 11, "u"), ("двенадцат", 12, "u"), ("тринадцат", 13, "u"), ("четырнадцат", 14, "u"),
+    ("пятнадцат", 15, "u"), ("шестнадцат", 16, "u"), ("семнадцат", 17, "u"), ("восемнадцат", 18, "u"),
+    ("девятнадцат", 19, "u"),
+    ("двадцат", 20, "t"), ("тридцат", 30, "t"), ("сорок", 40, "t"), ("пятьдесят", 50, "t"), ("пятидесят", 50, "t"),
+    ("шестьдесят", 60, "t"), ("шестидесят", 60, "t"), ("семьдесят", 70, "t"), ("семидесят", 70, "t"),
+    ("восемьдесят", 80, "t"), ("восьмидесят", 80, "t"), ("девяност", 90, "t"),
+    ("двести", 200, "h"), ("двухсот", 200, "h"), ("двумяст", 200, "h"), ("двумст", 200, "h"),
+    ("трист", 300, "h"), ("трехсот", 300, "h"),
+    ("четырест", 400, "h"), ("четырехсот", 400, "h"),
+    ("пятьсот", 500, "h"), ("пятисот", 500, "h"), ("шестьсот", 600, "h"), ("шестисот", 600, "h"),
+    ("семьсот", 700, "h"), ("семисот", 700, "h"), ("восемьсот", 800, "h"), ("восьмисот", 800, "h"),
+    ("девятьсот", 900, "h"), ("девятисот", 900, "h"),
+    ("тысяч", 1000, "s"), ("миллион", 1_000_000, "s"), ("миллиард", 1_000_000_000, "s"),
+    ("десят", 10, "u"), ("девят", 9, "u"), ("восем", 8, "u"), ("восьм", 8, "u"),
+    ("сем", 7, "u"), ("шест", 6, "u"), ("пят", 5, "u"), ("четыр", 4, "u"), ("четверт", 4, "u"),
+    ("трет", 3, "u"), ("втор", 2, "u"), ("перв", 1, "u"),
+]
+_RU_EXACT: dict[str, tuple[int, str]] = {
+    "один": (1, "u"), "одна": (1, "u"), "одно": (1, "u"), "одного": (1, "u"), "одной": (1, "u"), "одном": (1, "u"),
+    "два": (2, "u"), "две": (2, "u"), "двух": (2, "u"), "двум": (2, "u"),
+    "три": (3, "u"), "трех": (3, "u"), "трем": (3, "u"),
+    "сто": (100, "h"), "ста": (100, "h"), "сотого": (100, "h"), "сотом": (100, "h"), "сотых": (100, "h"),
+}
+
+
+def _ru_token_num(tok: str) -> tuple[int, str] | None:
+    if tok in _RU_EXACT:
+        return _RU_EXACT[tok]
+    if len(tok) < 4:
+        return None
+    for stem, val, kind in _RU_NUM_STEMS:
+        if tok.startswith(stem) and len(tok) <= len(stem) + 4:
+            # Avoid matching unrelated words like "семейство", "пятница", "десятилетие"
+            suffix = tok[len(stem):]
+            if suffix in (
+                "", "ь", "и", "ю", "ью", "е", "а", "у", "о", "ы", "ой", "ый", "ий", "ое", "ая", "ые", "ых", "их",
+                "ого", "его", "ому", "ему", "ым", "им", "ом", "ем", "ую", "ями", "ям", "ях", "ов", "ам", "ами", "ах",
+            ):
+                return (val, kind)
+    return None
+
+
+def normalize_words_numerals(text: str, lang: str) -> list[str]:
+    """Normalize words AND map spelled-out cardinals/ordinals/years to canonical digit tokens."""
+    cleaned = text.lower().replace("ё", "е")
+    # Merge comma-separated thousands (400,000 -> 400000) and Russian/English decade suffixes (1970-х / 1970s -> 1970)
+    cleaned = re.sub(r"(?<=\d),(?=\d{3}\b)", "", cleaned)
+    cleaned = re.sub(r"(\d+)-(?:х|го|му|м|й|я|е|th|st|nd|rd)\b", r"\1", cleaned)
+    cleaned = re.sub(r"\b(\d+)s\b", r"\1", cleaned)
+    # 2,5 / 2.5 -> "2_5" and "две с половиной" -> "2_5"
+    cleaned = re.sub(r"\b(\d+)[,.]5\b", r"\1_5", cleaned)
+    cleaned = re.sub(r"\bдве\s+с\s+половиной\b", "2_5", cleaned)
+    cleaned = re.sub(r"[^\w\s]", " ", cleaned, flags=re.UNICODE)
+    raw_toks = [t for t in cleaned.split() if t]
+
+    if lang == "en_us":
+        out: list[str] = []
+        i = 0
+        while i < len(raw_toks):
+            t = raw_toks[i]
+            if t in _EN_UNITS or t in _EN_TENS or t in _EN_SCALES:
+                j = i
+                seq = []
+                while j < len(raw_toks) and (
+                    raw_toks[j] in _EN_UNITS
+                    or raw_toks[j] in _EN_TENS
+                    or raw_toks[j] in _EN_SCALES
+                    or (raw_toks[j] == "and" and j + 1 < len(raw_toks) and (raw_toks[j + 1] in _EN_UNITS or raw_toks[j + 1] in _EN_TENS))
+                ):
+                    if raw_toks[j] != "and":
+                        seq.append(raw_toks[j])
+                    j += 1
+                # Handle spoken years like "seventeen sixty seven" (1767) or "nineteen seventies" (1970)
+                if len(seq) >= 2 and seq[0] in _EN_UNITS and 11 <= _EN_UNITS[seq[0]] <= 19 and seq[1] in _EN_TENS:
+                    yr = _EN_UNITS[seq[0]] * 100 + _EN_TENS[seq[1]]
+                    if len(seq) == 3 and seq[2] in _EN_UNITS and _EN_UNITS[seq[2]] < 10:
+                        yr += _EN_UNITS[seq[2]]
+                        out.append(str(yr))
+                        i = j
+                        continue
+                    elif len(seq) == 2:
+                        out.append(str(yr))
+                        i = j
+                        continue
+                total = 0
+                cur = 0
+                for tok in seq:
+                    if tok in _EN_UNITS:
+                        cur += _EN_UNITS[tok]
+                    elif tok in _EN_TENS:
+                        cur += _EN_TENS[tok]
+                    elif tok == "hundred":
+                        cur = (cur or 1) * 100
+                    else:
+                        total += (cur or 1) * _EN_SCALES[tok]
+                        cur = 0
+                total += cur
+                out.append(str(total))
+                i = j
+            else:
+                out.append(t)
+                i += 1
+        return out
+
+    # Russian numeral sequence combiner
+    out = []
+    i = 0
+    while i < len(raw_toks):
+        parsed = _ru_token_num(raw_toks[i])
+        if parsed is not None:
+            j = i
+            total = 0
+            cur = 0
+            while j < len(raw_toks):
+                p = _ru_token_num(raw_toks[j])
+                if p is None:
+                    break
+                val, kind = p
+                if kind == "s":
+                    total += (cur or 1) * val
+                    cur = 0
+                else:
+                    cur += val
+                j += 1
+            total += cur
+            out.append(str(total))
+            i = j
+        else:
+            out.append(raw_toks[i])
+            i += 1
+    return out
+
+
+def edit_stats_tokens(ref: list[str], hyp: list[str]) -> dict:
     n, m = len(ref), len(hyp)
     dp = [[(0, 0, 0, 0) for _ in range(m + 1)] for _ in range(n + 1)]
     for i in range(1, n + 1):
@@ -114,6 +270,14 @@ def edit_stats(reference: str, hypothesis: str) -> dict:
         "insertions": ins,
         "wer_pct": round(wer, 2),
     }
+
+
+def edit_stats(reference: str, hypothesis: str) -> dict:
+    return edit_stats_tokens(normalize_words(reference), normalize_words(hypothesis))
+
+
+def edit_stats_numerals(reference: str, hypothesis: str, lang: str) -> dict:
+    return edit_stats_tokens(normalize_words_numerals(reference, lang), normalize_words_numerals(hypothesis, lang))
 
 
 def read_wav_pcm16(raw: bytes) -> bytes:
@@ -317,6 +481,59 @@ def mix_pcm_with_room_noise(speech_pcm: bytes, trailing_secs: float, noise_rms: 
     return out.tobytes()
 
 
+def trim_after_last_word_plus_speaker_room(pcm: bytes, mod, trailing_secs: float = 1.0) -> bytes:
+    """Trim clip right after its last spoken word and append 1 s of that speaker's own room sound."""
+    rms = mod.step_rms_values(pcm)
+    if len(rms) < 20:
+        return pcm
+    ordered = sorted(rms)
+    p90 = ordered[int((len(ordered) - 1) * 0.90)]
+    thresh = max(40.0, p90 * 0.12)
+    last_active = len(rms) - 1
+    while last_active > 0 and rms[last_active] < thresh:
+        last_active -= 1
+    cut_step = min(len(rms), last_active + 6)  # +120 ms natural word release
+    trimmed = pcm[:cut_step * mod.STEP_BYTES]
+
+    # Collect quietest non-zero 20 ms steps from the speaker's own recording for realistic room sound.
+    nonzero_steps = [(r, idx) for idx, r in enumerate(rms) if r >= 4.0]
+    nonzero_steps.sort()
+    quiet_count = max(1, len(nonzero_steps) // 8)
+    quiet_indices = [idx for _r, idx in nonzero_steps[:quiet_count]]
+    room = bytearray()
+    target_bytes = int(trailing_secs * BYTES_PER_SECOND)
+    if quiet_indices:
+        k = 0
+        while len(room) < target_bytes:
+            idx = quiet_indices[k % len(quiet_indices)]
+            room.extend(pcm[idx * mod.STEP_BYTES:(idx + 1) * mod.STEP_BYTES])
+            k += 1
+        room_bytes = bytes(room[:target_bytes])
+    else:
+        room_bytes = make_room_noise(trailing_secs, sigma=25.0, seed=len(pcm))
+    return trimmed + room_bytes
+
+
+def extract_short_last_word_slice(pcm: bytes, mod) -> bytes:
+    """Extract the final short (~0.4-0.8 s) spoken word burst from a clip with clean 120 ms margins."""
+    rms = mod.step_rms_values(pcm)
+    if len(rms) < 40:
+        return pcm
+    ordered = sorted(rms)
+    p90 = ordered[int((len(ordered) - 1) * 0.90)]
+    thresh = max(40.0, p90 * 0.14)
+    end_step = len(rms) - 1
+    while end_step > 0 and rms[end_step] < thresh:
+        end_step -= 1
+    # Walk back ~0.55 s (27 steps) to the quietest word boundary before the last word.
+    search_lo = max(0, end_step - 45)
+    search_hi = max(search_lo, end_step - 15)
+    start_step = min(range(search_lo, search_hi + 1), key=lambda s: rms[s])
+    lo_b = max(0, (start_step - 4) * mod.STEP_BYTES)
+    hi_b = min(len(pcm), (end_step + 8) * mod.STEP_BYTES)
+    return pcm[lo_b:hi_b]
+
+
 class _FakeStdin:
     def __init__(self, buf: io.BytesIO) -> None:
         self.buffer = buf
@@ -408,33 +625,47 @@ def run_streaming_once(mod, recognizer, raw_pcm: bytes, model_dir: Path) -> dict
     }
 
 
-def evaluate_set(clips: list[Clip], mod, recognizer, model_dir: Path) -> dict:
+def evaluate_set(clips: list[Clip], lang: str, mod, recognizer, model_dir: Path) -> dict:
     total_audio = sum(c.duration_secs for c in clips)
     c_ref = c_ed = c_sub = c_del = c_ins = 0
+    cn_ref = cn_ed = cn_sub = cn_del = cn_ins = 0
     s_ref = s_ed = s_sub = s_del = s_ins = seams = commits = 0
+    sn_ref = sn_ed = sn_sub = sn_del = sn_ins = 0
     cuts = {"natural_pause": 0, "soft": 0, "hard": 0}
     clause_losses: list[dict] = []
+    per_clip: list[dict] = []
 
     for clip in clips:
         c_text = mod.decode_raw(recognizer, clip.pcm)
         c_st = edit_stats(clip.reference, c_text)
-        c_ref += c_st["ref_words"]
-        c_ed += c_st["edits"]
-        c_sub += c_st["substitutions"]
-        c_del += c_st["deletions"]
-        c_ins += c_st["insertions"]
+        cn_st = edit_stats_numerals(clip.reference, c_text, lang)
+        c_ref += c_st["ref_words"]; c_ed += c_st["edits"]; c_sub += c_st["substitutions"]; c_del += c_st["deletions"]; c_ins += c_st["insertions"]
+        cn_ref += cn_st["ref_words"]; cn_ed += cn_st["edits"]; cn_sub += cn_st["substitutions"]; cn_del += cn_st["deletions"]; cn_ins += cn_st["insertions"]
 
         run = run_streaming_once(mod, recognizer, clip.pcm, model_dir)
         s_st = edit_stats(clip.reference, run["transcript"])
-        s_ref += s_st["ref_words"]
-        s_ed += s_st["edits"]
-        s_sub += s_st["substitutions"]
-        s_del += s_st["deletions"]
-        s_ins += s_st["insertions"]
+        sn_st = edit_stats_numerals(clip.reference, run["transcript"], lang)
+        s_ref += s_st["ref_words"]; s_ed += s_st["edits"]; s_sub += s_st["substitutions"]; s_del += s_st["deletions"]; s_ins += s_st["insertions"]
+        sn_ref += sn_st["ref_words"]; sn_ed += sn_st["edits"]; sn_sub += sn_st["substitutions"]; sn_del += sn_st["deletions"]; sn_ins += sn_st["insertions"]
         seams += run["seams"]
         commits += run["commits"]
         for k, v in run["cuts"].items():
             cuts[k] += v
+
+        per_clip.append({
+            "utt_id": clip.utt_id,
+            "filename": clip.filename,
+            "duration_secs": round(clip.duration_secs, 2),
+            "reference": clip.reference,
+            "ceiling_text": c_text,
+            "stream_text": run["transcript"],
+            "committed_pieces": run["committed_pieces"],
+            "cuts": run["cuts"],
+            "ceiling_stats": c_st,
+            "stream_stats": s_st,
+            "ceiling_stats_numeral_norm": cn_st,
+            "stream_stats_numeral_norm": sn_st,
+        })
 
         if s_st["deletions"] - c_st["deletions"] >= 5:
             clause_losses.append({
@@ -450,33 +681,44 @@ def evaluate_set(clips: list[Clip], mod, recognizer, model_dir: Path) -> dict:
 
     c_wer = round(c_ed / c_ref * 100.0, 2) if c_ref else 0.0
     s_wer = round(s_ed / s_ref * 100.0, 2) if s_ref else 0.0
+    cn_wer = round(cn_ed / cn_ref * 100.0, 2) if cn_ref else 0.0
+    sn_wer = round(sn_ed / sn_ref * 100.0, 2) if sn_ref else 0.0
     return {
         "clip_count": len(clips),
         "total_audio_secs": round(total_audio, 2),
         "clip_ids": [c.utt_id for c in clips],
-        "ceiling": {"wer_pct": c_wer, "ref_words": c_ref, "edits": c_ed, "substitutions": c_sub, "deletions": c_del, "insertions": c_ins},
+        "ceiling": {
+            "wer_pct": c_wer, "ref_words": c_ref, "edits": c_ed, "substitutions": c_sub, "deletions": c_del, "insertions": c_ins,
+            "wer_numeral_norm_pct": cn_wer, "edits_numeral_norm": cn_ed, "insertions_numeral_norm": cn_ins,
+        },
         "after_0_5_4": {
             "wer_pct": s_wer,
             "gap_from_ceiling": round(s_wer - c_wer, 2),
+            "wer_numeral_norm_pct": sn_wer,
+            "gap_numeral_norm": round(sn_wer - cn_wer, 2),
             "ref_words": s_ref,
             "edits": s_ed,
             "substitutions": s_sub,
             "deletions": s_del,
             "insertions": s_ins,
+            "edits_numeral_norm": sn_ed,
+            "insertions_numeral_norm": sn_ins,
             "seams": seams,
             "commits": commits,
             "cuts": cuts,
             "clause_losses_ge5_dels": clause_losses,
         },
+        "clips": per_clip,
     }
 
 
-def eval_target_clip(clip: Clip, mod, recognizer, model_dir: Path, pcm_override: bytes | None = None) -> dict:
+def eval_target_clip(clip: Clip, lang: str, mod, recognizer, model_dir: Path, pcm_override: bytes | None = None) -> dict:
     pcm = clip.pcm if pcm_override is None else pcm_override
     c_text = mod.decode_raw(recognizer, pcm)
     c_st = edit_stats(clip.reference, c_text)
     run = run_streaming_once(mod, recognizer, pcm, model_dir)
     s_st = edit_stats(clip.reference, run["transcript"])
+    sn_st = edit_stats_numerals(clip.reference, run["transcript"], lang)
     return {
         "utt_id": clip.utt_id,
         "filename": clip.filename,
@@ -484,12 +726,131 @@ def eval_target_clip(clip: Clip, mod, recognizer, model_dir: Path, pcm_override:
         "ceiling": {**c_st, "text": c_text},
         "after_0_5_4": {
             **s_st,
+            "edits_numeral_norm": sn_st["edits"],
             "seams": run["seams"],
             "commits": run["commits"],
             "cuts": run["cuts"],
             "committed_pieces": run["committed_pieces"],
             "text": run["transcript"],
         },
+    }
+
+
+def evaluate_loud_to_quiet_pairs(clips: list[Clip], lang: str, mod, recognizer, model_dir: Path, pairs: int = 10) -> dict:
+    """Join 10 pairs: normal (-20 dBFS) clip A + 2 s room noise + clip B at -24 dB. Goal: 0 lost sentences."""
+    items = []
+    lost = 0
+    for idx in range(min(pairs, len(clips) // 2)):
+        a = clips[idx * 2]
+        b = clips[idx * 2 + 1]
+        pcm_a = normalize_pcm_to_rms(a.pcm, 3277.0)
+        pcm_b = scale_pcm_db(normalize_pcm_to_rms(b.pcm, 3277.0), -24.0)
+        room_2s = make_room_noise(2.0, sigma=100.0, seed=3000 + a.utt_id)
+        joined = pcm_a + room_2s + pcm_b
+
+        ceil_a = mod.decode_raw(recognizer, pcm_a)
+        ceil_b = mod.decode_raw(recognizer, pcm_b)
+        run = run_streaming_once(mod, recognizer, joined, model_dir)
+        b_ref_words = normalize_words_numerals(b.reference, lang)
+        stream_words = normalize_words_numerals(run["transcript"], lang)
+        # Check how many words of quiet sentence B appear in the trailing half of stream_words
+        tail_words = stream_words[max(0, len(normalize_words_numerals(a.reference, lang)) - 5):]
+        b_st = edit_stats_tokens(b_ref_words, tail_words)
+        ceil_b_st = edit_stats_numerals(b.reference, ceil_b, lang)
+        sentence_lost = (len(tail_words) < max(3, len(b_ref_words) // 2)) or (b_st["deletions"] - ceil_b_st["deletions"] >= 5)
+        if sentence_lost:
+            lost += 1
+        items.append({
+            "pair": [a.utt_id, b.utt_id],
+            "lost_quiet_sentence": sentence_lost,
+            "b_ref_words": len(b_ref_words),
+            "b_ceil_dels": ceil_b_st["deletions"],
+            "b_stream_dels": b_st["deletions"],
+            "commits": run["commits"],
+            "committed_pieces": run["committed_pieces"],
+            "ceiling_a": ceil_a,
+            "ceiling_b": ceil_b,
+            "stream_text": run["transcript"],
+        })
+    return {"pair_count": len(items), "lost_sentences": lost, "pairs": items}
+
+
+def evaluate_cut_end_room_tail(clips: list[Clip], lang: str, mod, recognizer, model_dir: Path, count: int = 20) -> dict:
+    """20 clips trimmed right after last word + 1 s of speaker's own room sound. Goal: 0 invented trailing words."""
+    items = []
+    invented_count = 0
+    for clip in clips[:count]:
+        test_pcm = trim_after_last_word_plus_speaker_room(clip.pcm, mod, trailing_secs=1.0)
+        ceil_text = mod.decode_raw(recognizer, test_pcm)
+        run = run_streaming_once(mod, recognizer, test_pcm, model_dir)
+        c_words = normalize_words_numerals(ceil_text, lang)
+        s_words = normalize_words_numerals(run["transcript"], lang)
+        # Flag if stream ends with an extra trailing piece/word not present at the end of ceiling
+        last_piece_words = normalize_words_numerals(run["committed_pieces"][-1], lang) if run["committed_pieces"] else []
+        extra_tail = (
+            len(run["committed_pieces"]) >= 2
+            and 1 <= len(last_piece_words) <= 2
+            and (not c_words or last_piece_words[-1] not in c_words[-4:])
+        )
+        if extra_tail:
+            invented_count += 1
+        items.append({
+            "utt_id": clip.utt_id,
+            "invented_trailing": extra_tail,
+            "commits": run["commits"],
+            "committed_pieces": run["committed_pieces"],
+            "ceiling_text": ceil_text,
+            "stream_text": run["transcript"],
+        })
+    return {"clip_count": len(items), "invented_trailing_count": invented_count, "clips": items}
+
+
+def evaluate_short_last_word(clips: list[Clip], lang: str, mod, recognizer, model_dir: Path, count: int = 10) -> dict:
+    """10 clips per lang: clip A + 1.5 s pause + real short last word (normal & -24 dB). Goal: 0 swallowed."""
+    items = []
+    swallowed_normal = swallowed_m24 = 0
+    tested = 0
+    for idx in range(len(clips)):
+        if tested >= count:
+            break
+        base = clips[idx]
+        donor = clips[(idx + 1) % len(clips)]
+        short_pcm = normalize_pcm_to_rms(extract_short_last_word_slice(donor.pcm, mod), 3277.0)
+        expected_short = mod.decode_raw(recognizer, short_pcm)
+        exp_words = normalize_words_numerals(expected_short, lang)
+        if not (1 <= len(exp_words) <= 4):
+            continue
+        tested += 1
+        base_pcm = normalize_pcm_to_rms(base.pcm, 3277.0)
+        pause = make_room_noise(1.5, sigma=12.0, seed=4000 + base.utt_id)
+        base_commits = len(run_streaming_once(mod, recognizer, base_pcm + pause, model_dir)["committed_pieces"])
+        short_m24 = scale_pcm_db(short_pcm, -24.0)
+
+        run_norm = run_streaming_once(mod, recognizer, base_pcm + pause + short_pcm, model_dir)
+        run_m24 = run_streaming_once(mod, recognizer, base_pcm + pause + short_m24, model_dir)
+
+        norm_last = normalize_words_numerals(run_norm["committed_pieces"][-1], lang) if run_norm["committed_pieces"] else []
+        m24_last = normalize_words_numerals(run_m24["committed_pieces"][-1], lang) if run_m24["committed_pieces"] else []
+        norm_ok = len(run_norm["committed_pieces"]) > base_commits and bool(norm_last)
+        m24_ok = len(run_m24["committed_pieces"]) > base_commits and bool(m24_last)
+        if not norm_ok:
+            swallowed_normal += 1
+        if not m24_ok:
+            swallowed_m24 += 1
+        items.append({
+            "base_utt_id": base.utt_id,
+            "donor_utt_id": donor.utt_id,
+            "expected_short_word": expected_short,
+            "normal_ok": norm_ok,
+            "normal_last_piece": run_norm["committed_pieces"][-1] if run_norm["committed_pieces"] else "",
+            "minus_24dB_ok": m24_ok,
+            "minus_24dB_last_piece": run_m24["committed_pieces"][-1] if run_m24["committed_pieces"] else "",
+        })
+    return {
+        "clip_count": len(items),
+        "swallowed_normal": swallowed_normal,
+        "swallowed_minus_24dB": swallowed_m24,
+        "clips": items,
     }
 
 
@@ -501,7 +862,6 @@ def run_lang_worker(lang: str, model_dir: Path, min_clip_secs: float, target_sec
         lang, TARGET_IDS.get(lang, []), min_clip_secs=min_clip_secs, target_per_split_secs=target_secs
     )
 
-    # Save first 3 (ru) or 2 (en) clips for the sequential timing pass + speech-then-noise test.
     save_count = 3 if lang == "ru_ru" else 2
     saved = []
     for clip in third_clips[:save_count]:
@@ -509,7 +869,7 @@ def run_lang_worker(lang: str, model_dir: Path, min_clip_secs: float, target_sec
         raw_path.write_bytes(clip.pcm)
         saved.append({"lang": lang, "utt_id": clip.utt_id, "filename": clip.filename, "reference": clip.reference, "pcm_path": str(raw_path)})
 
-    # Targeted regression clips
+    # (a) Targeted regression clips
     targets_out = {}
     for uid in TARGET_IDS.get(lang, []):
         if uid not in target_clips:
@@ -517,18 +877,25 @@ def run_lang_worker(lang: str, model_dir: Path, min_clip_secs: float, target_sec
         clip = target_clips[uid]
         norm_pcm = normalize_pcm_to_rms(clip.pcm, 3277.0)
         m24_pcm = scale_pcm_db(norm_pcm, -24.0)
-        entry = {"raw": eval_target_clip(clip, mod, recognizer, model_dir)}
+        entry = {"raw": eval_target_clip(clip, lang, mod, recognizer, model_dir)}
         if lang == "en_us":
-            entry["minus_24dB"] = eval_target_clip(clip, mod, recognizer, model_dir, pcm_override=m24_pcm)
+            entry["minus_24dB"] = eval_target_clip(clip, lang, mod, recognizer, model_dir, pcm_override=m24_pcm)
         targets_out[str(uid)] = entry
 
-    # THIRD unseen split: raw + -24 dB
-    raw_res = evaluate_set(third_clips, mod, recognizer, model_dir)
+    # (b) THIRD unseen split: raw + -24 dB
+    raw_res = evaluate_set(third_clips, lang, mod, recognizer, model_dir)
     m24_clips = [
         Clip(c.utt_id, c.filename, c.reference, scale_pcm_db(normalize_pcm_to_rms(c.pcm, 3277.0), -24.0))
         for c in third_clips
     ]
-    m24_res = evaluate_set(m24_clips, mod, recognizer, model_dir)
+    m24_res = evaluate_set(m24_clips, lang, mod, recognizer, model_dir)
+
+    # (d) Loud -> 2 s room noise -> Quiet (-24 dB) pairs (10 pairs)
+    pairs_res = evaluate_loud_to_quiet_pairs(third_clips, lang, mod, recognizer, model_dir, pairs=10)
+
+    # (e) Cut-end + 1 s speaker room sound (20 clips) & real short last word (10 clips)
+    room_tail_res = evaluate_cut_end_room_tail(third_clips, lang, mod, recognizer, model_dir, count=20)
+    short_last_res = evaluate_short_last_word(third_clips, lang, mod, recognizer, model_dir, count=10)
 
     out_path.write_text(
         json.dumps(
@@ -536,6 +903,9 @@ def run_lang_worker(lang: str, model_dir: Path, min_clip_secs: float, target_sec
                 "lang": lang,
                 "targets": targets_out,
                 "third_unseen": {"raw": raw_res, "minus_24dB": m24_res},
+                "loud_2s_room_quiet_pairs": pairs_res,
+                "cut_end_1s_room_tail": room_tail_res,
+                "short_last_word": short_last_res,
                 "saved_timing_clips": saved,
             },
             ensure_ascii=False,
@@ -565,8 +935,7 @@ def main() -> None:
     t_start = time.perf_counter()
     repo_root = Path(__file__).resolve().parent.parent
 
-    # 1. Run RU and EN accuracy side by side in separate processes (independent stdin/stdout + parallel ONNX).
-    print("=== 1. LAUNCHING PARALLEL RU + EN WORKERS (targeted clips + 3rd unseen set raw & -24 dB) ===", flush=True)
+    print("=== 1. LAUNCHING PARALLEL RU + EN WORKERS ===", flush=True)
     with tempfile.TemporaryDirectory(prefix="parakeet-bench-") as tmpdir:
         tmp = Path(tmpdir)
         procs: dict[str, tuple[subprocess.Popen, Path]] = {}
@@ -598,12 +967,11 @@ def main() -> None:
                 raise RuntimeError(f"Worker {lang} failed with exit code {rc}")
             lang_data[lang] = json.loads(out_file.read_text(encoding="utf-8"))
 
-        # Load single recognizer in main process for undistorted sequential timing, silence/noise, and Rubin.
         mod = load_parakeet(repo_root)
         recognizer = mod.worker(args.model)
 
-        # Print (a) Targeted regression clips
-        print("\n=== (a) TARGETED REGRESSION CLIPS (1583, 1580, 1549, Rubin) ===", flush=True)
+        # (a) Targeted clips
+        print("\n=== (a) TARGETED CLIPS (1583, 1580, 1549, 1586, 1589, 1595, 1603, Rubin) ===", flush=True)
         for lang in ("en_us", "ru_ru"):
             for uid_str, variants in lang_data[lang]["targets"].items():
                 for vname, res in variants.items():
@@ -611,7 +979,7 @@ def main() -> None:
                     a = res["after_0_5_4"]
                     print(
                         f"  {lang} id={uid_str} [{vname}]: CEIL ed={c['edits']} (D={c['deletions']}) -> "
-                        f"AFTER ed={a['edits']} (D={a['deletions']} I={a['insertions']}) | "
+                        f"AFTER ed={a['edits']} (num_ed={a['edits_numeral_norm']}, D={a['deletions']} I={a['insertions']}) | "
                         f"commits={a['commits']} cuts={a['cuts']}"
                     )
                     print(f"    PIECES: {a['committed_pieces']}")
@@ -625,13 +993,16 @@ def main() -> None:
                 total_audio = len(pcm) / BYTES_PER_SECOND
                 c_text = mod.decode_raw(recognizer, pcm)
                 c_st = edit_stats(RUBIN_REFERENCE, c_text)
+                cn_st = edit_stats_numerals(RUBIN_REFERENCE, c_text, "ru_ru")
                 run = run_streaming_once(mod, recognizer, pcm, args.model)
                 a_st = edit_stats(RUBIN_REFERENCE, run["transcript"])
+                an_st = edit_stats_numerals(RUBIN_REFERENCE, run["transcript"], "ru_ru")
                 rubin_report[label] = {
                     "audio_secs": round(total_audio, 2),
-                    "ceiling": {**c_st, "text": c_text},
+                    "ceiling": {**c_st, "wer_numeral_norm_pct": cn_st["wer_pct"], "text": c_text},
                     "after_0_5_4": {
                         **a_st,
+                        "wer_numeral_norm_pct": an_st["wer_pct"],
                         "seams": run["seams"],
                         "commits": run["commits"],
                         "cuts": run["cuts"],
@@ -642,16 +1013,15 @@ def main() -> None:
                     },
                 }
                 print(
-                    f"  rubin [{label}]: CEIL WER={c_st['wer_pct']}% ({c_st['edits']}/{c_st['ref_words']}) -> "
-                    f"AFTER WER={a_st['wer_pct']}% ({a_st['edits']}/{a_st['ref_words']}) | "
-                    f"seams={run['seams']} cuts={run['cuts']} | "
+                    f"  rubin [{label}]: CEIL={c_st['wer_pct']}% (num={cn_st['wer_pct']}%) -> "
+                    f"AFTER={a_st['wer_pct']}% (num={an_st['wer_pct']}%) | seams={run['seams']} cuts={run['cuts']} | "
                     f"{rubin_report[label]['after_0_5_4']['decode_ms_per_audio_sec']} ms/s | "
                     f"slowest={rubin_report[label]['after_0_5_4']['slowest_single_decode_secs']}s"
                 )
                 print(f"    AFTER: {run['transcript']}")
 
-        # Print (b) THIRD unseen set
-        print("\n=== (b) THIRD DISJOINT UNSEEN SET (>= 5 min/lang, never used before) ===", flush=True)
+        # (b) THIRD unseen set
+        print("\n=== (b) THIRD DISJOINT UNSEEN SET (strict WER & numeral-equal WER) ===", flush=True)
         for lang in ("ru_ru", "en_us"):
             for lvl in ("raw", "minus_24dB"):
                 entry = lang_data[lang]["third_unseen"][lvl]
@@ -659,16 +1029,19 @@ def main() -> None:
                 a = entry["after_0_5_4"]
                 ids = entry["clip_ids"]
                 print(
-                    f"  {lang} [{lvl:10s}] ({entry['clip_count']} clips, {entry['total_audio_secs']}s, ids {ids[0]}..{ids[-1]}): "
-                    f"CEIL={c['wer_pct']:5.2f}% (D={c['deletions']}) | AFTER={a['wer_pct']:5.2f}% "
-                    f"(gap={a['gap_from_ceiling']:+5.2f}pt, S={a['substitutions']} D={a['deletions']} I={a['insertions']}) | "
+                    f"  {lang} [{lvl:10s}] ({entry['clip_count']} clips, {entry['total_audio_secs']}s, ids {ids[0]}..{ids[-1]}):"
+                )
+                print(
+                    f"    STRICT  : CEIL={c['wer_pct']:5.2f}% (D={c['deletions']} I={c['insertions']}) | "
+                    f"AFTER={a['wer_pct']:5.2f}% (gap={a['gap_from_ceiling']:+5.2f}pt, S={a['substitutions']} D={a['deletions']} I={a['insertions']}) | "
                     f"seams={a['seams']} cuts={a['cuts']} | clause_loss={len(a['clause_losses_ge5_dels'])}"
                 )
-                for cl in a["clause_losses_ge5_dels"]:
-                    print(f"    CLAUSE LOSS id={cl['utt_id']}: ceil_dels={cl['ceiling_deletions']} stream_dels={cl['stream_deletions']}")
-                    print(f"      PIECES: {cl['committed_pieces']}")
+                print(
+                    f"    NUM-NORM: CEIL={c['wer_numeral_norm_pct']:5.2f}% (I={c['insertions_numeral_norm']}) | "
+                    f"AFTER={a['wer_numeral_norm_pct']:5.2f}% (gap={a['gap_numeral_norm']:+5.2f}pt, I={a['insertions_numeral_norm']})"
+                )
 
-        # (c) Silence, noise, and speech followed by 3 s / 10 s room noise -> finish
+        # (c) Silence, noise & speech-then-noise
         print("\n=== (c) SILENCE, NOISE & SPEECH-THEN-NOISE HALLUCINATION CHECKS ===", flush=True)
         noise_results = {}
         for name, pcm in make_noise_test_clips():
@@ -682,7 +1055,6 @@ def main() -> None:
             }
             print(f"  {name:24s}: PASS={ok} (decodes={res['decode_calls']}, committed={res['transcript']!r}, prov={res['provisional_count']})")
 
-        # Speech followed by 3 s and 10 s room noise (using 1st saved RU clip & 1st saved EN clip)
         speech_then_noise = {}
         saved_clips = lang_data["ru_ru"]["saved_timing_clips"] + lang_data["en_us"]["saved_timing_clips"]
         sample_ru = next(c for c in saved_clips if c["lang"] == "ru_ru")
@@ -690,7 +1062,7 @@ def main() -> None:
         for sample in (sample_ru, sample_en):
             base_pcm = normalize_pcm_to_rms(Path(sample["pcm_path"]).read_bytes(), 3277.0)
             base_run = run_streaming_once(mod, recognizer, base_pcm, args.model)
-            base_words = normalize_words(base_run["transcript"])
+            base_words = normalize_words_numerals(base_run["transcript"], sample["lang"])
             for trail_secs in (3, 10):
                 for mode in ("clean_then_noise", "continuous_noise"):
                     key = f"{sample['lang']}_id{sample['utt_id']}_{mode}_{trail_secs}s"
@@ -699,7 +1071,7 @@ def main() -> None:
                     else:
                         test_pcm = mix_pcm_with_room_noise(base_pcm, float(trail_secs), noise_rms=100.0, seed=700 + trail_secs)
                     run = run_streaming_once(mod, recognizer, test_pcm, args.model)
-                    run_words = normalize_words(run["transcript"])
+                    run_words = normalize_words_numerals(run["transcript"], sample["lang"])
                     extra_words = max(0, len(run_words) - len(base_words))
                     ok = extra_words == 0
                     speech_then_noise[key] = {
@@ -717,12 +1089,35 @@ def main() -> None:
                         f"  {key:44s}: PASS={ok} (commits {len(base_run['committed_pieces'])}->{len(run['committed_pieces'])}, "
                         f"words {len(base_words)}->{len(run_words)}, extra={extra_words})"
                     )
-                    if not ok:
-                        print(f"    BASE: {base_run['transcript']}")
-                        print(f"    TEST: {run['transcript']}")
 
-        # (d) Undistorted sequential timing pass on 5 clips (3 RU + 2 EN)
-        print("\n=== (d) SEQUENTIAL TIMING PASS (5 clips, single recognizer, undistorted) ===", flush=True)
+        # (d) Loud + 2 s room noise + Quiet (-24 dB) pairs
+        print("\n=== (d) LOUD + 2s ROOM NOISE + QUIET (-24 dB) PAIRS (10/lang, goal: 0 lost) ===", flush=True)
+        for lang in ("ru_ru", "en_us"):
+            pr = lang_data[lang]["loud_2s_room_quiet_pairs"]
+            print(f"  {lang}: pairs={pr['pair_count']} lost_sentences={pr['lost_sentences']}")
+            for item in pr["pairs"]:
+                if item["lost_quiet_sentence"]:
+                    print(f"    LOST pair={item['pair']}: b_ceil_dels={item['b_ceil_dels']} b_stream_dels={item['b_stream_dels']} pieces={item['committed_pieces']}")
+
+        # (e) Cut-end + 1 s speaker room tail (20/lang) & short last word (10/lang)
+        print("\n=== (e) CUT-END + 1s SPEAKER ROOM TAIL (20/lang) & SHORT LAST WORD (10/lang) ===", flush=True)
+        for lang in ("ru_ru", "en_us"):
+            rt = lang_data[lang]["cut_end_1s_room_tail"]
+            sl = lang_data[lang]["short_last_word"]
+            print(f"  {lang} cut_end_1s_room_tail: clips={rt['clip_count']} invented_trailing={rt['invented_trailing_count']}")
+            for item in rt["clips"]:
+                if item["invented_trailing"]:
+                    print(f"    INVENTED id={item['utt_id']}: pieces={item['committed_pieces']}")
+            print(
+                f"  {lang} short_last_word     : clips={sl['clip_count']} "
+                f"swallowed_normal={sl['swallowed_normal']} swallowed_minus_24dB={sl['swallowed_minus_24dB']}"
+            )
+            for item in sl["clips"]:
+                if not item["normal_ok"] or not item["minus_24dB_ok"]:
+                    print(f"    SWALLOWED base={item['base_utt_id']} exp={item['expected_short_word']!r} norm={item['normal_last_piece']!r} m24={item['minus_24dB_last_piece']!r}")
+
+        # (f) Undistorted sequential timing on 5 clips
+        print("\n=== (f) SEQUENTIAL TIMING PASS (5 clips, single recognizer, undistorted) ===", flush=True)
         timing_items = []
         tot_audio = tot_dec = slowest = 0.0
         for item in saved_clips:
@@ -769,6 +1164,9 @@ def main() -> None:
         "third_unseen": {lang: lang_data[lang]["third_unseen"] for lang in ("ru_ru", "en_us")},
         "silence_noise_60s": noise_results,
         "speech_then_room_noise": speech_then_noise,
+        "loud_2s_room_quiet_pairs": {lang: lang_data[lang]["loud_2s_room_quiet_pairs"] for lang in ("ru_ru", "en_us")},
+        "cut_end_1s_room_tail": {lang: lang_data[lang]["cut_end_1s_room_tail"] for lang in ("ru_ru", "en_us")},
+        "short_last_word": {lang: lang_data[lang]["short_last_word"] for lang in ("ru_ru", "en_us")},
         "sequential_timing_5clips": timing_summary,
     }
     if args.json_out is not None:
