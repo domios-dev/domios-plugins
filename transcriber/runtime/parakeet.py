@@ -475,10 +475,10 @@ def find_segment_cut(pcm, session_floor=None):
                 if not any(r > pause_rms for r in rms_steps[center_step:]):
                     return None
                 q_left = center_step
-                while q_left > 0 and rms_steps[q_left - 1] <= soft_gap_rms:
+                while q_left > 0 and rms_steps[q_left - 1] <= pause_rms:
                     q_left -= 1
                 q_right = center_step
-                while q_right < total_steps and rms_steps[q_right] <= soft_gap_rms:
+                while q_right < total_steps and rms_steps[q_right] <= pause_rms:
                     q_right += 1
                 forced = (q_right - q_left) < SENTENCE_PAUSE_STEPS
                 return (center_step * STEP_BYTES, forced)
